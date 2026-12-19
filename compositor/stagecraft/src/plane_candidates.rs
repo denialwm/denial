@@ -44,6 +44,10 @@ use crate::{Client, ExternalTextureSource, Staged};
 
 /// How long an arrangement holds before it goes direct.
 pub const SETTLE: Duration = Duration::from_millis(500);
+/// Maximum disjoint hardware overlay bands claimed simultaneously for one
+/// direct-scanout output (fits inside Volition's 4-plane budget alongside
+/// primary + hardware cursor).
+pub const MAX_OVERLAY_BANDS: usize = 2;
 /// Overlay regions round out to this grid, so a handle that moves by a
 /// pixel keeps its arrangement.
 const OVERLAY_GRID: i32 = 32;
@@ -179,6 +183,10 @@ pub enum Cover {
         buffer: PlaneBuffer,
         above: u32,
         overlay: Option<[i32; 4]>,
+        /// Optional second disjoint hardware overlay band (Stagecraft target
+        /// pixels, on `OVERLAY_GRID`) when `transparent` and 2+ KMS overlay
+        /// planes are available.
+        overlay_extra: Option<[i32; 4]>,
         /// Target pixels (Stagecraft bottom-up coordinates) of the cover's
         /// backing strip, when the client uses a content-inset strip.
         strip: Option<[i32; 4]>,
@@ -196,6 +204,10 @@ pub enum Cover {
 pub struct Direct {
     pub buffer: PlaneBuffer,
     pub overlay: Option<[i32; 4]>,
+    /// Optional second disjoint hardware overlay band (Stagecraft target
+    /// pixels, on `OVERLAY_GRID`), scanning a separate crop of the same
+    /// transparent overlay framebuffer on a second KMS overlay plane.
+    pub overlay_extra: Option<[i32; 4]>,
     /// Target pixels (Stagecraft bottom-up coordinates) of the cover's backing
     /// strip, when the primary plane covers only the inset body and the
     /// overlay plane fills the backing strip beside it.
@@ -212,6 +224,10 @@ pub struct Direct {
     /// What the overlay holds (`overlay_key`); None when what lies above
     /// cannot be followed, and the overlay is drawn every frame.
     pub key: Option<u64>,
+    /// Per-band content keys (`[band0, band1]`) for transparent overlays so a
+    /// static band (such as the bottom home indicator pill) stays cached in
+    /// each swapchain buffer while only dirty bands are redrawn.
+    pub band_keys: [Option<u64>; MAX_OVERLAY_BANDS],
     /// The overlay buffer on screen already holds `key`: the composer draws
     /// nothing, and the overlay plane keeps that buffer.
     pub kept: bool,
@@ -223,13 +239,29 @@ pub struct Direct {
     pub(crate) held: Option<(u64, [i32; 4])>,
 }
 
+impl Direct {
+    /// Active overlay bands in slot order (`[band0, band1]`).
+    pub fn overlay_rects(&self) -> [Option<[i32; 4]>; MAX_OVERLAY_BANDS] {
+        [self.overlay, self.overlay_extra]
+    }
+
+    /// Number of hardware overlay planes this direct frame needs (0, 1, or 2).
+    pub fn overlay_count(&self) -> usize {
+        usize::from(self.overlay.is_some()) + usize::from(self.overlay_extra.is_some())
+    }
+}
+
 impl std::fmt::Debug for Direct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Direct({}, overlay {:?}{}{}{})",
+            "Direct({}, overlay {:?}{}{}{}{})",
             self.buffer,
             self.overlay,
+            match self.overlay_extra {
+                Some(extra) => format!(" + {extra:?}"),
+                None => String::new(),
+            },
             if self.strip.is_some() { ", strip" } else { "" },
             if self.transparent {
                 ", transparent"
@@ -261,6 +293,7 @@ impl Cover {
         let Self::Buffer {
             buffer,
             overlay,
+            overlay_extra,
             strip,
             glass,
             reads,
@@ -271,7 +304,12 @@ impl Cover {
         else {
             return None;
         };
-        if !allow_overlay && (overlay.is_some() || strip.is_some() || *glass > 0) {
+        if !allow_overlay
+            && (overlay.is_some() || overlay_extra.is_some() || strip.is_some() || *glass > 0)
+        {
+            return None;
+        }
+        if !transparent && overlay_extra.is_some() {
             return None;
         }
         let size = (buffer.dmabuf.width(), buffer.dmabuf.height());
@@ -301,12 +339,15 @@ impl Cover {
             }
             Some(strip_target) => {
                 // An inset client puts its body on the primary plane and its
-                // backing strip (plus any shell chrome above) on the overlay
-                // plane. Verify that the overlay covers the strip, the primary
-                // target is a valid sub-rect inside the output, and the two
-                // tile the whole output with no uncovered gap.
-                let ov = (*overlay)?;
-                if !crate::record::pixels_contain(ov, strip_target) {
+                // backing strip (plus any shell chrome above) on an overlay
+                // plane. Verify that one overlay band covers the strip, the
+                // primary target is a valid sub-rect inside the output, and
+                // the two tile the whole output with no uncovered gap.
+                let strip_covered = overlay
+                    .is_some_and(|ov| crate::record::pixels_contain(ov, strip_target))
+                    || overlay_extra
+                        .is_some_and(|ov| crate::record::pixels_contain(ov, strip_target));
+                if !strip_covered {
                     return None;
                 }
                 let [tx0, ty0, tx1, ty1] = buffer.target;
@@ -342,11 +383,13 @@ impl Cover {
                 ..buffer.clone()
             },
             overlay: *overlay,
+            overlay_extra: *overlay_extra,
             strip: *strip,
             output_height: output.1,
             transparent,
             cover: 0,
             key: None,
+            band_keys: [None; MAX_OVERLAY_BANDS],
             kept: false,
             held: None,
         })
@@ -385,6 +428,7 @@ impl Observed {
                     buffer,
                     above,
                     overlay,
+                    overlay_extra,
                     strip,
                     glass,
                     reads,
@@ -394,6 +438,7 @@ impl Observed {
                     buffer: unheld(buffer),
                     above: *above,
                     overlay: *overlay,
+                    overlay_extra: *overlay_extra,
                     strip: *strip,
                     glass: *glass,
                     reads: *reads,
@@ -424,6 +469,7 @@ impl Observed {
                 Cover::Buffer {
                     buffer: a,
                     overlay: a_overlay,
+                    overlay_extra: a_overlay_extra,
                     strip: a_strip,
                     glass: a_glass,
                     cursor: a_cursor,
@@ -432,6 +478,7 @@ impl Observed {
                 Cover::Buffer {
                     buffer: b,
                     overlay: b_overlay,
+                    overlay_extra: b_overlay_extra,
                     strip: b_strip,
                     glass: b_glass,
                     cursor: b_cursor,
@@ -441,19 +488,31 @@ impl Observed {
                 if allow_overlay {
                     // When hardware overlay planes are allowed (including glass
                     // on a transparent overlay), any change in the overlay
-                    // region must break stability so an animating overlay
+                    // bands must break stability so an animating overlay
                     // composes instead of resizing a live hardware plane.
                     a.same_shape(b)
                         && a_strip == b_strip
                         && (*a_glass > 0, a_cursor) == (*b_glass > 0, b_cursor)
                         && a_overlay == b_overlay
+                        && a_overlay_extra == b_overlay_extra
                 } else {
                     // Without hardware overlays, anything above the cover
                     // composes, so a moving overlay only matters when it
                     // appears or disappears.
                     a.same_shape(b)
-                        && (a_overlay.is_some() || a_strip.is_some() || *a_glass > 0, a_cursor)
-                            == (b_overlay.is_some() || b_strip.is_some() || *b_glass > 0, b_cursor)
+                        && (
+                            a_overlay.is_some()
+                                || a_overlay_extra.is_some()
+                                || a_strip.is_some()
+                                || *a_glass > 0,
+                            a_cursor,
+                        ) == (
+                            b_overlay.is_some()
+                                || b_overlay_extra.is_some()
+                                || b_strip.is_some()
+                                || *b_glass > 0,
+                            b_cursor,
+                        )
                 }
             }
             _ => false,
@@ -476,6 +535,7 @@ impl std::fmt::Display for Observed {
                 buffer,
                 above,
                 overlay,
+                overlay_extra,
                 strip,
                 glass,
                 cursor,
@@ -490,6 +550,9 @@ impl std::fmt::Display for Observed {
                 )?;
                 if let Some([l, t, r, b]) = overlay {
                     write!(f, " within [{l},{t} {r},{b}]")?;
+                }
+                if let Some([l, t, r, b]) = overlay_extra {
+                    write!(f, " + [{l},{t} {r},{b}]")?;
                 }
             }
         }
@@ -605,6 +668,8 @@ static TRANSPARENT: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 /// Views whose outputs avoid hardware overlay planes (e.g. drivers where
 /// enabling or disabling an overlay stalls all CRTCs).
 static OVERLAY_DISABLED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+/// Maximum simultaneous hardware overlay planes available per view (1..=MAX_OVERLAY_BANDS).
+static OVERLAY_PLANE_LIMITS: Mutex<Vec<(i64, usize)>> = Mutex::new(Vec::new());
 
 /// Whether `view_id`'s output buffers each have a transparent overlay
 /// buffer the composer can draw into.
@@ -634,6 +699,29 @@ pub fn allow_overlay(view_id: i64, allow: bool) {
 
 pub fn is_overlay_allowed(view_id: i64) -> bool {
     !crate::lock(&OVERLAY_DISABLED).contains(&view_id)
+}
+
+/// Sets the maximum number of simultaneous hardware overlay planes `view_id`
+/// may use (`1..=MAX_OVERLAY_BANDS`). Defaults to 1 until reported by KMS.
+pub fn set_max_overlay_planes(view_id: i64, limit: usize) {
+    let clamped = limit.clamp(1, MAX_OVERLAY_BANDS);
+    let mut limits = crate::lock(&OVERLAY_PLANE_LIMITS);
+    if let Some((_, entry)) = limits.iter_mut().find(|(v, _)| *v == view_id) {
+        if *entry == clamped {
+            return;
+        }
+        *entry = clamped;
+    } else {
+        limits.push((view_id, clamped));
+    }
+    info!(view = view_id, max_overlay_planes = clamped, "planes: overlay plane limit");
+}
+
+pub fn max_overlay_planes(view_id: i64) -> usize {
+    crate::lock(&OVERLAY_PLANE_LIMITS)
+        .iter()
+        .find(|(v, _)| *v == view_id)
+        .map_or(1, |&(_, limit)| limit)
 }
 
 /// What a buffer shape refused on a plane is known by: its format, size and
@@ -699,7 +787,7 @@ fn publish(
     view_id: i64,
     observed: Observed,
     glass_drawn: Option<[i32; 4]>,
-    compute_key: impl FnOnce() -> Option<u64>,
+    compute_band_keys: impl FnOnce() -> [Option<u64>; MAX_OVERLAY_BANDS],
     cover: u32,
     transparent: bool,
     allow_overlay: bool,
@@ -773,14 +861,20 @@ fn publish(
     let last_overlay = view.overlay;
     drop(views);
     let direct = direct?;
+    let band_keys = if direct.overlay.is_some() {
+        compute_band_keys()
+    } else {
+        [None; MAX_OVERLAY_BANDS]
+    };
+    let combined = combine_band_keys(direct.overlay_rects(), band_keys);
     let (key, held) = if direct.overlay.is_some() {
         match glass_drawn {
-            None => (compute_key(), None),
+            None => (combined, None),
             Some(drawn) => (
                 None,
                 (transparent && direct.strip.is_none())
                     .then(|| {
-                        on_grid(drawn, output).and_then(|grid| compute_key().map(|k| (k, grid)))
+                        on_grid(drawn, output).and_then(|grid| combined.map(|k| (k, grid)))
                     })
                     .flatten(),
             ),
@@ -791,6 +885,7 @@ fn publish(
     Some(Direct {
         cover,
         key,
+        band_keys,
         kept: direct.overlay.is_some() && key.is_some() && last_overlay == key,
         held,
         ..direct
@@ -1325,9 +1420,10 @@ impl Observer {
             (count - u32::from(cursor), cursor)
         };
         let mut glass_drawn = None;
-        let mut key_args = None;
+        let mut band_key_args = None;
         let transparent = is_transparent(staged.view_id);
         let allow_overlay = is_overlay_allowed(staged.view_id);
+        let allow_split = transparent && allow_overlay && max_overlay_planes(staged.view_id) >= 2;
         let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _, _)| index);
         let cover = match self.cover {
             None => Cover::Absent,
@@ -1356,23 +1452,16 @@ impl Observer {
                     }
                 }
                 let reads = crate::record::pixels_intersect(reads, output);
-                let overlay = overlay(staged, index, cursor, drawn, strip, size);
-                // A transparent overlay without a backing strip holds only the
-                // draws above the cover; with a backing strip (or an opaque
-                // overlay), it also depends on the cover's content so a client
-                // update redraws the backing strip's sampled texel.
-                let from = if transparent && strip.is_none() {
-                    index + 1
-                } else {
-                    index
-                };
+                let (overlay, overlay_extra) =
+                    overlay_bands(staged, index, cursor, drawn, strip, size, allow_split);
                 glass_drawn = drawn.filter(|_| glass > 0);
-                key_args = overlay.map(|ov| (from, ov));
+                band_key_args = overlay.map(|b0| ([Some(b0), overlay_extra], index, strip));
                 Cover::Buffer {
                     held: buffer.guard.is_some(),
                     buffer,
                     above,
                     overlay,
+                    overlay_extra,
                     strip,
                     glass,
                     reads,
@@ -1393,7 +1482,11 @@ impl Observer {
             staged.view_id,
             Observed { cover, videos },
             glass_drawn,
-            || key_args.and_then(|(from, ov)| overlay_key(staged, from, ov)),
+            || {
+                band_key_args.map_or([None; MAX_OVERLAY_BANDS], |(bands, idx, strip)| {
+                    compute_direct_band_keys(staged, idx, strip, bands, transparent, size)
+                })
+            },
             cover_index,
             transparent,
             allow_overlay,
@@ -1402,15 +1495,64 @@ impl Observer {
     }
 }
 
+/// Combines per-band keys into one whole-overlay key for `kept` tracking.
+pub(crate) fn combine_band_keys(
+    bands: [Option<[i32; 4]>; MAX_OVERLAY_BANDS],
+    keys: [Option<u64>; MAX_OVERLAY_BANDS],
+) -> Option<u64> {
+    let mut active = 0usize;
+    let mut hasher = crate::record::FastHasher::new();
+    for (band, key) in bands.into_iter().zip(keys) {
+        let Some(rect) = band else {
+            continue;
+        };
+        let key = key?;
+        active += 1;
+        for v in rect {
+            hasher.write_i32(v);
+        }
+        hasher.write_u64(key);
+    }
+    (active > 0).then(|| hasher.finish())
+}
+
+/// Computes per-band content keys for a direct frame's active overlay bands.
+///
+/// Each band hashes only draws/shapes/quads/materials overlapping that band's
+/// rectangle, and includes the cover's draw only when the overlay is opaque or
+/// an inset `strip` overlaps that band. As a result, a static bottom home pill
+/// band stays completely decoupled from a 120 Hz inset client app updating the
+/// top backing strip.
+pub(crate) fn compute_direct_band_keys(
+    staged: &Staged,
+    cover: u32,
+    strip: Option<[i32; 4]>,
+    bands: [Option<[i32; 4]>; MAX_OVERLAY_BANDS],
+    transparent: bool,
+    size: (u32, u32),
+) -> [Option<u64>; MAX_OVERLAY_BANDS] {
+    let mut out = [None; MAX_OVERLAY_BANDS];
+    for (slot, band) in bands.into_iter().enumerate() {
+        let Some(rect) = band else {
+            continue;
+        };
+        let needs_cover = !transparent
+            || strip.is_some_and(|s| crate::record::pixels_overlap(s, rect));
+        let from = if needs_cover { cover } else { cover + 1 };
+        out[slot] = overlay_key_in_band(staged, from, rect, size);
+    }
+    out
+}
+
 /// What a direct frame's overlay `region` holds when it is drawn from draw
-/// `from` up (the cover's for an opaque overlay, the one above it for a
-/// transparent one): equal keys, equal pixels. Each draw counts with what
-/// decides its pixels as the frost cache counts it (`resolve_frosts`):
-/// record and clips, image content, look and filter. Glass above counts
-/// with its record and clips, a frozen one with its content too: equal
-/// keys, equal pixels but where live glass draws. None when a draw samples
-/// a layered window or glass draws one, which the key does not follow.
-pub(crate) fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Option<u64> {
+/// `from` up, filtering to items whose target bounds overlap `region`.
+pub(crate) fn overlay_key_in_band(
+    staged: &Staged,
+    from: u32,
+    region: [i32; 4],
+    size: (u32, u32),
+) -> Option<u64> {
+    let output = [0, 0, size.0 as i32, size.1 as i32];
     let mut key = crate::record::FastHasher::new();
     let mut clip_cache = crate::record::ClipHashCache::default();
     region.iter().for_each(|&value| key.write_i32(value));
@@ -1419,6 +1561,10 @@ pub(crate) fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Optio
         let batch = match step {
             Step::Draws(batch) => batch,
             Step::Material(material) if reached => {
+                let bounds = staged.outputs[material.record as usize];
+                if !crate::record::pixels_overlap(bounds, region) {
+                    continue;
+                }
                 if material.window.is_some() {
                     return None;
                 }
@@ -1434,10 +1580,18 @@ pub(crate) fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Optio
                 continue;
             }
             Step::Shapes { first, count } if reached => {
-                key.write_u8(0x53);
+                let mut wrote_tag = false;
                 for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
                     if sh.quad == [0.0; 4] {
                         continue;
+                    }
+                    let (_, bi) = crate::scene_quad_to_target(&staged.output_from_scene, sh.quad);
+                    if !crate::record::pixels_overlap(crate::record::pixels_intersect(bi, output), region) {
+                        continue;
+                    }
+                    if !wrote_tag {
+                        key.write_u8(0x53);
+                        wrote_tag = true;
                     }
                     sh.hash_into_cached(
                         &staged.clips,
@@ -1456,12 +1610,20 @@ pub(crate) fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Optio
                 content,
                 ..
             } if reached => {
-                key.write_u8(0x54);
-                key.write_u64(*content);
-                key.write_u8(u8::from(*nearest));
+                let mut wrote_tag = false;
                 for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
                     if tq.quad == [0.0; 4] {
                         continue;
+                    }
+                    let (_, bi) = crate::scene_quad_to_target(&staged.output_from_scene, tq.quad);
+                    if !crate::record::pixels_overlap(crate::record::pixels_intersect(bi, output), region) {
+                        continue;
+                    }
+                    if !wrote_tag {
+                        key.write_u8(0x54);
+                        key.write_u64(*content);
+                        key.write_u8(u8::from(*nearest));
+                        wrote_tag = true;
                     }
                     tq.hash_into_cached(&staged.clips, &staged.edges, &mut key, &mut clip_cache);
                 }
@@ -1474,6 +1636,16 @@ pub(crate) fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Optio
         if end <= from {
             continue;
         }
+        let mut any_overlap = false;
+        for draw in &staged.draws[batch.first.max(from) as usize..end as usize] {
+            if !draw.hidden() && crate::record::pixels_overlap(draw.bounds(size), region) {
+                any_overlap = true;
+                break;
+            }
+        }
+        if !any_overlap {
+            continue;
+        }
         if batch.layers.is_some() {
             return None;
         }
@@ -1481,7 +1653,7 @@ pub(crate) fn overlay_key(staged: &Staged, from: u32, region: [i32; 4]) -> Optio
         key.write_usize(Arc::as_ptr(&batch.look) as usize);
         key.write_u8(u8::from(batch.nearest));
         for draw in &staged.draws[batch.first.max(from) as usize..end as usize] {
-            if draw.hidden() {
+            if draw.hidden() || !crate::record::pixels_overlap(draw.bounds(size), region) {
                 continue;
             }
             draw.hash_into_cached(&staged.clips, &staged.edges, &mut key, &mut clip_cache);
@@ -1498,23 +1670,106 @@ fn cursor_index(staged: &Staged) -> Option<u32> {
         .map(|&(_, index)| index)
 }
 
+/// Splits `rects` (non-empty, clamped to `size`) into one or two disjoint
+/// grid-aligned hardware overlay bands. Splitting into two bands is chosen
+/// when `allow_split` is true, the single union exceeds 25% of the output,
+/// and a strictly separated vertical or horizontal cut reduces total overlay
+/// pixels by at least 40% (for example, mobile status bar + bottom home pill
+/// cuts 100% down to ~3.8%).
+fn split_overlay_rects(
+    rects: &[[i32; 4]],
+    strip: Option<[i32; 4]>,
+    size: (u32, u32),
+    allow_split: bool,
+) -> (Option<[i32; 4]>, Option<[i32; 4]>) {
+    if rects.is_empty() {
+        return (None, None);
+    }
+    let union_all = rects
+        .iter()
+        .copied()
+        .reduce(crate::record::pixels_union)
+        .expect("non-empty rects");
+    let Some(union_grid) = on_grid(union_all, size) else {
+        return (None, None);
+    };
+    let area = |[l, t, r, b]: [i32; 4]| -> i64 {
+        i64::from((r - l).max(0)) * i64::from((b - t).max(0))
+    };
+    let u_area = area(union_grid);
+    let out_area = i64::from(size.0) * i64::from(size.1);
+    if !allow_split || rects.len() < 2 || u_area * 4 < out_area {
+        return (Some(union_grid), None);
+    }
+    let mut best: Option<([i32; 4], [i32; 4], i64)> = None;
+    let mut sorted = rects.to_vec();
+    let mut suffix = vec![[0i32; 4]; rects.len()];
+    for axis in [1usize, 0usize] {
+        sorted.sort_by_key(|r| (r[axis], r[axis + 2]));
+        suffix[sorted.len() - 1] = sorted[sorted.len() - 1];
+        for i in (0..sorted.len() - 1).rev() {
+            suffix[i] = crate::record::pixels_union(sorted[i], suffix[i + 1]);
+        }
+        let mut prefix = sorted[0];
+        for cut in 1..sorted.len() {
+            if cut > 1 {
+                prefix = crate::record::pixels_union(prefix, sorted[cut - 1]);
+            }
+            let right = suffix[cut];
+            if prefix[axis + 2] > right[axis] {
+                continue;
+            }
+            let (Some(a), Some(b)) = (on_grid(prefix, size), on_grid(right, size)) else {
+                continue;
+            };
+            if crate::record::pixels_overlap(a, b) {
+                continue;
+            }
+            if let Some(s) = strip
+                && !crate::record::pixels_contain(a, s)
+                && !crate::record::pixels_contain(b, s)
+            {
+                continue;
+            }
+            let combined = area(a) + area(b);
+            if best.is_none_or(|(_, _, prev)| combined < prev) {
+                best = Some((a, b, combined));
+            }
+        }
+    }
+    if let Some((a, b, combined)) = best
+        && combined * 100 <= u_area * 60
+    {
+        // Canonical band order: higher y1 (top of screen in bottom-up target
+        // coords) first, tie-breaking by lower x0 (leftmost first).
+        let (first, second) = if (a[3], -a[0]) >= (b[3], -b[0]) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        return (Some(first), Some(second));
+    }
+    (Some(union_grid), None)
+}
+
 /// Where the draws above draw `index` (the cursor's left out) and `glass`
-/// change pixels: output pixels rounded out to `OVERLAY_GRID`, within the
-/// output. None when nothing does.
-fn overlay(
+/// change pixels: one or two disjoint grid-aligned overlay bands within the
+/// output. `(None, None)` when nothing does.
+fn overlay_bands(
     staged: &Staged,
     index: u32,
     cursor: Option<u32>,
     glass: Option<[i32; 4]>,
     strip: Option<[i32; 4]>,
     size: (u32, u32),
-) -> Option<[i32; 4]> {
+    allow_split: bool,
+) -> (Option<[i32; 4]>, Option<[i32; 4]>) {
     let output = [0, 0, size.0 as i32, size.1 as i32];
-    let mut region = None;
+    let mut rects = Vec::new();
     let mut include = |rect: [i32; 4]| {
         let bounds = crate::record::pixels_intersect(rect, output);
         if !crate::record::pixels_empty(bounds) {
-            region = Some(region.map_or(bounds, |r| crate::record::pixels_union(r, bounds)));
+            rects.push(bounds);
         }
     };
     if let Some(strip) = strip {
@@ -1538,18 +1793,22 @@ fn overlay(
             }
             Step::Shapes { first, count } if above_index => {
                 for sh in &staged.shapes[*first as usize..(*first + *count) as usize] {
-                    include(crate::scene_quad_to_target(&staged.output_from_scene, sh.quad).1);
+                    if sh.quad != [0.0; 4] {
+                        include(crate::scene_quad_to_target(&staged.output_from_scene, sh.quad).1);
+                    }
                 }
             }
             Step::TexQuads { first, count, .. } if above_index => {
                 for tq in &staged.tex_quads[*first as usize..(*first + *count) as usize] {
-                    include(crate::scene_quad_to_target(&staged.output_from_scene, tq.quad).1);
+                    if tq.quad != [0.0; 4] {
+                        include(crate::scene_quad_to_target(&staged.output_from_scene, tq.quad).1);
+                    }
                 }
             }
             _ => {}
         }
     }
-    on_grid(region?, size)
+    split_overlay_rects(&rects, strip, size, allow_split)
 }
 
 /// Output pixels `region` rounded out to `OVERLAY_GRID`, within the output;
@@ -1711,6 +1970,7 @@ mod tests {
                 buffer,
                 above: 0,
                 overlay: None,
+                overlay_extra: None,
                 strip: None,
                 glass: 0,
                 reads: [0; 4],
@@ -1736,7 +1996,7 @@ mod tests {
                 view_id,
                 covered_by(buffer.clone()),
                 None,
-                || None,
+                || [None; MAX_OVERLAY_BANDS],
                 0,
                 false,
                 true,
@@ -1777,6 +2037,7 @@ mod tests {
                 buffer: buffer.clone(),
                 above: 10,
                 overlay: Some(overlay),
+                overlay_extra: None,
                 strip: None,
                 glass: 1,
                 reads: overlay,
@@ -1810,6 +2071,7 @@ mod tests {
                 buffer: buffer.clone(),
                 above: 2,
                 overlay: Some([0, 0, 128, 32]),
+                overlay_extra: None,
                 strip: None,
                 glass: 0,
                 reads: [0; 4],
@@ -1819,7 +2081,16 @@ mod tests {
         };
 
         // First accept the bare cover and let it settle.
-        let _ = publish(view_id, bare.clone(), None, || None, 0, true, true, (size, size));
+        let _ = publish(
+            view_id,
+            bare.clone(),
+            None,
+            || [None; MAX_OVERLAY_BANDS],
+            0,
+            true,
+            true,
+            (size, size),
+        );
         let bare_serial = serial(view_id);
         accept(view_id, bare_serial);
         // Move to direct+overlay, accept it, and mark it settled + direct.
@@ -1827,7 +2098,7 @@ mod tests {
             view_id,
             with_overlay.clone(),
             None,
-            || None,
+            || [None; MAX_OVERLAY_BANDS],
             0,
             true,
             true,
@@ -1846,7 +2117,16 @@ mod tests {
         }
         // Dropping the overlay returns to the already-accepted bare cover
         // without resetting `since` or needing another `TEST_ONLY`.
-        let direct = publish(view_id, bare, None, || None, 0, true, true, (size, size));
+        let direct = publish(
+            view_id,
+            bare,
+            None,
+            || [None; MAX_OVERLAY_BANDS],
+            0,
+            true,
+            true,
+            (size, size),
+        );
         if direct_mode() {
             let direct = direct.expect("stays direct when overlay drops");
             assert!(direct.overlay.is_none());
@@ -1871,6 +2151,7 @@ mod tests {
             buffer: buffer.clone(),
             above: 4,
             overlay: Some(strip_target),
+            overlay_extra: None,
             strip: Some(strip_target),
             glass: 0,
             reads: [0; 4],
@@ -1893,6 +2174,7 @@ mod tests {
             buffer: buffer.clone(),
             above: 1,
             overlay: Some([0, 2648, 1220, 2712]),
+            overlay_extra: None,
             strip: Some(strip_target),
             glass: 0,
             reads: [0; 4],
@@ -1908,11 +2190,33 @@ mod tests {
             buffer: gapped,
             above: 1,
             overlay: Some(strip_target),
+            overlay_extra: None,
             strip: Some(strip_target),
             glass: 0,
             reads: [0; 4],
             cursor: false,
         };
         assert!(gapped_cover.direct(output, true, true).is_none());
+    }
+
+    #[test]
+    fn disconnected_top_status_bar_and_bottom_pill_split_into_two_bands() {
+        let output = (1220u32, 2712u32);
+        let strip = [0, 2616, 1220, 2712];
+        let clock = [48, 2630, 180, 2690];
+        let battery = [1080, 2630, 1180, 2690];
+        let pill = [460, 10, 760, 22];
+        let rects = [strip, clock, battery, pill];
+
+        // With 2 overlay planes available, splits cleanly into top bar + bottom pill.
+        let (b0, b1) = split_overlay_rects(&rects, Some(strip), output, true);
+        assert_eq!(b0, Some([0, 2592, 1220, 2712]));
+        assert_eq!(b1, Some([448, 0, 768, 32]));
+        assert!(!crate::record::pixels_overlap(b0.unwrap(), b1.unwrap()));
+
+        // Without multi-overlay support, falls back to single union.
+        let (u0, u1) = split_overlay_rects(&rects, Some(strip), output, false);
+        assert_eq!(u0, Some([0, 0, 1220, 2712]));
+        assert_eq!(u1, None);
     }
 }

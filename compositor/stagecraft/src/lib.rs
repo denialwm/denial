@@ -1104,6 +1104,13 @@ struct State {
     overlays: HashMap<u32, Arc<Image>>,
     /// What each overlay buffer holds but its glass (`Direct::held`).
     overlay_held: HashMap<u32, u64>,
+    /// Per-framebuffer cached overlay band `(rect, key)` pairs for multi-band
+    /// transparent overlays, so unchanged bands (e.g. static bottom home pill)
+    /// are drawn once per swapchain buffer and skipped on later frames.
+    overlay_band_held: HashMap<
+        u32,
+        [(Option<[i32; 4]>, Option<u64>); plane_candidates::MAX_OVERLAY_BANDS],
+    >,
     slices: HashMap<u64, Slice>,
     clients: HashMap<WeakDmabuf, ClientImport>,
     /// By texture ID.
@@ -1908,6 +1915,7 @@ impl SceneComposer {
                 let mut state = lock(&self.state);
                 state.overlays.insert(framebuffer, image);
                 state.overlay_held.remove(&framebuffer);
+                state.overlay_band_held.remove(&framebuffer);
                 true
             }
             Err(error) => {
@@ -3075,14 +3083,16 @@ impl SceneComposer {
                     }
                 }
                 if let Some(mut direct) = live_direct {
-                    direct.key = direct.overlay.and_then(|ov| {
-                        let from = if direct.transparent && direct.strip.is_none() {
-                            direct.cover + 1
-                        } else {
-                            direct.cover
-                        };
-                        plane_candidates::overlay_key(&staged, from, ov)
-                    });
+                    direct.band_keys = plane_candidates::compute_direct_band_keys(
+                        &staged,
+                        direct.cover,
+                        direct.strip,
+                        direct.overlay_rects(),
+                        direct.transparent,
+                        target_size,
+                    );
+                    direct.key =
+                        plane_candidates::combine_band_keys(direct.overlay_rects(), direct.band_keys);
                     staged.direct = Some(direct);
                 }
             }
@@ -3602,10 +3612,46 @@ impl SceneComposer {
         if transparent {
             state.overlay_held.remove(&framebuffer);
         }
-        let area = match (region, previous) {
-            (Some(region), _) => partial.or(region).unwrap_or([0; 4]),
-            (None, Some(_)) => own,
-            (None, None) => to_target(damage.buffer).fold(own, record::pixels_union),
+        let multi_band = staged
+            .direct
+            .as_ref()
+            .filter(|direct| direct.transparent && direct.overlay_extra.is_some());
+        let (area, extra_area, next_band_held) = if let Some(direct) = multi_band {
+            let prev = state
+                .overlay_band_held
+                .get(&framebuffer)
+                .copied()
+                .unwrap_or([(None, None); plane_candidates::MAX_OVERLAY_BANDS]);
+            let bands = direct.overlay_rects();
+            let mut dirty = [[0i32; 4]; plane_candidates::MAX_OVERLAY_BANDS];
+            let mut dirty_count = 0usize;
+            let mut next_held = [(None, None); plane_candidates::MAX_OVERLAY_BANDS];
+            for slot in 0..plane_candidates::MAX_OVERLAY_BANDS {
+                let Some(rect) = bands[slot] else {
+                    continue;
+                };
+                let live_glass_here =
+                    held.is_some_and(|(_, glass_rect)| record::pixels_overlap(rect, glass_rect));
+                let bkey = direct.band_keys[slot].filter(|_| !live_glass_here);
+                next_held[slot] = (Some(rect), bkey);
+                if bkey.is_some() && prev[slot] == (Some(rect), bkey) {
+                    continue;
+                }
+                dirty[dirty_count] = rect;
+                dirty_count += 1;
+            }
+            match dirty_count {
+                0 => ([0; 4], None, Some(next_held)),
+                1 => (dirty[0], None, Some(next_held)),
+                _ => (dirty[0], Some(dirty[1]), Some(next_held)),
+            }
+        } else {
+            let single = match (region, previous) {
+                (Some(region), _) => partial.or(region).unwrap_or([0; 4]),
+                (None, Some(_)) => own,
+                (None, None) => to_target(damage.buffer).fold(own, record::pixels_union),
+            };
+            (single, None, None)
         };
         let repair = previous.map(|source| device::Repair {
             source,
@@ -3704,7 +3750,7 @@ impl SceneComposer {
             .as_ref()
             .filter(|direct| direct.transparent)
             .and_then(|direct| direct.strip.map(|rect| (direct.cover, rect)));
-        let completion = state.frames[index].submit_with_shapes(
+        let completion = state.frames[index].submit_with_shapes_and_bands(
             serial,
             &target,
             &staged.draws,
@@ -3723,6 +3769,7 @@ impl SceneComposer {
             &staged.uploads,
             &staged.look_uploads,
             area,
+            extra_area,
             from,
             cover_strip,
             backdrop.as_ref().map(|(image, reads)| (image, *reads)),
@@ -3748,8 +3795,16 @@ impl SceneComposer {
         }
         if !transparent {
             state.shown.insert(view_id, Arc::clone(&target));
-        } else if let Some((key, _)) = held {
-            state.overlay_held.insert(framebuffer, key);
+            state.overlay_band_held.remove(&framebuffer);
+        } else {
+            if let Some((key, _)) = held {
+                state.overlay_held.insert(framebuffer, key);
+            }
+            if let Some(next_held) = next_band_held {
+                state.overlay_band_held.insert(framebuffer, next_held);
+            } else {
+                state.overlay_band_held.remove(&framebuffer);
+            }
         }
         state.tally.repaired += u64::from(!scratch.repair_rects.is_empty());
         let coverage = |rect: [i32; 4]| {
@@ -4549,6 +4604,7 @@ impl SceneComposer {
         state.targets.clear();
         state.overlays.clear();
         state.overlay_held.clear();
+        state.overlay_band_held.clear();
         state.looks.clear();
         state.last_gles_fence = None;
     }

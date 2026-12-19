@@ -4997,6 +4997,7 @@ impl Frame {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_with_shapes(
         &mut self,
@@ -5018,6 +5019,64 @@ impl Frame {
         uploads: &[Upload],
         look_uploads: &[LookUpload],
         area: [i32; 4],
+        from: u32,
+        cover_strip: Option<(u32, [i32; 4])>,
+        backdrop: Option<(&Arc<Image>, [i32; 4])>,
+        repair: Option<Repair<'_>>,
+        samples: &[SampleJob],
+        wait: Option<OwnedFd>,
+    ) -> Result<Option<OwnedFd>> {
+        self.submit_with_shapes_and_bands(
+            serial,
+            target,
+            draws,
+            glasses,
+            flat_overlays,
+            flat_covers,
+            clips,
+            edges,
+            shapes,
+            grad_stops,
+            tex_quads,
+            grades,
+            direct_ndc,
+            merges,
+            steps,
+            uploads,
+            look_uploads,
+            area,
+            None,
+            from,
+            cover_strip,
+            backdrop,
+            repair,
+            samples,
+            wait,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_with_shapes_and_bands(
+        &mut self,
+        serial: u64,
+        target: &Arc<Image>,
+        draws: &[Draw],
+        glasses: &[Glass],
+        flat_overlays: &[[f32; 4]],
+        flat_covers: Option<&[Option<[i32; 4]>]>,
+        clips: &[ClipRecord],
+        edges: &[Edge],
+        shapes: &[Shape],
+        grad_stops: &[GradStop],
+        tex_quads: &[TexQuad],
+        grades: &[ColorGrade],
+        direct_ndc: [[f32; 4]; 2],
+        merges: &[Merge],
+        steps: &[Step],
+        uploads: &[Upload],
+        look_uploads: &[LookUpload],
+        area: [i32; 4],
+        extra_area: Option<[i32; 4]>,
         from: u32,
         cover_strip: Option<(u32, [i32; 4])>,
         backdrop: Option<(&Arc<Image>, [i32; 4])>,
@@ -5052,10 +5111,16 @@ impl Frame {
         // the whole target replaces its contents, part of it keeps the rest,
         // nothing leaves the target alone.
         let (width, height) = target.size;
-        let whole =
-            area[0] <= 0 && area[1] <= 0 && area[2] >= width as i32 && area[3] >= height as i32;
+        let extra_area = extra_area
+            .map(|r| target_to_vk_rect(r, (width, height)))
+            .filter(|&r| !is_empty_rect(r));
+        let whole = extra_area.is_none()
+            && area[0] <= 0
+            && area[1] <= 0
+            && area[2] >= width as i32
+            && area[3] >= height as i32;
         let area = target_to_vk_rect(area, (width, height));
-        let draws_target = !is_empty_rect(area);
+        let draws_target = !is_empty_rect(area) || extra_area.is_some();
         let backdrop_last = steps
             .iter()
             .rposition(|step| matches!(step, Step::Material(m) if m.fresh && m.frozen.is_none()))
@@ -5721,16 +5786,32 @@ impl Frame {
                         &mut self.scratch,
                     )?;
                 }
-                recorder.record_into(
-                    target,
-                    from,
-                    cover_strip,
-                    backdrop.is_none(),
-                    area,
-                    steps,
-                    true,
-                    &mut self.scratch,
-                )?;
+                let mut ran_frosts = backdrop.is_some();
+                if !is_empty_rect(area) {
+                    recorder.record_into(
+                        target,
+                        from,
+                        cover_strip,
+                        !ran_frosts,
+                        area,
+                        steps,
+                        true,
+                        &mut self.scratch,
+                    )?;
+                    ran_frosts = true;
+                }
+                if let Some(extra) = extra_area {
+                    recorder.record_into(
+                        target,
+                        from,
+                        cover_strip,
+                        !ran_frosts,
+                        extra,
+                        steps,
+                        true,
+                        &mut self.scratch,
+                    )?;
+                }
                 // A backdrop sample: the steps below the surface that asked
                 // drawn again over its area, read there, and the area drawn
                 // again as the frame shows it.

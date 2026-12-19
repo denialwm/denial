@@ -161,9 +161,11 @@ pub struct Scanout {
     /// `output.mode`: same link timing, another vertical blank. Smithay
     /// keeps `output.mode` pending, so its next commit returns to it.
     pub refresh_mode: Option<Mode>,
-    /// The overlay plane, once a direct frame needed one. The output keeps
-    /// it, as replacing the shell leaves the plane on.
-    pub overlay: OnceCell<Overlay>,
+    /// Hardware overlay planes claimed on demand by direct frames (slot 0 for
+    /// single-band or top band, slot 1 for a second disjoint band such as the
+    /// bottom home indicator pill). The output keeps them, as replacing the
+    /// shell leaves planes on.
+    pub overlays: [OnceCell<Overlay>; 2],
 }
 
 /// The plane direct frames show the region above their cover on.
@@ -191,16 +193,18 @@ impl Scanout {
     /// always-on display) keeps the frame without it.
     pub fn power_off(&self) -> Result<(), DrmError> {
         self.surface.clear()?;
-        if let Some(overlay) = self.overlay.get().filter(|overlay| overlay.on.get()) {
-            // The output is off either way; a plane still on is turned off
-            // by the next frame, which finds `on` set.
-            match self.surface.clear_plane(overlay.plane.object) {
-                Ok(()) => overlay.on.set(false),
-                Err(error) => warn!(
-                    output = %self.output.name,
-                    %error,
-                    "could not turn the overlay plane off after the output"
-                ),
+        for overlay in &self.overlays {
+            if let Some(overlay) = overlay.get().filter(|overlay| overlay.on.get()) {
+                // The output is off either way; a plane still on is turned off
+                // by the next frame, which finds `on` set.
+                match self.surface.clear_plane(overlay.plane.object) {
+                    Ok(()) => overlay.on.set(false),
+                    Err(error) => warn!(
+                        output = %self.output.name,
+                        %error,
+                        "could not turn the overlay plane off after the output"
+                    ),
+                }
             }
         }
         Ok(())

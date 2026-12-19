@@ -7299,3 +7299,123 @@ fn direct_from_client_compute_frost_culls_covered_client_on_composed_shade() {
         "direct-from-client composed shade diverged by max_diff={max_diff}"
     );
 }
+
+/// Multi-band transparent overlays (`submit_with_shapes_and_bands`) render two
+/// disjoint bands (top status bar + bottom home pill) in one submission while
+/// leaving the untouched middle pixels intact, and subsequent band-0-only
+/// updates preserve the already-cached bottom band without redrawing it.
+#[test]
+#[ignore = "needs a GPU"]
+fn multi_band_transparent_overlay_draws_disjoint_bands_and_preserves_cached_band() {
+    let mut rig = rig(1, false);
+    // Sentinel color in the target buffer so we verify untouched middle pixels
+    // are never cleared or written by the two disjoint band passes.
+    fill_with(&mut rig.target_buffer, |_, _| [11, 22, 33, 44]);
+
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    // Scene coords top-down (0 = top, H = bottom), matching mobile.
+    let top_icon = record::Shape::rect([16.0, 8.0, 48.0, 24.0], [1.0, 1.0, 1.0, 1.0], false);
+    let bottom_pill = record::Shape::rect([96.0, 112.0, 160.0, 120.0], [0.2, 0.8, 0.4, 1.0], false);
+    let shapes = vec![top_icon, bottom_pill];
+    let steps = vec![Step::Shapes { first: 0, count: 2 }];
+
+    // Bottom-up target bands: top 32 rows = [0, H-32, W, H]; bottom 32 rows = [64, 0, 192, 32].
+    let band0 = [0, (H - 32) as i32, W as i32, H as i32];
+    let band1 = [64, 0, 192, 32];
+
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let done = frame
+        .submit_with_shapes_and_bands(
+            1,
+            &rig.target,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &shapes,
+            &[],
+            &[],
+            &[],
+            direct_ndc,
+            &[],
+            &steps,
+            &[],
+            &[],
+            band0,
+            Some(band1),
+            0,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("submit two bands");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let px = read_target(&rig);
+    let at = |x: u32, y: u32| px[(y * W + x) as usize];
+    // Band 0 cleared + icon painted.
+    assert_eq!(at(24, 16), [255, 255, 255, 255], "top status icon");
+    assert_eq!(at(128, 16), [0, 0, 0, 0], "band0 background transparent");
+    // Untouched middle preserves sentinel (never cleared!).
+    assert_eq!(at(128, 64), [11, 22, 33, 44], "middle untouched");
+    // Band 1 cleared + home pill painted, outside band1 left untouched.
+    assert_eq!(at(128, 116), [51, 204, 102, 255], "bottom home pill");
+    assert_eq!(at(72, 116), [0, 0, 0, 0], "band1 background transparent");
+    assert_eq!(at(16, 116), [11, 22, 33, 44], "outside band1 untouched");
+
+    // Frame 2: only band 0 updates (new red top icon); band 1 is skipped
+    // (`extra_area = None`) and MUST keep its cached bottom pill intact.
+    let updated_top = record::Shape::rect([16.0, 8.0, 48.0, 24.0], [1.0, 0.0, 0.0, 1.0], false);
+    let shapes2 = vec![updated_top];
+    let steps2 = vec![Step::Shapes { first: 0, count: 1 }];
+    let done = frame
+        .submit_with_shapes_and_bands(
+            2,
+            &rig.target,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &shapes2,
+            &[],
+            &[],
+            &[],
+            direct_ndc,
+            &[],
+            &steps2,
+            &[],
+            &[],
+            band0,
+            None,
+            0,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("submit band0 only");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let px2 = read_target(&rig);
+    let at2 = |x: u32, y: u32| px2[(y * W + x) as usize];
+    assert_eq!(at2(24, 16), [255, 0, 0, 255], "band0 updated to red");
+    assert_eq!(
+        at2(128, 116),
+        [51, 204, 102, 255],
+        "cached band1 preserved without redraw"
+    );
+}

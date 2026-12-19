@@ -16,7 +16,9 @@ use crate::kms_state::{
 };
 use crate::{AtomicCommitFlags, ControlDevice, DrmDeviceFd, RawResourceHandle};
 use denial_core::environment::{Planes, planes};
-use denial_stagecraft::plane_candidates::{self, Cover, Direct, Encoding, PlaneBuffer, Ycbcr};
+use denial_stagecraft::plane_candidates::{
+    self, Cover, Direct, Encoding, MAX_OVERLAY_BANDS, PlaneBuffer, Ycbcr,
+};
 use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::allocator::{Buffer as _, Format};
@@ -64,6 +66,7 @@ struct DirectKey {
     ycbcr: Option<Ycbcr>,
     transparent: bool,
     overlay: Option<[i32; 4]>,
+    overlay_extra: Option<[i32; 4]>,
     output_size: (u32, u32),
 }
 
@@ -77,6 +80,7 @@ impl DirectKey {
             direct.buffer.ycbcr,
             direct.transparent,
             direct.overlay,
+            direct.overlay_extra,
             output_size,
         )
     }
@@ -90,6 +94,7 @@ impl DirectKey {
         ycbcr: Option<Ycbcr>,
         transparent: bool,
         overlay: Option<[i32; 4]>,
+        overlay_extra: Option<[i32; 4]>,
         output_size: (u32, u32),
     ) -> Self {
         Self {
@@ -100,6 +105,7 @@ impl DirectKey {
             ycbcr,
             transparent,
             overlay,
+            overlay_extra,
             output_size,
         }
     }
@@ -172,6 +178,9 @@ pub(super) struct PlaneProbe {
     plane_properties: HashMap<plane::Handle, CachedPlaneProperties>,
     /// Direct arrangements refused in a row.
     refusals: u32,
+    /// Optional cap (1) if hardware rejected scanning out 2 overlay bands
+    /// simultaneously on this output.
+    overlay_plane_cap: Option<usize>,
     /// Set once direct scanout has been disabled for the rest of the session.
     disabled: bool,
 }
@@ -348,6 +357,16 @@ impl PlaneProbe {
             if self.disabled {
                 return;
             }
+            let hw_limit = scanout
+                .surface
+                .planes()
+                .overlay
+                .len()
+                .clamp(1, MAX_OVERLAY_BANDS);
+            let effective_limit = self
+                .overlay_plane_cap
+                .map_or(hw_limit, |cap| cap.min(hw_limit));
+            plane_candidates::set_max_overlay_planes(view.get(), effective_limit);
             let now = Instant::now();
             if let Some((deferred_serial, ready_at)) = self.deferred
                 && now < ready_at
@@ -365,10 +384,12 @@ impl PlaneProbe {
             let allow_overlay = plane_candidates::is_overlay_allowed(view.get());
             let mut transparent = plane_candidates::is_transparent(view.get());
             let mut shown = shown;
+            let overlays_ready = |direct: &Direct| {
+                (0..direct.overlay_count()).all(|slot| scanout.overlays[slot].get().is_some())
+            };
             if let Some(direct) = observed.cover.direct(size, transparent, allow_overlay) {
                 let key = DirectKey::of(&direct, size);
-                let overlay_ready = direct.overlay.is_none() || scanout.overlay.get().is_some();
-                if shown.is_some() && overlay_ready && self.is_accepted_direct(&key) {
+                if shown.is_some() && overlays_ready(&direct) && self.is_accepted_direct(&key) {
                     self.seen = serial;
                     self.accept_cached_direct(scanout, view, serial, &direct, &key);
                     return;
@@ -403,8 +424,7 @@ impl PlaneProbe {
                 shown,
             ) {
                 let key = DirectKey::of(&direct, size);
-                let overlay_ready = direct.overlay.is_none() || scanout.overlay.get().is_some();
-                if overlay_ready && self.is_accepted_direct(&key) {
+                if overlays_ready(&direct) && self.is_accepted_direct(&key) {
                     self.accept_cached_direct(scanout, view, serial, &direct, &key);
                 } else {
                     self.try_direct(scanout, view, serial, &direct, size, shown);
@@ -500,13 +520,13 @@ impl PlaneProbe {
         };
         let result = self.test_direct(scanout, direct, &framebuffer, size, shown);
         match &result {
-            Ok(plane) => {
+            Ok(planes) => {
                 self.refusals = 0;
                 self.remember_accepted_direct(DirectKey::of(direct, size));
                 plane_candidates::accept(view.get(), serial);
                 info!(
                     output = scanout.output.name,
-                    overlay = ?plane,
+                    overlays = ?planes,
                     "planes: TEST_ONLY accepts direct {}",
                     direct.buffer
                 );
@@ -518,7 +538,13 @@ impl PlaneProbe {
                     "planes: TEST_ONLY refuses direct {}",
                     direct.buffer
                 );
-                if direct.strip.is_some() {
+                if direct.overlay_extra.is_some() {
+                    // Display hardware rejected 2 simultaneous overlay bands:
+                    // fall back cleanly to 1-band overlays on this output
+                    // without penalizing single-overlay direct scanout.
+                    self.overlay_plane_cap = Some(1);
+                    plane_candidates::set_max_overlay_planes(view.get(), 1);
+                } else if direct.strip.is_some() {
                     // Display drivers that do not support sub-CRTC primary
                     // planes must compose inset apps without disabling
                     // fullscreen direct scanout for the session.
@@ -534,7 +560,7 @@ impl PlaneProbe {
         }
     }
 
-    /// The overlay plane a direct arrangement needs, when it needs one.
+    /// The overlay plane handles a direct arrangement needs (0, 1, or 2).
     fn test_direct(
         &mut self,
         scanout: &Scanout,
@@ -542,7 +568,7 @@ impl PlaneProbe {
         framebuffer: &ScanoutFramebuffer,
         size: (u32, u32),
         shown: framebuffer::Handle,
-    ) -> Result<Option<u32>, String> {
+    ) -> Result<Vec<u32>, String> {
         let buffer = &direct.buffer;
         let primary = scanout.surface.plane();
         let colour = self.primary_colour(scanout, buffer)?;
@@ -557,45 +583,144 @@ impl PlaneProbe {
         for (property, value) in colour {
             request.add_raw_property(primary.into(), property, value);
         }
-        let Some(rect) = direct.overlay else {
-            if let Some(overlay) = scanout.overlay.get() {
-                self.add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
+        let needed: Vec<[i32; 4]> = direct.overlay_rects().into_iter().flatten().collect();
+        if needed.is_empty() {
+            for overlay in &scanout.overlays {
+                if let Some(overlay) = overlay.get() {
+                    self.add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
+                }
             }
             fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
                 .map_err(|error| error.to_string())?;
-            return Ok(None);
-        };
-        let rect = memory_rect(rect, size.1);
-        let values = plane_values(scanout, shown, rect.map(|v| v as f32), rect);
-        if let Some(overlay) = scanout.overlay.get() {
-            let mut request = request;
-            self.add_plane(&mut request, fd, overlay.plane.object, values)?;
+            return Ok(Vec::new());
+        }
+        let values: Vec<[u64; 10]> = needed
+            .iter()
+            .map(|&rect| {
+                let mr = memory_rect(rect, size.1);
+                plane_values(scanout, shown, mr.map(|v| v as f32), mr)
+            })
+            .collect();
+        // Turn off any already-claimed overlay slots beyond `needed.len()`.
+        for slot in needed.len()..scanout.overlays.len() {
+            if let Some(overlay) = scanout.overlays[slot].get() {
+                self.add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
+            }
+        }
+        // Fast path: every needed slot already has a claimed overlay plane.
+        if (0..needed.len()).all(|slot| scanout.overlays[slot].get().is_some()) {
+            let mut handles = Vec::with_capacity(needed.len());
+            for (slot, &vals) in values.iter().enumerate() {
+                let plane_obj = scanout.overlays[slot].get().expect("checked").plane.object;
+                self.add_plane(&mut request, fd, plane_obj, vals)?;
+                handles.push(u32::from(plane_obj));
+            }
             fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
                 .map_err(|error| error.to_string())?;
-            return Ok(Some(u32::from(overlay.plane.object)));
+            return Ok(handles);
         }
+        // Claim missing slots from `scanout.surface.planes().overlay`, ensuring
+        // distinct planes across slots.
+        let candidates: Vec<plane::Handle> = scanout
+            .surface
+            .planes()
+            .overlay
+            .iter()
+            .map(|info| info.handle)
+            .collect();
+        let slot0_candidates: Vec<plane::Handle> = match scanout.overlays[0].get() {
+            Some(ov) => vec![ov.plane.object],
+            None => candidates.clone(),
+        };
         let mut error = "no overlay plane".to_owned();
-        for info in &scanout.surface.planes().overlay {
-            let mut attempt = request.clone();
-            self.add_plane(&mut attempt, fd, info.handle, values)?;
-            match fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
-                Ok(()) => {
-                    let Some(claim) = scanout.surface.claim_plane(info.handle) else {
-                        error = format!("overlay plane {} is taken", u32::from(info.handle));
-                        continue;
-                    };
-                    let cached = self.cached_plane(fd, info.handle);
-                    let properties = cached.standard.clone()?;
-                    let in_fence_fd = cached.in_fence_fd;
-                    let plane = volition::CursorPlane {
-                        object: info.handle,
-                        properties,
-                        in_fence_fd,
-                    };
-                    scanout.overlay.get_or_init(|| Overlay::new(plane, claim));
-                    return Ok(Some(u32::from(info.handle)));
+        for &p0 in &slot0_candidates {
+            if needed.len() == 1 {
+                let mut attempt = request.clone();
+                self.add_plane(&mut attempt, fd, p0, values[0])?;
+                match fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
+                    Ok(()) => {
+                        if scanout.overlays[0].get().is_none() {
+                            let Some(claim) = scanout.surface.claim_plane(p0) else {
+                                error = format!("overlay plane {} is taken", u32::from(p0));
+                                continue;
+                            };
+                            let cached = self.cached_plane(fd, p0);
+                            let properties = cached.standard.clone()?;
+                            let in_fence_fd = cached.in_fence_fd;
+                            let plane = volition::CursorPlane {
+                                object: p0,
+                                properties,
+                                in_fence_fd,
+                            };
+                            scanout.overlays[0].get_or_init(|| Overlay::new(plane, claim));
+                        }
+                        return Ok(vec![u32::from(p0)]);
+                    }
+                    Err(refused) => error = format!("overlay planes refuse it: {refused}"),
                 }
-                Err(refused) => error = format!("overlay planes refuse it: {refused}"),
+            } else {
+                let slot1_candidates: Vec<plane::Handle> = match scanout.overlays[1].get() {
+                    Some(ov) => vec![ov.plane.object],
+                    None => candidates.iter().copied().filter(|&p| p != p0).collect(),
+                };
+                for &p1 in &slot1_candidates {
+                    if p1 == p0 {
+                        continue;
+                    }
+                    let mut attempt = request.clone();
+                    self.add_plane(&mut attempt, fd, p0, values[0])?;
+                    self.add_plane(&mut attempt, fd, p1, values[1])?;
+                    match fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
+                        Ok(()) => {
+                            let claim0 = if scanout.overlays[0].get().is_none() {
+                                match scanout.surface.claim_plane(p0) {
+                                    Some(c) => Some(c),
+                                    None => {
+                                        error = format!("overlay plane {} is taken", u32::from(p0));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let claim1 = if scanout.overlays[1].get().is_none() {
+                                match scanout.surface.claim_plane(p1) {
+                                    Some(c) => Some(c),
+                                    None => {
+                                        error = format!("overlay plane {} is taken", u32::from(p1));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(claim) = claim0 {
+                                let cached = self.cached_plane(fd, p0);
+                                let properties = cached.standard.clone()?;
+                                let in_fence_fd = cached.in_fence_fd;
+                                let plane = volition::CursorPlane {
+                                    object: p0,
+                                    properties,
+                                    in_fence_fd,
+                                };
+                                scanout.overlays[0].get_or_init(|| Overlay::new(plane, claim));
+                            }
+                            if let Some(claim) = claim1 {
+                                let cached = self.cached_plane(fd, p1);
+                                let properties = cached.standard.clone()?;
+                                let in_fence_fd = cached.in_fence_fd;
+                                let plane = volition::CursorPlane {
+                                    object: p1,
+                                    properties,
+                                    in_fence_fd,
+                                };
+                                scanout.overlays[1].get_or_init(|| Overlay::new(plane, claim));
+                            }
+                            return Ok(vec![u32::from(p0), u32::from(p1)]);
+                        }
+                        Err(refused) => error = format!("overlay planes refuse it: {refused}"),
+                    }
+                }
             }
         }
         Err(error)
@@ -614,15 +739,16 @@ impl PlaneProbe {
     }
 }
 
-/// The overlay plane's part of a commit: `framebuffer`'s `rect` (memory
+/// Overlay plane `slot`'s part of a commit: `framebuffer`'s `rect` (memory
 /// rows, the same on screen), or the plane off. None while direct frames
-/// have not needed an overlay.
+/// have not claimed `slot`.
 pub(super) fn overlay_commit(
     scanout: &Scanout,
+    slot: usize,
     shown: Option<(framebuffer::Handle, [i32; 4])>,
     in_fence: Option<Arc<OwnedFd>>,
 ) -> Option<volition::CursorCommit> {
-    let plane = scanout.overlay.get()?.plane;
+    let plane = scanout.overlays.get(slot)?.get()?.plane;
     Some(volition::CursorCommit {
         plane,
         values: shown.map_or([0; 10], |(framebuffer, rect)| {
@@ -923,6 +1049,7 @@ mod tests {
             ycbcr,
             transparent,
             overlay,
+            None,
             size,
         )
     }

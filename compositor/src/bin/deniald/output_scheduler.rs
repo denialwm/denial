@@ -263,7 +263,11 @@ impl DirectHold {
                 (y1 - y0) as u64,
             ],
             colour: &self.colour,
-            overlay: self.direct.overlay.filter(|_| !self.direct.kept),
+            overlays: if self.direct.kept {
+                [None; 2]
+            } else {
+                self.direct.overlay_rects()
+            },
             transparent: self.direct.transparent,
             height: self.direct.output_height,
             kept: self.direct.kept,
@@ -286,9 +290,9 @@ struct DirectCommit<'a> {
     /// CRTC_X, CRTC_Y, CRTC_W, CRTC_H in display pixels.
     crtc: [u64; 4],
     colour: &'a [(smithay::reexports::drm::control::property::Handle, u64)],
-    /// The region to draw on the overlay (Stagecraft's target pixels);
-    /// None when nothing lies above or the overlay keeps its buffer.
-    overlay: Option<[i32; 4]>,
+    /// The overlay band regions to display (Stagecraft's target pixels);
+    /// empty when nothing lies above or the overlay keeps its buffer.
+    overlays: [Option<[i32; 4]>; 2],
     /// The overlay was drawn into the output buffer's transparent overlay
     /// buffer, not into the output buffer.
     transparent: bool,
@@ -887,6 +891,7 @@ struct OutputPipeline {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DirectOverlayContract {
     overlay: Option<[i32; 4]>,
+    overlay_extra: Option<[i32; 4]>,
     transparent: bool,
     key: Option<u64>,
     kept: bool,
@@ -896,6 +901,7 @@ impl DirectOverlayContract {
     fn from_direct(direct: &denial_stagecraft::plane_candidates::Direct) -> Self {
         Self {
             overlay: direct.overlay,
+            overlay_extra: direct.overlay_extra,
             transparent: direct.transparent,
             key: direct.key,
             kept: direct.kept,
@@ -952,6 +958,7 @@ fn pipeline_direct_bypass_eligible(inputs: DirectBypassPipelineInputs) -> bool {
             return false;
         };
         if in_flight.overlay != scanning.overlay
+            || in_flight.overlay_extra != scanning.overlay_extra
             || in_flight.transparent != scanning.transparent
             || in_flight.key != scanning.key
         {
@@ -997,11 +1004,24 @@ impl OutputPipeline {
         cursor: FrameCursor,
         has_pending_refresh: bool,
     ) -> Option<(&DirectBypassBaseline, &denial_stagecraft::plane_candidates::Direct)> {
-        let overlay_on = scanouts
-            .get(self.scanout_index)?
-            .overlay
-            .get()
-            .is_some_and(|overlay| overlay.on.get());
+        let scanout = scanouts.get(self.scanout_index)?;
+        let expected_bands = self
+            .scanning_direct
+            .as_ref()
+            .map_or(0, |hold| hold.direct.overlay_count());
+        let overlay_on = if expected_bands == 0 {
+            scanout
+                .overlays
+                .iter()
+                .any(|o| o.get().is_some_and(|ov| ov.on.get()))
+        } else {
+            (0..scanout.overlays.len()).all(|slot| {
+                let on = scanout.overlays[slot]
+                    .get()
+                    .is_some_and(|ov| ov.on.get());
+                on == (slot < expected_bands)
+            })
+        };
         let eligible = pipeline_direct_bypass_eligible(DirectBypassPipelineInputs {
             planes_on: denial_core::environment::planes() == denial_core::environment::Planes::On,
             planes_disabled: self.planes.is_disabled(),
@@ -2247,10 +2267,12 @@ impl OutputScheduler {
                     direct_bypass: None,
                     latched: None,
                     overlay_key: None,
-                    overlay_takes_in_fence: scanout
-                        .overlay
+                    overlay_takes_in_fence: scanout.overlays[0]
                         .get()
-                        .is_some_and(|overlay| overlay.plane.takes_in_fence()),
+                        .is_some_and(|overlay| overlay.plane.takes_in_fence())
+                        && scanout.overlays[1]
+                            .get()
+                            .is_none_or(|overlay| overlay.plane.takes_in_fence()),
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
@@ -3256,7 +3278,8 @@ impl OutputScheduler {
                 let scanout = &scanouts[pipeline.scanout_index];
                 // A rebuilt or woken output's probe has not tried the overlay
                 // yet when a frame drawn for the old one arrives.
-                let probed = hold.direct.overlay.is_none() || scanout.overlay.get().is_some();
+                let probed = (0..hold.direct.overlay_count())
+                    .all(|slot| scanout.overlays[slot].get().is_some());
                 let imported = if probed {
                     pipeline
                         .planes
@@ -3336,12 +3359,23 @@ impl OutputScheduler {
             // A frame keeping the overlay needs that overlay on screen, as
             // the last commit left it; else its output buffer, never drawn,
             // shows nothing and the next frame draws the overlay again.
-            let overlay_on = scanouts[pipeline.scanout_index]
-                .overlay
-                .get()
-                .is_some_and(|overlay| overlay.on.get());
+            let scanout_ref = &scanouts[pipeline.scanout_index];
+            let overlay_slots_on = [
+                scanout_ref.overlays[0]
+                    .get()
+                    .is_some_and(|overlay| overlay.on.get()),
+                scanout_ref.overlays[1]
+                    .get()
+                    .is_some_and(|overlay| overlay.on.get()),
+            ];
+            let overlay_on = overlay_slots_on[0] || overlay_slots_on[1];
             let overlay_gone = frame.direct.as_ref().is_some_and(|hold| {
-                hold.direct.kept && !(overlay_on && pipeline.overlay_key == hold.direct.key)
+                if !hold.direct.kept {
+                    return false;
+                }
+                let expected = hold.direct.overlay_count();
+                let slots_match = (0..2).all(|slot| overlay_slots_on[slot] == (slot < expected));
+                !(slots_match && pipeline.overlay_key == hold.direct.key)
             });
             if overlay_gone {
                 debug!(
@@ -3414,12 +3448,12 @@ impl OutputScheduler {
                         .then(|| swapchains.overlay_framebuffer(output_id, scanning))
                         .flatten()
                 });
-                if !pipeline.overlay_takes_in_fence {
-                    pipeline.overlay_takes_in_fence = scanout
-                        .overlay
+                pipeline.overlay_takes_in_fence = scanout.overlays[0]
+                    .get()
+                    .is_some_and(|overlay| overlay.plane.takes_in_fence())
+                    && scanout.overlays[1]
                         .get()
-                        .is_some_and(|overlay| overlay.plane.takes_in_fence());
-                }
+                        .is_none_or(|overlay| overlay.plane.takes_in_fence());
             }
             let scanout = &scanouts[pipeline.scanout_index];
             let owns_output_slot = frame.owns_output_slot;
@@ -3433,13 +3467,15 @@ impl OutputScheduler {
                 && pipeline.request.takes_in_fence();
             let can_pass_overlay_in_fence = owns_output_slot
                 && frame.direct.as_ref().is_some_and(|hold| {
+                    let count = hold.direct.overlay_count();
                     !hold.direct.kept
-                        && hold.direct.overlay.is_some()
+                        && count > 0
                         && pipeline.wake_modeset.is_none()
-                        && scanout
-                            .overlay
-                            .get()
-                            .is_some_and(|overlay| overlay.plane.takes_in_fence())
+                        && (0..count).all(|slot| {
+                            scanout.overlays[slot]
+                                .get()
+                                .is_some_and(|overlay| overlay.plane.takes_in_fence())
+                        })
                 });
             if owns_output_slot
                 && !ready_fence.signaled
@@ -3637,34 +3673,42 @@ impl OutputScheduler {
                 };
                 composed_render_fence = Some(Arc::new(owned));
             }
-            let overlay = match &direct {
-                Some(DirectCommit {
-                    overlay: Some(rect),
-                    transparent,
-                    height,
-                    ..
-                }) => {
-                    let shown = transparent
-                        .then(|| swapchains.overlay_framebuffer(pipeline.output_id, frame_index))
-                        .flatten()
-                        .unwrap_or(framebuffer);
-                    let overlay_in_fence = can_pass_overlay_in_fence
-                        .then(|| composed_render_fence.clone())
-                        .flatten();
-                    plane_probe::overlay_commit(
-                        scanout,
-                        Some((shown, plane_probe::memory_rect(*rect, *height))),
-                        overlay_in_fence,
-                    )
+            let mut overlay_on_next = [None; 2];
+            for slot in 0..2 {
+                let commit_slot = match &direct {
+                    Some(DirectCommit {
+                        overlays,
+                        transparent,
+                        height,
+                        kept: false,
+                        ..
+                    }) if overlays[slot].is_some() => {
+                        let rect = overlays[slot].expect("checked");
+                        let shown = transparent
+                            .then(|| swapchains.overlay_framebuffer(pipeline.output_id, frame_index))
+                            .flatten()
+                            .unwrap_or(framebuffer);
+                        let overlay_in_fence = can_pass_overlay_in_fence
+                            .then(|| composed_render_fence.clone())
+                            .flatten();
+                        plane_probe::overlay_commit(
+                            scanout,
+                            slot,
+                            Some((shown, plane_probe::memory_rect(rect, *height))),
+                            overlay_in_fence,
+                        )
+                    }
+                    // The overlay keeps the buffer it shows.
+                    _ if kept => None,
+                    _ if overlay_slots_on[slot] => {
+                        plane_probe::overlay_commit(scanout, slot, None, None)
+                    }
+                    _ => None,
+                };
+                if let Some(ov) = commit_slot {
+                    overlay_on_next[slot] = Some(ov.values[0] != 0);
+                    request = Some(request.as_ref().unwrap_or(&base).with_cursor(ov));
                 }
-                // The overlay keeps the buffer it shows.
-                _ if kept => None,
-                _ if overlay_on => plane_probe::overlay_commit(scanout, None, None),
-                _ => None,
-            };
-            let overlay_on_next = overlay.as_ref().map(|overlay| overlay.values[0] != 0);
-            if let Some(overlay) = overlay {
-                request = Some(request.as_ref().unwrap_or(&base).with_cursor(overlay));
             }
             if direct.is_some() {
                 // A refusal turns planes off instead of failing Denial.
@@ -3737,9 +3781,17 @@ impl OutputScheduler {
                 if switching && let Some(switch) = switch {
                     switch.queued();
                 }
-                if let (Some(plane), Some(on)) = (scanout.overlay.get(), overlay_on_next) {
-                    plane.on.set(on);
-                    pipeline.overlay_key = key.filter(|_| on);
+                let mut any_overlay_updated = false;
+                let mut any_overlay_on = false;
+                for (slot, next_on) in overlay_on_next.into_iter().enumerate() {
+                    if let (Some(plane), Some(on)) = (scanout.overlays[slot].get(), next_on) {
+                        plane.on.set(on);
+                        any_overlay_updated = true;
+                        any_overlay_on |= on;
+                    }
+                }
+                if any_overlay_updated {
+                    pipeline.overlay_key = key.filter(|_| any_overlay_on);
                 } else if !kept {
                     pipeline.overlay_key = None;
                 }
@@ -4445,10 +4497,12 @@ impl OutputScheduler {
             direct_bypass: None,
             latched: None,
             overlay_key: None,
-            overlay_takes_in_fence: output
-                .overlay
+            overlay_takes_in_fence: output.overlays[0]
                 .get()
-                .is_some_and(|overlay| overlay.plane.takes_in_fence()),
+                .is_some_and(|overlay| overlay.plane.takes_in_fence())
+                && output.overlays[1]
+                    .get()
+                    .is_none_or(|overlay| overlay.plane.takes_in_fence()),
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,
@@ -4994,6 +5048,7 @@ mod direct_bypass_tests {
             has_baseline: true,
             scanning_direct: Some(DirectOverlayContract {
                 overlay: None,
+                overlay_extra: None,
                 transparent: false,
                 key: None,
                 kept: false,
@@ -5021,6 +5076,7 @@ mod direct_bypass_tests {
         // Direct scanout with static transparent overlay on screen -> eligible.
         let static_overlay = DirectOverlayContract {
             overlay: Some([0, 0, 128, 64]),
+            overlay_extra: None,
             transparent: true,
             key: Some(0xABCD),
             kept: true,

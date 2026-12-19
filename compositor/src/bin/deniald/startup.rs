@@ -622,7 +622,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             original_mode,
             powered: true,
             refresh_mode: None,
-            overlay: Default::default(),
+            overlays: Default::default(),
         });
     }
     drop(inherited_planes);
