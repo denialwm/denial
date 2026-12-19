@@ -369,7 +369,7 @@ impl PlaneProbe {
                 .planes()
                 .overlay
                 .len()
-                .clamp(1, MAX_OVERLAY_BANDS);
+                .min(MAX_OVERLAY_BANDS);
             let effective_limit = self
                 .overlay_plane_cap
                 .map_or(hw_limit, |cap| cap.min(hw_limit));
@@ -388,7 +388,8 @@ impl PlaneProbe {
                 return;
             };
             self.deferred = None;
-            let allow_overlay = plane_candidates::is_overlay_allowed(view.get());
+            let allow_overlay =
+                plane_candidates::is_overlay_allowed(view.get()) && effective_limit >= 1;
             let mut transparent = plane_candidates::is_transparent(view.get());
             let mut shown = shown;
             let overlays_ready = |direct: &Direct| {

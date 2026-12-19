@@ -788,9 +788,9 @@ pub fn is_overlay_allowed(view_id: i64) -> bool {
 }
 
 /// Sets the maximum number of simultaneous hardware overlay planes `view_id`
-/// may use (`1..=MAX_OVERLAY_BANDS`). Defaults to 1 until reported by KMS.
+/// may use (`0..=MAX_OVERLAY_BANDS`). Defaults to 1 until reported by KMS.
 pub fn set_max_overlay_planes(view_id: i64, limit: usize) {
-    let clamped = limit.clamp(1, MAX_OVERLAY_BANDS);
+    let clamped = limit.min(MAX_OVERLAY_BANDS);
     let mut limits = crate::lock(&OVERLAY_PLANE_LIMITS);
     if let Some((_, entry)) = limits.iter_mut().find(|(v, _)| *v == view_id) {
         if *entry == clamped {
@@ -1053,7 +1053,7 @@ pub(crate) fn direct_ready_to_promote(view_id: i64, output: (u32, u32)) -> bool 
         return false;
     }
     let transparent = is_transparent(view_id);
-    let allow_overlay = is_overlay_allowed(view_id);
+    let allow_overlay = is_overlay_allowed(view_id) && max_overlay_planes(view_id) >= 1;
     let now = Instant::now();
     let views = views();
     let Some(view) = views.iter().find(|view| view.view_id == view_id) else {
@@ -1587,8 +1587,9 @@ impl Observer {
         let mut glass_drawn = None;
         let mut band_key_mode = None;
         let transparent = is_transparent(staged.view_id);
-        let allow_overlay = is_overlay_allowed(staged.view_id);
-        let allow_split = transparent && allow_overlay && max_overlay_planes(staged.view_id) >= 2;
+        let max_overlays = max_overlay_planes(staged.view_id);
+        let allow_overlay = is_overlay_allowed(staged.view_id) && max_overlays >= 1;
+        let allow_split = transparent && allow_overlay && max_overlays >= 2;
         let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _, _)| index);
         let cover = match self.cover {
             None => {
