@@ -550,6 +550,21 @@ if [[ -z "${JOURNAL_STREAM:-}" && -S /run/systemd/journal/stdout ]] \
   journal_cat=(systemd-cat --identifier=deniald)
 fi
 
+# A boot animation still on screen, such as a Phonewave phone's, keeps the
+# FIFO /run/boot-animation, locked while it shows: anything written there
+# asks it to play its end, and Denial takes the screen once it has, or
+# after two seconds at most. Without one there is nothing to wait for.
+end_boot_animation() {
+  local animation=/run/boot-animation
+  [[ -p "$animation" ]] && command -v flock >/dev/null 2>&1 || return 0
+  {
+    flock -n 9 && return 0
+    printf 'end\n' >&9
+    flock -w 2 9
+  } 9<>"$animation" 2>/dev/null || true
+}
+end_boot_animation
+
 while true; do
   "${journal_cat[@]}" "$DENIALD" "${denial_args[@]}" "$@" <&0 &
   denial_pid=$!

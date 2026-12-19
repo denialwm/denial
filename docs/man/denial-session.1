@@ -15,6 +15,13 @@ and validates the user's output configuration, locates the packaged Flutter
 bundle, discovers an available user-session lifecycle, and starts
 .BR deniald (1).
 .PP
+A boot animation still on screen keeps the FIFO
+.IR /run/boot-animation ,
+locked while it shows. Before the first start of
+.BR deniald ,
+the launcher writes to it to ask for the animation's end and waits for the
+lock, two seconds at most.
+.PP
 Display-manager session entries invoke this command directly. On systems with
 an active systemd user manager, Denial activates its packaged
 .B denial-session.target

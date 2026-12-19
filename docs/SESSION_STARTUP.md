@@ -240,6 +240,16 @@ or SDDM has already authenticated the user before it launches the selected
 session. Adding another startup lock to that entry would normally ask for the
 same password twice without establishing a stronger login boundary.
 
+## Boot animation
+
+A boot animation that is still on screen when the session starts, such as the
+one Phonewave phones show from their early userspace, keeps the FIFO
+`/run/boot-animation`, locked while it shows. Before the first start of
+`deniald`, the launcher writes to it to ask for the animation's end and waits
+for the lock, two seconds at most, so the animation leaves the screen before
+Denial takes it. Without that FIFO, or when nothing holds its lock, the launcher
+goes on at once.
+
 ## Autologin and direct startup
 
 If a session manager starts Denial without authenticating the user first, it
