@@ -565,6 +565,20 @@ impl ShortcutManager {
 
     fn load_path(path: PathBuf) -> Result<Self, ShortcutError> {
         let (file, bytes, migration) = match fs::symlink_metadata(&path) {
+            // A locked encrypted home hides the file and takes no new one:
+            // the defaults serve until it unlocks and the file is read.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && super::authentication::home_key::locked() =>
+            {
+                let file = default_shortcut_file();
+                let persisted_bytes = render_shortcut_file(&file)?;
+                return Ok(Self {
+                    path,
+                    file,
+                    persisted_bytes,
+                });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 write_default_file(&path)?;
                 read_and_parse(&path)?

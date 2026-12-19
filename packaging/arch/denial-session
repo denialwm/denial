@@ -91,7 +91,15 @@ default_user_output_config() {
   printf '%s/denial/outputs.conf\n' "${config_home%/}"
 }
 
+# An encrypted home the PIN has not unlocked yet takes no files: the display
+# state of this login stays in the runtime directory.
+readonly ENCRYPTED_HOME_LOCKED=/run/phonewave-encryption/locked
+
 default_user_output_state() {
+  if [[ -e "$ENCRYPTED_HOME_LOCKED" && "${XDG_RUNTIME_DIR:-}" == /* ]]; then
+    printf '%s/denial/outputs.conf\n' "${XDG_RUNTIME_DIR%/}"
+    return
+  fi
   local state_home="${XDG_STATE_HOME:-}"
   if [[ -z "$state_home" ]]; then
     [[ -n "${HOME:-}" ]] \

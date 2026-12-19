@@ -225,6 +225,8 @@ mod touch_gestures;
 #[path = "wayland_frontend/window_layout.rs"]
 mod window_layout_adapter;
 pub(crate) use window_layout_adapter::LayoutDropTarget;
+#[path = "wayland_frontend/encrypted_home.rs"]
+mod encrypted_home;
 #[path = "wayland_frontend/session_apps.rs"]
 mod session_apps;
 #[path = "wayland_frontend/window_report.rs"]

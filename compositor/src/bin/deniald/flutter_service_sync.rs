@@ -37,6 +37,28 @@ pub(super) fn synchronize_fingerprint_display_wake(
     }
 }
 
+/// The encrypted home the PIN just unlocked: the person's settings reload as
+/// a live edit does, their shortcuts and window placements are read, and
+/// Welcome starts if it never ran.
+pub(super) fn read_unlocked_home(
+    runtime: &flutter_runtime::FlutterRuntime,
+    events: &mut RuntimeState,
+) {
+    events.home_unlock_pending = false;
+    info!("the encrypted home is unlocked; reading the person's files");
+    events.settings_external_change_pending = true;
+    if let Some(mut engine) = events.frontend_mut().read_unlocked_home() {
+        engine.set_plugin_actions(&events.plugin_actions);
+        events.native_escape_shortcut = engine;
+    }
+    if let Some(arguments) = super::welcome::launch_arguments()
+        && let Err(error) =
+            runtime.start_startup_application(arguments, "org.denialwm.Welcome.desktop")
+    {
+        warn!(%error, "could not start Welcome");
+    }
+}
+
 pub(super) fn synchronize_authentication_boundary(events: &mut RuntimeState) {
     let locked = events
         .authentication
@@ -68,6 +90,7 @@ pub(super) fn synchronize_authentication_boundary(events: &mut RuntimeState) {
         events.pending_shell_actions.clear();
         events.plugin_actions.pending.clear();
     } else {
+        events.home_unlock_pending |= super::authentication::home_key::take_unlocked();
         // Fingerprint authentication can succeed without keyboard or pointer
         // activity. Wake idle-blanked outputs and restart the idle deadlines
         // before allowing the unlocked session to accept input.

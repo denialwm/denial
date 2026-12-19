@@ -1,3 +1,4 @@
+import 'dart:async' show Completer;
 import 'dart:typed_data' show ByteData;
 import 'dart:ui' as ui;
 
@@ -11,6 +12,7 @@ import '../config/startup_environment.dart';
 import '../desktop/desktop_window_render_telemetry.dart';
 import '../launcher/runtime_paths.dart';
 import '../local_apps/local_flutter_application.dart';
+import 'encrypted_home.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
 
@@ -223,6 +225,23 @@ Future<void> runDenialShell({
   DesktopWindowRenderTelemetry.install(
     enabled: environment.flag('DENIAL_RENDER_AUDIT'),
   );
+  // A locked encrypted home shows only the shell's unlock view; the shell
+  // starts once the PIN has unlocked the home it reads.
+  final unlockView = EncryptedHome.lockedView;
+  if (unlockView != null) {
+    final unlocked = Completer<void>();
+    runApp(
+      ProviderScope(
+        overrides: [startupEnvironmentProvider.overrideWithValue(environment)],
+        child: unlockView(() {
+          if (!unlocked.isCompleted) {
+            unlocked.complete();
+          }
+        }),
+      ),
+    );
+    await unlocked.future;
+  }
   final wallpaperStore = WallpaperStore(
     RuntimePaths(environment: environment.values),
   );

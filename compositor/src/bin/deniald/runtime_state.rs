@@ -144,6 +144,9 @@ pub(super) struct RuntimeState {
     pub(super) input_devices: InputDevices,
     pub(super) input_device_capabilities_changed: bool,
     pub(super) settings_external_change_pending: bool,
+    /// The PIN unlocked the encrypted home that was locked when Denial
+    /// started: its files are read at the next Flutter event batch.
+    pub(super) home_unlock_pending: bool,
     pub(super) window_events: WindowEventState,
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,

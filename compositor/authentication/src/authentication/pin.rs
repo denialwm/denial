@@ -435,6 +435,8 @@ pub(super) fn authenticate(
 /// change; `clear` + password.
 pub fn run_settings() -> Result<(), Box<dyn Error>> {
     let store = PinStore::for_current_user().ok_or("no state directory for the lock PIN")?;
+    // An encrypted home's key follows every PIN change.
+    let home = home_key::status();
     let mut input = io::BufReader::new(io::stdin());
     let command = read_bounded_line(&mut input)?.ok_or("lock PIN command closed")?;
     let mut secret = |closed: &'static str| -> Result<SecureString, Box<dyn Error>> {
@@ -452,12 +454,19 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
                 != BackendResult::Success
             {
                 json!({"event": "authentication-failed"})
+            } else if home.is_some_and(|home| !home.held) {
+                // Without the key the service cannot seal it anew; the next
+                // unlock after a restart gives it back.
+                return Err(home_key::Failure::NotHeld.into());
             } else if command == b"clear" {
                 store.clear()?;
+                if home.is_some() {
+                    home_key::reset(password.as_bytes(), &[])?;
+                }
                 json!({"event": "cleared"})
             } else {
                 let desired = secret("PIN input closed")?;
-                if gatekeeper::enabled() && !gatekeeper::hardware() {
+                let event = if gatekeeper::enabled() && !gatekeeper::hardware() {
                     store.reset_native(&password, &desired)?
                 } else if let Some(record) = store.load_record()?.filter(|r| r.native.is_some()) {
                     store.change_native(
@@ -467,7 +476,11 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
                     )?
                 } else {
                     save_event(&store, &desired)?
+                };
+                if home.is_some() && event["event"] == "saved" {
+                    home_key::reset(password.as_bytes(), desired.as_bytes())?;
                 }
+                event
             }
         }
         b"change" | b"check" => {
@@ -475,17 +488,23 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
             // Without a record there is no PIN to prove; the password sets one.
             let record = store.load()?;
             if command == b"change" && record.as_ref().is_some_and(|r| r.native.is_some()) {
-                store.change_native(
-                    record.as_ref().unwrap(),
-                    current.as_bytes(),
-                    secret("PIN input closed")?.as_bytes(),
-                )?
+                let desired = secret("PIN input closed")?;
+                change_with_home(home.is_some(), &current, &desired, || {
+                    store.change_native(
+                        record.as_ref().unwrap(),
+                        current.as_bytes(),
+                        desired.as_bytes(),
+                    )
+                })?
             } else {
                 let checked = check_event(record.as_ref(), &current)?;
                 if command == b"check" || checked["event"] != "confirmed" {
                     checked
                 } else {
-                    save_event(&store, &secret("PIN input closed")?)?
+                    let desired = secret("PIN input closed")?;
+                    change_with_home(home.is_some(), &current, &desired, || {
+                        save_event(&store, &desired)
+                    })?
                 }
             }
         }
@@ -493,6 +512,40 @@ pub fn run_settings() -> Result<(), Box<dyn Error>> {
     };
     println!("{reply}");
     Ok(())
+}
+
+/// Changes the PIN with `change`, and an encrypted home's key with it: the
+/// key first, as it proves the current PIN, and back again when the PIN
+/// itself does not change, so the two never disagree.
+fn change_with_home(
+    home: bool,
+    current: &SecureString,
+    desired: &SecureString,
+    change: impl FnOnce() -> io::Result<Value>,
+) -> Result<Value, Box<dyn Error>> {
+    if !home {
+        return Ok(change()?);
+    }
+    if !valid_new_pin(desired.as_bytes()) {
+        return Ok(json!({"event": "invalid-pin"}));
+    }
+    match home_key::change(current.as_bytes(), desired.as_bytes()) {
+        Ok(()) => {}
+        Err(home_key::Failure::Rejected) => return Ok(json!({"event": "wrong-pin"})),
+        Err(home_key::Failure::Throttled(ms)) => {
+            return Ok(json!({"event": "rate-limited", "retry_ms": ms}));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let changed = change();
+    if !changed
+        .as_ref()
+        .is_ok_and(|event| event["event"] == "saved")
+        && let Err(error) = home_key::change(desired.as_bytes(), current.as_bytes())
+    {
+        warn!(%error, "the home's key keeps the new PIN although the PIN did not change");
+    }
+    Ok(changed?)
 }
 
 /// Whether `pin` is the PIN of `record`: `confirmed`, `wrong-pin`, or

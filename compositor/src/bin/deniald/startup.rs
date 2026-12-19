@@ -242,6 +242,11 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         denial_core::environment::flag("DENIAL_NO_PREDECESSOR"),
     );
     let mut output_configuration = RuntimeOutputConfiguration::from_options(&options);
+    // An encrypted home stays unread until the PIN unlocks it: Denial starts
+    // on its defaults and reads it then.
+    if options.wayland && crate::authentication::home_key::initialize() {
+        info!("the encrypted home is locked; starting on defaults until the PIN unlocks it");
+    }
     let mut settings = options
         .wayland
         .then(settings::SettingsManager::load)
@@ -926,6 +931,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         // Bounded diagnostics and tests must never launch user applications.
         if runtime_limit == RuntimeLimit::UntilLogout
             && wayland.is_some()
+            && !crate::authentication::home_key::locked()
             && let Some(runtime) = flutter.as_mut()
             && let Some(arguments) = welcome::launch_arguments()
             && let Err(error) =
@@ -938,6 +944,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         // applies it at a quiet moment; the packaged shell runs meanwhile.
         if runtime_limit == RuntimeLimit::UntilLogout
             && wayland.is_some()
+            && !crate::authentication::home_key::locked()
             && flutter_launcher
                 .as_ref()
                 .is_some_and(FlutterLauncher::plugin_rebuild_needed)

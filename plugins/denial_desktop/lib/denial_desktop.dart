@@ -3,6 +3,7 @@ library;
 
 import 'src/desktop/desktop_workspace.dart' show DesktopMetrics;
 import 'src/features/default_shell/default_shell_app.dart';
+import 'src/widgets/lock/encrypted_home_unlock.dart';
 
 import 'package:denial_flutter_sdk/application.dart';
 import 'package:denial_flutter_sdk/surfaces.dart';
@@ -10,6 +11,7 @@ import 'package:denial_flutter_sdk/dashboard.dart';
 import 'package:denial_flutter_sdk/launcher.dart';
 import 'package:denial_flutter_sdk/lock_screen.dart';
 import 'package:denial_flutter_sdk/pets.dart';
+import 'package:denial_flutter_sdk/shell.dart' show EncryptedHome;
 import 'package:denial_flutter_sdk/actions.dart';
 import 'package:denial_flutter_sdk/plugin_settings.dart';
 import 'package:denial_flutter_sdk/window_frames.dart';
@@ -65,6 +67,10 @@ class ReferenceDesktop implements ShellApplication {
       windowFrame?.margins,
       maximized: windowFrame?.maximizedMargins,
       reach: windowFrame?.reach,
+    );
+    // A phone's encrypted home asks for its PIN before this shell starts.
+    EncryptedHome.useUnlockView(
+      (unlocked) => EncryptedHomeUnlock(unlocked: unlocked),
     );
     return DenialShellApp(
       desktopSurfaces: surfaces,
