@@ -987,6 +987,39 @@ impl SceneRenderBuffer {
     }
 }
 
+/// A dedicated opaque primary-plane scanout buffer parked behind the
+/// transparent overlay plane(s) while a static background prefix (such as
+/// wallpaper or a static frosted sheet) sits underneath moving shell UI.
+struct UnderlayBuffer {
+    framebuffer: Arc<ScanoutFramebuffer>,
+    dmabuf: Dmabuf,
+    _buffer: GbmBuffer,
+}
+
+impl UnderlayBuffer {
+    fn allocate(
+        allocator: &mut GbmAllocator<DrmDeviceFd>,
+        drm_fd: &DrmDeviceFd,
+        cross_device: bool,
+        size: PixelSize,
+        code: Fourcc,
+        modifiers: &[Modifier],
+    ) -> Result<Self, Box<dyn Error>> {
+        let buffer = allocator.create_buffer(size.width, size.height, code, modifiers)?;
+        let dmabuf = buffer.export()?;
+        let framebuffer = if cross_device {
+            framebuffer_from_prime_dmabuf(drm_fd, &dmabuf)?
+        } else {
+            framebuffer_from_scanout_bo(drm_fd, &buffer, code)?
+        };
+        Ok(Self {
+            framebuffer: Arc::new(framebuffer),
+            dmabuf,
+            _buffer: buffer,
+        })
+    }
+}
+
 /// A transparent buffer beside an output buffer: a direct frame draws what
 /// lies above its client into it, for an overlay plane to show.
 struct OverlayBuffer {
@@ -1341,6 +1374,11 @@ struct OverlayAllocationPlan {
     modifiers: Vec<Modifier>,
 }
 
+struct UnderlayAllocationPlan {
+    code: Fourcc,
+    modifiers: Vec<Modifier>,
+}
+
 /// Native scanout storage for one physical Flutter raster target. Buffer
 /// indices are local to the output; Volition's stream ID disambiguates them.
 pub struct OutputSwapchain {
@@ -1364,6 +1402,11 @@ pub struct OutputSwapchain {
     /// Deferred AR24 overlay allocation parameters; consumed on first demand
     /// when direct+overlay composition is actually needed on this output.
     overlay_plan: Option<OverlayAllocationPlan>,
+    /// Deferred primary-format underlay allocation parameters; consumed on
+    /// first demand when a static opaque background prefix settles.
+    underlay_plan: Option<UnderlayAllocationPlan>,
+    /// Dedicated primary-plane underlay buffer, lazily allocated on demand.
+    underlay: Option<UnderlayBuffer>,
 }
 
 pub struct OutputSwapchains {
@@ -1706,6 +1749,19 @@ impl OutputSwapchains {
                     LookPlacement::Gpu(GpuLookReason::NoColorPipeline)
                 };
             }
+            let underlay_plan = if overlay_plan.is_some()
+                && buffers
+                    .iter()
+                    .all(|buffer| buffer.render_target.is_none() && buffer.scene_transfer.is_none())
+                && let Some(first) = buffers.first()
+            {
+                Some(UnderlayAllocationPlan {
+                    code: first.format.code,
+                    modifiers: vec![first.format.modifier],
+                })
+            } else {
+                None
+            };
             outputs.push(OutputSwapchain {
                 output_id: plan.output_id,
                 render_view_id: plan.render_view_id,
@@ -1718,6 +1774,8 @@ impl OutputSwapchains {
                 color,
                 plane_color,
                 overlay_plan,
+                underlay_plan,
+                underlay: None,
             });
         }
         denial_color::output_color::set_hdr_displays(hdr_displays);
@@ -1803,6 +1861,91 @@ impl OutputSwapchains {
                 .filter_map(ScanoutBuffer::overlay_dmabuf)
                 .collect(),
         )
+    }
+
+    /// Lazily allocates the dedicated primary-plane underlay buffer for
+    /// `output` on first demand. Returns its DMA-BUF when allocated (or
+    /// already present), or `None` when unsupported or allocation failed.
+    pub fn ensure_underlay(
+        &mut self,
+        output: OutputId,
+        allocator: &mut ScanoutAllocator,
+        output_name: &str,
+    ) -> Option<&Dmabuf> {
+        let pool_index = self.outputs.iter().position(|pool| pool.output_id == output)?;
+        if self.outputs[pool_index].underlay.is_some() {
+            return self.outputs[pool_index]
+                .underlay
+                .as_ref()
+                .map(|underlay| &underlay.dmabuf);
+        }
+        let plan = self.outputs[pool_index].underlay_plan.take()?;
+        let size = self.outputs[pool_index].size;
+        let underlay = match UnderlayBuffer::allocate(
+            &mut allocator.allocator,
+            &allocator.drm_fd,
+            allocator.cross_device,
+            size,
+            plan.code,
+            &plan.modifiers,
+        ) {
+            Ok(underlay) => underlay,
+            Err(error) => {
+                warn!(
+                    output = output_name,
+                    %error,
+                    "could not lazily allocate hardware underlay buffer"
+                );
+                return None;
+            }
+        };
+        let underlay_bytes = match dmabuf_backing_bytes(&underlay.dmabuf) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!(
+                    output = output_name,
+                    %error,
+                    "could not measure lazy hardware underlay buffer"
+                );
+                return None;
+            }
+        };
+        let Some(total_bytes) = self.allocated_bytes.checked_add(underlay_bytes) else {
+            warn!(
+                output = output_name,
+                "lazy hardware underlay allocation overflowed scanout byte budget"
+            );
+            return None;
+        };
+        if total_bytes > MAX_SCANOUT_POOL_BYTES {
+            warn!(
+                output = output_name,
+                total_bytes,
+                limit = MAX_SCANOUT_POOL_BYTES,
+                "lazy hardware underlay allocation exceeds scanout pool memory budget"
+            );
+            return None;
+        }
+        self.allocated_bytes = total_bytes;
+        info!(
+            output = output_name,
+            format = ?underlay.dmabuf.format(),
+            underlay_bytes,
+            "lazily allocated hardware underlay buffer"
+        );
+        self.outputs[pool_index].underlay = Some(underlay);
+        self.outputs[pool_index]
+            .underlay
+            .as_ref()
+            .map(|u| &u.dmabuf)
+    }
+
+    /// Returns the dedicated underlay framebuffer for `output`, if allocated.
+    pub fn underlay_framebuffer(&self, output: OutputId) -> Option<Arc<ScanoutFramebuffer>> {
+        self.for_output(output)?
+            .underlay
+            .as_ref()
+            .map(|underlay| Arc::clone(&underlay.framebuffer))
     }
 
     pub fn for_output(&self, output: OutputId) -> Option<&OutputSwapchain> {

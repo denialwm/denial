@@ -271,6 +271,7 @@ impl DirectHold {
             transparent: self.direct.transparent,
             height: self.direct.output_height,
             kept: self.direct.kept,
+            underlay_baked: self.direct.underlay_baked,
             key: self.direct.key,
             acquire: self
                 .direct
@@ -299,6 +300,7 @@ struct DirectCommit<'a> {
     /// The output's height, which turns target rows into memory rows.
     height: u32,
     kept: bool,
+    underlay_baked: bool,
     key: Option<u64>,
     /// The client's buffer latched before its producer finished it: the
     /// flip waits for this fence.
@@ -3285,10 +3287,18 @@ impl OutputScheduler {
                         .planes
                         .primary_colour(scanout, &hold.direct.buffer)
                         .and_then(|colour| {
-                            pipeline
-                                .planes
-                                .framebuffer(scanout, &hold.direct.buffer.dmabuf)
-                                .map(|framebuffer| (framebuffer, colour))
+                            let fb = if hold.direct.underlay.is_some() {
+                                swapchains
+                                    .underlay_framebuffer(pipeline.output_id)
+                                    .ok_or_else(|| {
+                                        "missing hardware underlay framebuffer".to_owned()
+                                    })
+                            } else {
+                                pipeline
+                                    .planes
+                                    .framebuffer(scanout, &hold.direct.buffer.dmabuf)
+                            };
+                            fb.map(|framebuffer| (framebuffer, colour))
                         })
                 } else {
                     Err("no overlay plane was tried".to_owned())
@@ -3435,19 +3445,46 @@ impl OutputScheduler {
                 };
                 let output_id = pipeline.output_id;
                 let scanning = pipeline.scanning;
-                pipeline.planes.check(scanout, view, pool_size, shown, || {
-                    let registered = {
-                        let overlays = swapchains.ensure_overlays(
-                            output_id,
-                            scanout_allocator,
-                            &scanout.output.name,
-                        )?;
-                        runtime.register_output_overlays(output_id, view, &overlays)
-                    };
-                    registered
-                        .then(|| swapchains.overlay_framebuffer(output_id, scanning))
-                        .flatten()
-                });
+                let underlay_fb = swapchains.underlay_framebuffer(output_id);
+                let swapchains_cell = std::cell::RefCell::new(&mut *swapchains);
+                let allocator_cell = std::cell::RefCell::new(&mut *scanout_allocator);
+                pipeline.planes.check(
+                    scanout,
+                    view,
+                    pool_size,
+                    shown,
+                    underlay_fb,
+                    || {
+                        let mut swapchains = swapchains_cell.borrow_mut();
+                        let mut scanout_allocator = allocator_cell.borrow_mut();
+                        let registered = {
+                            let overlays = swapchains.ensure_overlays(
+                                output_id,
+                                &mut scanout_allocator,
+                                &scanout.output.name,
+                            )?;
+                            runtime.register_output_overlays(output_id, view, &overlays)
+                        };
+                        registered
+                            .then(|| swapchains.overlay_framebuffer(output_id, scanning))
+                            .flatten()
+                    },
+                    || {
+                        let mut swapchains = swapchains_cell.borrow_mut();
+                        let mut scanout_allocator = allocator_cell.borrow_mut();
+                        let registered = {
+                            let underlay = swapchains.ensure_underlay(
+                                output_id,
+                                &mut scanout_allocator,
+                                &scanout.output.name,
+                            )?;
+                            runtime.register_output_underlay(view, underlay)
+                        };
+                        registered
+                            .then(|| swapchains.underlay_framebuffer(output_id))
+                            .flatten()
+                    },
+                );
                 pipeline.overlay_takes_in_fence = scanout.overlays[0]
                     .get()
                     .is_some_and(|overlay| overlay.plane.takes_in_fence())
@@ -3468,7 +3505,10 @@ impl OutputScheduler {
             let can_pass_overlay_in_fence = owns_output_slot
                 && frame.direct.as_ref().is_some_and(|hold| {
                     let count = hold.direct.overlay_count();
-                    !hold.direct.kept
+                    let underlay_ok =
+                        !hold.direct.underlay_baked || pipeline.request.takes_in_fence();
+                    underlay_ok
+                        && !hold.direct.kept
                         && count > 0
                         && pipeline.wake_modeset.is_none()
                         && (0..count).all(|slot| {
@@ -3736,7 +3776,9 @@ impl OutputScheduler {
                 if base.takes_in_fence() {
                     request = Some(request.unwrap_or_else(|| base.clone()).with_in_fence(fence));
                 }
-            } else if can_pass_composed_in_fence
+            } else if (can_pass_composed_in_fence
+                || (can_pass_overlay_in_fence
+                    && direct.as_ref().is_some_and(|direct| direct.underlay_baked)))
                 && let Some(fence) = composed_render_fence.as_ref()
             {
                 request = Some(

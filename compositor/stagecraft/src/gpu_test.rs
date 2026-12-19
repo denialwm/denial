@@ -7352,6 +7352,7 @@ fn multi_band_transparent_overlay_draws_disjoint_bands_and_preserves_cached_band
             None,
             None,
             None,
+            None,
             &[],
             None,
         )
@@ -7402,6 +7403,7 @@ fn multi_band_transparent_overlay_draws_disjoint_bands_and_preserves_cached_band
             None,
             None,
             None,
+            None,
             &[],
             None,
         )
@@ -7417,5 +7419,643 @@ fn multi_band_transparent_overlay_draws_disjoint_bands_and_preserves_cached_band
         at2(128, 116),
         [51, 204, 102, 255],
         "cached band1 preserved without redraw"
+    );
+}
+
+/// Hardware static underlay plane: baking `steps[0..split_step]` (full-screen
+/// wallpaper TexQuad + scrim Shape) into a dedicated primary underlay buffer
+/// once (`bake = true`) and drawing `steps[split_step..]` (including a live
+/// frosted glass card sampling `underlay` via `DirectFrostSource` with
+/// `backdrop = None`, a semi-transparent badge, and a moving icon) into a
+/// transparent overlay buffer composites identically to normal single-target
+/// rendering, and Frame 2 (`bake = false`) reuses the baked underlay with
+/// zero underlay GPU work.
+#[test]
+#[ignore = "needs a GPU"]
+fn hardware_underlay_plane_bakes_once_and_composites_identically_with_direct_source_glass() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("gpu");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let whole = [0, 0, W as i32, H as i32];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+
+    // Richly patterned wallpaper texture so any UV/Y-flip or bake bug shows immediately.
+    let mut wp_buf = allocate(&gbm);
+    fill_with(&mut wp_buf, |x, y| {
+        let r = ((x * 255) / (W - 1)) as u8;
+        let g = ((y * 255) / (H - 1)) as u8;
+        let b = ((((x / 8) ^ (y / 8)) & 1) * 180 + 40) as u8;
+        [r, g, b, 255]
+    });
+    let wp_img = gpu
+        .import(&wp_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("import wallpaper");
+
+    let ref_buf = allocate(&gbm);
+    let ref_target = gpu
+        .import(&ref_buf.export().unwrap(), Usage::Target, None)
+        .expect("import ref target");
+    // Dedicated primary-plane underlay target + transparent ARGB overlay target.
+    let mut underlay_buf = allocate(&gbm);
+    let underlay_img = gpu
+        .import(&underlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import underlay target");
+    assert!(
+        underlay_img.copyable,
+        "underlay must be sampleable for direct_source frost"
+    );
+    let mut overlay_buf = allocate(&gbm);
+    let overlay_img = gpu
+        .import(&overlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import overlay target");
+    fill_with(&mut underlay_buf, |_, _| [0, 0, 0, 255]);
+    fill_with(&mut overlay_buf, |_, _| [0, 0, 0, 0]);
+
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map buffer")
+    };
+
+    let build_scene = |glass_x: f32, icon_x: f32| -> super::Staged {
+        let mut staged = empty_staged(1);
+        staged.output_from_scene = output_from_scene;
+        staged.direct_ndc = direct_ndc;
+        // Step 0: full-screen wallpaper TexQuad (scene coords 0..W, 0..H).
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xAA01,
+        });
+        // Step 1: translucent full-screen wallpaper scrim (part of underlay).
+        staged.shapes.push(record::Shape::rect(
+            [0.0, 0.0, W as f32, H as f32],
+            [0.05, 0.05, 0.1, 0.25],
+            false,
+        ));
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+
+        // Step 2 (first foreground step above split_step = 2): live frosted glass card.
+        let mut mat_desc = record::tests::glass_material(
+            [glass_x, 20.0, glass_x + 96.0, 84.0],
+            [[12.0; 2]; 4],
+        );
+        mat_desc.sigma = [10.0, 10.0];
+        let mut mat = record::material(
+            &mat_desc,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("material")
+        .expect("visible material");
+        let frost = Arc::new(Frost::new(&gpu, mat.plan).expect("frost"));
+        mat.glass.place_frost(&mat.plan, frost.last_storage());
+        staged.push_material(mat, None, None, None, None);
+        if let Some(Step::Material(m)) = staged.steps.last_mut() {
+            m.frost = Some(frost);
+            m.fresh = true;
+        }
+
+        // Step 3: semi-transparent badge + opaque moving icon above the glass.
+        staged.shapes.push(record::Shape::rect(
+            [icon_x, 92.0, icon_x + 44.0, 118.0],
+            [0.9, 0.25, 0.15, 0.5],
+            false,
+        ));
+        staged.shapes.push(record::Shape::rect(
+            [icon_x + 56.0, 92.0, icon_x + 88.0, 118.0],
+            [0.15, 0.85, 0.35, 1.0],
+            false,
+        ));
+        staged.steps.push(Step::Shapes { first: 1, count: 2 });
+        staged
+    };
+
+    let composite_over = |ul: &[[u8; 4]], ov: &[[u8; 4]]| -> Vec<[u8; 4]> {
+        ul.iter()
+            .zip(ov)
+            .map(|(u, o)| {
+                let a = f32::from(o[3]) / 255.0;
+                let inv = 1.0 - a;
+                let mix = |oc: u8, uc: u8| -> u8 {
+                    (f32::from(oc) + f32::from(uc) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                [mix(o[0], u[0]), mix(o[1], u[1]), mix(o[2], u[2]), 255]
+            })
+            .collect()
+    };
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+
+    // --- Frame 1: bake underlay (split_step = 2) + draw overlay with direct_source frost ---
+    let mut ref1 = build_scene(24.0, 20.0);
+    ref1.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            1,
+            &ref_target,
+            &ref1.draws,
+            &ref1.glasses,
+            &ref1.flat_overlays,
+            Some(&ref1.flat_covers),
+            &ref1.clips,
+            &ref1.edges,
+            &ref1.shapes,
+            &ref1.grad_stops,
+            &ref1.tex_quads,
+            &ref1.grades,
+            ref1.direct_ndc,
+            &ref1.merges,
+            &ref1.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref1 submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref1_px = read_buf(&ref_buf);
+
+    let mut ul1 = build_scene(24.0, 20.0);
+    ul1.ensure_flat_covers((W, H));
+    super::plan_direct_source_frosts_from(&mut ul1, (W, H), Some((2, &underlay_img)));
+    let Step::Material(m1) = &ul1.steps[2] else {
+        panic!("expected material at step 2");
+    };
+    assert!(
+        m1.direct_source.is_some(),
+        "live glass directly over underlay must sample underlay via DirectFrostSource"
+    );
+    let done = frame
+        .submit_with_shapes_and_bands(
+            2,
+            &overlay_img,
+            &ul1.draws,
+            &ul1.glasses,
+            &ul1.flat_overlays,
+            Some(&ul1.flat_covers),
+            &ul1.clips,
+            &ul1.edges,
+            &ul1.shapes,
+            &ul1.grad_stops,
+            &ul1.tex_quads,
+            &ul1.grades,
+            ul1.direct_ndc,
+            &ul1.merges,
+            &ul1.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: true,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("underlay bake submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul1_px = read_buf(&underlay_buf);
+    let ov1_px = read_buf(&overlay_buf);
+    // Verify transparent background pixels in overlay stayed alpha=0.
+    assert_eq!(ov1_px[(4 * W + 4) as usize], [0, 0, 0, 0]);
+    let comp1 = composite_over(&ul1_px, &ov1_px);
+    let max_diff1 = ref1_px
+        .iter()
+        .zip(&comp1)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff1 <= 1,
+        "Frame 1 (bake=true) underlay + direct_source glass overlay must match composed reference (max_diff={max_diff1})"
+    );
+
+    // --- Frame 2: reuse already-baked underlay (bake = false), move glass & icons ---
+    let mut ref2 = build_scene(116.0, 108.0);
+    ref2.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            3,
+            &ref_target,
+            &ref2.draws,
+            &ref2.glasses,
+            &ref2.flat_overlays,
+            Some(&ref2.flat_covers),
+            &ref2.clips,
+            &ref2.edges,
+            &ref2.shapes,
+            &ref2.grad_stops,
+            &ref2.tex_quads,
+            &ref2.grades,
+            ref2.direct_ndc,
+            &ref2.merges,
+            &ref2.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref2 submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref2_px = read_buf(&ref_buf);
+
+    let mut ul2 = build_scene(116.0, 108.0);
+    ul2.ensure_flat_covers((W, H));
+    super::plan_direct_source_frosts_from(&mut ul2, (W, H), Some((2, &underlay_img)));
+    let Step::Material(m2) = &ul2.steps[2] else {
+        panic!("expected material at step 2");
+    };
+    assert!(m2.direct_source.is_some());
+    let done = frame
+        .submit_with_shapes_and_bands(
+            4,
+            &overlay_img,
+            &ul2.draws,
+            &ul2.glasses,
+            &ul2.flat_overlays,
+            Some(&ul2.flat_covers),
+            &ul2.clips,
+            &ul2.edges,
+            &ul2.shapes,
+            &ul2.grad_stops,
+            &ul2.tex_quads,
+            &ul2.grades,
+            ul2.direct_ndc,
+            &ul2.merges,
+            &ul2.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: false,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("underlay reuse submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul2_px = read_buf(&underlay_buf);
+    let ov2_px = read_buf(&overlay_buf);
+    assert_eq!(ul1_px, ul2_px, "bake=false must leave underlay buffer untouched");
+    let comp2 = composite_over(&ul2_px, &ov2_px);
+    let max_diff2 = ref2_px
+        .iter()
+        .zip(&comp2)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff2 <= 1,
+        "Frame 2 (bake=false) underlay reuse + moved direct_source glass must match composed reference (max_diff={max_diff2})"
+    );
+}
+
+/// Hardware static underlay plane with a full-screen frosted material inside
+/// the underlay prefix (`mat_prefix`, e.g. an open app drawer or shade):
+/// baking `[wallpaper, full-screen glass]` into `underlay_img` once and
+/// scrolling foreground icons via partial-damage updates on `overlay_img`
+/// composites identically to single-target rendering.
+#[test]
+#[ignore = "needs a GPU"]
+fn hardware_underlay_plane_bakes_fullscreen_material_and_updates_overlay_with_partial_damage() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("gpu");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let whole = [0, 0, W as i32, H as i32];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+
+    let mut wp_buf = allocate(&gbm);
+    fill_with(&mut wp_buf, |x, y| {
+        [((x * 3) % 256) as u8, ((y * 5) % 256) as u8, (((x + y) * 2) % 256) as u8, 255]
+    });
+    let wp_img = gpu
+        .import(&wp_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("import wallpaper");
+    let ref_buf = allocate(&gbm);
+    let ref_target = gpu
+        .import(&ref_buf.export().unwrap(), Usage::Target, None)
+        .expect("import ref target");
+    let mut underlay_buf = allocate(&gbm);
+    let underlay_img = gpu
+        .import(&underlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import underlay");
+    let mut overlay_buf = allocate(&gbm);
+    let overlay_img = gpu
+        .import(&overlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import overlay");
+    fill_with(&mut underlay_buf, |_, _| [0, 0, 0, 255]);
+    fill_with(&mut overlay_buf, |_, _| [0, 0, 0, 0]);
+
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map buffer")
+    };
+
+    let build_scene = |moving_y: f32| -> super::Staged {
+        let mut staged = empty_staged(1);
+        staged.output_from_scene = output_from_scene;
+        staged.direct_ndc = direct_ndc;
+        // Step 0: full-screen wallpaper.
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xBB01,
+        });
+        // Step 1: full-screen frosted drawer sheet (also inside underlay prefix `0..2`).
+        let mut mat_desc = record::tests::glass_material(
+            [0.0, 0.0, W as f32, H as f32],
+            [[0.0; 2]; 4],
+        );
+        mat_desc.sigma = [12.0, 12.0];
+        let mut mat = record::material(
+            &mat_desc,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("material")
+        .expect("visible material");
+        let frost = Arc::new(Frost::new(&gpu, mat.plan).expect("frost"));
+        mat.glass.place_frost(&mat.plan, frost.last_storage());
+        staged.push_material(mat, None, None, None, None);
+        if let Some(Step::Material(m)) = staged.steps.last_mut() {
+            m.frost = Some(frost);
+            m.fresh = true;
+        }
+        // Step 2: static top-left icon + moving right-side scrolled icon on overlay.
+        staged.shapes.push(record::Shape::rect(
+            [12.0, 12.0, 56.0, 44.0],
+            [0.2, 0.6, 0.9, 1.0],
+            false,
+        ));
+        staged.shapes.push(record::Shape::rect(
+            [140.0, moving_y, 220.0, moving_y + 24.0],
+            [0.95, 0.4, 0.1, 0.75],
+            false,
+        ));
+        staged.steps.push(Step::Shapes { first: 0, count: 2 });
+        staged
+    };
+
+    let composite_over = |ul: &[[u8; 4]], ov: &[[u8; 4]]| -> Vec<[u8; 4]> {
+        ul.iter()
+            .zip(ov)
+            .map(|(u, o)| {
+                let a = f32::from(o[3]) / 255.0;
+                let inv = 1.0 - a;
+                let mix = |oc: u8, uc: u8| -> u8 {
+                    (f32::from(oc) + f32::from(uc) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                [mix(o[0], u[0]), mix(o[1], u[1]), mix(o[2], u[2]), 255]
+            })
+            .collect()
+    };
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+
+    // Frame 1: bake `[wallpaper, full-screen frosted glass]` into underlay_img, draw overlay whole.
+    let mut ul1 = build_scene(20.0);
+    ul1.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            1,
+            &overlay_img,
+            &ul1.draws,
+            &ul1.glasses,
+            &ul1.flat_overlays,
+            Some(&ul1.flat_covers),
+            &ul1.clips,
+            &ul1.edges,
+            &ul1.shapes,
+            &ul1.grad_stops,
+            &ul1.tex_quads,
+            &ul1.grades,
+            ul1.direct_ndc,
+            &ul1.merges,
+            &ul1.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: true,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("bake mat_prefix");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul1_px = read_buf(&underlay_buf);
+
+    // Frame 2: icon scrolls from scene y=20..44 to y=60..84; partial damage
+    // covers only x=136..224 (bottom-up target y=H-88..H-16). Left static icon
+    // is outside partial damage and must survive intact!
+    let mut ref2 = build_scene(60.0);
+    ref2.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            2,
+            &ref_target,
+            &ref2.draws,
+            &ref2.glasses,
+            &ref2.flat_overlays,
+            Some(&ref2.flat_covers),
+            &ref2.clips,
+            &ref2.edges,
+            &ref2.shapes,
+            &ref2.grad_stops,
+            &ref2.tex_quads,
+            &ref2.grades,
+            ref2.direct_ndc,
+            &ref2.merges,
+            &ref2.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref2");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref2_px = read_buf(&ref_buf);
+
+    let mut ul2 = build_scene(60.0);
+    ul2.ensure_flat_covers((W, H));
+    // Notice Step 1's material is below `split_step = 2` and `bake = false`:
+    // clear its frost to prove `submit_with_shapes_and_bands` skips steps `< 2`
+    // completely without touching or requiring their materials.
+    if let Step::Material(m) = &mut ul2.steps[1] {
+        m.frost = None;
+        m.fresh = false;
+    }
+    let partial_area = [136, (H - 88) as i32, 224, (H - 16) as i32];
+    let done = frame
+        .submit_with_shapes_and_bands(
+            3,
+            &overlay_img,
+            &ul2.draws,
+            &ul2.glasses,
+            &ul2.flat_overlays,
+            Some(&ul2.flat_covers),
+            &ul2.clips,
+            &ul2.edges,
+            &ul2.shapes,
+            &ul2.grad_stops,
+            &ul2.tex_quads,
+            &ul2.grades,
+            ul2.direct_ndc,
+            &ul2.merges,
+            &ul2.steps,
+            &[],
+            &[],
+            partial_area,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: false,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("partial overlay over mat_prefix underlay");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul2_px = read_buf(&underlay_buf);
+    let ov2_px = read_buf(&overlay_buf);
+    assert_eq!(ul1_px, ul2_px, "bake=false must leave mat_prefix underlay untouched");
+    // Old icon position cleared back to transparent, static left icon preserved!
+    assert_eq!(ov2_px[(28 * W + 160) as usize], [0, 0, 0, 0]);
+    assert_eq!(ov2_px[(24 * W + 30) as usize][3], 255);
+    let comp2 = composite_over(&ul2_px, &ov2_px);
+    let max_diff = ref2_px
+        .iter()
+        .zip(&comp2)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "mat_prefix underlay + partial-damage overlay must match composed reference (max_diff={max_diff})"
     );
 }

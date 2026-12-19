@@ -3717,6 +3717,15 @@ pub(super) struct Repair<'a> {
     pub(super) rects: &'a [[i32; 4]],
 }
 
+/// Optional static underlay plane pass: bakes `steps[0..split_step]` into
+/// `image` once when `bake` is true, and skips `steps[0..split_step]` when
+/// drawing into the transparent overlay target.
+pub(super) struct UnderlayPass<'a> {
+    pub(super) image: &'a Arc<Image>,
+    pub(super) split_step: usize,
+    pub(super) bake: bool,
+}
+
 /// Specialized pipelines a submission remembers; past these it asks the
 /// device each time.
 const SUBMISSION_SETS: usize = 16;
@@ -5048,6 +5057,7 @@ impl Frame {
             None,
             from,
             cover_strip,
+            None,
             backdrop,
             repair,
             samples,
@@ -5079,6 +5089,7 @@ impl Frame {
         extra_area: Option<[i32; 4]>,
         from: u32,
         cover_strip: Option<(u32, [i32; 4])>,
+        underlay: Option<UnderlayPass<'_>>,
         backdrop: Option<(&Arc<Image>, [i32; 4])>,
         repair: Option<Repair<'_>>,
         samples: &[SampleJob],
@@ -5121,9 +5132,39 @@ impl Frame {
             && area[3] >= height as i32;
         let area = target_to_vk_rect(area, (width, height));
         let draws_target = !is_empty_rect(area) || extra_area.is_some();
+        let from_step = underlay
+            .as_ref()
+            .map_or(0, |u| u.split_step.min(steps.len()));
+        let underlay_bake = underlay
+            .as_ref()
+            .filter(|u| u.bake && u.split_step > 0 && u.split_step <= steps.len() && u.image.size == target.size);
+        let underlay_bake_sampled = underlay_bake.is_some_and(|u| {
+            steps.iter().skip(u.split_step).any(|step| {
+                matches!(
+                    step,
+                    Step::Material(m)
+                        if m.fresh
+                            && m.frozen.is_none()
+                            && m.direct_source
+                                .as_ref()
+                                .is_some_and(|src| Arc::ptr_eq(&src.image, u.image))
+                )
+            })
+        });
         let backdrop_last = steps
             .iter()
-            .rposition(|step| matches!(step, Step::Material(m) if m.fresh && m.frozen.is_none()))
+            .enumerate()
+            .rposition(|(idx, step)| {
+                idx >= from_step
+                    && matches!(
+                        step,
+                        Step::Material(m)
+                            if m.fresh
+                                && m.frozen.is_none()
+                                && m.chain_from.is_none()
+                                && m.direct_source.is_none()
+                    )
+            })
             .map_or(0, |last| last + 1);
         let backdrop = backdrop
             .map(|(image, reads)| (image, target_to_vk_rect(reads, (width, height))))
@@ -5133,6 +5174,14 @@ impl Frame {
                     && !is_empty_rect(reads)
                     && image.size == target.size
             });
+        // When an underlay is already baked and neither backdrop nor samples
+        // read steps below `from_step`, skip retaining or binding them.
+        let skip_steps_below =
+            if underlay_bake.is_none() && backdrop.is_none() && samples.is_empty() {
+                from_step
+            } else {
+                0
+            };
         // The rest of what the frame changes comes from the buffer shown
         // before it, copied in before the frame draws.
         let repair = repair.filter(|repair| {
@@ -5245,7 +5294,10 @@ impl Frame {
         self.tex_slots
             .resize(scene.tex_quads.len() + scene.draws.len(), BINDLESS_NONE);
         if use_bindless {
-            for step in steps {
+            for (step_idx, step) in steps.iter().enumerate() {
+                if step_idx < skip_steps_below {
+                    continue;
+                }
                 if let Step::TexQuads {
                     image,
                     nearest,
@@ -5273,6 +5325,9 @@ impl Frame {
             // so multi-slice frames collapse into one instanced bindless draw
             // while single slices keep using the zero-SSBO push-constant path.
             let is_simple_draw_step = |idx: usize| -> bool {
+                if idx < skip_steps_below {
+                    return false;
+                }
                 let Some(Step::Draws(batch)) = steps.get(idx) else {
                     return false;
                 };
@@ -5284,6 +5339,9 @@ impl Frame {
             };
             let draw_base = scene.tex_quads.len();
             for (idx, step) in steps.iter().enumerate() {
+                if idx < skip_steps_below {
+                    continue;
+                }
                 let Step::Draws(batch) = step else {
                     continue;
                 };
@@ -5388,7 +5446,10 @@ impl Frame {
             Some(merge) => gpu.pipeline(Program::Compose, merge.image.format)?,
             None => vk::Pipeline::null(),
         };
-        for step in steps {
+        for (step_idx, step) in steps.iter().enumerate() {
+            if step_idx < skip_steps_below {
+                continue;
+            }
             let layers = match step {
                 Step::Draws(batch) => batch.layers.as_ref(),
                 Step::Material(material) => material
@@ -5442,7 +5503,7 @@ impl Frame {
                 retain_image(&mut self.keep, image);
             }
         }
-        let fresh_frost = steps.iter().any(|step| {
+        let is_target_frost = |step: &Step| {
             matches!(
                 step,
                 Step::Material(material)
@@ -5451,7 +5512,17 @@ impl Frame {
                         && material.chain_from.is_none()
                         && material.direct_source.is_none()
             )
-        });
+        };
+        if let Some(u) = underlay_bake
+            && steps[..u.split_step].iter().any(is_target_frost)
+            && !u.image.copyable
+        {
+            return Err("Stagecraft: materials on an underlay it cannot copy".into());
+        }
+        let fresh_frost = steps
+            .iter()
+            .enumerate()
+            .any(|(idx, step)| idx >= from_step && is_target_frost(step));
         if fresh_frost && !backdrop.map_or(target, |(image, _)| image).copyable {
             return Err("Stagecraft: materials on a target it cannot copy".into());
         }
@@ -5549,21 +5620,68 @@ impl Frame {
             )
         }
         .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+        let underlay_bake_acquire = underlay_bake.map(|u| {
+            image_barrier(
+                u.image.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags2::COPY
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        });
+        let underlay_bake_release = underlay_bake.map(|u| {
+            if underlay_bake_sampled {
+                image_barrier(
+                    u.image.image,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                )
+                .src_queue_family_index(gpu.family)
+                .dst_queue_family_index(foreign)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                )
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            } else {
+                image_barrier(
+                    u.image.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                )
+                .src_queue_family_index(gpu.family)
+                .dst_queue_family_index(foreign)
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            }
+        });
+        let is_baking_underlay =
+            |image: &Arc<Image>| underlay_bake.is_some_and(|u| Arc::ptr_eq(image, u.image));
         self.scratch.acquire.clear();
         self.scratch.acquire.extend(
             self.keep[1..]
                 .iter()
-                .filter(|image| image.external)
+                .filter(|image| image.external && !is_baking_underlay(image))
                 .map(|image| sampled_barrier(image.image, true))
                 .chain(draws_target.then_some(target_acquire))
+                .chain(underlay_bake_acquire)
                 .chain(backdrop.map(|_| backdrop_acquire())),
         );
         self.scratch.release.clear();
         self.scratch.release.extend(
             self.keep[1..]
                 .iter()
-                .filter(|image| image.external)
+                .filter(|image| image.external && !is_baking_underlay(image))
                 .map(|image| sampled_barrier(image.image, false))
+                .chain(underlay_bake_release)
                 .chain(draws_target.then(|| {
                     image_barrier(
                         target.image,
@@ -5576,6 +5694,9 @@ impl Frame {
                     .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 })),
         );
+        if let Some(u) = underlay_bake {
+            retain_image(&mut self.keep, u.image);
+        }
         if let Some(repair) = &repair {
             self.scratch.release.push(
                 image_barrier(
@@ -5764,7 +5885,8 @@ impl Frame {
             } else {
                 vk::DescriptorSet::null()
             };
-            let (query_kinds, query_instances) = if draws_target {
+            let draws_any = draws_target || underlay_bake.is_some();
+            let (query_kinds, query_instances) = if draws_any {
                 let mut recorder = PassRecorder::new(
                     &gpu,
                     command,
@@ -5774,9 +5896,45 @@ impl Frame {
                     frame_bindless_set,
                     &self.tex_slots,
                 );
+                if let Some(u) = underlay_bake {
+                    let whole_vk = vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width, height },
+                    };
+                    recorder.record_into(
+                        u.image,
+                        0,
+                        0,
+                        None,
+                        true,
+                        whole_vk,
+                        &steps[..u.split_step],
+                        true,
+                        &mut self.scratch,
+                    )?;
+                    if underlay_bake_sampled {
+                        image_barriers(
+                            d,
+                            command,
+                            &[image_barrier(
+                                u.image.image,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                vk::ImageLayout::GENERAL,
+                            )
+                            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                            .dst_stage_mask(
+                                vk::PipelineStageFlags2::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                            )
+                            .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)],
+                        );
+                    }
+                }
                 if let Some((image, reads)) = backdrop {
                     recorder.record_into(
                         image,
+                        0,
                         0,
                         None,
                         true,
@@ -5791,6 +5949,7 @@ impl Frame {
                     recorder.record_into(
                         target,
                         from,
+                        from_step,
                         cover_strip,
                         !ran_frosts,
                         area,
@@ -5804,6 +5963,7 @@ impl Frame {
                     recorder.record_into(
                         target,
                         from,
+                        from_step,
                         cover_strip,
                         !ran_frosts,
                         extra,
@@ -5820,7 +5980,7 @@ impl Frame {
                 let timed = recorder.stamps.enabled;
                 recorder.stamps.enabled = false;
                 let mut sampled = false;
-                for job in samples {
+                for job in samples.iter().filter(|_| draws_target) {
                     let rect = target_to_vk_rect(job.area, (width, height));
                     if is_empty_rect(rect) {
                         continue;
@@ -5844,6 +6004,7 @@ impl Frame {
                     recorder.shapes_end = job.shapes_end;
                     let redrawn = recorder.record_into(
                         target,
+                        0,
                         0,
                         None,
                         false,
@@ -5896,6 +6057,7 @@ impl Frame {
                     recorder.record_into(
                         target,
                         from,
+                        from_step,
                         cover_strip,
                         false,
                         rect,
@@ -6784,6 +6946,7 @@ struct PassRecorder<'a> {
     into: &'a Image,
     pipelines: FormatPipelines<'a>,
     from: u32,
+    from_step: usize,
     frosts: bool,
     stamps: GpuStamps<'a>,
     instances: u32,
@@ -6866,6 +7029,7 @@ impl<'a> PassRecorder<'a> {
             into: target,
             pipelines: FormatPipelines::new(gpu, target.format),
             from: 0,
+            from_step: 0,
             frosts: false,
             stamps,
             instances: 0,
@@ -6990,7 +7154,7 @@ impl<'a> PassRecorder<'a> {
     /// Whether the very first step overwrites every pixel of `area_rect` with
     /// blending disabled, letting the initial render pass use `DONT_CARE`.
     fn first_overwrites(&self, steps: &[Step], area_rect: [i32; 4]) -> bool {
-        if self.from != 0 {
+        if self.from != 0 || self.from_step != 0 {
             return false;
         }
         let scene = self.scene;
@@ -8200,7 +8364,7 @@ impl<'a> PassRecorder<'a> {
         barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
     ) -> Result<()> {
         direct_materials.clear();
-        for (idx, step) in steps.iter().enumerate() {
+        for (idx, step) in steps.iter().enumerate().skip(self.from_step) {
             if let Step::Material(m) = step
                 && m.fresh
                 && m.frozen.is_none()
@@ -8241,7 +8405,7 @@ impl<'a> PassRecorder<'a> {
     ) -> Result<()> {
         loop {
             chained_materials.clear();
-            for (idx, step) in steps.iter().enumerate() {
+            for (idx, step) in steps.iter().enumerate().skip(self.from_step) {
                 if let Step::Material(m) = step
                     && m.fresh
                     && m.frozen.is_none()
@@ -8494,6 +8658,7 @@ impl<'a> PassRecorder<'a> {
         &mut self,
         into: &'a Image,
         from: u32,
+        from_step: usize,
         cover_strip: Option<(u32, [i32; 4])>,
         frosts: bool,
         area: vk::Rect2D,
@@ -8506,6 +8671,7 @@ impl<'a> PassRecorder<'a> {
         }
         self.into = into;
         self.from = from;
+        self.from_step = from_step;
         self.frosts = frosts;
         self.bound_layout = vk::PipelineLayout::null();
         self.invalidate_descriptors();
@@ -8516,7 +8682,7 @@ impl<'a> PassRecorder<'a> {
         let command = self.command;
         let area_rect = self.target_rect(area);
         let first_overwrites = self.first_overwrites(steps, area_rect);
-        let clear_fold = if self.from == 0 && !first_overwrites {
+        let clear_fold = if self.from == 0 && self.from_step == 0 && !first_overwrites {
             self.fold_leading_clear(steps, area_rect)
         } else {
             None
@@ -8551,15 +8717,16 @@ impl<'a> PassRecorder<'a> {
         let last_target_frost = frosts
             .then(|| {
                 steps.iter().enumerate().rposition(|(idx, step)| {
-                    matches!(
-                        step,
-                        Step::Material(m)
-                            if m.fresh
-                                && m.frozen.is_none()
-                                && m.chain_from.is_none()
-                                && m.direct_source.is_none()
-                                && !scratch.frost_done[idx]
-                    )
+                    idx >= from_step
+                        && matches!(
+                            step,
+                            Step::Material(m)
+                                if m.fresh
+                                    && m.frozen.is_none()
+                                    && m.chain_from.is_none()
+                                    && m.direct_source.is_none()
+                                    && !scratch.frost_done[idx]
+                        )
                 })
             })
             .flatten();
@@ -8593,11 +8760,11 @@ impl<'a> PassRecorder<'a> {
                     self.set_scissor(pass_area);
                 }
             }
-            // A transparent overlay draws from draw `from` up: whatever lies
-            // below, materials included, shows on another plane. Materials
-            // count from the cover's batch on.
+            // A transparent overlay draws from draw `from` / step `from_step`
+            // up: whatever lies below, materials included, shows on another
+            // plane. Materials count from the cover's batch on.
             let mut reached = self.from == 0;
-            let mut skip_until = 0usize;
+            let mut skip_until = self.from_step;
             for (step_index, step) in steps.iter().enumerate() {
                 if let Step::Draws(batch) = step {
                     reached |= batch.first + batch.count >= self.from;

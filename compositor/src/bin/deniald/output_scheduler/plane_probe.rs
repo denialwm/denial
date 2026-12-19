@@ -181,6 +181,9 @@ pub(super) struct PlaneProbe {
     /// Optional cap (1) if hardware rejected scanning out 2 overlay bands
     /// simultaneously on this output.
     overlay_plane_cap: Option<usize>,
+    /// True once lazy hardware underlay allocation was unavailable or failed on
+    /// this output.
+    underlay_unavailable: bool,
     /// Set once direct scanout has been disabled for the rest of the session.
     disabled: bool,
 }
@@ -338,16 +341,20 @@ impl PlaneProbe {
     /// Tries the arrangement `view` last observed, when it is new: on its
     /// own while observing, as a direct frame with planes on. `size` is the
     /// output's, `shown` the framebuffer on screen (the overlay's stand-in).
-    /// When a direct+overlay candidate appears before transparent overlay
-    /// buffers have been allocated, `ensure_transparent` lazily allocates and
-    /// registers them and returns the overlay stand-in framebuffer.
+    /// When a direct+overlay or static-underlay candidate appears before
+    /// transparent overlay / underlay buffers have been allocated,
+    /// `ensure_transparent` and `ensure_underlay` lazily allocate and register
+    /// them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check(
         &mut self,
         scanout: &Scanout,
         view: RenderViewId,
         size: (u32, u32),
         shown: Option<framebuffer::Handle>,
+        underlay_fb: Option<Arc<ScanoutFramebuffer>>,
         ensure_transparent: impl FnOnce() -> Option<framebuffer::Handle>,
+        ensure_underlay: impl FnOnce() -> Option<Arc<ScanoutFramebuffer>>,
     ) {
         let mode = planes();
         if mode == Planes::Off {
@@ -391,17 +398,29 @@ impl PlaneProbe {
                 let key = DirectKey::of(&direct, size);
                 if shown.is_some() && overlays_ready(&direct) && self.is_accepted_direct(&key) {
                     self.seen = serial;
-                    self.accept_cached_direct(scanout, view, serial, &direct, &key);
+                    self.accept_cached_direct(
+                        scanout,
+                        view,
+                        serial,
+                        &direct,
+                        &key,
+                        underlay_fb.as_ref(),
+                    );
                     return;
                 }
             }
+            let underlay_pending = allow_overlay
+                && !self.underlay_unavailable
+                && matches!(observed.cover, Cover::UnderlayPending { .. });
             let needs_transparent = allow_overlay
                 && !transparent
-                && observed
-                    .cover
-                    .direct(size, true, true)
-                    .is_some_and(|direct| direct.overlay.is_some());
-            let could_direct = needs_transparent
+                && (underlay_pending
+                    || observed
+                        .cover
+                        .direct(size, true, true)
+                        .is_some_and(|direct| direct.overlay.is_some()));
+            let could_direct = underlay_pending
+                || needs_transparent
                 || observed
                     .cover
                     .direct(size, transparent, allow_overlay)
@@ -419,15 +438,36 @@ impl PlaneProbe {
                 transparent = true;
                 shown = Some(overlay_fb);
             }
+            if underlay_pending {
+                if !transparent || ensure_underlay().is_none() {
+                    self.underlay_unavailable = true;
+                }
+                return;
+            }
             if let (Some(direct), Some(shown)) = (
                 observed.cover.direct(size, transparent, allow_overlay),
                 shown,
             ) {
                 let key = DirectKey::of(&direct, size);
                 if overlays_ready(&direct) && self.is_accepted_direct(&key) {
-                    self.accept_cached_direct(scanout, view, serial, &direct, &key);
+                    self.accept_cached_direct(
+                        scanout,
+                        view,
+                        serial,
+                        &direct,
+                        &key,
+                        underlay_fb.as_ref(),
+                    );
                 } else {
-                    self.try_direct(scanout, view, serial, &direct, size, shown);
+                    self.try_direct(
+                        scanout,
+                        view,
+                        serial,
+                        &direct,
+                        size,
+                        shown,
+                        underlay_fb.as_ref(),
+                    );
                 }
             }
             return;
@@ -477,11 +517,18 @@ impl PlaneProbe {
         serial: u64,
         direct: &Direct,
         key: &DirectKey,
+        underlay_fb: Option<&Arc<ScanoutFramebuffer>>,
     ) {
-        if let Err(error) = self
-            .primary_colour(scanout, &direct.buffer)
-            .and_then(|_| self.framebuffer(scanout, &direct.buffer.dmabuf))
-        {
+        let fb_result = self.primary_colour(scanout, &direct.buffer).and_then(|_| {
+            if direct.underlay.is_some() {
+                underlay_fb
+                    .cloned()
+                    .ok_or_else(|| "missing hardware underlay framebuffer".to_owned())
+            } else {
+                self.framebuffer(scanout, &direct.buffer.dmabuf)
+            }
+        });
+        if let Err(error) = fb_result {
             self.forget_accepted_key(key);
             plane_candidates::refuse(&direct.buffer, &error);
             return;
@@ -498,6 +545,7 @@ impl PlaneProbe {
 
     /// Tries `direct` as it would be committed; on success Stagecraft may
     /// draw this arrangement direct.
+    #[allow(clippy::too_many_arguments)]
     fn try_direct(
         &mut self,
         scanout: &Scanout,
@@ -506,16 +554,30 @@ impl PlaneProbe {
         direct: &Direct,
         size: (u32, u32),
         shown: framebuffer::Handle,
+        underlay_fb: Option<&Arc<ScanoutFramebuffer>>,
     ) {
         // A buffer the display cannot take as a framebuffer (a modifier its
         // planes do not scan out) says nothing about other arrangements:
         // that shape composes, and it does not count toward turning direct
         // frames off for the session.
-        let framebuffer = match self.framebuffer(scanout, &direct.buffer.dmabuf) {
-            Ok(framebuffer) => framebuffer,
-            Err(error) => {
-                plane_candidates::refuse(&direct.buffer, &error);
-                return;
+        let framebuffer = if direct.underlay.is_some() {
+            match underlay_fb {
+                Some(fb) => Arc::clone(fb),
+                None => {
+                    plane_candidates::refuse(
+                        &direct.buffer,
+                        "missing hardware underlay framebuffer",
+                    );
+                    return;
+                }
+            }
+        } else {
+            match self.framebuffer(scanout, &direct.buffer.dmabuf) {
+                Ok(framebuffer) => framebuffer,
+                Err(error) => {
+                    plane_candidates::refuse(&direct.buffer, &error);
+                    return;
+                }
             }
         };
         let result = self.test_direct(scanout, direct, &framebuffer, size, shown);
@@ -527,6 +589,7 @@ impl PlaneProbe {
                 info!(
                     output = scanout.output.name,
                     overlays = ?planes,
+                    underlay = direct.underlay.is_some(),
                     "planes: TEST_ONLY accepts direct {}",
                     direct.buffer
                 );
@@ -535,6 +598,7 @@ impl PlaneProbe {
                 info!(
                     output = scanout.output.name,
                     %error,
+                    underlay = direct.underlay.is_some(),
                     "planes: TEST_ONLY refuses direct {}",
                     direct.buffer
                 );
@@ -544,10 +608,10 @@ impl PlaneProbe {
                     // without penalizing single-overlay direct scanout.
                     self.overlay_plane_cap = Some(1);
                     plane_candidates::set_max_overlay_planes(view.get(), 1);
-                } else if direct.strip.is_some() {
-                    // Display drivers that do not support sub-CRTC primary
-                    // planes must compose inset apps without disabling
-                    // fullscreen direct scanout for the session.
+                } else if direct.strip.is_some() || direct.underlay.is_some() {
+                    // Display drivers that reject sub-CRTC primary planes or
+                    // hardware underlay + full-screen overlay compose cleanly
+                    // without disabling client direct scanout for the session.
                     plane_candidates::refuse(&direct.buffer, &error);
                 } else {
                     self.refusals += 1;

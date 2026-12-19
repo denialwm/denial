@@ -342,6 +342,8 @@ impl FlutterGlHandler {
                     pool.render_view_id.get(),
                     transparent,
                 );
+                denial_stagecraft::plane_candidates::clear_underlay(pool.render_view_id.get());
+                composer.clear_underlay(pool.render_view_id.get());
                 let framebuffers = targets[target_start..]
                     .iter()
                     .map(|target| target.render_framebuffer)
@@ -728,11 +730,13 @@ impl FlutterGlHandler {
                     }
                     targets.push(target);
                 }
-                if scene_composer.is_some() {
+                if let Some(composer) = &scene_composer {
                     denial_stagecraft::plane_candidates::transparent(
                         pool.render_view_id.get(),
                         transparent,
                     );
+                    denial_stagecraft::plane_candidates::clear_underlay(pool.render_view_id.get());
+                    composer.clear_underlay(pool.render_view_id.get());
                 }
                 let framebuffers = targets[target_start..]
                     .iter()
@@ -986,6 +990,26 @@ impl FlutterGlHandler {
         let transparent = matched > 0 && all_ok;
         denial_stagecraft::plane_candidates::transparent(render_view_id.get(), transparent);
         transparent
+    }
+
+    /// Imports a lazily allocated primary-plane underlay buffer into
+    /// Stagecraft and publishes it to `plane_candidates`.
+    pub(in crate::flutter_runtime) fn register_output_underlay(
+        &self,
+        render_view_id: RenderViewId,
+        underlay: &Dmabuf,
+    ) -> bool {
+        let Some(composer) = &self.scene_composer else {
+            return false;
+        };
+        if !composer.add_underlay(render_view_id.get(), underlay) {
+            return false;
+        }
+        denial_stagecraft::plane_candidates::set_underlay(
+            render_view_id.get(),
+            Some(underlay.clone()),
+        );
+        true
     }
 
     /// Raster thread, after an output view's draw.
@@ -1279,6 +1303,7 @@ impl FlutterGlHandler {
         // does not depend on the cover's pixels (no backing strip) can bypass
         // Flutter and Stagecraft completely.
         if direct.strip.is_some()
+            || direct.underlay.is_some()
             || (direct.overlay.is_some() && (!direct.transparent || direct.key.is_none()))
         {
             return None;

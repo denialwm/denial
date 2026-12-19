@@ -517,6 +517,9 @@ impl FlutterGlHandler {
         let direct = staged.direct().cloned();
         if let Some(undrawn) = &direct
             && (undrawn.overlay.is_none() || undrawn.kept)
+            && undrawn
+                .underlay
+                .is_none_or(|(_, key)| composer.underlay_ready(staged.view_id(), key))
         {
             // Nothing lies above the client, or the overlay on screen shows
             // it already: nothing to draw.
@@ -600,7 +603,8 @@ impl FlutterGlHandler {
                     self.composer_gles_owe(completion);
                 }
                 self.composer_sampled_by_frame(&staged);
-                Ok(ComposerSubmit::Submitted(submitted, direct))
+                let final_direct = staged.direct().cloned();
+                Ok(ComposerSubmit::Submitted(submitted, final_direct))
             }
             Err(error) => {
                 lock(&self.retained_color_states).remove(&view_id);
