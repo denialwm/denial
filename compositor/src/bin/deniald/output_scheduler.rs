@@ -362,7 +362,6 @@ fn scheduled_supersedable(
         || scheduled.frame.switched_mode
         || scheduled.frame.direct.is_some()
         || ready.direct.is_some()
-        || scheduled.frame.capture_revision != 0
         || scheduled.frame.index == ready.index
         || scheduled.frame.request.hardware_cursor() != ready.request.hardware_cursor()
         || (strict_fingerprint_epoch
@@ -5306,7 +5305,7 @@ mod switch_submit_lead_tests {
             delivery: None,
             index,
             owns_output_slot: true,
-            capture_revision: 0,
+            capture_revision: (index as u64) + 1,
             request: OutputFrameRequest {
                 tick: FrameTick {
                     output: OutputId(1),
