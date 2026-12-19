@@ -203,6 +203,13 @@ four fingers toward a window's center does not count as closing it.
   as a real keyboard focus target alongside Wayland and Xwayland, while editing
   transactions use the active text endpoint. Candidate surfaces join the same
   Flutter scene and native input layout.
+- `zwlr_virtual_pointer_manager_v1`, for programs such as wlrctl, is offered
+  only while the user turns on the automation protocols in Settings >
+  Remote control (`automation.protocols`, off by default), and only to
+  unsandboxed clients on the session socket. A pointer made earlier stops the
+  moment the switch goes off; its events take the routes of the portal's EIS
+  input and are dropped while the session is locked, except releases of
+  buttons it holds. Apps that should ask the user use the RemoteDesktop portal.
 
 Rust also owns one live XKB configuration for that seat. The same map and
 repeat metadata reach native Wayland clients and Xwayland; Flutter physical
@@ -388,8 +395,13 @@ where `true` means "never". The request handle exports
 
 RemoteDesktop offers input only: a keyboard and a pointer over EIS (libei),
 which is what remote-desktop servers, input sharing such as Input Leap, and
-automation tools use. Start asks the user through the same dialog every time;
-nothing is remembered. ConnectToEIS asks deniald over the portal socket
+automation tools use. Start asks the user through the same dialog. An app
+with an ID can be answered for good: the portal permission store keeps its
+answer in table `denial`, entry `remote-desktop`, by app ID, as for keyboard
+shortcuts inhibition below, and a remembered answer covers whatever devices
+the app asks for. An app without an ID is asked every time. Settings > Remote
+control lists the asked apps and changes their stored answers. ConnectToEIS
+asks deniald over the portal socket
 (`ConnectEis`), which makes a socket pair, serves EIS on one end in its frame
 loop and returns the other as `SCM_RIGHTS`; the portal passes it to the app.
 The connection offers only the devices the user allowed: a keyboard with the
