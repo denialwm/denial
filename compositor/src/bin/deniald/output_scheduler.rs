@@ -207,6 +207,8 @@ struct OutputFrame {
     owns_output_slot: bool,
     capture_revision: u64,
     request: OutputFrameRequest,
+    published_at: Instant,
+    fence_signaled_at: Option<Instant>,
     submitted_at: Instant,
     /// True when every `IN_FENCE_FD` on the commit had already signaled before
     /// the atomic ioctl entered KMS (or the commit carried none).
@@ -2566,6 +2568,8 @@ impl OutputScheduler {
                     owns_output_slot: true,
                     capture_revision,
                     request,
+                    published_at: rendered_at.unwrap_or_else(Instant::now),
+                    fence_signaled_at: slot.signaled.then(Instant::now),
                     submitted_at: Instant::now(),
                     in_fences_ready: false,
                     used_submit_lead: Duration::ZERO,
@@ -2787,6 +2791,8 @@ impl OutputScheduler {
                 owns_output_slot: false,
                 capture_revision: 0,
                 request,
+                published_at: Instant::now(),
+                fence_signaled_at: Some(Instant::now()),
                 submitted_at: Instant::now(),
                 in_fences_ready: false,
                 used_submit_lead: Duration::ZERO,
@@ -2882,6 +2888,15 @@ impl OutputScheduler {
             if let Some(slot) = self.ready_fences[pool_index].slots.get_mut(signal.index) {
                 let signaled = slot.mark_signaled(signal.token);
                 if signaled {
+                    let signaled_at = Instant::now();
+                    for pipeline in &mut self.pipelines {
+                        if pipeline.output_id == signal.output
+                            && let Some(ready) = pipeline.frames.ready.as_mut()
+                            && ready.index == signal.index
+                        {
+                            ready.fence_signaled_at = Some(signaled_at);
+                        }
+                    }
                     let discard_users = slot.discard_users_on_signal;
                     slot.discard_users_on_signal = 0;
                     for _ in 0..discard_users {
@@ -4016,6 +4031,29 @@ impl OutputScheduler {
             events
                 .fingerprint
                 .presented(pipeline.output_id, presented.request.fingerprint_epoch);
+            let budget = (presented.used_submit_lead > Duration::ZERO && !pipeline.vrr).then(|| {
+                let period = presented.request.tick.effective_interval;
+                let deadline = presented.request.tick.render_deadline;
+                let cpu_work = presented.published_at.saturating_duration_since(deadline);
+                let gpu_work = (!pipeline.request.takes_in_fence())
+                    .then(|| {
+                        presented
+                            .fence_signaled_at
+                            .map(|t| t.saturating_duration_since(deadline))
+                    })
+                    .flatten();
+                let on_time = completion
+                    .observed_at
+                    .saturating_duration_since(presented.request.tick.presentation_target)
+                    <= period / 4;
+                crate::presentation_clock::PresentationBudget {
+                    cpu_work,
+                    gpu_work,
+                    submit_lead: presented.used_submit_lead,
+                    in_fences_ready: presented.in_fences_ready,
+                    on_time,
+                }
+            });
             let presentation = PresentedOutput {
                 id: scanouts[pipeline.scanout_index].output.id,
                 logical_sequence: presented.request.tick.sequence,
@@ -4024,6 +4062,7 @@ impl OutputScheduler {
                 edge: completion.edge,
                 sequence: completion.sequence,
                 timeline_target: presented.request.tick.presentation_target,
+                budget,
             };
             if let Some(audit) = self.audit.as_mut() {
                 let buffer_index = self
@@ -4617,6 +4656,8 @@ mod submit_lead_tests {
                 cursor: FrameCursor::Absent,
                 must_present: true,
             },
+            published_at: deadline,
+            fence_signaled_at: Some(deadline),
             submitted_at: deadline,
             in_fences_ready: false,
             used_submit_lead: Duration::ZERO,
@@ -5124,6 +5165,8 @@ mod direct_bypass_tests {
                     cursor: FrameCursor::Absent,
                     must_present: true,
                 },
+                published_at: now,
+                fence_signaled_at: Some(now),
                 submitted_at: now,
                 in_fences_ready: false,
                 used_submit_lead: Duration::ZERO,
@@ -5253,6 +5296,8 @@ mod switch_submit_lead_tests {
                 fingerprint_epoch: 1,
                 lock_frame_token: 0,
             },
+            published_at: t0,
+            fence_signaled_at: Some(t0),
             submitted_at: t0,
             in_fences_ready: false,
             used_submit_lead: Duration::from_millis(1),

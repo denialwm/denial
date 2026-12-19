@@ -339,6 +339,8 @@ mod tests {
                 owns_output_slot: true,
                 capture_revision: 1,
                 request: record.request,
+                published_at: now,
+                fence_signaled_at: Some(now),
                 submitted_at: now,
                 in_fences_ready: false,
                 used_submit_lead: Duration::ZERO,

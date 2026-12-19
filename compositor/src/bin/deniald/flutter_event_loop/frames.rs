@@ -473,6 +473,9 @@ impl Session<'_, '_> {
                 presented.sequence,
                 !scheduler.output_is_vrr(presented.id),
             );
+            if let Some(budget) = presented.budget {
+                frame_scheduler.observe_presentation_budget(presented.id, budget);
+            }
         }
         if !drm.is_active() {
             return Ok(false);

@@ -28,6 +28,7 @@ use denial_core::topology::OutputId;
 use tracing::info;
 
 use super::kms_state::Scanout;
+use super::presentation_clock::PresentationBudget;
 
 const FRAME_SCHEDULER_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
 const PHASE_LOCK_DEADBAND: Duration = Duration::from_micros(50);
@@ -50,6 +51,23 @@ const SHELL_HINT_HOLD: Duration = Duration::from_millis(250);
 /// clock early while another output is moving or hinted.
 const SHELL_STILL_DRAWS_TO_RETIRE: u8 = 2;
 const SHELL_CLOCK_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// Adaptive late-phase tick scheduling limits for fixed-refresh outputs.
+///
+/// Delays the render wakeup inside `[vblank_edge, next_vblank_edge]` so pointer,
+/// touch, and Wayland client commits are sampled closer to scanout while
+/// preserving full-period fallback headroom on GPU congestion or vblank misses.
+const LATE_PHASE_MAX_FRACTION_NUM: u32 = 45;
+const LATE_PHASE_MAX_FRACTION_DEN: u32 = 100;
+const LATE_PHASE_SAFETY_CAP: Duration = Duration::from_micros(1_500);
+const LATE_PHASE_GPU_HEADROOM_FLOOR: Duration = Duration::from_micros(2_000);
+const LATE_PHASE_GPU_HEADROOM_START: Duration = Duration::from_micros(2_500);
+const LATE_PHASE_RAMP_STEP: Duration = Duration::from_micros(150);
+const LATE_PHASE_ECN_CUT: Duration = Duration::from_micros(1_000);
+const LATE_PHASE_ECN_BUMP: Duration = Duration::from_micros(500);
+const LATE_PHASE_MISS_BUMP: Duration = Duration::from_micros(1_000);
+const LATE_PHASE_HEADROOM_DECAY: Duration = Duration::from_micros(50);
+const LATE_PHASE_CLEAN_STREAK_RAMP: u32 = 6;
+const LATE_PHASE_CLEAN_STREAK_DECAY: u32 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct FrameTick {
@@ -730,6 +748,14 @@ impl FrameScheduler {
         }
     }
 
+    pub(super) fn observe_presentation_budget(
+        &mut self,
+        output: OutputId,
+        budget: PresentationBudget,
+    ) {
+        self.outputs.observe_presentation_budget(output, budget);
+    }
+
     pub(super) fn observe_presentation(
         &mut self,
         output: OutputId,
@@ -940,7 +966,7 @@ impl FrameScheduler {
         self.outputs
             .timelines
             .iter()
-            .any(|timeline| now >= timeline.next_tick)
+            .any(|timeline| now >= timeline.wakeup_at())
     }
 
     pub(super) fn next_tick(&self, output: OutputId) -> Option<Instant> {
@@ -1160,9 +1186,19 @@ impl OutputTimelines {
         }
     }
 
+    fn observe_presentation_budget(&mut self, output: OutputId, budget: PresentationBudget) {
+        if let Some(timeline) = self
+            .timelines
+            .iter_mut()
+            .find(|timeline| timeline.source.output == output)
+        {
+            timeline.observe_presentation_budget(budget);
+        }
+    }
+
     fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
         self.timelines.iter().fold(timeout, |timeout, timeline| {
-            timeout.min(timeline.next_tick.saturating_duration_since(now))
+            timeout.min(timeline.wakeup_at().saturating_duration_since(now))
         })
     }
 
@@ -1177,6 +1213,120 @@ impl OutputTimelines {
 struct TimelineSource {
     output: OutputId,
     interval: Duration,
+}
+
+/// Closed-loop late-phase tick controller for one fixed-refresh output.
+///
+/// Tracks CPU work, GPU congestion (`!in_fences_ready` Early Congestion
+/// Notification), and vblank misses to shift `wakeup_at = next_tick + tick_delay`
+/// later in the refresh interval when headroom is plentiful, snapping back to
+/// zero immediately on misses and cutting promptly on GPU congestion.
+#[derive(Clone, Copy, Debug)]
+struct AdaptiveTickPhase {
+    tick_delay: Duration,
+    cpu_work_envelope: Duration,
+    gpu_work_envelope: Duration,
+    gpu_headroom: Duration,
+    clean_streak: u32,
+}
+
+impl AdaptiveTickPhase {
+    fn new(period: Duration) -> Self {
+        Self {
+            tick_delay: Duration::ZERO,
+            cpu_work_envelope: Duration::ZERO,
+            gpu_work_envelope: Duration::ZERO,
+            gpu_headroom: Self::initial_gpu_headroom(period),
+            clean_streak: 0,
+        }
+    }
+
+    fn initial_gpu_headroom(period: Duration) -> Duration {
+        ((period * 30) / 100).min(LATE_PHASE_GPU_HEADROOM_START)
+    }
+
+    fn floor_gpu_headroom(period: Duration) -> Duration {
+        ((period * 24) / 100).min(LATE_PHASE_GPU_HEADROOM_FLOOR)
+    }
+
+    fn max_gpu_headroom(period: Duration) -> Duration {
+        (period * 65) / 100
+    }
+
+    fn reset(&mut self, period: Duration) {
+        self.tick_delay = Duration::ZERO;
+        self.cpu_work_envelope = Duration::ZERO;
+        self.gpu_work_envelope = Duration::ZERO;
+        self.gpu_headroom = Self::initial_gpu_headroom(period);
+        self.clean_streak = 0;
+    }
+
+    fn decay_envelope(envelope: &mut Duration, sample: Duration) {
+        if sample >= *envelope {
+            *envelope = sample;
+        } else {
+            let excess = envelope.saturating_sub(sample);
+            *envelope = envelope.saturating_sub(excess / 16);
+        }
+    }
+
+    fn observe(&mut self, period: Duration, budget: PresentationBudget) {
+        if period.is_zero() {
+            return;
+        }
+        if !budget.on_time {
+            self.tick_delay = Duration::ZERO;
+            self.clean_streak = 0;
+            self.gpu_headroom = (self.gpu_headroom + LATE_PHASE_MISS_BUMP)
+                .min(Self::max_gpu_headroom(period));
+            Self::decay_envelope(&mut self.cpu_work_envelope, budget.cpu_work);
+            if let Some(gpu_work) = budget.gpu_work {
+                Self::decay_envelope(&mut self.gpu_work_envelope, gpu_work);
+            }
+            return;
+        }
+        if !budget.in_fences_ready {
+            self.clean_streak = 0;
+            self.tick_delay = self.tick_delay.saturating_sub(LATE_PHASE_ECN_CUT);
+            self.gpu_headroom = (self.gpu_headroom + LATE_PHASE_ECN_BUMP)
+                .min(Self::max_gpu_headroom(period));
+            Self::decay_envelope(&mut self.cpu_work_envelope, budget.cpu_work);
+            if let Some(gpu_work) = budget.gpu_work {
+                Self::decay_envelope(&mut self.gpu_work_envelope, gpu_work);
+            }
+            return;
+        }
+
+        Self::decay_envelope(&mut self.cpu_work_envelope, budget.cpu_work);
+        if let Some(gpu_work) = budget.gpu_work {
+            Self::decay_envelope(&mut self.gpu_work_envelope, gpu_work);
+        }
+        self.clean_streak = self.clean_streak.saturating_add(1);
+        if self.clean_streak >= LATE_PHASE_CLEAN_STREAK_DECAY {
+            let floor = Self::floor_gpu_headroom(period);
+            if self.gpu_headroom > floor {
+                self.gpu_headroom = self
+                    .gpu_headroom
+                    .saturating_sub(LATE_PHASE_HEADROOM_DECAY)
+                    .max(floor);
+            }
+        }
+
+        let safety = (period / 6).min(LATE_PHASE_SAFETY_CAP);
+        let work_need = match budget.gpu_work {
+            Some(_) => self.gpu_work_envelope.max(self.cpu_work_envelope),
+            None => self.cpu_work_envelope + self.gpu_headroom,
+        };
+        let total_budget = work_need + budget.submit_lead + safety;
+        let max_delay = (period * LATE_PHASE_MAX_FRACTION_NUM) / LATE_PHASE_MAX_FRACTION_DEN;
+        let desired = period.saturating_sub(total_budget).min(max_delay);
+
+        if desired < self.tick_delay {
+            self.tick_delay = desired;
+        } else if self.clean_streak >= LATE_PHASE_CLEAN_STREAK_RAMP {
+            self.tick_delay = (self.tick_delay + LATE_PHASE_RAMP_STEP).min(desired);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1197,6 +1347,7 @@ struct OutputTimeline {
     next_tick: Instant,
     next_sequence: u64,
     pending_phase_adjustment_nanos: i64,
+    phase: AdaptiveTickPhase,
 }
 
 impl OutputTimeline {
@@ -1210,7 +1361,16 @@ impl OutputTimeline {
             next_tick: now,
             next_sequence: 1,
             pending_phase_adjustment_nanos: 0,
+            phase: AdaptiveTickPhase::new(source.interval),
         }
+    }
+
+    fn wakeup_at(&self) -> Instant {
+        self.next_tick + self.phase.tick_delay
+    }
+
+    fn observe_presentation_budget(&mut self, budget: PresentationBudget) {
+        self.phase.observe(self.effective_interval, budget);
     }
 
     fn update_effective_interval(
@@ -1316,6 +1476,7 @@ impl OutputTimeline {
     /// Moves the next tick to the first edge at or after `now`, keeping the
     /// phase and counting the skipped edges in the sequence.
     fn skip_elapsed_edges(&mut self, now: Instant) {
+        self.phase.reset(self.effective_interval);
         if now <= self.next_tick {
             return;
         }
@@ -1333,17 +1494,19 @@ impl OutputTimeline {
     }
 
     fn take_tick(&mut self, now: Instant) -> Option<FrameTick> {
-        if now < self.next_tick {
+        let wakeup = self.wakeup_at();
+        if now < wakeup {
             return None;
         }
 
         let interval = self.effective_interval;
         let interval_nanos = interval.as_nanos().max(1);
-        let missed_periods =
-            now.saturating_duration_since(self.next_tick).as_nanos() / interval_nanos;
-        let render_deadline = advance_deadline(self.next_tick, interval, missed_periods);
+        let delay = self.phase.tick_delay;
+        let missed_periods = now.saturating_duration_since(wakeup).as_nanos() / interval_nanos;
+        let edge = advance_deadline(self.next_tick, interval, missed_periods);
+        let render_deadline = edge + delay;
         let sequence = self.next_sequence.wrapping_add(missed_periods as u64);
-        let nominal_next_tick = render_deadline + interval;
+        let nominal_next_tick = edge + interval;
         self.next_tick = shift_instant(
             nominal_next_tick,
             std::mem::take(&mut self.pending_phase_adjustment_nanos),
@@ -2324,5 +2487,69 @@ mod tests {
         seq += 1;
         timeline.observe_presentation(tick.presentation_target, phys_edge, Some(seq), false);
         assert_eq!(timeline.effective_interval, before_vrr);
+    }
+
+    #[test]
+    fn adaptive_late_phase_ramps_backs_off_on_ecn_and_stays_monotonic_on_miss() {
+        let period = Duration::from_nanos(8_333_333);
+        let now = Instant::now();
+        let mut timeline = OutputTimeline::new(
+            TimelineSource {
+                output: OutputId(12),
+                interval: period,
+            },
+            now,
+        );
+        let clean = PresentationBudget {
+            cpu_work: Duration::from_micros(900),
+            gpu_work: None,
+            submit_lead: Duration::from_micros(1_100),
+            in_fences_ready: true,
+            on_time: true,
+        };
+        let mut prev_deadline = now;
+        let mut prev_target = now;
+        for i in 0..30 {
+            let wake = timeline.wakeup_at();
+            assert!(timeline.take_tick(wake - Duration::from_nanos(1)).is_none() || i == 0);
+            let tick = timeline.take_tick(wake).expect("due tick");
+            if i > 0 {
+                assert!(tick.render_deadline > prev_deadline);
+                assert_eq!(tick.presentation_target, prev_target + period);
+            }
+            prev_deadline = tick.render_deadline;
+            prev_target = tick.presentation_target;
+            timeline.observe_presentation_budget(clean);
+        }
+        // Delay ramped meaningfully into the refresh interval, cutting render-to-present time.
+        let ramped_delay = timeline.phase.tick_delay;
+        assert!(
+            ramped_delay >= Duration::from_millis(2) && ramped_delay <= Duration::from_millis(4),
+            "unexpected ramped delay {ramped_delay:?}"
+        );
+        let tick_late = timeline.take_tick(timeline.wakeup_at()).expect("late tick");
+        assert!(tick_late.interval < period - Duration::from_millis(2));
+        assert!(tick_late.render_deadline > prev_deadline);
+        prev_deadline = tick_late.render_deadline;
+
+        // Early Congestion Notification (!in_fences_ready) cuts delay promptly before a miss.
+        timeline.observe_presentation_budget(PresentationBudget {
+            in_fences_ready: false,
+            ..clean
+        });
+        assert!(timeline.phase.tick_delay < ramped_delay);
+
+        // An actual vblank miss snaps delay immediately to zero while keeping
+        // render_deadline strictly monotonic.
+        timeline.observe_presentation_budget(PresentationBudget {
+            on_time: false,
+            ..clean
+        });
+        assert_eq!(timeline.phase.tick_delay, Duration::ZERO);
+        let tick_recovered = timeline
+            .take_tick(timeline.wakeup_at())
+            .expect("recovered tick");
+        assert!(tick_recovered.render_deadline > prev_deadline);
+        assert_eq!(tick_recovered.interval, period);
     }
 }

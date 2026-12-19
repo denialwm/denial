@@ -568,7 +568,7 @@ impl FlutterRuntime {
         let target_after_deadline = selected_tick
             .presentation_target
             .saturating_duration_since(selected_tick.render_deadline);
-        let (frame_start_nanos, mut frame_target_nanos) =
+        let (mut frame_start_nanos, mut frame_target_nanos) =
             timeline_vsync_timestamps(now_nanos, observation_delay, target_after_deadline);
         if flutter_tick.is_some() {
             // Alternating between mixed-refresh outputs (e.g. 60 Hz then 240 Hz)
@@ -576,6 +576,18 @@ impl FlutterRuntime {
             // Keep Dart's vsync target timestamp strictly monotonic.
             frame_target_nanos =
                 frame_target_nanos.max(self.last_vsync_target_nanos.saturating_add(1));
+            // When adaptive late-phase tick scheduling shifts `render_deadline`
+            // closer to `presentation_target`, keep Flutter's `frame_start`
+            // anchored one uniform refresh period before `frame_target` so Dart
+            // AnimationController timestamps stay jitter-free at the panel's
+            // cadence while touch/pointer events are sampled later.
+            if selected_tick.effective_interval > target_after_deadline {
+                let period_nanos = u64::try_from(selected_tick.effective_interval.as_nanos())
+                    .unwrap_or(u64::MAX);
+                frame_start_nanos = frame_target_nanos
+                    .saturating_sub(period_nanos)
+                    .min(now_nanos);
+            }
         }
 
         // The engine damages a marked texture only where its client did.

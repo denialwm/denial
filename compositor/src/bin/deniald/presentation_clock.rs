@@ -37,6 +37,25 @@ pub(super) struct PageFlipCompletion {
     pub(super) sequence: Option<u64>,
 }
 
+/// Timing feedback from one retired fixed-refresh presentation, used by
+/// `frame_scheduler::OutputTimeline` to adapt its late-phase tick delay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PresentationBudget {
+    /// CPU + Flutter/Stagecraft submission time from `render_deadline` until
+    /// the frame was published ready for KMS.
+    pub(super) cpu_work: Duration,
+    /// Optional total CPU + GPU time from `render_deadline` until the GPU
+    /// render fence signaled (populated on outputs without `IN_FENCE_FD`).
+    pub(super) gpu_work: Option<Duration>,
+    /// KMS pre-vblank submit lead used for this commit.
+    pub(super) submit_lead: Duration,
+    /// Early Congestion Notification: true when all `IN_FENCE_FD` fences had
+    /// already signaled before the atomic ioctl entered KMS.
+    pub(super) in_fences_ready: bool,
+    /// True when the physical page flip landed on its intended `timeline_target`.
+    pub(super) on_time: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PresentedOutput {
     pub(super) id: OutputId,
@@ -46,6 +65,7 @@ pub(super) struct PresentedOutput {
     pub(super) edge: Option<Duration>,
     pub(super) sequence: Option<u64>,
     pub(super) timeline_target: Instant,
+    pub(super) budget: Option<PresentationBudget>,
 }
 
 pub(super) fn monotonic_now() -> Option<Duration> {
