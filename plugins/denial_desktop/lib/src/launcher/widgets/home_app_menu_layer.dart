@@ -262,7 +262,14 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
     final topLimit = padding.top + _margin;
     final bottomLimit = size.height - padding.bottom - _margin;
     final roomAbove = lifted.top - _iconGap - topLimit;
-    final belowTop = math.max(lifted.bottom, tile.bottom) + _iconGap;
+    // The cell is taller than what it draws: below means below the name's
+    // two lines.
+    final name =
+        tile.top +
+        HomeTileMetrics.iconBox +
+        HomeTileMetrics.labelGap +
+        HomeTileMetrics.label;
+    final belowTop = math.max(lifted.bottom, name) + _iconGap;
     final roomBelow = bottomLimit - belowTop;
     final above = roomAbove >= wanted || roomAbove >= roomBelow;
     final height = math.min(
