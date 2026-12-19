@@ -280,6 +280,21 @@ impl PlaneProbe {
             .or_insert_with(|| query_plane_properties(fd, plane))
     }
 
+    /// What a commit needs to drive overlay `plane`: its properties, with
+    /// `IN_FENCE_FD` when it has one.
+    fn overlay_plane(
+        &mut self,
+        fd: &DrmDeviceFd,
+        plane: plane::Handle,
+    ) -> Result<volition::CursorPlane, String> {
+        let cached = self.cached_plane(fd, plane);
+        Ok(volition::CursorPlane {
+            object: plane,
+            properties: cached.standard.clone()?,
+            in_fence_fd: cached.in_fence_fd,
+        })
+    }
+
     fn plane_properties_for(
         &mut self,
         fd: &DrmDeviceFd,
@@ -672,120 +687,66 @@ impl PlaneProbe {
                 self.add_plane(&mut request, fd, overlay.plane.object, [0; 10])?;
             }
         }
-        // Fast path: every needed slot already has a claimed overlay plane.
-        if (0..needed.len()).all(|slot| scanout.overlays[slot].get().is_some()) {
-            let mut handles = Vec::with_capacity(needed.len());
-            for (slot, &vals) in values.iter().enumerate() {
-                let plane_obj = scanout.overlays[slot].get().expect("checked").plane.object;
-                self.add_plane(&mut request, fd, plane_obj, vals)?;
-                handles.push(u32::from(plane_obj));
+        // Each slot keeps the plane it claimed; a slot not claimed yet tries
+        // every overlay plane the other slot does not use.
+        let options = |slot: usize, other: Option<plane::Handle>| -> Vec<plane::Handle> {
+            match scanout.overlays[slot].get() {
+                Some(overlay) => vec![overlay.plane.object],
+                None => scanout
+                    .surface
+                    .planes()
+                    .overlay
+                    .iter()
+                    .map(|info| info.handle)
+                    .filter(|&plane| Some(plane) != other)
+                    .collect(),
             }
-            fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, request)
-                .map_err(|error| error.to_string())?;
-            return Ok(handles);
-        }
-        // Claim missing slots from `scanout.surface.planes().overlay`, ensuring
-        // distinct planes across slots.
-        let candidates: Vec<plane::Handle> = scanout
-            .surface
-            .planes()
-            .overlay
-            .iter()
-            .map(|info| info.handle)
-            .collect();
-        let slot0_candidates: Vec<plane::Handle> = match scanout.overlays[0].get() {
-            Some(ov) => vec![ov.plane.object],
-            None => candidates.clone(),
         };
         let mut error = "no overlay plane".to_owned();
-        for &p0 in &slot0_candidates {
-            if needed.len() == 1 {
-                let mut attempt = request.clone();
-                self.add_plane(&mut attempt, fd, p0, values[0])?;
-                match fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
-                    Ok(()) => {
-                        if scanout.overlays[0].get().is_none() {
-                            let Some(claim) = scanout.surface.claim_plane(p0) else {
-                                error = format!("overlay plane {} is taken", u32::from(p0));
-                                continue;
-                            };
-                            let cached = self.cached_plane(fd, p0);
-                            let properties = cached.standard.clone()?;
-                            let in_fence_fd = cached.in_fence_fd;
-                            let plane = volition::CursorPlane {
-                                object: p0,
-                                properties,
-                                in_fence_fd,
-                            };
-                            scanout.overlays[0].get_or_init(|| Overlay::new(plane, claim));
-                        }
-                        return Ok(vec![u32::from(p0)]);
-                    }
-                    Err(refused) => error = format!("overlay planes refuse it: {refused}"),
-                }
+        for first in options(0, None) {
+            let seconds = if needed.len() == 2 {
+                options(1, Some(first)).into_iter().map(Some).collect()
             } else {
-                let slot1_candidates: Vec<plane::Handle> = match scanout.overlays[1].get() {
-                    Some(ov) => vec![ov.plane.object],
-                    None => candidates.iter().copied().filter(|&p| p != p0).collect(),
-                };
-                for &p1 in &slot1_candidates {
-                    if p1 == p0 {
+                vec![None]
+            };
+            for second in seconds {
+                if second == Some(first) {
+                    continue;
+                }
+                let planes: Vec<plane::Handle> = std::iter::once(first).chain(second).collect();
+                let mut attempt = request.clone();
+                for (&plane, &values) in planes.iter().zip(&values) {
+                    self.add_plane(&mut attempt, fd, plane, values)?;
+                }
+                if let Err(refused) = fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
+                    error = format!("overlay planes refuse it: {refused}");
+                    continue;
+                }
+                // Claim the slots not claimed yet, all or none: a plane
+                // another output holds drops the claims made here.
+                let mut claims = Vec::with_capacity(planes.len());
+                let mut taken = None;
+                for (slot, &plane) in planes.iter().enumerate() {
+                    if scanout.overlays[slot].get().is_some() {
                         continue;
                     }
-                    let mut attempt = request.clone();
-                    self.add_plane(&mut attempt, fd, p0, values[0])?;
-                    self.add_plane(&mut attempt, fd, p1, values[1])?;
-                    match fd.atomic_commit(AtomicCommitFlags::TEST_ONLY, attempt) {
-                        Ok(()) => {
-                            let claim0 = if scanout.overlays[0].get().is_none() {
-                                match scanout.surface.claim_plane(p0) {
-                                    Some(c) => Some(c),
-                                    None => {
-                                        error = format!("overlay plane {} is taken", u32::from(p0));
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let claim1 = if scanout.overlays[1].get().is_none() {
-                                match scanout.surface.claim_plane(p1) {
-                                    Some(c) => Some(c),
-                                    None => {
-                                        error = format!("overlay plane {} is taken", u32::from(p1));
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(claim) = claim0 {
-                                let cached = self.cached_plane(fd, p0);
-                                let properties = cached.standard.clone()?;
-                                let in_fence_fd = cached.in_fence_fd;
-                                let plane = volition::CursorPlane {
-                                    object: p0,
-                                    properties,
-                                    in_fence_fd,
-                                };
-                                scanout.overlays[0].get_or_init(|| Overlay::new(plane, claim));
-                            }
-                            if let Some(claim) = claim1 {
-                                let cached = self.cached_plane(fd, p1);
-                                let properties = cached.standard.clone()?;
-                                let in_fence_fd = cached.in_fence_fd;
-                                let plane = volition::CursorPlane {
-                                    object: p1,
-                                    properties,
-                                    in_fence_fd,
-                                };
-                                scanout.overlays[1].get_or_init(|| Overlay::new(plane, claim));
-                            }
-                            return Ok(vec![u32::from(p0), u32::from(p1)]);
+                    match scanout.surface.claim_plane(plane) {
+                        Some(claim) => claims.push((slot, plane, claim)),
+                        None => {
+                            taken = Some(plane);
+                            break;
                         }
-                        Err(refused) => error = format!("overlay planes refuse it: {refused}"),
                     }
                 }
+                if let Some(plane) = taken {
+                    error = format!("overlay plane {} is taken", u32::from(plane));
+                    continue;
+                }
+                for (slot, plane, claim) in claims {
+                    let plane = self.overlay_plane(fd, plane)?;
+                    scanout.overlays[slot].get_or_init(|| Overlay::new(plane, claim));
+                }
+                return Ok(planes.into_iter().map(u32::from).collect());
             }
         }
         Err(error)

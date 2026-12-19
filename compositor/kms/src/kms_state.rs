@@ -187,6 +187,17 @@ impl Overlay {
 }
 
 impl Scanout {
+    /// Whether every overlay plane claimed so far takes `IN_FENCE_FD`: false
+    /// until a direct frame claimed the first one.
+    pub fn overlays_take_in_fence(&self) -> bool {
+        self.overlays[0].get().is_some()
+            && self
+                .overlays
+                .iter()
+                .filter_map(OnceCell::get)
+                .all(|overlay| overlay.plane.takes_in_fence())
+    }
+
     /// Turns the output off. Smithay turns off only the planes it commits,
     /// so the overlay goes after the CRTC: turned off first, it takes the
     /// shell off a lit screen, and a panel that keeps its last picture (the

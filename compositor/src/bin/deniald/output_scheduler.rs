@@ -859,7 +859,8 @@ struct OutputPipeline {
     /// What the overlay plane shows (`Direct::key`), when a frame may keep
     /// it; `scanning` is its output buffer once that frame is on screen.
     overlay_key: Option<u64>,
-    /// Whether this output's claimed overlay plane supports `IN_FENCE_FD`.
+    /// Whether this output's claimed overlay planes support `IN_FENCE_FD`
+    /// (`Scanout::overlays_take_in_fence`).
     overlay_takes_in_fence: bool,
     /// Where the frame on screen shows the cursor.
     scanning_cursor: FrameCursor,
@@ -2269,12 +2270,7 @@ impl OutputScheduler {
                     direct_bypass: None,
                     latched: None,
                     overlay_key: None,
-                    overlay_takes_in_fence: scanout.overlays[0]
-                        .get()
-                        .is_some_and(|overlay| overlay.plane.takes_in_fence())
-                        && scanout.overlays[1]
-                            .get()
-                            .is_none_or(|overlay| overlay.plane.takes_in_fence()),
+                    overlay_takes_in_fence: scanout.overlays_take_in_fence(),
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
@@ -3485,12 +3481,7 @@ impl OutputScheduler {
                             .flatten()
                     },
                 );
-                pipeline.overlay_takes_in_fence = scanout.overlays[0]
-                    .get()
-                    .is_some_and(|overlay| overlay.plane.takes_in_fence())
-                    && scanout.overlays[1]
-                        .get()
-                        .is_none_or(|overlay| overlay.plane.takes_in_fence());
+                pipeline.overlay_takes_in_fence = scanout.overlays_take_in_fence();
             }
             let scanout = &scanouts[pipeline.scanout_index];
             let owns_output_slot = frame.owns_output_slot;
@@ -4539,12 +4530,7 @@ impl OutputScheduler {
             direct_bypass: None,
             latched: None,
             overlay_key: None,
-            overlay_takes_in_fence: output.overlays[0]
-                .get()
-                .is_some_and(|overlay| overlay.plane.takes_in_fence())
-                && output.overlays[1]
-                    .get()
-                    .is_none_or(|overlay| overlay.plane.takes_in_fence()),
+            overlay_takes_in_fence: output.overlays_take_in_fence(),
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,
