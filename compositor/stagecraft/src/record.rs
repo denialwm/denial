@@ -1319,6 +1319,168 @@ impl Draw {
         })
     }
 
+    /// Computes a direct target-pixel -> normalized-source-UV linear map for
+    /// compute frosting directly from this draw's backing image without
+    /// rendering the draw to the target buffer first.
+    ///
+    /// Returns `(origin, scale, uv_limits, optional_strip, force_opaque)` where
+    /// `u = origin[0] + tx * scale[0]` and `v = origin[1] + ty * scale[1]` in
+    /// Stagecraft bottom-up target pixels `(tx, ty)`, when every pixel in
+    /// `region` is guaranteed opaque and identically produced by direct
+    /// sampling (including optional inset backing strip fill).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn direct_frost_source_map(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        scene_from_target: Option<&[[f32; 4]; 3]>,
+        region: [i32; 4],
+        target: (u32, u32),
+        image_size: (u32, u32),
+        image_opaque: bool,
+    ) -> Option<([f32; 2], [f32; 2], [f32; 4], Option<([f32; 4], [f32; 2])>, bool)> {
+        if self.hidden()
+            || pixels_empty(region)
+            || self.params[3] != 0.0
+            || self.params[1] < 1.0 - 1e-4
+            || self.params[2] < 1.0 - 1e-4
+            || self.ndc[2][0] != 0.0
+            || self.ndc[2][1] != 0.0
+            || self.ndc[2][2] <= 0.0
+            || self.ndc[0][1] != 0.0
+            || self.ndc[1][0] != 0.0
+            || self.ndc[0][0] == 0.0
+            || self.ndc[1][1] == 0.0
+            || self.uv_x[1] != 0.0
+            || self.uv_y[0] != 0.0
+        {
+            return None;
+        }
+        if self.flags[1] > 0 {
+            let sft = scene_from_target?;
+            let clipped = shrink_rect_by_clips(
+                region.map(|v| v as f32),
+                sft,
+                ClipSpan {
+                    first: self.clip_first,
+                    count: self.flags[1],
+                },
+                clips,
+                edges,
+            )?;
+            let px = inscribed_pixels(clipped, 1)?;
+            if !pixels_contain(px, region) {
+                return None;
+            }
+        }
+        let (tw, th) = (target.0 as f32, target.1 as f32);
+        let [nx, ny, nw] = self.ndc;
+        let du_dtx = self.uv_x[0] * (2.0 * nw[2] / (tw * nx[0]));
+        let u0 = self.uv_x[0] * ((-nw[2] - nx[2]) / nx[0]) + self.uv_x[2];
+        let dv_dty = self.uv_y[1] * (-2.0 * nw[2] / (th * ny[1]));
+        let v0 = self.uv_y[1] * ((nw[2] - ny[2]) / ny[1]) + self.uv_y[2];
+        // Avoid aliasing when a high-res source is significantly downscaled onto
+        // the target (bilinear 2-target-px taps would skip source texels).
+        if du_dtx.abs() * image_size.0 as f32 > 1.1 || dv_dty.abs() * image_size.1 as f32 > 1.1 {
+            return None;
+        }
+        let has_strip = self.strip[2] > self.strip[0] && self.strip[3] > self.strip[1];
+        let mut uses_strip = false;
+        let force_opaque;
+        match self.flags[0] {
+            KIND_WINDOW => {
+                if self.flags[2] != 1 || !(image_opaque || self.is_opaque_client()) {
+                    return None;
+                }
+                let local = intersect(self.window, self.content)?;
+                let covers = self.covered_rounded(local, target);
+                if !covers
+                    .into_iter()
+                    .flatten()
+                    .any(|c| pixels_contain(c, region))
+                {
+                    return None;
+                }
+                // Every pixel center in `region` must land inside either
+                // `coverage` or the inset `strip` so `windowSurface` never
+                // returns transparent outside the client.
+                let corners = [
+                    (region[0] as f32 + 0.5, region[1] as f32 + 0.5),
+                    (region[2] as f32 - 0.5, region[1] as f32 + 0.5),
+                    (region[0] as f32 + 0.5, region[3] as f32 - 0.5),
+                    (region[2] as f32 - 0.5, region[3] as f32 - 0.5),
+                ];
+                let mut u_min = f32::INFINITY;
+                let mut u_max = f32::NEG_INFINITY;
+                let mut v_min = f32::INFINITY;
+                let mut v_max = f32::NEG_INFINITY;
+                for (tx, ty) in corners {
+                    let u = u0 + tx * du_dtx;
+                    let v = v0 + ty * dv_dty;
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                    let in_cov = u >= self.coverage[0]
+                        && u <= self.coverage[2]
+                        && v >= self.coverage[1]
+                        && v <= self.coverage[3];
+                    let in_strip = has_strip
+                        && u >= self.strip[0]
+                        && u < self.strip[2]
+                        && v >= self.strip[1]
+                        && v < self.strip[3];
+                    if !in_cov && !in_strip {
+                        return None;
+                    }
+                    if in_strip {
+                        uses_strip = true;
+                    }
+                }
+                // Check that the UV bbox has no gap between strip and coverage.
+                if uses_strip {
+                    let union_x = [
+                        self.coverage[0].min(self.strip[0]),
+                        self.coverage[2].max(self.strip[2]),
+                    ];
+                    let union_y = [
+                        self.coverage[1].min(self.strip[1]),
+                        self.coverage[3].max(self.strip[3]),
+                    ];
+                    // Strip and coverage must touch or overlap without a hole.
+                    let x_touches = self.strip[2] >= self.coverage[0] - 1e-4
+                        && self.coverage[2] >= self.strip[0] - 1e-4;
+                    let y_touches = self.strip[3] >= self.coverage[1] - 1e-4
+                        && self.coverage[3] >= self.strip[1] - 1e-4;
+                    if !x_touches
+                        || !y_touches
+                        || u_min < union_x[0]
+                        || u_max > union_x[1]
+                        || v_min < union_y[0]
+                        || v_max > union_y[1]
+                    {
+                        return None;
+                    }
+                }
+                force_opaque = !image_opaque;
+            }
+            KIND_TEXTURE | KIND_SLICE => {
+                if self.flags[2] != 0 || !image_opaque {
+                    return None;
+                }
+                let covered = self.covered(self.quad, target)?;
+                if !pixels_contain(covered, region) {
+                    return None;
+                }
+                uses_strip = has_strip;
+                force_opaque = false;
+            }
+            _ => return None,
+        }
+        let strip = uses_strip.then_some((self.strip, self.strip_texel));
+        Some(([u0, v0], [du_dtx, dv_dty], self.limits, strip, force_opaque))
+    }
+
     /// Integer target-pixel rectangle strictly inside an ungraded, axis-aligned
     /// standalone `KIND_WINDOW` (e.g. Recents app cards, rounded windows) or
     /// clipped `KIND_TEXTURE` / `KIND_SLICE` draw, where `compose_single.frag`

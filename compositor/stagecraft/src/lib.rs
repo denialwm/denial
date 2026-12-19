@@ -128,7 +128,8 @@ pub use convert::ConvertKey;
 pub use device::Image;
 pub use device::ShellDevice;
 use device::{
-    Batch, Frame, FrostChain, Gpu, Layers, LookUpload, MAX_FRAMES, MaterialStep, Merge, Step,
+    Batch, DirectFrostSource, Frame, FrostChain, Gpu, Layers, LookUpload, MAX_FRAMES, MaterialStep,
+    Merge, Step,
     Upload, Usage, WindowDraw,
 };
 use material::Frost;
@@ -605,6 +606,7 @@ fn clone_step(step: &Step) -> Step {
                 .map(|(image, content)| (Arc::clone(image), *content)),
             shared_with_leader: None,
             chain_from: None,
+            direct_source: None,
             visible: Vec::new(),
         }),
         Step::Shapes { first, count } => Step::Shapes {
@@ -937,6 +939,7 @@ impl Staged {
             frozen,
             shared_with_leader: None,
             chain_from: None,
+            direct_source: None,
             visible: Vec::new(),
         }));
     }
@@ -1625,14 +1628,18 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
                 .copied()
                 .flatten()
                 .unwrap_or(-1);
-            let chain_tag = match m.chain_from {
-                Some(chain) => match &staged.steps[chain.parent_step] {
-                    Step::Material(p) => format!(":c{}", p.record),
-                    _ => String::new(),
-                },
-                None => diagnose_chain_reject(staged, step_idx, size)
-                    .map(|why| format!(":x_{why}"))
-                    .unwrap_or_default(),
+            let chain_tag = if m.direct_source.is_some() {
+                ":dsrc".to_owned()
+            } else {
+                match m.chain_from {
+                    Some(chain) => match &staged.steps[chain.parent_step] {
+                        Step::Material(p) => format!(":c{}", p.record),
+                        _ => String::new(),
+                    },
+                    None => diagnose_chain_reject(staged, step_idx, size)
+                        .map(|why| format!(":x_{why}"))
+                        .unwrap_or_default(),
+                }
             };
             fresh_desc.push(format!(
                 "r{}:g{}:h{}:{}x{}:s{:.1}{}",
@@ -2692,6 +2699,7 @@ impl SceneComposer {
                                         .map(|(image, content)| (Arc::clone(image), *content)),
                                     shared_with_leader: None,
                                     chain_from: None,
+                                    direct_source: None,
                                     visible: Vec::new(),
                                 })
                             }
@@ -3476,6 +3484,7 @@ impl SceneComposer {
             scratch.frame_damage = frame_damage;
             res?;
         }
+        plan_direct_source_frosts(staged, size);
         if from == 0 {
             fold_glass_flat_overlays_with_scratch(staged, size, scratch);
             plan_chained_frosts(staged, size);
@@ -3520,7 +3529,10 @@ impl SceneComposer {
                             .is_some_and(|leader| scratch.fresh_leaders.contains(&leader)) =>
                 {
                     added = record::pixels_union(added, staged.outputs[material.record as usize]);
-                    if material.fresh && material.chain_from.is_none() {
+                    if material.fresh
+                        && material.chain_from.is_none()
+                        && material.direct_source.is_none()
+                    {
                         inputs = record::pixels_union(inputs, material.plan.region);
                         if above {
                             reads = record::pixels_union(reads, material.plan.region);
@@ -8625,7 +8637,11 @@ fn cull_after_frosts_with_scratch(
         && staged.steps.iter().any(|step| {
             matches!(
                 step,
-                Step::Material(m) if !m.fresh || m.frozen.is_some() || m.chain_from.is_some()
+                Step::Material(m)
+                    if !m.fresh
+                        || m.frozen.is_some()
+                        || m.chain_from.is_some()
+                        || m.direct_source.is_some()
             )
         });
     let has_rounded_opaque_shape = staged
@@ -8745,8 +8761,10 @@ fn cull_after_frosts_with_scratch(
             ),
             Step::Material(mut material) => {
                 let is_anchor = staged.glasses[material.record as usize].is_anchor();
-                let reads_target =
-                    material.fresh && material.frozen.is_none() && material.chain_from.is_none();
+                let reads_target = material.fresh
+                    && material.frozen.is_none()
+                    && material.chain_from.is_none()
+                    && material.direct_source.is_none();
                 let needed_by_above = kept.iter().any(|s| {
                     matches!(
                         s,
@@ -9073,6 +9091,129 @@ fn fold_glass_flat_overlays_with_scratch(
 /// and marks `chain_from` so `frost_chain.comp` computes them directly from
 /// the parent's finished frost tile without splitting the main render pass or
 /// re-downsampling the full-resolution target.
+/// Identifies fresh compute frosts whose entire read region sits directly over
+/// a single opaque upright client window (or opaque texture/slice draw) with
+/// no intervening draws, shapes, or materials overlapping `plan.region`.
+///
+/// Marks `m.direct_source = Some(...)` so `frost_downsample.comp` /
+/// `frost_fused.comp` sample the client/source image directly without drawing
+/// it to the render target or backdrop buffer first.
+fn plan_direct_source_frosts(staged: &mut Staged, size: (u32, u32)) {
+    plan_direct_source_frosts_with(staged, size, true);
+}
+
+fn plan_direct_source_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost: bool) {
+    for step in &mut staged.steps {
+        if let Step::Material(m) = step {
+            m.direct_source = None;
+        }
+    }
+    if staged.glasses.is_empty() {
+        return;
+    }
+    let target = [0, 0, size.0 as i32, size.1 as i32];
+    let scene_from_target = staged.output_from_scene.inverse().map(|m| {
+        [
+            [m.0[0], m.0[1], m.0[2], 0.0],
+            [m.0[3], m.0[4], m.0[5], 0.0],
+            [m.0[6], m.0[7], m.0[8], 0.0],
+        ]
+    });
+    let step_count = staged.steps.len();
+    for m_idx in 0..step_count {
+        let region = match &staged.steps[m_idx] {
+            Step::Material(m)
+                if m.fresh
+                    && m.frozen.is_none()
+                    && m.chain_from.is_none()
+                    && (!require_frost || m.frost.is_some())
+                    && material::uses_fused_compute(&m.plan) =>
+            {
+                m.plan.region
+            }
+            _ => continue,
+        };
+        if record::pixels_empty(region) {
+            continue;
+        }
+        let mut found: Option<DirectFrostSource> = None;
+        'scan: for prev_idx in (0..m_idx).rev() {
+            match &staged.steps[prev_idx] {
+                Step::Material(other) => {
+                    if !staged.glasses[other.record as usize].is_anchor()
+                        && record::pixels_overlap(staged.material_bounds(other, size), region)
+                    {
+                        break 'scan;
+                    }
+                }
+                Step::Shapes { first, count } => {
+                    for si in *first..*first + *count {
+                        let sh = &staged.shapes[si as usize];
+                        if sh.quad == [0.0; 4] {
+                            continue;
+                        }
+                        let (_, bi) = scene_quad_to_target(&staged.output_from_scene, sh.quad);
+                        if record::pixels_overlap(record::pixels_intersect(bi, target), region) {
+                            break 'scan;
+                        }
+                    }
+                }
+                Step::TexQuads { first, count, .. } => {
+                    for ti in *first..*first + *count {
+                        let tq = &staged.tex_quads[ti as usize];
+                        if tq.quad == [0.0; 4] {
+                            continue;
+                        }
+                        let (_, bi) = scene_quad_to_target(&staged.output_from_scene, tq.quad);
+                        if record::pixels_overlap(record::pixels_intersect(bi, target), region) {
+                            break 'scan;
+                        }
+                    }
+                }
+                Step::Draws(batch) => {
+                    for di in (batch.first..batch.first + batch.count).rev() {
+                        let draw = &staged.draws[di as usize];
+                        if draw.hidden() || !record::pixels_overlap(draw.bounds(size), region) {
+                            continue;
+                        }
+                        if batch.layers.is_none()
+                            && batch.image.ycbcr.is_none()
+                            && let Some((origin, scale, uv_limits, strip, force_opaque)) =
+                                draw.direct_frost_source_map(
+                                    &staged.clips,
+                                    &staged.edges,
+                                    scene_from_target.as_ref(),
+                                    region,
+                                    size,
+                                    batch.image.size,
+                                    batch.image.opaque,
+                                )
+                        {
+                            found = Some(DirectFrostSource {
+                                image: Arc::clone(&batch.image),
+                                origin,
+                                scale,
+                                uv_limits,
+                                strip,
+                                force_opaque,
+                            });
+                        }
+                        // Either we matched the topmost opaque covering draw
+                        // (everything below it is hidden) or an incompatible
+                        // overlapping draw sits in front of anything lower.
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if let Some(src) = found
+            && let Step::Material(m) = &mut staged.steps[m_idx]
+        {
+            m.direct_source = Some(src);
+        }
+    }
+}
+
 fn plan_chained_frosts(staged: &mut Staged, size: (u32, u32)) {
     plan_chained_frosts_with(staged, size, true);
 }
@@ -9792,6 +9933,7 @@ mod retained_scene_tests {
                     frozen: None,
                     shared_with_leader: None,
                     chain_from: None,
+                    direct_source: None,
                     visible: vec![[0, 0, 10, 10]],
                 }),
             ],
@@ -10098,6 +10240,7 @@ mod retained_scene_tests {
                     frozen: None,
                     shared_with_leader: None,
                     chain_from: None,
+                    direct_source: None,
                     visible: Vec::new(),
                 })
             })
@@ -10289,6 +10432,7 @@ mod retained_scene_tests {
                 frozen: None,
                 shared_with_leader: None,
                 chain_from: None,
+                direct_source: None,
                 visible: Vec::new(),
             }));
             if let Some(sh) = mid_shape {
@@ -10306,6 +10450,7 @@ mod retained_scene_tests {
                 frozen: None,
                 shared_with_leader: None,
                 chain_from: None,
+                direct_source: None,
                 visible: Vec::new(),
             }));
             staged
@@ -10430,6 +10575,7 @@ mod retained_scene_tests {
             frozen: None,
             shared_with_leader: None,
             chain_from: None,
+            direct_source: None,
             visible: Vec::new(),
         }));
         rrect_staged.steps.push(Step::Material(MaterialStep {
@@ -10443,6 +10589,7 @@ mod retained_scene_tests {
             frozen: None,
             shared_with_leader: None,
             chain_from: None,
+            direct_source: None,
             visible: Vec::new(),
         }));
         plan_chained_frosts_with(&mut rrect_staged, size, false);

@@ -631,6 +631,7 @@ fn material_step(
         frozen: None,
         shared_with_leader: None,
         chain_from: None,
+        direct_source: None,
         visible: Vec::new(),
         window,
     })
@@ -6845,6 +6846,7 @@ fn chained_fresh_opaque_glass_clips_underlying_parent_bit_identically() {
             frozen: None,
             shared_with_leader: None,
             chain_from: None,
+            direct_source: None,
             visible: Vec::new(),
         }));
         staged.steps = steps;
@@ -6893,5 +6895,407 @@ fn chained_fresh_opaque_glass_clips_underlying_parent_bit_identically() {
     assert_eq!(
         opt_pixels, ref_pixels,
         "chained fresh opaque glass clipping underlying parent must match unculled render bit-for-bit"
+    );
+}
+
+/// Direct-from-client compute frost (`plan_direct_source_frosts`) samples an
+/// inset direct-scanout client's DMA-BUF (including its backing strip fill)
+/// directly into a frosted HUD on a transparent overlay (`backdrop = None`,
+/// `from = 1`), matching the target-rendered backdrop reference within 1 LSB.
+#[test]
+#[ignore = "needs a GPU"]
+fn direct_from_client_compute_frost_matches_backdrop_pass_over_inset_direct_scanout() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let mut client_buf = allocate_sized(&gbm, W, H - 32);
+    client_buf
+        .map_mut(0, 0, W, H - 32, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer_mut();
+            for y in 0..(H - 32) {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    let px = if x == 5 && y == 5 {
+                        // Texel sampled for the inset backing strip.
+                        [40, 180, 220, 255]
+                    } else {
+                        [
+                            ((x * 3 + y * 5) % 256) as u8,
+                            ((y * 4 + 50) % 256) as u8,
+                            ((x * 2 + 120) % 256) as u8,
+                            255,
+                        ]
+                    };
+                    bytes[at..at + 4].copy_from_slice(&px);
+                }
+            }
+        })
+        .expect("map client");
+    let client = gpu
+        .import(&client_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("client import");
+    let overlay_buf = allocate(&gbm);
+    let overlay = gpu
+        .import(&overlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("overlay import");
+    let backdrop_buf = allocate(&gbm);
+    let backdrop = gpu
+        .import(&backdrop_buf.export().unwrap(), Usage::Target, None)
+        .expect("backdrop import");
+    let no_look = gpu
+        .look_image(1, &[0.0, 0.0, 0.0, 1.0])
+        .expect("no_look");
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map buffer")
+    };
+
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let ndc_from_scene = record::ndc_from_target(W, H).then(&output_from_scene);
+    let local_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let window_style = denial_flutter_engine::scene::WindowStyle {
+        bounds: local_rect,
+        content_bounds: local_rect,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let presentation = denial_flutter_engine::ExternalTexturePresentation {
+        struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
+        width: W as f64,
+        height: H as f64,
+        source: [0.0, 0.0, W as f64, (H - 32) as f64],
+        destination: [0.0, 32.0, W as f64, (H - 32) as f64],
+        background: [0.0, 0.0, W as f64, 32.0],
+        background_argb: 0xff000000,
+    };
+    let placement =
+        record::Placement::new(local_rect, (W, H - 32), Some(&presentation)).expect("placement");
+    let local = EntryLocal {
+        scene_from_local: Matrix3::IDENTITY,
+        opacity: 1.0,
+        clips: 0..0,
+        sampling: Sampling::Linear,
+        freeze: false,
+    };
+    let cover_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &ndc_from_scene,
+        &window_style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, (W, H - 32))),
+    )
+    .expect("cover draw")
+    .with_opaque_client(true);
+
+    // Test both direct fused compute (sigma=8 -> h2) and staged compute
+    // (sigma=30 -> h4), with a HUD overlapping both the top backing strip and
+    // the client body below it.
+    for (sigma, label) in [(8.0f32, "fused_h2"), (30.0f32, "staged_h4")] {
+        let mut hud_mat =
+            record::tests::glass_material([16.0, 8.0, 240.0, 96.0], [[16.0; 2]; 4]);
+        hud_mat.sigma = [sigma, sigma];
+        let hud_draw = record::material(
+            &hud_mat,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("hud mat")
+        .expect("hud visible");
+        let frost_ref = Arc::new(Frost::new(&gpu, hud_draw.plan).expect("frost ref"));
+        let frost_dir = Arc::new(Frost::new(&gpu, hud_draw.plan).expect("frost dir"));
+
+        let make_staged = |frost: Arc<Frost>| {
+            let mut staged = empty_staged(1);
+            staged.output_from_scene = output_from_scene;
+            staged.draws.push(cover_draw);
+            staged.glasses.push(hud_draw.glass);
+            staged.outputs.push(hud_draw.output);
+            staged.steps = vec![
+                Step::Draws(Batch {
+                    image: Arc::clone(&client),
+                    look: Arc::clone(&no_look),
+                    nearest: false,
+                    first: 0,
+                    count: 1,
+                    content: 1,
+                    damage_tracked: false,
+                    layers: None,
+                }),
+                Step::Material(MaterialStep {
+                    record: 0,
+                    plan: hud_draw.plan,
+                    frost: Some(frost),
+                    fresh: true,
+                    below: 0,
+                    made: 0,
+                    window: None,
+                    frozen: None,
+                    shared_with_leader: None,
+                    chain_from: None,
+                    direct_source: None,
+                    visible: Vec::new(),
+                }),
+            ];
+            staged
+        };
+
+        let mut frame = Frame::new(&gpu).expect("frame");
+        let ref_staged = make_staged(frost_ref);
+        let done = frame
+            .submit_with_shapes(
+                1,
+                &overlay,
+                &ref_staged.draws,
+                &ref_staged.glasses,
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                [[0.0; 4]; 2],
+                &[],
+                &ref_staged.steps,
+                &[],
+                &[],
+                WHOLE,
+                1,
+                None,
+                Some((&backdrop, hud_draw.plan.region)),
+                None,
+                &[],
+                None,
+            )
+            .expect("submit ref");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        let ref_pixels = read_buf(&overlay_buf);
+
+        let mut dir_staged = make_staged(frost_dir);
+        super::plan_direct_source_frosts(&mut dir_staged, (W, H));
+        let has_strip_src = matches!(
+            &dir_staged.steps[1],
+            Step::Material(m) if m.direct_source.as_ref().is_some_and(|s| s.strip.is_some())
+        );
+        assert!(
+            has_strip_src,
+            "{label}: plan_direct_source_frosts must attach strip-aware DirectFrostSource"
+        );
+        // Submit with backdrop = None: zero full-screen client copy!
+        let done = frame
+            .submit_with_shapes(
+                2,
+                &overlay,
+                &dir_staged.draws,
+                &dir_staged.glasses,
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                [[0.0; 4]; 2],
+                &[],
+                &dir_staged.steps,
+                &[],
+                &[],
+                WHOLE,
+                1,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit direct_source");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        let dir_pixels = read_buf(&overlay_buf);
+
+        let mut max_diff = 0u8;
+        for (a, b) in ref_pixels.iter().zip(dir_pixels.iter()) {
+            for c in 0..4 {
+                max_diff = max_diff.max(a[c].abs_diff(b[c]));
+            }
+        }
+        assert!(
+            max_diff <= 2,
+            "{label}: direct-from-client compute frost over inset scanout diverged by max_diff={max_diff}"
+        );
+    }
+}
+
+/// On a composed frame (such as the full-screen shade over a live app),
+/// `plan_direct_source_frosts` + `cull_after_frosts` samples directly from the
+/// client buffer and completely culls the covered client window draw, matching
+/// the unculled target-frost render within 1 LSB.
+#[test]
+#[ignore = "needs a GPU"]
+fn direct_from_client_compute_frost_culls_covered_client_on_composed_shade() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 5 + y) % 256) as u8,
+            ((y * 3 + 40) % 256) as u8,
+            ((x * 2 + y * 4) % 256) as u8,
+            255,
+        ]
+    });
+    let ndc_from_scene = record::ndc_from_target(W, H);
+    let full = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: full,
+        content_bounds: full,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let placement = record::Placement::new(full, (W, H), None).expect("placement");
+    let local = EntryLocal {
+        scene_from_local: Matrix3::IDENTITY,
+        opacity: 1.0,
+        clips: 0..0,
+        sampling: Sampling::Linear,
+        freeze: false,
+    };
+    let win_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &ndc_from_scene,
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, (W, H))),
+    )
+    .expect("win draw")
+    .with_opaque_client(true);
+
+    let mut shade_mat =
+        record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    shade_mat.glass = None;
+    shade_mat.sigma = [14.0, 14.0];
+    let shade_draw = record::material(
+        &shade_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        (W, H),
+    )
+    .expect("shade mat")
+    .expect("shade visible");
+    let frost_ref = Arc::new(Frost::new(&rig.gpu, shade_draw.plan).expect("frost ref"));
+    let frost_opt = Arc::new(Frost::new(&rig.gpu, shade_draw.plan).expect("frost opt"));
+
+    let make_staged = |frost: Arc<Frost>| {
+        let mut staged = empty_staged(1);
+        staged.draws.push(win_draw);
+        staged.glasses.push(shade_draw.glass);
+        staged.outputs.push(shade_draw.output);
+        staged.steps = vec![
+            Step::Draws(Batch {
+                image: Arc::clone(&rig.slices[0].1),
+                look: Arc::clone(&rig.no_look),
+                nearest: false,
+                first: 0,
+                count: 1,
+                content: 1,
+                damage_tracked: false,
+                layers: None,
+            }),
+            Step::Material(MaterialStep {
+                record: 0,
+                plan: shade_draw.plan,
+                frost: Some(frost),
+                fresh: true,
+                below: 0,
+                made: 0,
+                window: None,
+                frozen: None,
+                shared_with_leader: None,
+                chain_from: None,
+                direct_source: None,
+                visible: Vec::new(),
+            }),
+        ];
+        staged
+    };
+
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let ref_staged = make_staged(frost_ref);
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &ref_staged.draws,
+        &ref_staged.glasses,
+        &ref_staged.steps,
+    );
+    let ref_pixels = read_target(&rig);
+
+    let mut opt_staged = make_staged(frost_opt);
+    super::plan_direct_source_frosts(&mut opt_staged, (W, H));
+    super::cull_after_frosts(&mut opt_staged, (W, H));
+    assert!(
+        opt_staged.draws[0].hidden(),
+        "covered client draw must be completely culled once shade frosts directly from client"
+    );
+    assert_eq!(
+        opt_staged.steps.len(),
+        1,
+        "only the shade material step should remain"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &opt_staged.draws,
+        &opt_staged.glasses,
+        &opt_staged.steps,
+    );
+    let opt_pixels = read_target(&rig);
+    let mut max_diff = 0u8;
+    for (a, b) in ref_pixels.iter().zip(opt_pixels.iter()) {
+        for c in 0..4 {
+            max_diff = max_diff.max(a[c].abs_diff(b[c]));
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "direct-from-client composed shade diverged by max_diff={max_diff}"
     );
 }

@@ -17,7 +17,7 @@ layout(push_constant) uniform FrostFusedPass {
   vec2 origin;
   // Normalized step per frost texel: (+sx / TW, -sy / TH) or (+1 / SW, +1 / SH).
   vec2 pixel_step;
-  // Normalized step between 2x2 bilinear taps: (+2 / TW, -2 / TH).
+  // Normalized step between 2x2 bilinear taps: (+2 / TW, -2 / TH) or source-mapped.
   vec2 tap_step;
   // Active frost level dimensions (width, height).
   uvec2 out_size;
@@ -31,7 +31,15 @@ layout(push_constant) uniform FrostFusedPass {
   // Integer discrete Gaussian radii (0..=12) along X and Y.
   uint rx;
   uint ry;
-  uint _pad;
+  // Bit 0: clamp UVs to uv_limits; bit 1: inset strip fill; bit 2: force opaque alpha.
+  uint flags;
+  // Clamp bounds [min_u, min_v, max_u, max_v] when (flags & 1u) != 0u.
+  vec4 uv_limits;
+  // Optional inset backing strip in normalized UV space when (flags & 2u) != 0u.
+  vec4 strip;
+  // Texel centre filling `strip` when (flags & 2u) != 0u.
+  vec2 strip_texel;
+  uvec2 _pad2;
 }
 pass;
 
@@ -42,62 +50,89 @@ shared uint tile_h[40][17];
 shared float wx[13];
 shared float wy[13];
 
+mediump vec4 sampleDirect(vec2 uv) {
+  if ((pass.flags & 2u) != 0u &&
+      uv.x >= pass.strip.x && uv.y >= pass.strip.y &&
+      uv.x < pass.strip.z && uv.y < pass.strip.w) {
+    return textureLod(source, pass.strip_texel, 0.0);
+  }
+  if ((pass.flags & 1u) != 0u) {
+    uv = clamp(uv, pass.uv_limits.xy, pass.uv_limits.zw);
+  }
+  return textureLod(source, uv, 0.0);
+}
+
 mediump vec4 sampleDownsampled(ivec2 coord) {
   const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
   const vec2 step = pass.tap_step;
-  if (pass.taps.x == 1u && pass.taps.y == 1u) {
-    return textureLod(source, base, 0.0);
-  }
-  if (pass.taps.x == 2u && pass.taps.y == 2u) {
-    const float x1 = base.x + step.x;
-    const float y1 = base.y + step.y;
-    const mediump vec4 sum =
-        textureLod(source, base, 0.0) +
-        textureLod(source, vec2(x1, base.y), 0.0) +
-        textureLod(source, vec2(base.x, y1), 0.0) +
-        textureLod(source, vec2(x1, y1), 0.0);
-    return sum * 0.25;
-  }
-  if (pass.taps.x == 4u && pass.taps.y == 4u) {
-    const float x0 = base.x;
-    const float x1 = base.x + step.x;
-    const float x2 = base.x + step.x * 2.0;
-    const float x3 = base.x + step.x * 3.0;
-    const float y0 = base.y;
-    const float y1 = base.y + step.y;
-    const float y2 = base.y + step.y * 2.0;
-    const float y3 = base.y + step.y * 3.0;
-    const mediump vec4 r0 =
-        textureLod(source, vec2(x0, y0), 0.0) +
-        textureLod(source, vec2(x1, y0), 0.0) +
-        textureLod(source, vec2(x2, y0), 0.0) +
-        textureLod(source, vec2(x3, y0), 0.0);
-    const mediump vec4 r1 =
-        textureLod(source, vec2(x0, y1), 0.0) +
-        textureLod(source, vec2(x1, y1), 0.0) +
-        textureLod(source, vec2(x2, y1), 0.0) +
-        textureLod(source, vec2(x3, y1), 0.0);
-    const mediump vec4 r2 =
-        textureLod(source, vec2(x0, y2), 0.0) +
-        textureLod(source, vec2(x1, y2), 0.0) +
-        textureLod(source, vec2(x2, y2), 0.0) +
-        textureLod(source, vec2(x3, y2), 0.0);
-    const mediump vec4 r3 =
-        textureLod(source, vec2(x0, y3), 0.0) +
-        textureLod(source, vec2(x1, y3), 0.0) +
-        textureLod(source, vec2(x2, y3), 0.0) +
-        textureLod(source, vec2(x3, y3), 0.0);
-    return (r0 + r1 + r2 + r3) * 0.0625;
+  if (pass.flags == 0u) {
+    if (pass.taps.x == 1u && pass.taps.y == 1u) {
+      return textureLod(source, base, 0.0);
+    }
+    if (pass.taps.x == 2u && pass.taps.y == 2u) {
+      const float x1 = base.x + step.x;
+      const float y1 = base.y + step.y;
+      const mediump vec4 sum =
+          textureLod(source, base, 0.0) +
+          textureLod(source, vec2(x1, base.y), 0.0) +
+          textureLod(source, vec2(base.x, y1), 0.0) +
+          textureLod(source, vec2(x1, y1), 0.0);
+      return sum * 0.25;
+    }
+    if (pass.taps.x == 4u && pass.taps.y == 4u) {
+      const float x0 = base.x;
+      const float x1 = base.x + step.x;
+      const float x2 = base.x + step.x * 2.0;
+      const float x3 = base.x + step.x * 3.0;
+      const float y0 = base.y;
+      const float y1 = base.y + step.y;
+      const float y2 = base.y + step.y * 2.0;
+      const float y3 = base.y + step.y * 3.0;
+      const mediump vec4 r0 =
+          textureLod(source, vec2(x0, y0), 0.0) +
+          textureLod(source, vec2(x1, y0), 0.0) +
+          textureLod(source, vec2(x2, y0), 0.0) +
+          textureLod(source, vec2(x3, y0), 0.0);
+      const mediump vec4 r1 =
+          textureLod(source, vec2(x0, y1), 0.0) +
+          textureLod(source, vec2(x1, y1), 0.0) +
+          textureLod(source, vec2(x2, y1), 0.0) +
+          textureLod(source, vec2(x3, y1), 0.0);
+      const mediump vec4 r2 =
+          textureLod(source, vec2(x0, y2), 0.0) +
+          textureLod(source, vec2(x1, y2), 0.0) +
+          textureLod(source, vec2(x2, y2), 0.0) +
+          textureLod(source, vec2(x3, y2), 0.0);
+      const mediump vec4 r3 =
+          textureLod(source, vec2(x0, y3), 0.0) +
+          textureLod(source, vec2(x1, y3), 0.0) +
+          textureLod(source, vec2(x2, y3), 0.0) +
+          textureLod(source, vec2(x3, y3), 0.0);
+      return (r0 + r1 + r2 + r3) * 0.0625;
+    }
+    mediump vec4 sum = vec4(0.0);
+    for (uint iy = 0u; iy < pass.taps.y; ++iy) {
+      const float v = base.y + float(iy) * step.y;
+      for (uint ix = 0u; ix < pass.taps.x; ++ix) {
+        sum += textureLod(source, vec2(base.x + float(ix) * step.x, v), 0.0);
+      }
+    }
+    const mediump float inv_count = pass.inv_count;
+    return sum * inv_count;
   }
   mediump vec4 sum = vec4(0.0);
   for (uint iy = 0u; iy < pass.taps.y; ++iy) {
     const float v = base.y + float(iy) * step.y;
     for (uint ix = 0u; ix < pass.taps.x; ++ix) {
-      sum += textureLod(source, vec2(base.x + float(ix) * step.x, v), 0.0);
+      sum += sampleDirect(vec2(base.x + float(ix) * step.x, v));
     }
   }
   const mediump float inv_count = pass.inv_count;
-  return sum * inv_count;
+  mediump vec4 result = sum * inv_count;
+  if ((pass.flags & 4u) != 0u) {
+    result.a = 1.0;
+  }
+  return result;
 }
 
 void main() {

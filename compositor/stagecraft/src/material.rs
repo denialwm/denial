@@ -18,9 +18,9 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::device::{
-    BlurPass, DownsamplePass, FROST_FORMAT, FrostChainPass, FrostDownsamplePass, FrostFusedPass,
-    Gpu, GpuInner, Image, Program, Step, begin_color_pass, image_barrier, image_barriers,
-    push_compute_constants, push_constants,
+    BlurPass, DirectFrostSource, DownsamplePass, FROST_FORMAT, FrostChainPass, FrostDownsamplePass,
+    FrostFusedPass, Gpu, GpuInner, Image, Program, Step, begin_color_pass, image_barrier,
+    image_barriers, push_compute_constants, push_constants,
 };
 use super::record::{FrostPlan, Glass, GlassFlatPass};
 
@@ -364,6 +364,10 @@ fn downsample_constants(target_size: (u32, u32), plan: &FrostPlan) -> (Downsampl
     (pass, sx == 1 && sy == 1)
 }
 
+const FROST_FLAG_CLAMP: u32 = 1;
+const FROST_FLAG_STRIP: u32 = 2;
+const FROST_FLAG_FORCE_OPAQUE: u32 = 4;
+
 fn downsample_compute_constants(target_size: (u32, u32), plan: &FrostPlan) -> FrostDownsamplePass {
     let (width, height) = plan.level_size(plan.levels() - 1);
     let [left, top, ..] = plan.covered();
@@ -380,7 +384,51 @@ fn downsample_compute_constants(target_size: (u32, u32), plan: &FrostPlan) -> Fr
         out_size: [width, height],
         taps: [nx, ny],
         inv_count: 1.0 / (nx * ny) as f32,
-        _pad: 0,
+        flags: 0,
+        uv_limits: [0.0; 4],
+        strip: [0.0; 4],
+        strip_texel: [0.0; 2],
+        _pad2: [0; 2],
+    }
+}
+
+fn direct_source_downsample_constants(
+    src: &DirectFrostSource,
+    plan: &FrostPlan,
+) -> FrostDownsamplePass {
+    let (width, height) = plan.level_size(plan.levels() - 1);
+    let [left, top, ..] = plan.covered();
+    let (sx, sy) = downsample_steps(plan);
+    let nx = (sx / 2).max(1);
+    let ny = (sy / 2).max(1);
+    let off_x = if sx == 1 { 0.5 } else { 1.0 };
+    let off_y = if sy == 1 { 0.5 } else { 1.0 };
+    let (strip, strip_texel, strip_flag) = match src.strip {
+        Some((s, t)) => (s, t, FROST_FLAG_STRIP),
+        None => ([0.0; 4], [0.0; 2], 0),
+    };
+    let flags = FROST_FLAG_CLAMP
+        | strip_flag
+        | if src.force_opaque {
+            FROST_FLAG_FORCE_OPAQUE
+        } else {
+            0
+        };
+    FrostDownsamplePass {
+        origin: [
+            src.origin[0] + (left + off_x) * src.scale[0],
+            src.origin[1] + (top + off_y) * src.scale[1],
+        ],
+        pixel_step: [sx as f32 * src.scale[0], sy as f32 * src.scale[1]],
+        tap_step: [2.0 * src.scale[0], 2.0 * src.scale[1]],
+        out_size: [width, height],
+        taps: [nx, ny],
+        inv_count: 1.0 / (nx * ny) as f32,
+        flags,
+        uv_limits: src.uv_limits,
+        strip,
+        strip_texel,
+        _pad2: [0; 2],
     }
 }
 
@@ -404,7 +452,32 @@ fn fused_compute_constants(target_size: (u32, u32), plan: &FrostPlan) -> FrostFu
         sigma_y: plan.sigma[1].max(0.0001),
         rx: plan.radius[0].clamp(0.0, MAX_COMPUTE_RADIUS).floor() as u32,
         ry: plan.radius[1].clamp(0.0, MAX_COMPUTE_RADIUS).floor() as u32,
-        _pad: 0,
+        flags: 0,
+        uv_limits: [0.0; 4],
+        strip: [0.0; 4],
+        strip_texel: [0.0; 2],
+        _pad2: [0; 2],
+    }
+}
+
+fn direct_source_fused_constants(src: &DirectFrostSource, plan: &FrostPlan) -> FrostFusedPass {
+    let ds = direct_source_downsample_constants(src, plan);
+    FrostFusedPass {
+        origin: ds.origin,
+        pixel_step: ds.pixel_step,
+        tap_step: ds.tap_step,
+        out_size: ds.out_size,
+        taps: ds.taps,
+        inv_count: ds.inv_count,
+        sigma_x: plan.sigma[0].max(0.0001),
+        sigma_y: plan.sigma[1].max(0.0001),
+        rx: plan.radius[0].clamp(0.0, MAX_COMPUTE_RADIUS).floor() as u32,
+        ry: plan.radius[1].clamp(0.0, MAX_COMPUTE_RADIUS).floor() as u32,
+        flags: ds.flags,
+        uv_limits: ds.uv_limits,
+        strip: ds.strip,
+        strip_texel: ds.strip_texel,
+        _pad2: [0; 2],
     }
 }
 
@@ -424,7 +497,11 @@ fn staged_blur_compute_constants(storage: (u32, u32), plan: &FrostPlan) -> Frost
         sigma_y: plan.sigma[1].max(0.0001),
         rx: plan.radius[0].clamp(0.0, MAX_COMPUTE_RADIUS).floor() as u32,
         ry: plan.radius[1].clamp(0.0, MAX_COMPUTE_RADIUS).floor() as u32,
-        _pad: 0,
+        flags: 0,
+        uv_limits: [0.0; 4],
+        strip: [0.0; 4],
+        strip_texel: [0.0; 2],
+        _pad2: [0; 2],
     }
 }
 
@@ -483,7 +560,7 @@ pub(super) fn chain_compute_constants(
 }
 
 /// Dispatches a compute shader sharing `gpu.frost_compute_layout` from `src`
-/// (`SHADER_READ_ONLY_OPTIMAL`) into `dst` (`GENERAL`).
+/// (in `src_layout`) into `dst` (`GENERAL`).
 ///
 /// # Safety
 /// `command` is recording outside rendering, the matching compute pipeline is
@@ -492,6 +569,7 @@ unsafe fn dispatch_frost_compute<T: Copy>(
     gpu: &GpuInner,
     command: vk::CommandBuffer,
     src: &Image,
+    src_layout: vk::ImageLayout,
     dst: &Image,
     constants: &T,
     groups: (u32, u32),
@@ -500,7 +578,7 @@ unsafe fn dispatch_frost_compute<T: Copy>(
     let src_info = [vk::DescriptorImageInfo::default()
         .sampler(gpu.samplers[1])
         .image_view(src.view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        .image_layout(src_layout)];
     let dst_info = [vk::DescriptorImageInfo::default()
         .image_view(dst.view)
         .image_layout(vk::ImageLayout::GENERAL)];
@@ -550,6 +628,7 @@ unsafe fn dispatch_downsample_compute(
             gpu,
             command,
             target,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             scratch,
             &constants,
             (width.div_ceil(8), height.div_ceil(8)),
@@ -578,6 +657,7 @@ unsafe fn dispatch_fused_compute(
             gpu,
             command,
             target,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             &frost.tile,
             &constants,
             (width.div_ceil(16), height.div_ceil(16)),
@@ -607,6 +687,7 @@ unsafe fn dispatch_staged_blur_compute(
             gpu,
             command,
             scratch,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             &frost.tile,
             &constants,
             (width.div_ceil(16), height.div_ceil(16)),
@@ -1117,6 +1198,7 @@ pub(super) unsafe fn record_chained_batch(
                 gpu,
                 command,
                 &parent_frost.tile,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 &child_frost.tile,
                 &constants,
                 (width.div_ceil(16), height.div_ceil(16)),
@@ -1130,6 +1212,140 @@ pub(super) unsafe fn record_chained_batch(
             unreachable!("non-material step in chained frost batch");
         };
         let frost = material.frost.as_deref().expect("checked by caller");
+        barriers.push(barrier(frost.tile.image, STORAGE_COMPUTE, SAMPLED_BOTH));
+    }
+    // SAFETY: upheld by caller.
+    unsafe { image_barriers(d, command, barriers.as_slice()) };
+    Ok(())
+}
+
+/// Records fresh compute frosts directly from their `DirectFrostSource` images
+/// (e.g. an opaque client DMA-BUF or static wallpaper underlay) without
+/// drawing the source to the render target first.
+///
+/// # Safety
+/// `command` is recording outside rendering, every `DirectFrostSource::image`
+/// is live in its `sampled_layout` visible to `COMPUTE_SHADER`, and every
+/// handle stays alive until the submission completes.
+pub(super) unsafe fn record_direct_source_batch(
+    gpu: &GpuInner,
+    command: vk::CommandBuffer,
+    steps: &[Step],
+    batch: &[usize],
+    barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let d = &gpu.device;
+    let item = |index: usize| -> (&Frost, &FrostPlan, &DirectFrostSource) {
+        match &steps[index] {
+            Step::Material(m) => (
+                m.frost.as_deref().expect("direct source frost present"),
+                &m.plan,
+                m.direct_source
+                    .as_ref()
+                    .expect("direct source descriptor present"),
+            ),
+            _ => unreachable!("non-material step in direct source frost batch"),
+        }
+    };
+    let any_staged = batch.iter().any(|&idx| uses_staged_compute(item(idx).1));
+
+    // Stage 1: transition scratch (for staged h3/h4) or tile (for direct fused)
+    // to GENERAL for compute storage writes.
+    barriers.clear();
+    barriers.reserve(batch.len());
+    for &idx in batch {
+        let (frost, plan, _) = item(idx);
+        if uses_staged_compute(plan) {
+            let scratch = frost
+                .scratch
+                .as_ref()
+                .expect("staged direct-source compute frost has scratch");
+            barriers.push(barrier(scratch.image, DISCARDED, STORAGE_COMPUTE));
+        } else {
+            barriers.push(barrier(frost.tile.image, DISCARDED, STORAGE_COMPUTE));
+        }
+    }
+    // SAFETY: upheld by caller.
+    unsafe { image_barriers(d, command, barriers.as_slice()) };
+
+    if any_staged {
+        let downsample_compute = gpu.frost_downsample_pipeline()?;
+        // SAFETY: upheld by caller.
+        unsafe {
+            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, downsample_compute);
+            for &idx in batch {
+                let (frost, plan, src) = item(idx);
+                if !uses_staged_compute(plan) {
+                    continue;
+                }
+                let scratch = frost
+                    .scratch
+                    .as_deref()
+                    .expect("staged direct-source compute frost has scratch");
+                let constants = direct_source_downsample_constants(src, plan);
+                let [width, height] = constants.out_size;
+                dispatch_frost_compute(
+                    gpu,
+                    command,
+                    &src.image,
+                    src.image.sampled_layout,
+                    scratch,
+                    &constants,
+                    (width.div_ceil(8), height.div_ceil(8)),
+                );
+            }
+        }
+        barriers.clear();
+        for &idx in batch {
+            let (frost, plan, _) = item(idx);
+            if !uses_staged_compute(plan) {
+                continue;
+            }
+            let scratch = frost
+                .scratch
+                .as_ref()
+                .expect("staged direct-source compute frost has scratch");
+            barriers.push(barrier(scratch.image, STORAGE_COMPUTE, SAMPLED_COMPUTE));
+            barriers.push(barrier(frost.tile.image, DISCARDED, STORAGE_COMPUTE));
+        }
+        // SAFETY: upheld by caller.
+        unsafe { image_barriers(d, command, barriers.as_slice()) };
+    }
+
+    let compute = gpu.frost_compute_pipeline()?;
+    // SAFETY: upheld by caller.
+    unsafe {
+        d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute);
+        for &idx in batch {
+            let (frost, plan, src) = item(idx);
+            if uses_staged_compute(plan) {
+                let scratch = frost
+                    .scratch
+                    .as_deref()
+                    .expect("staged direct-source compute frost has scratch");
+                dispatch_staged_blur_compute(gpu, command, scratch, frost, plan);
+            } else {
+                let constants = direct_source_fused_constants(src, plan);
+                let [width, height] = constants.out_size;
+                dispatch_frost_compute(
+                    gpu,
+                    command,
+                    &src.image,
+                    src.image.sampled_layout,
+                    &frost.tile,
+                    &constants,
+                    (width.div_ceil(16), height.div_ceil(16)),
+                );
+            }
+        }
+    }
+
+    barriers.clear();
+    for &idx in batch {
+        let (frost, _, _) = item(idx);
         barriers.push(barrier(frost.tile.image, STORAGE_COMPUTE, SAMPLED_BOTH));
     }
     // SAFETY: upheld by caller.

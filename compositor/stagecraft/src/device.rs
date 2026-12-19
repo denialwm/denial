@@ -424,7 +424,7 @@ pub(super) struct DownsamplePass {
 const _: () = assert!(std::mem::size_of::<DownsamplePass>() == 40);
 
 /// The fused compute frost pass's push constants (`FrostFusedPass` in
-/// `frost_fused.comp`): 64 bytes.
+/// `frost_fused.comp`): 112 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrostFusedPass {
@@ -438,12 +438,16 @@ pub(super) struct FrostFusedPass {
     pub(super) sigma_y: f32,
     pub(super) rx: u32,
     pub(super) ry: u32,
-    pub(super) _pad: u32,
+    pub(super) flags: u32,
+    pub(super) uv_limits: [f32; 4],
+    pub(super) strip: [f32; 4],
+    pub(super) strip_texel: [f32; 2],
+    pub(super) _pad2: [u32; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<FrostFusedPass>() == 64);
+const _: () = assert!(std::mem::size_of::<FrostFusedPass>() == 112);
 
-/// Push constants for `frost_downsample.comp`: 48 bytes.
+/// Push constants for `frost_downsample.comp`: 96 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrostDownsamplePass {
@@ -453,10 +457,14 @@ pub(super) struct FrostDownsamplePass {
     pub(super) out_size: [u32; 2],
     pub(super) taps: [u32; 2],
     pub(super) inv_count: f32,
-    pub(super) _pad: u32,
+    pub(super) flags: u32,
+    pub(super) uv_limits: [f32; 4],
+    pub(super) strip: [f32; 4],
+    pub(super) strip_texel: [f32; 2],
+    pub(super) _pad2: [u32; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<FrostDownsamplePass>() == 48);
+const _: () = assert!(std::mem::size_of::<FrostDownsamplePass>() == 96);
 
 /// Push constants for `frost_chain.comp`: 120 bytes (within 128-byte core min).
 #[repr(C)]
@@ -3628,6 +3636,25 @@ pub(super) struct FrostChain {
     pub(super) extra_overlay: [f32; 4],
 }
 
+/// Direct compute frost source: samples a covering opaque client window or
+/// image directly via `frost_downsample.comp` / `frost_fused.comp` without
+/// rendering the source into the render target or backdrop buffer first.
+#[derive(Clone)]
+pub(super) struct DirectFrostSource {
+    pub(super) image: Arc<Image>,
+    /// Linear mapping from Stagecraft bottom-up target pixels `(tx, ty)` to
+    /// normalized source UV: `u = origin[0] + tx * scale[0]`,
+    /// `v = origin[1] + ty * scale[1]`.
+    pub(super) origin: [f32; 2],
+    pub(super) scale: [f32; 2],
+    /// Normalized clamp bounds `[min_u, min_v, max_u, max_v]`.
+    pub(super) uv_limits: [f32; 4],
+    /// Optional inset backing strip in normalized UV space + fill texel center.
+    pub(super) strip: Option<([f32; 4], [f32; 2])>,
+    /// Force output alpha to 1.0 (opaque client surface in an alpha format).
+    pub(super) force_opaque: bool,
+}
+
 /// A material: its frost (made first when `fresh`), then its glass record.
 pub(super) struct MaterialStep {
     /// Index of its glass record; also its order among the frame's
@@ -3655,6 +3682,10 @@ pub(super) struct MaterialStep {
     /// earlier covering opaque-flat material's frost tile (`frost_chain.comp`),
     /// avoiding a target render-pass split and full-resolution downsample.
     pub(super) chain_from: Option<FrostChain>,
+    /// When set on a fresh material, computes its frost directly from a single
+    /// covering opaque client or underlay image (`frost_downsample.comp` /
+    /// `frost_fused.comp`) without drawing that source to the target first.
+    pub(super) direct_source: Option<DirectFrostSource>,
     /// Target-space visible scissor rects set by `cull_after_frosts` when a
     /// cached material is partially covered by opaque cached glass above it.
     /// Empty means unclipped (draw the whole material).
@@ -3900,7 +3931,10 @@ unsafe fn record_merges(
                 )
                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                )
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
             }
         }));
@@ -5327,13 +5361,32 @@ impl Frame {
                 }) => [Some(&window.image), Some(&window.look)],
                 _ => [None, None],
             };
-            for image in images.into_iter().chain(window).flatten() {
+            let direct_src = match step {
+                Step::Material(MaterialStep {
+                    direct_source: Some(src),
+                    ..
+                }) => Some(&src.image),
+                _ => None,
+            };
+            for image in images
+                .into_iter()
+                .chain(window)
+                .chain(std::iter::once(direct_src))
+                .flatten()
+            {
                 retain_image(&mut self.keep, image);
             }
         }
-        let fresh_frost = steps
-            .iter()
-            .any(|step| matches!(step, Step::Material(material) if material.fresh));
+        let fresh_frost = steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::Material(material)
+                    if material.fresh
+                        && material.frozen.is_none()
+                        && material.chain_from.is_none()
+                        && material.direct_source.is_none()
+            )
+        });
         if fresh_frost && !backdrop.map_or(target, |(image, _)| image).copyable {
             return Err("Stagecraft: materials on a target it cannot copy".into());
         }
@@ -5368,13 +5421,19 @@ impl Frame {
                 barrier
                     .src_queue_family_index(foreign)
                     .dst_queue_family_index(gpu.family)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    )
                     .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
             } else {
                 barrier
                     .src_queue_family_index(gpu.family)
                     .dst_queue_family_index(foreign)
-                    .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .src_stage_mask(
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    )
             }
         };
         let target_acquire = if repair.is_some() {
@@ -5589,7 +5648,10 @@ impl Frame {
                 memory_barriers[memory_barrier_count] = vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                     .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    )
                     .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ);
                 memory_barrier_count += 1;
             }
@@ -6171,7 +6233,10 @@ unsafe fn submit_async_uploads(
                 )
                 .src_queue_family_index(uq.family)
                 .dst_queue_family_index(gpu.family)
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                )
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
             );
         } else {
@@ -6384,7 +6449,10 @@ unsafe fn record_uploads(
             )
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
             .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
         );
     }
@@ -6845,11 +6913,14 @@ impl<'a> PassRecorder<'a> {
             return false;
         }
         let scene = self.scene;
+        let prebuilt = |m: &MaterialStep| {
+            !m.fresh
+                || m.frozen.is_some()
+                || (self.frosts && (m.direct_source.is_some() || m.chain_from.is_some()))
+        };
         match steps.first() {
             Some(Step::Material(m))
-                if (!m.fresh || m.frozen.is_some())
-                    && m.visible.is_empty()
-                    && m.window.is_some() =>
+                if prebuilt(m) && m.visible.is_empty() && m.window.is_some() =>
             {
                 let window = m.window.as_ref().unwrap();
                 window.layers.is_none()
@@ -6865,9 +6936,7 @@ impl<'a> PassRecorder<'a> {
                         .any(|c| super::record::pixels_contain(c, area_rect))
             }
             Some(Step::Material(m))
-                if (!m.fresh || m.frozen.is_some())
-                    && m.visible.is_empty()
-                    && m.window.is_none() =>
+                if prebuilt(m) && m.visible.is_empty() && m.window.is_none() =>
             {
                 self.opaque_flat_interior(m.record)
                     .is_some_and(|c| super::record::pixels_contain(c, area_rect))
@@ -8039,6 +8108,46 @@ impl<'a> PassRecorder<'a> {
         Ok(())
     }
 
+    /// Dispatches fresh compute frosts that sample directly from an opaque
+    /// client window or underlay image (`m.direct_source.is_some()`) before
+    /// the render pass starts, avoiding a target draw + barrier + reload.
+    unsafe fn record_direct_source_frosts(
+        &mut self,
+        steps: &[Step],
+        frost_done: &mut [bool],
+        direct_materials: &mut Vec<usize>,
+        barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+    ) -> Result<()> {
+        direct_materials.clear();
+        for (idx, step) in steps.iter().enumerate() {
+            if let Step::Material(m) = step
+                && m.fresh
+                && m.frozen.is_none()
+                && m.direct_source.is_some()
+                && !frost_done[idx]
+            {
+                direct_materials.push(idx);
+                frost_done[idx] = true;
+            }
+        }
+        if direct_materials.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: recording outside rendering; all source images were acquired
+        // for COMPUTE_SHADER reads before `record_into`.
+        unsafe {
+            material::record_direct_source_batch(
+                self.gpu,
+                self.command,
+                steps,
+                direct_materials,
+                barriers,
+            )?;
+            self.stamps.stamp(Some(gpu_timing::FROST));
+        }
+        Ok(())
+    }
+
     /// Dispatches one or more topological waves of chained compute frosts
     /// (`frost_chain.comp`) whose parent materials are already finished
     /// (cached or marked in `frost_done`), outside any active render pass.
@@ -8338,11 +8447,18 @@ impl<'a> PassRecorder<'a> {
         };
         scratch.frost_done.clear();
         scratch.frost_done.resize(steps.len(), false);
-        // SAFETY: recording outside rendering; compute any fresh chained frosts
-        // whose covering parent material is already cached so they never split
-        // the main render pass.
+        // SAFETY: recording outside rendering; compute direct-source frosts
+        // (sampling client/underlay images directly) and then any chained
+        // frosts whose parents are already cached or just completed, so none
+        // of them split the main render pass.
         if frosts {
             unsafe {
+                self.record_direct_source_frosts(
+                    steps,
+                    &mut scratch.frost_done,
+                    &mut scratch.batch_materials,
+                    &mut scratch.material_barriers,
+                )?;
                 self.record_ready_chained_frosts(
                     steps,
                     &mut scratch.frost_done,
@@ -8360,6 +8476,7 @@ impl<'a> PassRecorder<'a> {
                             if m.fresh
                                 && m.frozen.is_none()
                                 && m.chain_from.is_none()
+                                && m.direct_source.is_none()
                                 && !scratch.frost_done[idx]
                     )
                 })
@@ -8505,6 +8622,7 @@ impl<'a> PassRecorder<'a> {
                                         && other.fresh
                                         && other.frozen.is_none()
                                         && other.chain_from.is_none()
+                                        && other.direct_source.is_none()
                                         && !scratch.frost_done[later_index]
                                         && !scratch.written.iter().any(|&w| {
                                             super::record::pixels_overlap(w, other.plan.region)
@@ -8530,6 +8648,7 @@ impl<'a> PassRecorder<'a> {
                                             if m.fresh
                                                 && m.frozen.is_none()
                                                 && m.chain_from.is_none()
+                                                && m.direct_source.is_none()
                                                 && !scratch.frost_done[idx]
                                     )
                                 });
