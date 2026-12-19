@@ -1,6 +1,8 @@
 import 'dart:async' show Timer;
+import 'dart:io' show File;
 
 import 'package:denial_flutter_sdk/localization.dart';
+import 'package:denial_flutter_sdk/shell.dart' show EncryptedHome;
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:flutter/widgets.dart';
@@ -59,7 +61,11 @@ class _EncryptedHomeUnlockState extends ConsumerState<EncryptedHomeUnlock> {
     if (_done) {
       return;
     }
-    if (authentication.synchronized && !authentication.locked) {
+    // The home is open once the session is and the encryption service has
+    // dropped its marker; a session not yet locked at start is not enough.
+    if (authentication.synchronized &&
+        !authentication.locked &&
+        !File(EncryptedHome.lockedMarker).existsSync()) {
       _done = true;
       widget.unlocked();
       return;

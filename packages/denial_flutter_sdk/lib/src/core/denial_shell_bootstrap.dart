@@ -232,6 +232,9 @@ Future<void> runDenialShell({
     final unlocked = Completer<void>();
     runApp(
       ProviderScope(
+        // Its own key: the shell's scope below replaces this one instead of
+        // updating it, which Riverpod refuses for changed overrides.
+        key: const ValueKey('denial.encrypted-home-unlock'),
         overrides: [startupEnvironmentProvider.overrideWithValue(environment)],
         child: unlockView(() {
           if (!unlocked.isCompleted) {

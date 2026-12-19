@@ -849,7 +849,8 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                 .as_ref()
                 .map(OutputControlServer::socket_path_os_string),
             options.work_area.clone(),
-            options.start_locked,
+            // A locked encrypted home opens only with the PIN.
+            options.start_locked || crate::authentication::home_key::locked(),
         )?)
     } else {
         None
