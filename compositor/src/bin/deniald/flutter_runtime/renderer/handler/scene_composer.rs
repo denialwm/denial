@@ -580,7 +580,7 @@ impl FlutterGlHandler {
         );
         let result = match outcome {
             Ok(SubmitOutcome::Unchanged) => {
-                if direct.is_none() {
+                if direct.as_ref().is_none_or(|d| d.strip.is_some()) {
                     lock(&self.retained_color_states).insert(view_id, color_state);
                 } else {
                     lock(&self.retained_color_states).remove(&view_id);
@@ -588,7 +588,7 @@ impl FlutterGlHandler {
                 Ok(ComposerSubmit::Unchanged)
             }
             Ok(SubmitOutcome::Submitted(submitted)) => {
-                if direct.is_none() {
+                if direct.as_ref().is_none_or(|d| d.strip.is_some()) {
                     lock(&self.retained_color_states).insert(view_id, color_state);
                 } else {
                     lock(&self.retained_color_states).remove(&view_id);
