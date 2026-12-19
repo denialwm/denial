@@ -17,11 +17,13 @@ import 'package:denial_flutter_sdk/settings.dart';
 /// `HELPER USERNAME FULL_NAME DEVICE_NAME LANGUAGE TIME_ZONE`, reads the
 /// password from its first line of input and the lock PIN, six digits or
 /// empty, from its second. Its status: 0 made; 4 made, but a system setting
-/// (name, time zone, language, the folders' encryption) failed; 5 made, but
-/// the PIN was not set; 3 an account already exists; 2 it refused what it was given; anything else the
-/// account was not made. `HELPER --fingerprint` runs the fingerprint session
-/// for that account ([FingerprintSettingsSession]); `HELPER --start` starts
-/// the session again as it.
+/// (name, time zone, language) failed; 5 made, but the PIN was not set; 3 an
+/// account already exists; 2 it refused what it was given; anything else the
+/// account was not made. `HELPER --encrypt` then encrypts the account's
+/// folders ([encryptFirstUser]), `HELPER --recovery-key` makes their recovery
+/// key ([makeRecoveryKey]), `HELPER --fingerprint` runs the fingerprint
+/// session for that account ([FingerprintSettingsSession]); `HELPER --start`
+/// starts the session again as it.
 final firstUserHelperProvider = Provider<String?>((ref) {
   final helper = ref
       .watch(runtimePathsProvider)
@@ -127,6 +129,69 @@ Future<FirstUserResult> makeFirstUser(
     126 || 127 => const FirstUserResult(FirstUserOutcome.notAllowed),
     _ => FirstUserResult(FirstUserOutcome.failed, message),
   };
+}
+
+enum EncryptionOutcome {
+  /// The account's folders are encrypted.
+  encrypted,
+
+  /// The device has no encryption to offer: setup goes on as before.
+  unavailable,
+
+  /// The device's TrustZone did not take the key; the folders stay plain.
+  trustZone,
+
+  /// Encrypting failed otherwise; the folders stay plain.
+  failed,
+}
+
+class EncryptionResult {
+  const EncryptionResult(this.outcome, [this.message = '']);
+
+  final EncryptionOutcome outcome;
+
+  /// The helper's own words, when it failed.
+  final String message;
+}
+
+/// Encrypts the home and Android data of the account the helper made, the
+/// key sealed with [pin], the account's lock PIN (empty while it has none).
+/// Run again after a failure, it goes on where it stopped.
+Future<EncryptionResult> encryptFirstUser(String helper, String pin) async {
+  final Process process;
+  try {
+    process = await Process.start('pkexec', [helper, '--encrypt']);
+  } on ProcessException catch (error) {
+    return EncryptionResult(EncryptionOutcome.failed, error.message);
+  }
+  final stderr = process.stderr.transform(utf8.decoder).join();
+  unawaited(process.stdout.drain<void>());
+  process.stdin.writeln(pin);
+  await process.stdin.close();
+  final status = await process.exitCode;
+  final message = (await stderr).trim();
+  return switch (status) {
+    0 => const EncryptionResult(EncryptionOutcome.encrypted),
+    7 => const EncryptionResult(EncryptionOutcome.unavailable),
+    6 => EncryptionResult(EncryptionOutcome.trustZone, message),
+    _ => EncryptionResult(EncryptionOutcome.failed, message),
+  };
+}
+
+/// Makes the recovery key of the account's encrypted folders, once: its 48
+/// digits in groups of six, or null and the helper's words when it could
+/// not.
+Future<({String? key, String message})> makeRecoveryKey(String helper) async {
+  try {
+    final result = await Process.run('pkexec', [helper, '--recovery-key']);
+    final key = '${result.stdout}'.trim();
+    if (result.exitCode == 0 && RegExp(r'^\d{6}(-\d{6}){7}$').hasMatch(key)) {
+      return (key: key, message: '');
+    }
+    return (key: null, message: '${result.stderr}'.trim());
+  } on ProcessException catch (error) {
+    return (key: null, message: error.message);
+  }
 }
 
 /// The fingerprint session for the account the helper made.

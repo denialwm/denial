@@ -9763,6 +9763,84 @@ abstract class AppLocalizations {
   /// **'The account was not made: {reason}'**
   String setupFailed(String reason);
 
+  /// First-boot setup: title of the step shown when encrypting the new account's home and Android data failed.
+  ///
+  /// In en, this message translates to:
+  /// **'Your data is not encrypted'**
+  String get setupEncryptionTitle;
+
+  /// First-boot setup: the device's TrustZone did not take the encryption key; asks whether to go on without encryption.
+  ///
+  /// In en, this message translates to:
+  /// **'This device’s TrustZone, the part of its chip that keeps the encryption key, does not seem to work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.'**
+  String get setupEncryptionTrustZone;
+
+  /// First-boot setup: encrypting the account's data failed for another reason; asks whether to go on without encryption.
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypting your data did not work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.'**
+  String get setupEncryptionFailed;
+
+  /// First-boot setup: button that goes on with the account's data not encrypted.
+  ///
+  /// In en, this message translates to:
+  /// **'Without encryption'**
+  String get setupEncryptionSkip;
+
+  /// First-boot setup: button that tries encrypting the account's data again.
+  ///
+  /// In en, this message translates to:
+  /// **'Try again'**
+  String get setupEncryptionRetry;
+
+  /// First-boot setup: title of the optional recovery key step.
+  ///
+  /// In en, this message translates to:
+  /// **'Recovery key'**
+  String get setupRecoveryTitle;
+
+  /// First-boot setup: what a recovery key is for, and that skipping it makes none.
+  ///
+  /// In en, this message translates to:
+  /// **'If the PIN ever stops opening your data, for example after Android or a firmware update clears the device’s TrustZone, a recovery key still opens it. Anyone who has the key can open your data too: skip it and none is made.'**
+  String get setupRecoveryBody;
+
+  /// First-boot setup: shown with the recovery key's digits.
+  ///
+  /// In en, this message translates to:
+  /// **'Write these 48 digits down and keep them away from the device. They show only now, and the device keeps no copy.'**
+  String get setupRecoveryWriteDown;
+
+  /// First-boot setup: button that goes on without making a recovery key.
+  ///
+  /// In en, this message translates to:
+  /// **'No recovery key'**
+  String get setupRecoverySkip;
+
+  /// First-boot setup: button that makes the recovery key.
+  ///
+  /// In en, this message translates to:
+  /// **'Create one'**
+  String get setupRecoveryCreate;
+
+  /// First-boot setup: button under the shown recovery key that goes on.
+  ///
+  /// In en, this message translates to:
+  /// **'I wrote it down'**
+  String get setupRecoveryDone;
+
+  /// First-boot setup: under the encryption question; reason is the helper's message.
+  ///
+  /// In en, this message translates to:
+  /// **'What went wrong: {reason}'**
+  String setupEncryptionReason(String reason);
+
+  /// First-boot setup: making the recovery key failed; reason is the helper's message.
+  ///
+  /// In en, this message translates to:
+  /// **'The recovery key was not made: {reason}'**
+  String setupRecoveryFailed(String reason);
+
   /// Title of the sheet an application opens to ask for the screen lock, when it gives no title of its own.
   ///
   /// In en, this message translates to:

@@ -5472,6 +5472,53 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get setupEncryptionTitle => 'Your data is not encrypted';
+
+  @override
+  String get setupEncryptionTrustZone =>
+      'This device’s TrustZone, the part of its chip that keeps the encryption key, does not seem to work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.';
+
+  @override
+  String get setupEncryptionFailed =>
+      'Encrypting your data did not work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.';
+
+  @override
+  String get setupEncryptionSkip => 'Without encryption';
+
+  @override
+  String get setupEncryptionRetry => 'Try again';
+
+  @override
+  String get setupRecoveryTitle => 'Recovery key';
+
+  @override
+  String get setupRecoveryBody =>
+      'If the PIN ever stops opening your data, for example after Android or a firmware update clears the device’s TrustZone, a recovery key still opens it. Anyone who has the key can open your data too: skip it and none is made.';
+
+  @override
+  String get setupRecoveryWriteDown =>
+      'Write these 48 digits down and keep them away from the device. They show only now, and the device keeps no copy.';
+
+  @override
+  String get setupRecoverySkip => 'No recovery key';
+
+  @override
+  String get setupRecoveryCreate => 'Create one';
+
+  @override
+  String get setupRecoveryDone => 'I wrote it down';
+
+  @override
+  String setupEncryptionReason(String reason) {
+    return 'What went wrong: $reason';
+  }
+
+  @override
+  String setupRecoveryFailed(String reason) {
+    return 'The recovery key was not made: $reason';
+  }
+
+  @override
   String get userVerificationTitle => 'Confirm it’s you';
 
   @override

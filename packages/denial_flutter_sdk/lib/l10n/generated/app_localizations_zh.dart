@@ -5209,6 +5209,53 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get setupEncryptionTitle => '你的数据未加密';
+
+  @override
+  String get setupEncryptionTrustZone =>
+      '这台设备的 TrustZone（芯片中保管加密密钥的部分）似乎无法工作。要不加密继续吗？这样，拿到设备的任何人都可能读取你的数据。之后可以在设置中查看如何加密。';
+
+  @override
+  String get setupEncryptionFailed =>
+      '加密你的数据失败。要不加密继续吗？这样，拿到设备的任何人都可能读取你的数据。之后可以在设置中查看如何加密。';
+
+  @override
+  String get setupEncryptionSkip => '不加密';
+
+  @override
+  String get setupEncryptionRetry => '重试';
+
+  @override
+  String get setupRecoveryTitle => '恢复密钥';
+
+  @override
+  String get setupRecoveryBody =>
+      '如果 PIN 某天无法再打开你的数据，例如 Android 或固件更新清除了设备的 TrustZone，恢复密钥仍能打开它。任何拿到这个密钥的人也能打开你的数据：跳过则不会生成。';
+
+  @override
+  String get setupRecoveryWriteDown =>
+      '请写下这 48 位数字，并把它们存放在设备以外的地方。它们只在此刻显示，设备上不保留副本。';
+
+  @override
+  String get setupRecoverySkip => '不要恢复密钥';
+
+  @override
+  String get setupRecoveryCreate => '生成';
+
+  @override
+  String get setupRecoveryDone => '我已写下';
+
+  @override
+  String setupEncryptionReason(String reason) {
+    return '出错原因：$reason';
+  }
+
+  @override
+  String setupRecoveryFailed(String reason) {
+    return '未能生成恢复密钥：$reason';
+  }
+
+  @override
   String get userVerificationTitle => '确认是你本人';
 
   @override
