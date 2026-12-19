@@ -9,14 +9,13 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../desktop_plugin_window_frame.dart' show DesktopFrameScale;
-import '../desktop_window_frame_painter.dart' show desktopWindowBorderColor;
 import 'caption_button.dart';
 import 'double_click.dart';
 import 'frame_colors.dart';
 import 'resize_zone.dart';
 
-/// One window's frame: the border, and a title bar with the application's
-/// icon, the title and the caption buttons.
+/// One window's frame: a title bar with the application's icon, the title
+/// and the caption buttons. The desktop paints the border outside it.
 ///
 /// Everything it does to the window is one of the compositor's own calls. The
 /// desktop then shows what the compositor did; the frame keeps no window
@@ -77,32 +76,22 @@ class _WindowsWindowFrameState extends ConsumerState<WindowsWindowFrame> {
     final theme = context.shellTheme;
     final colors = WindowFrameColors.of(theme.brightness, active: frame.active);
     final title = _window.title.isEmpty ? _window.appId : _window.title;
-    // The border above the title bar is as wide as the one beside it. A
-    // maximized window has no side margins and so no border.
+    // What the top edge has beyond the side ones is the title bar. A window
+    // whose client draws its own title bar has a frame without one.
     final topBorder = margins.left;
-    // A window whose client draws its own title bar has a frame without
-    // one: its top edge is only the border.
     final titleBar = margins.top > topBorder;
-    // The window rounding setting rounds the frame as it does the desktop's
-    // plain border; a maximized window is square. The desktop rounds the
-    // content's lower corners and the shadow to match.
+    // The window rounding setting rounds the frame as it does a window
+    // without one; a maximized window is square. The desktop rounds the
+    // content's lower corners, the shadow and the border to match.
     // The frame is built in the shell's units and drawn larger by the
-    // shell's scale; its corners keep the screen's window radius, as the
-    // plain border's do.
+    // shell's scale; its corners keep the screen's window radius, as a
+    // window without a title bar does.
     final radius = frame.maximized
         ? 0.0
         : theme.windowRadius / DesktopFrameScale.of(context);
     // As far as the content's rounded corners reach, with a unit to spare
     // for rounding to whole pixels; behind the content.
     final contentCorner = radius > topBorder ? radius - topBorder + 1.0 : 0.0;
-    // The active window's border takes the accent when the setting asks for
-    // it, as the plain border does.
-    final borderColor = desktopWindowBorderColor(
-      pinned: _window.pinned,
-      active: frame.active,
-      theme: theme,
-      inactiveColor: colors.border,
-    );
     // Only the margins are painted: a translucent window shows whatever lies
     // under its content.
     return ClipRRect(
@@ -198,28 +187,16 @@ class _WindowsWindowFrameState extends ConsumerState<WindowsWindowFrame> {
               child: ColoredBox(color: colors.bar),
             ),
           ],
-          // The border goes over the title bar, so it follows the rounded
-          // corners all the way round.
-          if (topBorder > 0.0)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    border: Border.all(color: borderColor, width: topBorder),
-                    borderRadius: BorderRadius.circular(radius),
-                  ),
-                ),
-              ),
-            ),
           if (!frame.maximized) ..._resizeZones(margins),
         ],
       ),
     );
   }
 
-  /// Where a press on the frame itself resizes the window: the borders, and
-  /// a band along the top of the title bar. Corners come last, over the edges
-  /// they join. The band outside the frame is [WindowsFrameReach].
+  /// Where a press on the frame itself resizes the window: a band along the
+  /// top of the title bar, and the edges a frame with side margins has.
+  /// Corners come last, over the edges they join. The band outside the frame
+  /// is [WindowsFrameReach].
   List<Widget> _resizeZones(DenialWindowFrameMargins margins) {
     return [
       ResizeZone(

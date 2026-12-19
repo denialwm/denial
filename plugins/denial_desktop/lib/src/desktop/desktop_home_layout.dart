@@ -9,7 +9,6 @@ class DesktopHomeLayoutItem {
     required this.id,
     this.preferredAspectRatio = 2.0,
     this.contentAspectRatio,
-    this.frameInset = 0.0,
   });
 
   final String id;
@@ -17,10 +16,10 @@ class DesktopHomeLayoutItem {
   /// Outer aspect ratio used by ordinary Flutter widgets.
   final double preferredAspectRatio;
 
-  /// Aspect ratio of the content inside [frameInset]. When present, both the
-  /// packed rectangle and every animated intermediate frame preserve it.
+  /// Aspect ratio of the window's content, which is all of it. When present,
+  /// both the packed rectangle and every animated intermediate frame
+  /// preserve it.
   final double? contentAspectRatio;
-  final double frameInset;
 }
 
 /// Packs variable-aspect desktop items into compact rows.
@@ -350,21 +349,13 @@ class DesktopHomeLayout {
   static double _widthAtHeight(DesktopHomeLayoutItem item, double height) {
     final contentRatio = item.contentAspectRatio;
     if (contentRatio != null && contentRatio.isFinite && contentRatio > 0.0) {
-      final inset = _safeInset(item.frameInset, height);
-      return math.max(0.001, height - inset * 2.0) * contentRatio + inset * 2.0;
+      return math.max(0.001, height) * contentRatio;
     }
     final preferredRatio =
         item.preferredAspectRatio.isFinite && item.preferredAspectRatio > 0.0
         ? item.preferredAspectRatio
         : 2.0;
     return height * preferredRatio;
-  }
-
-  static double _safeInset(double requestedInset, double height) {
-    if (!requestedInset.isFinite || requestedInset <= 0.0) {
-      return 0.0;
-    }
-    return math.min(requestedInset, math.max(0.0, (height - 0.001) / 2.0));
   }
 
   static double _rowGap(double height, int rowCount) {

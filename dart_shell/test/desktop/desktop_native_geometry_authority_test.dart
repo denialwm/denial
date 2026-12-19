@@ -220,8 +220,9 @@ void main() {
     addTearDown(container.dispose);
     final workspace = container.read(desktopWorkspaceProvider.notifier);
     const viewSize = Size(1920, 1080);
+    // The desktop's own frame takes nothing: a frame is its content.
     const maximizedFrame = Rect.fromLTWH(8, 40, 1904, 1032);
-    const maximizedContent = Rect.fromLTWH(9, 41, 1902, 1030);
+    const maximizedContent = maximizedFrame;
     final maximized = nativeWindow(
       objectKind: 'xdg',
       geometry: maximizedContent,
@@ -244,8 +245,8 @@ void main() {
       maximizedFrame,
     );
 
-    const scrolledContent = Rect.fromLTWH(-1905, 41, 1902, 1030);
-    const scrolledFrame = Rect.fromLTWH(-1906, 40, 1904, 1032);
+    const scrolledContent = Rect.fromLTWH(-1906, 40, 1904, 1032);
+    const scrolledFrame = scrolledContent;
     expect(
       workspace.applyNativePlacement(
         7,
@@ -266,10 +267,7 @@ void main() {
     expect(placement.frame, scrolledFrame);
     expect(placement.contentRect, scrolledContent);
     expect(placement.drawsLiveServerFrame, isTrue);
-    expect(
-      placement.frameMargins,
-      const EdgeInsets.all(DesktopMetrics.frameBorder),
-    );
+    expect(placement.frameMargins, EdgeInsets.zero);
   });
 
   test('stacking maximize remains frameless', () {
@@ -327,11 +325,8 @@ void main() {
     expect(placement.frameMargins, const EdgeInsets.only(top: 32));
     expect(placement.frame, const Rect.fromLTWH(0, 40, 1920, 1040));
     expect(placement.contentRect, geometry);
-    // The overview shows the plugin's frame, not the desktop's border.
-    expect(
-      placement.drawnFrameMargins(transformed: true),
-      const EdgeInsets.only(top: 32),
-    );
+    expect(placement.drawsLiveServerFrame, isTrue);
+    expect(placement.drawsServerFrame(transformed: true), isTrue);
 
     const free = DesktopWindowPlacement(
       objectId: 9,
@@ -350,7 +345,7 @@ void main() {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final workspace = container.read(desktopWorkspaceProvider.notifier);
-    const content = Rect.fromLTWH(9, 41, 1902, 1030);
+    const content = Rect.fromLTWH(8, 40, 1904, 1032);
 
     workspace.syncWindows(
       <DenialWindow>[
@@ -379,7 +374,7 @@ void main() {
       final container = ProviderContainer();
       addTearDown(container.dispose);
       final workspace = container.read(desktopWorkspaceProvider.notifier);
-      const content = Rect.fromLTWH(9, 41, 1902, 1030);
+      const content = Rect.fromLTWH(8, 40, 1904, 1032);
       final window = nativeWindow(
         objectKind: 'xdg',
         geometry: content,

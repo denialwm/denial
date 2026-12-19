@@ -45,6 +45,7 @@ void main() {
           oppositeLightStrength: 0.4,
         ),
         focusedWindowBorderEnabled: false,
+        focusedWindowBorderWidth: 3,
         focusedWindowOpacity: 0.96,
         unfocusedWindowOpacity: 0.72,
         windowTransparencyAccepted: true,

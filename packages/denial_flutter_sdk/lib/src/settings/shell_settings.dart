@@ -250,6 +250,7 @@ class ShellAppearanceSettings {
     this.windowTransparencyAccepted = false,
     this.homeLabelSize = defaultHomeLabelSize,
     this.focusedWindowBorderEnabled = true,
+    this.focusedWindowBorderWidth = defaultFocusedWindowBorderWidth,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
     this.cursorSize = shellCursorDefaultSize,
@@ -306,6 +307,13 @@ class ShellAppearanceSettings {
 
   static const double defaultHomeLabelSize = 13;
   final bool focusedWindowBorderEnabled;
+
+  /// How wide the focused window's border is, in logical pixels. The desktop
+  /// rounds it to whole pixels of the screen the window is on, at least one.
+  final double focusedWindowBorderWidth;
+  static const double defaultFocusedWindowBorderWidth = 1;
+  static const double minFocusedWindowBorderWidth = 1;
+  static const double maxFocusedWindowBorderWidth = 8;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
   final double cursorSize;
@@ -338,6 +346,7 @@ class ShellAppearanceSettings {
     bool? windowTransparencyAccepted,
     double? homeLabelSize,
     bool? focusedWindowBorderEnabled,
+    double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
     double? cursorSize,
@@ -372,6 +381,8 @@ class ShellAppearanceSettings {
       homeLabelSize: homeLabelSize ?? this.homeLabelSize,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
+      focusedWindowBorderWidth:
+          focusedWindowBorderWidth ?? this.focusedWindowBorderWidth,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
       unfocusedWindowOpacity:
           unfocusedWindowOpacity ?? this.unfocusedWindowOpacity,
@@ -405,6 +416,7 @@ class ShellAppearanceSettings {
       'windowTransparencyAccepted': windowTransparencyAccepted,
       'homeLabelSize': homeLabelSize,
       'focusedWindowBorderEnabled': focusedWindowBorderEnabled,
+      'focusedWindowBorderWidth': focusedWindowBorderWidth,
       'focusedWindowOpacity': focusedWindowOpacity,
       'unfocusedWindowOpacity': unfocusedWindowOpacity,
       'cursorSize': cursorSize,
@@ -436,6 +448,7 @@ class ShellAppearanceSettings {
         other.windowTransparencyAccepted == windowTransparencyAccepted &&
         other.homeLabelSize == homeLabelSize &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
+        other.focusedWindowBorderWidth == focusedWindowBorderWidth &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
         other.cursorSize == cursorSize &&
@@ -466,7 +479,7 @@ class ShellAppearanceSettings {
       windowTransparencyAccepted,
       homeLabelSize,
     ),
-    focusedWindowBorderEnabled,
+    Object.hash(focusedWindowBorderEnabled, focusedWindowBorderWidth),
     focusedWindowOpacity,
     unfocusedWindowOpacity,
     cursorSize,
@@ -2154,6 +2167,12 @@ class ShellSettings {
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
             : defaults.appearance.focusedWindowBorderEnabled,
+        focusedWindowBorderWidth: _number(
+          appearanceJson['focusedWindowBorderWidth'],
+          defaults.appearance.focusedWindowBorderWidth,
+          ShellAppearanceSettings.minFocusedWindowBorderWidth,
+          ShellAppearanceSettings.maxFocusedWindowBorderWidth,
+        ),
         focusedWindowOpacity: _number(
           appearanceJson['focusedWindowOpacity'],
           defaults.appearance.focusedWindowOpacity,

@@ -266,6 +266,19 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     _updateAppearance(focusedWindowBorderEnabled: value);
   }
 
+  void setFocusedWindowBorderWidth(double value) {
+    _updateAppearance(
+      focusedWindowBorderWidth: value.isFinite
+          ? value
+                .clamp(
+                  ShellAppearanceSettings.minFocusedWindowBorderWidth,
+                  ShellAppearanceSettings.maxFocusedWindowBorderWidth,
+                )
+                .toDouble()
+          : ShellAppearanceSettings.defaultFocusedWindowBorderWidth,
+    );
+  }
+
   void setFocusedWindowOpacity(double value) {
     _updateAppearance(focusedWindowOpacity: value.clamp(0.35, 1).toDouble());
   }
@@ -847,6 +860,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     ShellGlassConfiguration? glass,
     bool? applicationThemingEnabled,
     bool? focusedWindowBorderEnabled,
+    double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
     double? cursorSize,
@@ -865,6 +879,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
           glass: glass,
           applicationThemingEnabled: applicationThemingEnabled,
           focusedWindowBorderEnabled: focusedWindowBorderEnabled,
+          focusedWindowBorderWidth: focusedWindowBorderWidth,
           focusedWindowOpacity: focusedWindowOpacity,
           unfocusedWindowOpacity: unfocusedWindowOpacity,
           cursorSize: cursorSize,

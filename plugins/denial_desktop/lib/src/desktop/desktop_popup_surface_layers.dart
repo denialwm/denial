@@ -143,9 +143,7 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
           alignSize: true,
         );
 
-        final drawnMargins = placement.drawnFrameMargins(
-          transformed: transformed,
-        );
+        final drawnMargins = placement.frameMargins;
         final contentRect = drawnMargins.deflateRect(frame);
         final retainedContentRect = drawnMargins.deflateRect(placement.frame);
         final duration = placement.dragging || placement.resizing

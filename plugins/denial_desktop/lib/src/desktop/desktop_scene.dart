@@ -233,7 +233,8 @@ _DesktopHomeSceneLayout _layoutDesktopHome({
       items: <DesktopHomeLayoutItem>[
         for (final placement in outputWindows)
           // A plugin's frame is scaled with its window as one picture, so
-          // the whole frame keeps its shape.
+          // the whole frame keeps its shape. The desktop's own frame takes
+          // nothing inside the window: it is all content.
           if (DesktopMetrics.customWindowFrame)
             DesktopHomeLayoutItem(
               id: _desktopHomeWindowKey(placement.objectId),
@@ -245,9 +246,6 @@ _DesktopHomeSceneLayout _layoutDesktopHome({
               id: _desktopHomeWindowKey(placement.objectId),
               contentAspectRatio:
                   placement.contentRect.width / placement.contentRect.height,
-              frameInset: placement.serverSideDecorated
-                  ? DesktopMetrics.frameBorderOn(placement.monitorId)
-                  : 0.0,
             ),
       ],
     );
@@ -709,15 +707,15 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
               null,
         ),
       );
+      final closesInOverview = oldWidget.desktop.isInOverview(window.objectId);
       _closingWindows[closeId] = ClosingDesktopWindow(
         id: closeId,
         window: window,
         frame: frame,
-        frameMargins:
-            placement.fullscreen &&
-                !oldWidget.desktop.isInOverview(window.objectId)
-            ? EdgeInsets.zero
-            : placement.drawnFrameMargins(transformed: true),
+        framed:
+            !(placement.fullscreen && !closesInOverview) &&
+            placement.drawsServerFrame(transformed: true),
+        frameMargins: placement.frameMargins,
         maximized: placement.maximized,
         effect: widget.closeEffect,
         outputClip: outputClip,

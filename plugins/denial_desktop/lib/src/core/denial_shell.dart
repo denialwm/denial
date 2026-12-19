@@ -141,6 +141,7 @@ class DenialShell extends ConsumerWidget {
       backdropBlurOpacityThreshold: appearance.backdropBlurOpacityThreshold,
       glass: appearance.glass,
       focusedWindowBorderEnabled: appearance.focusedWindowBorderEnabled,
+      focusedWindowBorderWidth: appearance.focusedWindowBorderWidth,
       focusedWindowOpacity: opaqueWindows ? 1 : appearance.focusedWindowOpacity,
       unfocusedWindowOpacity: opaqueWindows
           ? 1
