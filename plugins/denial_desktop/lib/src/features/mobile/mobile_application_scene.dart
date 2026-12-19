@@ -131,9 +131,20 @@ class _MobileApplicationSceneState
                 onPainted: _wallpaperGlass.painted,
               ),
               RepaintBoundary(
-                child: MobileLauncherLayer(
-                  contentOpacity: _homeContentOpacity,
-                  overviewPresentationActive: _overviewPresentationActive,
+                // Home frosts what is behind an open folder or menu with the
+                // wallpaper's frost taken once, with real glass too: the
+                // live material is for translucent apps.
+                child: ValueListenableBuilder<FrostedBackdrop?>(
+                  valueListenable: _wallpaperGlass,
+                  builder: (context, backdrop, launcher) => WindowBackdropCache(
+                    backdrop: backdrop,
+                    motion: const AlwaysStoppedAnimation<double>(0),
+                    child: launcher!,
+                  ),
+                  child: MobileLauncherLayer(
+                    contentOpacity: _homeContentOpacity,
+                    overviewPresentationActive: _overviewPresentationActive,
+                  ),
                 ),
               ),
               const MobilePrimaryWindowLayer(),

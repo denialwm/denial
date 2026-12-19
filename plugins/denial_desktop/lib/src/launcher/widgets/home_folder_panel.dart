@@ -50,10 +50,16 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
     reverseDuration: Motion.scaled(const Duration(milliseconds: 300)),
   );
 
-  /// The contents appear once the panel has mostly grown, and leave before
-  /// it shrinks back.
+  /// The name above the panel appears once the panel has mostly grown, and
+  /// leaves before it shrinks back.
   late final _content = _open.drive(
     CurveTween(curve: const Interval(0.45, 1, curve: Curves.easeOut)),
+  );
+
+  /// The apps grow with the panel from the folder's icon, inside its glass,
+  /// so they show as soon as it starts and never outside it.
+  late final _apps = _open.drive(
+    CurveTween(curve: const Interval(0, 0.3, curve: Curves.easeOut)),
   );
   late HomeFolderController _folders;
   bool _attached = false;
@@ -304,20 +310,34 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
               ),
               Positioned.fromRect(
                 rect: _card,
-                child: FadeSnapshot(
-                  opacity: _content,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      for (var position = 0; position < apps.length; position++)
-                        HomeSlidingTile(
-                          key: ValueKey(apps[position].id),
-                          rect: _localTile(position),
-                          item: apps[position],
-                          index: found.index,
-                          inFolder: true,
-                        ),
-                    ],
+                child: RetainedWindowMotion(
+                  progress: _open,
+                  begin: shown.origin,
+                  beginIsGlobal: true,
+                  end: Offset.zero & _card.size,
+                  beginRadius:
+                      shown.origin.width * HomeTileMetrics.iconRadiusFraction,
+                  endRadius: context.shellTheme.scaledRadius(_radius),
+                  cover: true,
+                  child: FadeSnapshot(
+                    opacity: _apps,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        for (
+                          var position = 0;
+                          position < apps.length;
+                          position++
+                        )
+                          HomeSlidingTile(
+                            key: ValueKey(apps[position].id),
+                            rect: _localTile(position),
+                            item: apps[position],
+                            index: found.index,
+                            inFolder: true,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
