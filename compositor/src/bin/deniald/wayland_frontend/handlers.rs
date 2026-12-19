@@ -1362,7 +1362,10 @@ impl CompositorHandler for RuntimeState {
             )
         };
         if buffer_removed {
-            self.frontend_mut().snapshot_widget_surface_if_needed(surface);
+            self.frontend_mut().snapshot_widget_surface_if_needed(
+                surface,
+                super::widget::SnapshotCaptureMode::RetainAndPersist,
+            );
             super::input::cancel_touch_for_surface(self, surface);
         }
         if let Some(buffer) = buffer_update {
@@ -1613,10 +1616,16 @@ impl CompositorHandler for RuntimeState {
             (owning_layer, input_method_popup, owning_widget)
         };
         let widget_metadata_changed = if owning_widget.is_some() {
-            frontend.widgets.commit_surface(surface)
+            let has_buffer = frontend.surfaces.has_buffer(&surface.id());
+            frontend
+                .widgets
+                .commit_surface(surface, buffer_attached, has_buffer)
         } else {
             false
         };
+        let owning_widget_configured = owning_widget
+            .as_ref()
+            .is_some_and(|widget_root| frontend.widgets.surface_is_configured(&widget_root.id()));
         if has_frame_callbacks {
             // A client cursor's scheduling contract is independent of
             // whether policy currently lets Flutter display its artwork.
@@ -1650,7 +1659,7 @@ impl CompositorHandler for RuntimeState {
         let has_published_owner = owning_toplevel.is_some()
             || owning_layer.is_some()
             || input_method_popup.is_some()
-            || owning_widget.is_some();
+            || owning_widget_configured;
         let published_visual_update = published_surface_commits.as_ref().is_some_and(|published| {
             published.metadata_changed || !published.buffer_surface_ids.is_empty()
         });
@@ -1721,17 +1730,14 @@ impl CompositorHandler for RuntimeState {
         }
         if buffer_attached {
             super::ambient::committed(self, surface);
-            if let Some(widget_root) = owning_widget.as_ref()
-                && !self.frontend().widgets.surface_is_live(&widget_root.id())
-            {
-                self.frontend_mut()
-                    .snapshot_widget_surface_if_needed(widget_root);
-            }
         }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
-        self.frontend_mut().snapshot_widget_surface_if_needed(surface);
+        self.frontend_mut().snapshot_widget_surface_if_needed(
+            surface,
+            super::widget::SnapshotCaptureMode::RetainAndPersist,
+        );
         super::input::cancel_touch_for_surface(self, surface);
         // A system-backend ObjectId is already invalid by the time this
         // callback runs, so DisplayHandle::get_client(surface.id()) is not a

@@ -1867,9 +1867,13 @@ fn decode_widget_request(request: fb::WidgetRequest<'_>) -> Result<WidgetCommand
             };
             Ok(WidgetCommand::RefreshCatalog { provider_id })
         }
-        fb::WidgetRequestKind::ClaimTouch => Ok(WidgetCommand::ClaimTouch {
-            widget_id: request.widget_id(),
-        }),
+        fb::WidgetRequestKind::ClaimTouch => {
+            let widget_id = request.widget_id();
+            if widget_id == 0 {
+                return Err(WireError::Identity);
+            }
+            Ok(WidgetCommand::ClaimTouch { widget_id })
+        }
         _ => Err(WireError::Enumeration),
     }
 }

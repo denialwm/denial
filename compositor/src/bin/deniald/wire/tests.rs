@@ -2912,6 +2912,21 @@ fn widget_requests_decode_all_kinds_and_reject_invalid_payloads() {
         17,
     );
     assert!(bridge.handle(&bad_preview).is_err());
+
+    let bad_claim = widget_request_envelope(
+        |builder| {
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::ClaimTouch,
+                    widget_id: 0,
+                    ..Default::default()
+                },
+            )
+        },
+        18,
+    );
+    assert!(matches!(bridge.handle(&bad_claim), Err(WireError::Identity)));
 }
 
 #[test]

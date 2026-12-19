@@ -24,6 +24,7 @@ use serde::Deserialize;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{
     Bind, Color32F, ExportMem, Frame, ImportDma, Offscreen, Renderer,
 };
@@ -93,6 +94,8 @@ const MAX_PENDING_WIDGET_EVENTS: usize = 256;
 const MAX_PENDING_SNAPSHOT_WRITES: usize = 32;
 const MAX_SNAPSHOT_DIMENSION: i32 = 2048;
 const SNAPSHOT_WRITER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Minimum interval between idle persistence PNG writes per widget instance.
+const PERSISTENCE_SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// Window during which a widget added before its provider connects still
 /// receives `instance_flag.added` and an activation token on reconnect.
 const PENDING_ADDED_WINDOW: Duration = Duration::from_secs(30);
@@ -408,6 +411,10 @@ enum SnapshotDiskJob {
     Delete {
         path: PathBuf,
     },
+    Sweep {
+        dir: PathBuf,
+        keep_ids: HashSet<String>,
+    },
 }
 
 #[derive(Default)]
@@ -590,36 +597,78 @@ fn run_snapshot_writer(state: Arc<(Mutex<SnapshotWriterState>, Condvar)>) {
                 crate::loop_wake::wake();
             }
             SnapshotDiskJob::Delete { path } => {
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.file_type().is_file() => {
-                        if let Err(error) = fs::remove_file(&path)
-                            && error.kind() != io::ErrorKind::NotFound
-                        {
-                            warn!(
-                                %error,
-                                path = %path.display(),
-                                "failed to remove widget snapshot PNG"
-                            );
-                        }
-                    }
-                    Ok(_) => {
-                        warn!(
-                            path = %path.display(),
-                            "refused to remove non-regular widget snapshot path"
-                        );
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        warn!(
-                            %error,
-                            path = %path.display(),
-                            "failed to inspect widget snapshot path for deletion"
-                        );
-                    }
-                }
+                remove_regular_snapshot_file(&path);
+            }
+            SnapshotDiskJob::Sweep { dir, keep_ids } => {
+                sweep_stale_snapshot_files(&dir, &keep_ids);
             }
         }
     }
+}
+
+fn remove_regular_snapshot_file(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to remove widget snapshot PNG"
+                );
+            }
+        }
+        Ok(_) => {
+            warn!(
+                path = %path.display(),
+                "refused to remove non-regular widget snapshot path"
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(
+                %error,
+                path = %path.display(),
+                "failed to inspect widget snapshot path for deletion"
+            );
+        }
+    }
+}
+
+fn sweep_stale_snapshot_files(dir: &Path, keep_ids: &HashSet<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            warn!(
+                %error,
+                dir = %dir.display(),
+                "failed to scan widget snapshot directory for garbage collection"
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".png") else {
+            continue;
+        };
+        if !keep_ids.contains(stem) {
+            remove_regular_snapshot_file(&path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapshotCaptureMode {
+    /// Client buffer is going away: retain an in-memory SHM copy AND persist to disk.
+    RetainAndPersist,
+    /// Client buffer remains live: persist a cold-boot PNG to disk only (no RAM copy).
+    PersistOnly,
 }
 
 struct PendingDmabufSnapshot {
@@ -633,7 +682,27 @@ struct PendingDmabufSnapshot {
     logical_height: f64,
     scale_120: u32,
     generation: u64,
+    keep_in_ram: bool,
 }
+
+struct InFlightDmabufSnapshot {
+    instance_id: String,
+    /// Kept alive until `ready` signals so the imported EGLImage stays valid
+    /// for the GPU render pass.
+    _source_texture: GlesTexture,
+    readback: GlesTexture,
+    ready: SyncPoint,
+    width: u32,
+    height: u32,
+    logical_width: f64,
+    logical_height: f64,
+    scale_120: u32,
+    generation: u64,
+    keep_in_ram: bool,
+}
+
+#[derive(Clone)]
+struct WidgetSurfaceRoleOwner(String);
 
 #[derive(Clone)]
 pub(super) struct WidgetSourceUserData {
@@ -689,6 +758,8 @@ struct WidgetInstance {
     recent_input_serials: VecDeque<(Serial, Instant)>,
     retained_snapshot: Option<RetainedSnapshot>,
     last_snapshotted_key: Option<(ObjectId, u64)>,
+    persistence_snapshot_dirty: bool,
+    last_persistence_snapshot: Option<Instant>,
     snapshot_generation_atomic: Arc<AtomicU64>,
     snapshot_disk_path: Option<String>,
     snapshot_disk_generation: u64,
@@ -748,8 +819,10 @@ pub(super) struct Widgets {
     layout_synced: Option<bool>,
     /// Pending asynchronous events to forward to Flutter over `WireBridge`.
     pending_events: VecDeque<WidgetEvent>,
-    /// Pending GPU DMA-BUF readbacks to run on the main thread with `GlesRenderer`.
+    /// Pending GPU DMA-BUF readbacks to start on the main thread with `GlesRenderer`.
     pending_dmabuf_snapshots: VecDeque<PendingDmabufSnapshot>,
+    /// GPU DMA-BUF renders whose sync fences have not signaled yet.
+    in_flight_dmabuf_snapshots: Vec<InFlightDmabufSnapshot>,
     /// Lazy background PNG encoder/deleter thread.
     snapshot_writer: SnapshotWriter,
     /// Monotonic revision counter for compositor-owned snapshot `ShmTextureFrame`s.
@@ -812,6 +885,13 @@ impl Widgets {
             .get(root_id)
             .and_then(|instance_id| self.instances.get(instance_id))
             .is_some_and(|instance| instance.state == WidgetState::Live)
+    }
+
+    pub(super) fn surface_is_configured(&self, root_id: &ObjectId) -> bool {
+        self.by_surface
+            .get(root_id)
+            .and_then(|instance_id| self.instances.get(instance_id))
+            .is_some_and(|instance| instance.acked_configure_serial > 0)
     }
 
     pub(super) fn surface_monitor_id(&self, surface: &WlSurface) -> Option<i64> {
@@ -894,39 +974,59 @@ impl Widgets {
         true
     }
 
-    pub(super) fn commit_surface(&mut self, surface: &WlSurface) -> bool {
+    pub(super) fn commit_surface(
+        &mut self,
+        surface: &WlSurface,
+        buffer_attached: bool,
+        has_buffer: bool,
+    ) -> bool {
         let Some(instance_id) = self.by_surface.get(&surface.id()).cloned() else {
             return false;
         };
         let Some(instance) = self.instances.get_mut(&instance_id) else {
             return false;
         };
+        let was_configured = instance.acked_configure_serial > 0;
+        let mut changed = false;
         if let Some(serial) = instance.pending_ack_configure.take() {
             instance.acked_configure_serial = instance.acked_configure_serial.max(serial);
+            if !was_configured && instance.acked_configure_serial > 0 {
+                changed = true;
+            }
         }
-        let mut regions_changed = false;
+        if has_buffer && instance.acked_configure_serial > 0 {
+            if buffer_attached || !was_configured {
+                instance.persistence_snapshot_dirty = true;
+            }
+            if instance.retained_snapshot.take().is_some() {
+                changed = true;
+            }
+        }
         if let Some(vertical) = instance.pending_vertical_regions.take()
             && instance.vertical_regions != vertical
         {
             instance.vertical_regions = vertical;
-            regions_changed = true;
+            changed = true;
         }
         if let Some(horizontal) = instance.pending_horizontal_regions.take()
             && instance.horizontal_regions != horizontal
         {
             instance.horizontal_regions = horizontal;
-            regions_changed = true;
+            changed = true;
         }
-        regions_changed
+        changed
     }
 
     fn invalidate_snapshot(&mut self, instance_id: &str, delete_disk: bool) -> bool {
         let mut changed = false;
         self.pending_dmabuf_snapshots
             .retain(|job| job.instance_id != instance_id);
+        self.in_flight_dmabuf_snapshots
+            .retain(|job| job.instance_id != instance_id);
         if let Some(instance) = self.instances.get_mut(instance_id) {
             instance.bump_snapshot_generation();
             instance.last_snapshotted_key = None;
+            instance.persistence_snapshot_dirty = false;
             if instance.retained_snapshot.take().is_some() {
                 changed = true;
             }
@@ -946,7 +1046,10 @@ impl Widgets {
         changed
     }
 
-    fn drain_completed_disk_snapshots(&mut self) -> bool {
+    fn drain_completed_disk_snapshots(
+        &mut self,
+        surfaces: &super::surface_table::SurfaceTable,
+    ) -> bool {
         let completed = self.snapshot_writer.drain_completed();
         if completed.is_empty() {
             return false;
@@ -968,6 +1071,14 @@ impl Widgets {
                 instance.snapshot_disk_path = Some(path_string);
                 instance.snapshot_disk_generation = generation;
                 changed = true;
+            }
+            let has_live_buffer = instance.acked_configure_serial > 0
+                && instance
+                    .surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.is_alive() && surfaces.has_buffer(&surface.id()));
+            if has_live_buffer {
+                instance.retained_snapshot = None;
             }
         }
         changed
@@ -1222,26 +1333,32 @@ impl WaylandFrontend {
     }
 
     /// Captures or queues a compositor-owned snapshot for `surface` if it
-    /// belongs to a non-`time_sensitive` widget and its latest committed buffer
-    /// has not been snapshotted yet.
-    pub(super) fn snapshot_widget_surface_if_needed(&mut self, surface: &WlSurface) {
+    /// belongs to a configured, non-`time_sensitive` widget and its latest
+    /// committed buffer has not been snapshotted yet.
+    pub(super) fn snapshot_widget_surface_if_needed(
+        &mut self,
+        surface: &WlSurface,
+        mode: SnapshotCaptureMode,
+    ) -> bool {
         let Some(instance_id) = self.widgets.by_surface.get(&surface.id()).cloned() else {
-            return;
+            return false;
         };
-        let Some((time_sensitive, last_key, monitor_id)) =
+        let Some((time_sensitive, configured, last_key, monitor_id)) =
             self.widgets.instances.get(&instance_id).map(|instance| {
                 (
                     instance.is_time_sensitive(),
+                    instance.acked_configure_serial > 0,
                     instance.last_snapshotted_key.clone(),
                     instance.monitor_id,
                 )
             })
         else {
-            return;
+            return false;
         };
-        if time_sensitive {
-            return;
+        if time_sensitive || !configured {
+            return false;
         }
+        let keep_in_ram = mode == SnapshotCaptureMode::RetainAndPersist;
         let scale_120 = self
             .widget_grid_output(monitor_id)
             .map(|output| {
@@ -1254,8 +1371,8 @@ impl WaylandFrontend {
         // Path 1: CPU-backed SHM snapshot already in SurfaceTable.
         if let Some(shm) = self.surfaces.shm_frame(&surface.id()).cloned() {
             let key = (surface.id(), shm.revision);
-            if last_key.as_ref() == Some(&key) {
-                return;
+            if last_key.as_ref() == Some(&key) && !keep_in_ram {
+                return false;
             }
             if let Some(pixels) = shm.rgba.pixels.as_deref() {
                 let (width, height) = (shm.width, shm.height);
@@ -1264,7 +1381,7 @@ impl WaylandFrontend {
                     || width > MAX_SNAPSHOT_DIMENSION as u32
                     || height > MAX_SNAPSHOT_DIMENSION as u32
                 {
-                    return;
+                    return false;
                 }
                 let logical = smithay::backend::renderer::utils::with_renderer_surface_state(
                     surface,
@@ -1273,6 +1390,7 @@ impl WaylandFrontend {
                 .flatten()
                 .unwrap_or((f64::from(width), f64::from(height)));
                 let rgba = convert_shm_to_rgba8(pixels, shm.format());
+                let skip_disk = last_key.as_ref() == Some(&key);
                 self.install_widget_snapshot_rgba(
                     &instance_id,
                     key,
@@ -1282,8 +1400,10 @@ impl WaylandFrontend {
                     logical.1,
                     scale_120,
                     rgba,
+                    keep_in_ram,
+                    !skip_disk,
                 );
-                return;
+                return true;
             }
             if let Some(mapped) = shm.rgba.mapped.as_ref() {
                 let dmabuf = mapped.dmabuf().clone();
@@ -1293,7 +1413,7 @@ impl WaylandFrontend {
                     || width > MAX_SNAPSHOT_DIMENSION as u32
                     || height > MAX_SNAPSHOT_DIMENSION as u32
                 {
-                    return;
+                    return false;
                 }
                 let logical = smithay::backend::renderer::utils::with_renderer_surface_state(
                     surface,
@@ -1312,8 +1432,9 @@ impl WaylandFrontend {
                     logical.0,
                     logical.1,
                     scale_120,
+                    keep_in_ram,
                 );
-                return;
+                return true;
             }
         }
 
@@ -1351,8 +1472,8 @@ impl WaylandFrontend {
         {
             let rev = self.surfaces.buffer_revision(&surface.id()).unwrap_or(0);
             let key = (surface.id(), rev);
-            if last_key.as_ref() == Some(&key) {
-                return;
+            if last_key.as_ref() == Some(&key) && !keep_in_ram {
+                return false;
             }
             self.queue_widget_dmabuf_snapshot(
                 &instance_id,
@@ -1365,8 +1486,70 @@ impl WaylandFrontend {
                 logical_w,
                 logical_h,
                 scale_120,
+                keep_in_ram,
             );
+            return true;
         }
+        false
+    }
+
+    /// Queues cold-boot persistence PNG snapshots for widgets with live
+    /// configured buffers without retaining extra CPU copies in RAM.
+    ///
+    /// When `force` is true (display DPMS off or compositor shutdown), every
+    /// dirty widget is queued. Otherwise (idle background tick while no output
+    /// is animating), at most one rate-limited widget is queued per call.
+    pub fn queue_persistence_widget_snapshots(&mut self, now: Instant, force: bool) {
+        let candidates: Vec<(String, WlSurface)> = self
+            .widgets
+            .instance_order
+            .iter()
+            .filter_map(|instance_id| {
+                let instance = self.widgets.instances.get(instance_id)?;
+                if instance.is_time_sensitive() || instance.acked_configure_serial == 0 {
+                    return None;
+                }
+                let surface = instance
+                    .surface
+                    .as_ref()
+                    .filter(|surface| surface.is_alive())?;
+                if !self.surfaces.has_buffer(&surface.id()) {
+                    return None;
+                }
+                let dirty = instance.persistence_snapshot_dirty
+                    || instance.last_snapshotted_key.is_none();
+                if !dirty {
+                    return None;
+                }
+                if !force
+                    && instance.last_persistence_snapshot.is_some_and(|last| {
+                        now.saturating_duration_since(last) < PERSISTENCE_SNAPSHOT_MIN_INTERVAL
+                    })
+                {
+                    return None;
+                }
+                Some((instance_id.clone(), surface.clone()))
+            })
+            .collect();
+
+        for (instance_id, surface) in candidates {
+            let queued = self
+                .snapshot_widget_surface_if_needed(&surface, SnapshotCaptureMode::PersistOnly);
+            if let Some(instance) = self.widgets.instances.get_mut(&instance_id) {
+                instance.persistence_snapshot_dirty = false;
+                if queued {
+                    instance.last_persistence_snapshot = Some(now);
+                }
+            }
+            if queued && !force {
+                break;
+            }
+        }
+    }
+
+    pub fn has_in_flight_widget_snapshots(&self) -> bool {
+        !self.widgets.pending_dmabuf_snapshots.is_empty()
+            || !self.widgets.in_flight_dmabuf_snapshots.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1382,6 +1565,7 @@ impl WaylandFrontend {
         logical_width: f64,
         logical_height: f64,
         scale_120: u32,
+        keep_in_ram: bool,
     ) {
         let Some(instance) = self.widgets.instances.get_mut(instance_id) else {
             return;
@@ -1391,8 +1575,12 @@ impl WaylandFrontend {
         }
         let generation = instance.bump_snapshot_generation();
         instance.last_snapshotted_key = Some(key);
+        instance.persistence_snapshot_dirty = false;
         self.widgets
             .pending_dmabuf_snapshots
+            .retain(|job| job.instance_id != instance_id);
+        self.widgets
+            .in_flight_dmabuf_snapshots
             .retain(|job| job.instance_id != instance_id);
         if self.widgets.pending_dmabuf_snapshots.len() >= MAX_PENDING_SNAPSHOT_CAPTURES {
             self.widgets.pending_dmabuf_snapshots.pop_front();
@@ -1410,6 +1598,7 @@ impl WaylandFrontend {
                 logical_height,
                 scale_120,
                 generation,
+                keep_in_ram,
             });
     }
 
@@ -1423,7 +1612,9 @@ impl WaylandFrontend {
         logical_width: f64,
         logical_height: f64,
         scale_120: u32,
-        rgba: Vec<u8>,
+        mut rgba: Vec<u8>,
+        keep_in_ram: bool,
+        write_to_disk: bool,
     ) {
         let Some(instance) = self.widgets.instances.get_mut(instance_id) else {
             return;
@@ -1433,21 +1624,29 @@ impl WaylandFrontend {
         }
         let generation = instance.bump_snapshot_generation();
         instance.last_snapshotted_key = Some(key);
-        self.widgets.next_snapshot_shm_revision = self
-            .widgets
-            .next_snapshot_shm_revision
-            .wrapping_add(1)
-            .max(1);
-        let shm_rev = self.widgets.next_snapshot_shm_revision;
-        if let Ok(frame) = ShmTextureFrame::new_owned(width, height, shm_rev, rgba.clone()) {
-            instance.retained_snapshot = Some(RetainedSnapshot {
-                frame,
-                logical_width,
-                logical_height,
-                scale_120,
-            });
+        instance.persistence_snapshot_dirty = false;
+        if keep_in_ram {
+            self.widgets.next_snapshot_shm_revision = self
+                .widgets
+                .next_snapshot_shm_revision
+                .wrapping_add(1)
+                .max(1);
+            let shm_rev = self.widgets.next_snapshot_shm_revision;
+            let frame_pixels = if write_to_disk {
+                rgba.clone()
+            } else {
+                std::mem::take(&mut rgba)
+            };
+            if let Ok(frame) = ShmTextureFrame::new_owned(width, height, shm_rev, frame_pixels) {
+                instance.retained_snapshot = Some(RetainedSnapshot {
+                    frame,
+                    logical_width,
+                    logical_height,
+                    scale_120,
+                });
+            }
         }
-        if let Some(path) = snapshot_path_for(instance_id) {
+        if write_to_disk && let Some(path) = snapshot_path_for(instance_id) {
             let latest_generation = Arc::clone(&instance.snapshot_generation_atomic);
             let completed = Arc::clone(&self.widgets.snapshot_writer.completed);
             self.widgets.snapshot_writer.queue(SnapshotDiskJob::Write {
@@ -1463,14 +1662,16 @@ impl WaylandFrontend {
         }
     }
 
-    /// Processes queued GPU DMA-BUF widget snapshot readbacks and drains
-    /// completed disk PNG writes. Returns whether widget scene metadata changed.
+    /// Starts queued GPU DMA-BUF widget snapshot renders without blocking the
+    /// main thread, polls completed GPU fences to copy back pixels, and drains
+    /// completed disk PNG writes. When `allow_wait` is true (compositor
+    /// shutdown), waits for in-flight fences to finish before returning.
     pub fn process_widget_snapshots(
         &mut self,
         renderer: &mut GlesRenderer,
+        allow_wait: bool,
     ) -> Result<bool, Box<dyn Error>> {
-        let mut changed = self.widgets.drain_completed_disk_snapshots();
-        let mut did_dmabuf_readback = false;
+        let mut changed = self.widgets.drain_completed_disk_snapshots(&self.surfaces);
         while let Some(job) = self.widgets.pending_dmabuf_snapshots.pop_front() {
             let valid = self
                 .widgets
@@ -1484,9 +1685,49 @@ impl WaylandFrontend {
             if !valid {
                 continue;
             }
-            did_dmabuf_readback = true;
-            match readback_dmabuf_rgba8(renderer, &job) {
+            match start_dmabuf_snapshot_render(renderer, job) {
+                Ok(in_flight) => self.widgets.in_flight_dmabuf_snapshots.push(in_flight),
+                Err(error) => {
+                    warn!(%error, "failed to start widget DMA-BUF snapshot render");
+                }
+            }
+        }
+
+        let mut finished_any = false;
+        let mut remaining = Vec::with_capacity(self.widgets.in_flight_dmabuf_snapshots.len());
+        for mut job in self.widgets.in_flight_dmabuf_snapshots.drain(..) {
+            let valid = self
+                .widgets
+                .instances
+                .get(&job.instance_id)
+                .is_some_and(|instance| {
+                    !instance.is_time_sensitive()
+                        && instance.snapshot_generation_atomic.load(Ordering::Acquire)
+                            == job.generation
+                });
+            if !valid {
+                finished_any = true;
+                continue;
+            }
+            if allow_wait {
+                let _ = job.ready.wait();
+            } else if !job.ready.is_reached() {
+                remaining.push(job);
+                continue;
+            }
+            finished_any = true;
+            match finish_dmabuf_snapshot_readback(renderer, &mut job) {
                 Ok(rgba) => {
+                    let has_live_buffer = self
+                        .widgets
+                        .instances
+                        .get(&job.instance_id)
+                        .is_some_and(|instance| {
+                            instance.acked_configure_serial > 0
+                                && instance.surface.as_ref().is_some_and(|surface| {
+                                    surface.is_alive() && self.surfaces.has_buffer(&surface.id())
+                                })
+                        });
                     self.widgets.next_snapshot_shm_revision = self
                         .widgets
                         .next_snapshot_shm_revision
@@ -1500,16 +1741,23 @@ impl WaylandFrontend {
                         {
                             continue;
                         }
-                        if let Ok(frame) =
-                            ShmTextureFrame::new_owned(job.width, job.height, shm_rev, rgba.clone())
-                        {
-                            instance.retained_snapshot = Some(RetainedSnapshot {
-                                frame,
-                                logical_width: job.logical_width,
-                                logical_height: job.logical_height,
-                                scale_120: job.scale_120,
-                            });
-                            changed = true;
+                        if job.keep_in_ram && !has_live_buffer {
+                            if let Ok(frame) = ShmTextureFrame::new_owned(
+                                job.width,
+                                job.height,
+                                shm_rev,
+                                rgba.clone(),
+                            ) {
+                                instance.retained_snapshot = Some(RetainedSnapshot {
+                                    frame,
+                                    logical_width: job.logical_width,
+                                    logical_height: job.logical_height,
+                                    scale_120: job.scale_120,
+                                });
+                                changed = true;
+                            }
+                        } else if has_live_buffer {
+                            instance.retained_snapshot = None;
                         }
                         if let Some(path) = snapshot_path_for(&job.instance_id) {
                             let latest_generation =
@@ -1532,12 +1780,13 @@ impl WaylandFrontend {
                     warn!(
                         %error,
                         instance_id = job.instance_id,
-                        "failed to capture widget DMA-BUF snapshot"
+                        "failed to read back widget DMA-BUF snapshot"
                     );
                 }
             }
         }
-        if did_dmabuf_readback {
+        self.widgets.in_flight_dmabuf_snapshots = remaining;
+        if finished_any {
             let _ = renderer.cleanup_texture_cache();
         }
         Ok(changed)
@@ -1588,7 +1837,10 @@ impl WaylandFrontend {
                 .get(&instance_id)
                 .and_then(|instance| instance.surface.clone());
             if let Some(surface) = surface {
-                self.snapshot_widget_surface_if_needed(&surface);
+                self.snapshot_widget_surface_if_needed(
+                    &surface,
+                    SnapshotCaptureMode::RetainAndPersist,
+                );
                 self.detach_widget_surface(&surface);
             }
             if let Some(instance) = self.widgets.instances.get_mut(&instance_id) {
@@ -1699,16 +1951,14 @@ impl WaylandFrontend {
                 let Some((previous_state, surface, current_monitor)) = prev else {
                     return false;
                 };
-                if previous_state == WidgetState::Live
-                    && next_state == WidgetState::Frozen
-                    && let Some(surface) = surface.as_ref()
-                    && surface.is_alive()
-                {
-                    frontend.snapshot_widget_surface_if_needed(surface);
-                }
                 let monitor_changed = monitor_id.is_some() && current_monitor != monitor_id;
                 let state_changed = previous_state != next_state;
                 if let Some(instance) = frontend.widgets.instances.get_mut(&instance_id) {
+                    if previous_state == WidgetState::Live && next_state == WidgetState::Frozen {
+                        // Do not stall an app-launch animation with a synchronous
+                        // GPU readback; mark dirty for idle / DPMS / shutdown persistence.
+                        instance.persistence_snapshot_dirty = true;
+                    }
                     if monitor_changed {
                         instance.monitor_id = monitor_id;
                     }
@@ -1831,10 +2081,14 @@ impl WaylandFrontend {
             .map(|spec| spec.instance_id.clone())
             .collect();
 
-        // Remove any previously tracked instances absent from an authoritative
-        // layout sync (for example after a Flutter shell reload).
+        let was_layout_synced = state.frontend().widgets.layout_synced.is_some();
+
+        // Untrack instances absent from an authoritative sync locally without
+        // emitting `removed` or deleting their disk snapshots: a partial reload
+        // or plugin switch must never wipe Android appWidgetIds. Explicit user
+        // removal arrives as `WidgetCommand::Remove`.
         if authoritative {
-            let removed: Vec<String> = state
+            let untracked: Vec<String> = state
                 .frontend()
                 .widgets
                 .instance_order
@@ -1842,8 +2096,18 @@ impl WaylandFrontend {
                 .filter(|id| !incoming_ids.contains(*id))
                 .cloned()
                 .collect();
-            for instance_id in removed {
-                changed |= Self::apply_remove_widget_instance(state, &instance_id);
+            for instance_id in untracked {
+                changed |= Self::untrack_widget_instance(state, &instance_id);
+            }
+            if !was_layout_synced && let Some(dir) = snapshot_directory() {
+                state
+                    .frontend_mut()
+                    .widgets
+                    .snapshot_writer
+                    .queue(SnapshotDiskJob::Sweep {
+                        dir,
+                        keep_ids: incoming_ids.clone(),
+                    });
             }
         }
 
@@ -1925,6 +2189,8 @@ impl WaylandFrontend {
                     recent_input_serials: VecDeque::new(),
                     retained_snapshot: None,
                     last_snapshotted_key: None,
+                    persistence_snapshot_dirty: false,
+                    last_persistence_snapshot: None,
                     snapshot_generation_atomic: Arc::new(AtomicU64::new(if disk_path.is_some() {
                         1
                     } else {
@@ -2016,6 +2282,8 @@ impl WaylandFrontend {
             recent_input_serials: VecDeque::new(),
             retained_snapshot: None,
             last_snapshotted_key: None,
+            persistence_snapshot_dirty: false,
+            last_persistence_snapshot: None,
             snapshot_generation_atomic: Arc::new(AtomicU64::new(0)),
             snapshot_disk_path: None,
             snapshot_disk_generation: 0,
@@ -2033,6 +2301,39 @@ impl WaylandFrontend {
         if source_synced {
             let token = frontend.create_launch_activation_token();
             frontend.bind_widget_instance_to_source(&instance_id, true, token);
+        }
+        true
+    }
+
+    fn untrack_widget_instance(state: &mut RuntimeState, instance_id: &str) -> bool {
+        let surface_to_cancel = state
+            .frontend()
+            .widgets
+            .instances
+            .get(instance_id)
+            .and_then(|instance| instance.surface.clone());
+        if let Some(surface) = surface_to_cancel.as_ref() {
+            super::input::cancel_touch_for_surface(state, surface);
+        }
+        let frontend = state.frontend_mut();
+        frontend.widgets.invalidate_snapshot(instance_id, false);
+        let Some(mut instance) = frontend.widgets.instances.remove(instance_id) else {
+            return false;
+        };
+        frontend
+            .widgets
+            .instance_order
+            .retain(|id| id != instance_id);
+        frontend.widgets.by_widget_id.remove(&instance.widget_id);
+        if let Some(surface) = instance.surface.take() {
+            frontend.widgets.by_surface.remove(&surface.id());
+            frontend
+                .pending_widget_frame_callback_roots
+                .remove(&surface.id());
+        }
+        instance.resource = None;
+        if let Some(inert) = instance.resource_inert.take() {
+            inert.store(true, Ordering::Release);
         }
         true
     }
@@ -2109,11 +2410,15 @@ impl WaylandFrontend {
                 .then(|| instance.snapshot_disk_path.clone())
                 .flatten();
             let snapshot_generation = instance.snapshot_disk_generation;
-            let attached_surface = instance
-                .surface
-                .as_ref()
-                .filter(|surface| surface.is_alive())
-                .cloned();
+            let attached_surface = (instance.acked_configure_serial > 0)
+                .then(|| {
+                    instance
+                        .surface
+                        .as_ref()
+                        .filter(|surface| surface.is_alive())
+                        .cloned()
+                })
+                .flatten();
             let fallback_w = instance.width;
             let fallback_h = instance.height;
             let is_time_sensitive = instance.is_time_sensitive();
@@ -2327,10 +2632,10 @@ impl WaylandFrontend {
     }
 }
 
-fn readback_dmabuf_rgba8(
+fn start_dmabuf_snapshot_render(
     renderer: &mut GlesRenderer,
-    job: &PendingDmabufSnapshot,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+    job: PendingDmabufSnapshot,
+) -> Result<InFlightDmabufSnapshot, Box<dyn Error>> {
     let width = i32::try_from(job.width)?;
     let height = i32::try_from(job.height)?;
     if width <= 0
@@ -2347,9 +2652,9 @@ fn readback_dmabuf_rgba8(
         Fourcc::Abgr8888,
         (width, height).into(),
     )?;
-    let mut framebuffer = renderer.bind(&mut readback)?;
-    let destination = Rectangle::from_size(size);
-    {
+    let ready = {
+        let mut framebuffer = renderer.bind(&mut readback)?;
+        let destination = Rectangle::from_size(size);
         let mut frame = renderer.render(&mut framebuffer, size, Transform::Normal)?;
         frame.clear(Color32F::new(0.0, 0.0, 0.0, 0.0), &[destination])?;
         frame.render_texture_from_to(
@@ -2363,8 +2668,30 @@ fn readback_dmabuf_rgba8(
             None,
             &[],
         )?;
-        frame.finish()?.wait()?;
-    }
+        frame.finish()?
+    };
+    Ok(InFlightDmabufSnapshot {
+        instance_id: job.instance_id,
+        _source_texture: source_texture,
+        readback,
+        ready,
+        width: job.width,
+        height: job.height,
+        logical_width: job.logical_width,
+        logical_height: job.logical_height,
+        scale_120: job.scale_120,
+        generation: job.generation,
+        keep_in_ram: job.keep_in_ram,
+    })
+}
+
+fn finish_dmabuf_snapshot_readback(
+    renderer: &mut GlesRenderer,
+    job: &mut InFlightDmabufSnapshot,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let width = i32::try_from(job.width)?;
+    let height = i32::try_from(job.height)?;
+    let framebuffer = renderer.bind(&mut job.readback)?;
     let mapping = renderer.copy_framebuffer(
         &framebuffer,
         Rectangle::from_size((width, height).into()),
@@ -2569,7 +2896,10 @@ impl Dispatch<DenialWidgetV1, WidgetResourceUserData> for RuntimeState {
                     })
                     .and_then(|instance| instance.surface.clone());
                 if let Some(surface) = surface {
-                    frontend.snapshot_widget_surface_if_needed(&surface);
+                    frontend.snapshot_widget_surface_if_needed(
+                        &surface,
+                        SnapshotCaptureMode::RetainAndPersist,
+                    );
                     frontend.detach_widget_surface(&surface);
                     state.scene_sync.mark_dirty();
                 }
@@ -2598,6 +2928,34 @@ impl Dispatch<DenialWidgetV1, WidgetResourceUserData> for RuntimeState {
                     );
                     return;
                 }
+                if frontend
+                    .widgets
+                    .by_surface
+                    .get(&surface.id())
+                    .is_some_and(|owner| owner != &data.instance_id)
+                {
+                    resource.post_error(
+                        denial_widget_v1::Error::Role,
+                        "wl_surface is already attached to another widget",
+                    );
+                    return;
+                }
+                let previous_owner = with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .get::<WidgetSurfaceRoleOwner>()
+                        .map(|owner| owner.0.clone())
+                });
+                if previous_owner
+                    .as_deref()
+                    .is_some_and(|owner| owner != data.instance_id)
+                {
+                    resource.post_error(
+                        denial_widget_v1::Error::Role,
+                        "wl_surface already belonged to another widget",
+                    );
+                    return;
+                }
                 if give_role(&surface, DENIAL_WIDGET_ROLE).is_err() {
                     resource.post_error(
                         denial_widget_v1::Error::Role,
@@ -2605,6 +2963,11 @@ impl Dispatch<DenialWidgetV1, WidgetResourceUserData> for RuntimeState {
                     );
                     return;
                 }
+                with_states(&surface, |states| {
+                    states
+                        .data_map
+                        .insert_if_missing_threadsafe(|| WidgetSurfaceRoleOwner(data.instance_id.clone()));
+                });
                 if app_scale::leave_apps(&surface) {
                     for entry in &frontend.outputs {
                         entry.output.change_current_state(None, None, None, None);
@@ -2746,7 +3109,10 @@ impl Dispatch<DenialWidgetV1, WidgetResourceUserData> for RuntimeState {
             })
             .and_then(|instance| instance.surface.clone());
         if let Some(surface) = surface {
-            frontend.snapshot_widget_surface_if_needed(&surface);
+            frontend.snapshot_widget_surface_if_needed(
+                &surface,
+                SnapshotCaptureMode::RetainAndPersist,
+            );
             frontend.detach_widget_surface(&surface);
             state.scene_sync.mark_dirty();
         }
@@ -2998,6 +3364,8 @@ mod tests {
                 recent_input_serials: VecDeque::new(),
                 retained_snapshot: None,
                 last_snapshotted_key: None,
+                persistence_snapshot_dirty: false,
+                last_persistence_snapshot: None,
                 snapshot_generation_atomic: Arc::new(AtomicU64::new(0)),
                 snapshot_disk_path: None,
                 snapshot_disk_generation: 0,
@@ -3044,6 +3412,8 @@ mod tests {
                 recent_input_serials: VecDeque::new(),
                 retained_snapshot: None,
                 last_snapshotted_key: None,
+                persistence_snapshot_dirty: false,
+                last_persistence_snapshot: None,
                 snapshot_generation_atomic: Arc::new(AtomicU64::new(0)),
                 snapshot_disk_path: None,
                 snapshot_disk_generation: 0,
@@ -3057,5 +3427,37 @@ mod tests {
         assert_eq!(ring.len(), MAX_INPUT_SERIALS_PER_WIDGET);
         assert_eq!(ring.front().unwrap().0, Serial::from(5));
         assert_eq!(ring.back().unwrap().0, Serial::from(MAX_INPUT_SERIALS_PER_WIDGET as u32 + 4));
+    }
+
+    #[test]
+    fn sweep_stale_snapshot_files_deletes_only_unlisted_regular_pngs() {
+        let dir = std::env::temp_dir().join(format!(
+            "denial-widget-sweep-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join("keep-id.png");
+        let stale = dir.join("stale-id.png");
+        let other = dir.join("readme.txt");
+        let target = dir.join("outside.bin");
+        let link = dir.join("link-id.png");
+        fs::write(&keep, b"png").unwrap();
+        fs::write(&stale, b"png").unwrap();
+        fs::write(&other, b"txt").unwrap();
+        fs::write(&target, b"bin").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let keep_ids: HashSet<String> = ["keep-id".to_owned()].into_iter().collect();
+        sweep_stale_snapshot_files(&dir, &keep_ids);
+
+        assert!(keep.exists());
+        assert!(!stale.exists());
+        assert!(other.exists());
+        assert!(target.exists());
+        // Symlinked .png files are never unlinked blindly.
+        assert!(fs::symlink_metadata(&link).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

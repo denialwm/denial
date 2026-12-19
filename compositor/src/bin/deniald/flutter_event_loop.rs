@@ -780,7 +780,7 @@ impl Session<'_, '_> {
             if self
                 .events
                 .frontend_mut()
-                .process_widget_snapshots(self.renderer)?
+                .process_widget_snapshots(self.renderer, false)?
             {
                 self.events.scene_sync.mark_dirty();
             }
@@ -879,6 +879,16 @@ impl Session<'_, '_> {
             self.frame_scheduler.idle_ticks(!frames_wanted);
             let now = Instant::now();
             let any_powered = self.scanouts.iter().any(|scanout| scanout.powered);
+            let transitioned_to_dpms_off = self.heap_trim.any_output_powered && !any_powered;
+            if transitioned_to_dpms_off {
+                self.events
+                    .frontend_mut()
+                    .queue_persistence_widget_snapshots(now, true);
+            } else if !frames_wanted && any_powered {
+                self.events
+                    .frontend_mut()
+                    .queue_persistence_widget_snapshots(now, false);
+            }
             if self.heap_trim.should_trim(now, frames_wanted, any_powered) {
                 crate::trim_allocator_heap();
             }
@@ -900,6 +910,9 @@ impl Session<'_, '_> {
             {
                 dispatch_timeout = dispatch_timeout.min(deadline.saturating_duration_since(now));
             }
+            if self.events.frontend().has_in_flight_widget_snapshots() {
+                dispatch_timeout = dispatch_timeout.min(Duration::from_millis(2));
+            }
             self.install_pending_ready_fence_watches()?;
             // Events queued outside a client dispatch, such as a buffer
             // release on its GPU fence, wait in each client's buffer until a
@@ -920,6 +933,10 @@ impl Session<'_, '_> {
     }
 
     fn shutdown(&mut self, restore_framebuffer: bool) -> Result<(), Box<dyn Error>> {
+        if let Some(frontend) = self.events.wayland.as_mut() {
+            frontend.queue_persistence_widget_snapshots(Instant::now(), true);
+            let _ = frontend.process_widget_snapshots(self.renderer, true);
+        }
         cancel_active_screenshot(
             &mut self.screenshot_manager,
             self.flutter,

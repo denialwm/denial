@@ -424,7 +424,55 @@ pub(super) fn process_flutter_input_event(
                     );
                     false
                 }
-                InputTarget::Client(route) => {
+                InputTarget::Client(mut route) => {
+                    let touch = state
+                        .frontend()
+                        .seat
+                        .get_touch()
+                        .expect("seat has no touch");
+                    // TouchSessionGrab delivers every subsequent contact to the
+                    // session's initial focus. Reconcile route ownership with
+                    // that focus so a second finger over widget B while finger
+                    // 1 is on window A (or widget A) is never observed or
+                    // cancelled as widget B.
+                    let active_session_focus = touch
+                        .with_grab(|_, grab| {
+                            grab.downcast_ref::<denial_core::touch_grab::TouchSessionGrab<RuntimeState>>()
+                                .and_then(|grab| grab.focus().cloned())
+                        })
+                        .flatten();
+                    let focus_matches_route = if let Some(session_focus) = active_session_focus {
+                        let session_widget_id = state
+                            .frontend()
+                            .widgets
+                            .widget_id_for_surface(&session_focus);
+                        let matches = match (route.widget_id, session_widget_id) {
+                            (Some(hit_id), Some(focus_id)) => hit_id == focus_id,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !matches {
+                            if let Some(session_route) = state
+                                .frontend()
+                                .client_touch_routes
+                                .values()
+                                .find(|existing| existing.widget_id == session_widget_id)
+                                .cloned()
+                            {
+                                route = session_route;
+                            } else {
+                                route.widget_id = session_widget_id;
+                                route.surface = (*session_focus).clone();
+                                if session_widget_id.is_some() {
+                                    route.window = None;
+                                    route.layer_root = None;
+                                }
+                            }
+                        }
+                        matches
+                    } else {
+                        true
+                    };
                     // Over the lock screen the keyboard stays with the lock
                     // screen: a touch does not activate the window.
                     let scene_changed =
@@ -438,11 +486,6 @@ pub(super) fn process_flutter_input_event(
                     }
                     state.frontend_mut().text_input.note_client_touch();
                     let (focus, location) = route.touch_at(position);
-                    let touch = state
-                        .frontend()
-                        .seat
-                        .get_touch()
-                        .expect("seat has no touch");
                     touch.down(
                         state,
                         Some(focus),
@@ -453,9 +496,10 @@ pub(super) fn process_flutter_input_event(
                             time: touch_event.time(),
                         },
                     );
-                    let shared_widget_id = (!secure_locked && route.region.shared_touch())
-                        .then_some(route.widget_id)
-                        .flatten();
+                    let shared_widget_id =
+                        (focus_matches_route && !secure_locked && route.region.shared_touch())
+                            .then_some(route.widget_id)
+                            .flatten();
                     let scale = {
                         let frontend = state.frontend_mut();
                         frontend.client_touch_routes.insert(slot, route);
@@ -1950,11 +1994,30 @@ pub(in super::super) fn route_pointer_button(
     } else {
         pointer_grabbed
     };
+    let client_held_button = state
+        .frontend()
+        .client_pointer_buttons
+        .contains(&button_code);
     if button_state == ButtonState::Released {
         state
             .frontend_mut()
             .forget_client_pointer_button(button_code);
     }
+    // Secondary mouse clicks over a shared grid widget route to Flutter so
+    // desktop/tablet pointer users can enter the widget resize/configure frame.
+    let target = if !secure_locked
+        && !pointer_grabbed
+        && button_code == BTN_RIGHT
+        && !client_held_button
+        && matches!(
+            &target,
+            InputTarget::Client(route)
+                if route.widget_id.is_some() && route.region.shared_touch()
+        ) {
+        InputTarget::Flutter
+    } else {
+        target
+    };
     // SUPER is compositor-owned and deliberately never enters the
     // client-facing seat state. Use the native physical-key tracker
     // for compositor pointer chords instead of Smithay's modifiers.
