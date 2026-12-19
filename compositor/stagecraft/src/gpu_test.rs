@@ -6587,3 +6587,311 @@ fn transparent_overlay_cover_strip_draws_only_the_strip_and_preserves_transparen
     // Memory row y=56, x=24 (beside toast, inside overlay_area): transparent!
     assert_eq!(at(24, 56), [0, 0, 0, 0], "beside toast must stay transparent");
 }
+
+/// Multi-rect cross decomposition (`flat_interior_rects_with_edges`) splits
+/// rounded cards and bottom-rounded sheets into a center flat band plus caps,
+/// leaving only the hollow beveled rim and corner arcs for `Program::Glass`,
+/// producing bit-identical pixels to unsplit `Program::Glass`.
+#[test]
+#[ignore = "needs a GPU"]
+fn hollow_bevel_multi_rect_glass_matches_unsplit_glass() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 7 + y * 3) % 256) as u8,
+            ((y * 5 + 80) % 256) as u8,
+            ((x * 2 + y * 9) % 256) as u8,
+            255,
+        ]
+    });
+    // Rounded-rect card with corner radius > bevel so all 3 cross rects fire.
+    let mut card = record::tests::glass_material([8.0, 4.0, 248.0, 124.0], [[24.0; 2]; 4]);
+    if let Some(glass) = card.glass.as_mut() {
+        glass.thickness = 4.0;
+        glass.bevel_width_scale = 1.5;
+    }
+    let card_draw = record::material(
+        &card,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported card")
+    .expect("visible card");
+    let card_rects: Vec<_> = card_draw
+        .glass
+        .flat_interior_rects_with_edges(&[], &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        card_rects.len(),
+        3,
+        "rounded card must emit 3 disjoint flat interior rects (center + 2 caps), got {card_rects:?}"
+    );
+    assert_glass_matches_unsplit(&rig, &card, &[], None, 0, "3-rect hollow bevel card");
+
+    // Bottom-only rounded sheet (sharp top corners): emits 2 disjoint rects.
+    let mut sheet = record::tests::glass_material(
+        [0.0, 0.0, W as f32, H as f32],
+        [[0.0, 0.0], [0.0, 0.0], [28.0, 28.0], [28.0, 28.0]],
+    );
+    if let Some(glass) = sheet.glass.as_mut() {
+        glass.thickness = 4.0;
+        glass.bevel_width_scale = 1.5;
+    }
+    let sheet_draw = record::material(
+        &sheet,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported sheet")
+    .expect("visible sheet");
+    let sheet_rects: Vec<_> = sheet_draw
+        .glass
+        .flat_interior_rects_with_edges(&[], &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        sheet_rects.len(),
+        2,
+        "bottom-rounded sheet must emit 2 disjoint flat interior rects, got {sheet_rects:?}"
+    );
+    assert_glass_matches_unsplit(&rig, &sheet, &[], None, 0, "2-rect bottom-rounded sheet");
+}
+
+/// An opaque rounded `Shape` card culls and splits both an underlying rounded
+/// background `Shape` and a clipped `TexQuad` in `cull_after_frosts`, matching
+/// unculled rendering bit-for-bit on real hardware.
+#[test]
+#[ignore = "needs a GPU"]
+fn rounded_opaque_shape_splits_rounded_background_and_clipped_texquad_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 5 + y) % 256) as u8,
+            ((x + y * 7) % 256) as u8,
+            ((x * 3 + y * 2) % 256) as u8,
+            255,
+        ]
+    });
+    let clip = record::ClipRecord::rect([4.0, 4.0, (W - 4) as f32, (H - 4) as f32]);
+    let bg_rrect = record::Shape::rrect(
+        [0.0, 0.0, W as f32, H as f32],
+        [[12.0; 2]; 4],
+        [0.2, 0.4, 0.7, 1.0],
+        0.0,
+        true,
+    );
+    let bg_tex = record::TexQuad::image(
+        [0.0, 0.0, W as f32, H as f32],
+        [0.0, 0.0, 1.0, 1.0],
+        (W, H),
+        1.0,
+        false,
+    )
+    .with_clips(ClipSpan { first: 0, count: 1 });
+    let fg_card = record::Shape::rrect(
+        [24.0, 12.0, 232.0, 116.0],
+        [[16.0; 2]; 4],
+        [0.85, 0.25, 0.35, 1.0],
+        0.0,
+        true,
+    );
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, -2.0 / H as f32, 1.0, 0.0],
+    ];
+    let make_staged = || {
+        let mut staged = empty_staged(1);
+        staged.clips.push(clip);
+        staged.shapes.push(bg_rrect);
+        staged.shapes.push(fg_card);
+        staged.tex_quads.push(bg_tex);
+        staged.direct_ndc = direct_ndc;
+        staged.output_from_scene = Matrix3::IDENTITY;
+        staged.steps = vec![
+            Step::Shapes { first: 0, count: 1 },
+            Step::TexQuads {
+                image: Arc::clone(&rig.slices[0].1),
+                nearest: true,
+                first: 0,
+                count: 1,
+                content: 1,
+            },
+            Step::Shapes { first: 1, count: 1 },
+        ];
+        staged
+    };
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let run = |staged: &super::Staged, frame: &mut Frame, serial: u64| {
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &rig.target,
+                &staged.draws,
+                &staged.glasses,
+                &staged.flat_overlays,
+                None,
+                &staged.clips,
+                &staged.edges,
+                &staged.shapes,
+                &staged.grad_stops,
+                &staged.tex_quads,
+                &staged.grades,
+                staged.direct_ndc,
+                &staged.merges,
+                &staged.steps,
+                &staged.uploads,
+                &staged.look_uploads,
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        read_target(&rig)
+    };
+    let unculled = make_staged();
+    let ref_pixels = run(&unculled, &mut frame, 1);
+
+    let mut culled = make_staged();
+    super::cull_after_frosts(&mut culled, rig.target.size);
+    assert!(
+        culled.split_draws >= 2,
+        "rounded opaque card must split both underlying rounded Shape and clipped TexQuad, got {}",
+        culled.split_draws
+    );
+    let opt_pixels = run(&culled, &mut frame, 2);
+    assert_eq!(
+        opt_pixels, ref_pixels,
+        "rounded opaque shape occlusion culling must match unculled render bit-for-bit"
+    );
+}
+
+/// A fresh chained opaque glass (`chain_from.is_some()`) does not read the
+/// target, so `cull_after_frosts` clips the underlying parent glass beneath it
+/// while keeping `parent_step` remapped and matching unculled output bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn chained_fresh_opaque_glass_clips_underlying_parent_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 3 + y * 2) % 256) as u8,
+            ((y * 4 + 30) % 256) as u8,
+            ((x * 5 + 90) % 256) as u8,
+            255,
+        ]
+    });
+    let mut parent_mat = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    parent_mat.glass = None;
+    parent_mat.sigma = [10.0, 10.0];
+    let parent_draw = record::material(
+        &parent_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("parent mat")
+    .expect("parent visible");
+    let parent_frost = Arc::new(Frost::new(&rig.gpu, parent_draw.plan).expect("parent frost"));
+
+    let mut child_mat = record::tests::glass_material([8.0, 4.0, 248.0, 96.0], [[0.0; 2]; 4]);
+    child_mat.sigma = [14.0, 14.0];
+    if let Some(g) = child_mat.glass.as_mut() {
+        g.thickness = 2.0;
+        g.bevel_width_scale = 1.0;
+    }
+    let child_draw = record::material(
+        &child_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("child mat")
+    .expect("child visible");
+    let child_frost = Arc::new(Frost::new(&rig.gpu, child_draw.plan).expect("child frost"));
+
+    let make_staged = || {
+        let mut staged = empty_staged(1);
+        let (draws, mut steps) = steps_with(&rig, &parent_draw, &parent_frost, true);
+        staged.draws = draws;
+        staged.glasses.push(parent_draw.glass);
+        staged.outputs.push(parent_draw.output);
+        staged.glasses.push(child_draw.glass);
+        staged.outputs.push(child_draw.output);
+        steps.push(Step::Material(MaterialStep {
+            record: 1,
+            plan: child_draw.plan,
+            frost: Some(Arc::clone(&child_frost)),
+            fresh: true,
+            below: 0,
+            made: 0,
+            window: None,
+            frozen: None,
+            shared_with_leader: None,
+            chain_from: None,
+            visible: Vec::new(),
+        }));
+        staged.steps = steps;
+        staged
+    };
+
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let mut ref_staged = make_staged();
+    super::plan_chained_frosts(&mut ref_staged, rig.target.size);
+    assert!(
+        matches!(ref_staged.steps.last(), Some(Step::Material(m)) if m.chain_from.is_some()),
+        "child must chain from parent"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &ref_staged.draws,
+        &ref_staged.glasses,
+        &ref_staged.steps,
+    );
+    let ref_pixels = read_target(&rig);
+
+    let mut opt_staged = make_staged();
+    super::plan_chained_frosts(&mut opt_staged, rig.target.size);
+    super::cull_after_frosts(&mut opt_staged, rig.target.size);
+    let parent_step = opt_staged
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            Step::Material(m) if m.record == 0 => Some(m),
+            _ => None,
+        })
+        .expect("parent step retained for chained child");
+    assert!(
+        !parent_step.visible.is_empty(),
+        "chained fresh opaque child must clip underlying parent material's visible rects"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &opt_staged.draws,
+        &opt_staged.glasses,
+        &opt_staged.steps,
+    );
+    let opt_pixels = read_target(&rig);
+    assert_eq!(
+        opt_pixels, ref_pixels,
+        "chained fresh opaque glass clipping underlying parent must match unculled render bit-for-bit"
+    );
+}

@@ -3620,6 +3620,9 @@ pub(super) fn same_layers(a: &Option<Layers>, b: &Option<Layers>) -> bool {
 pub(super) struct FrostChain {
     /// Step index of the earlier covering opaque-flat `Step::Material`.
     pub(super) parent_step: usize,
+    /// Glass record index of the parent `Step::Material`, used to remap
+    /// `parent_step` if `cull_after_frosts` removes or splits earlier steps.
+    pub(super) parent_record: u32,
     /// Premultiplied uniform translucent overlay above the parent's flat pass
     /// (`[0.0; 4]` when none).
     pub(super) extra_overlay: [f32; 4],
@@ -3786,7 +3789,7 @@ pub(super) unsafe fn push_compute_constants<T: Copy>(
     layout: vk::PipelineLayout,
     value: &T,
 ) {
-    debug_assert!(std::mem::size_of::<T>() <= std::mem::size_of::<FrostFusedPass>());
+    debug_assert!(std::mem::size_of::<T>() <= std::mem::size_of::<FrostChainPass>());
     // SAFETY: upheld by caller; `value` is a live reference of size `size_of::<T>()`.
     unsafe {
         let bytes = std::slice::from_raw_parts(
@@ -6541,6 +6544,13 @@ impl<const N: usize> InlineRects<N> {
         }
     }
 
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(vec) = &mut self.overflow {
+            vec.clear();
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
     }
@@ -7527,11 +7537,31 @@ impl<'a> PassRecorder<'a> {
             Program::GlassFlat
         };
         let plain_flat = g.is_plain_flat();
-        let flat_interior = (!plain_flat)
-            .then(|| self.flat_cover_of(record).map(|r| self.vk_rect(r)))
-            .flatten();
+        let has_folded_overlay = scene
+            .flat_overlays
+            .get(record as usize)
+            .is_some_and(|ov| ov[3] > 0.0);
+        let mut flat_interiors = [vk::Rect2D::default(); 3];
+        let mut flat_interior_count = 0usize;
+        if !plain_flat {
+            if has_folded_overlay {
+                if let Some(r) = self.flat_cover_of(record) {
+                    flat_interiors[0] = self.vk_rect(r);
+                    flat_interior_count = 1;
+                }
+            } else {
+                for r in g
+                    .flat_interior_rects_with_edges(scene.clips, scene.edges)
+                    .into_iter()
+                    .flatten()
+                {
+                    flat_interiors[flat_interior_count] = self.vk_rect(r);
+                    flat_interior_count += 1;
+                }
+            }
+        }
         let flat_pass =
-            (plain_flat || flat_interior.is_some()).then(|| self.glass_flat_pass(record));
+            (plain_flat || flat_interior_count > 0).then(|| self.glass_flat_pass(record));
         let mut flat_rects = InlineRects::<16>::new();
         let mut glass_rects = InlineRects::<16>::new();
         for &area_i in vis_areas {
@@ -7541,14 +7571,24 @@ impl<'a> PassRecorder<'a> {
             }
             if plain_flat {
                 flat_rects.push(clipped);
-            } else if let Some(interior_vk) = flat_interior {
+            } else if flat_interior_count > 0 {
                 let outer = clipped;
-                let inner = intersect_rect(interior_vk, outer);
-                if inner == outer {
-                    flat_rects.push(inner);
-                } else if (inner.extent.width as u64) * (inner.extent.height as u64) >= 32 * 32 {
-                    flat_rects.push(inner);
-                    glass_rects.extend(subtract_rect_strips(outer, inner));
+                let mut active_holes = [vk::Rect2D::default(); 3];
+                let mut hole_count = 0usize;
+                for &interior_vk in &flat_interiors[..flat_interior_count] {
+                    let inner = intersect_rect(interior_vk, outer);
+                    if (inner.extent.width as u64) * (inner.extent.height as u64) >= 32 * 32 {
+                        active_holes[hole_count] = inner;
+                        hole_count += 1;
+                    }
+                }
+                if hole_count == 1 && active_holes[0] == outer {
+                    flat_rects.push(outer);
+                } else if hole_count > 0 {
+                    for &h in &active_holes[..hole_count] {
+                        flat_rects.push(h);
+                    }
+                    subtract_multi_rect_strips(outer, &active_holes[..hole_count], &mut glass_rects);
                 } else {
                     glass_rects.push(clipped);
                 }
@@ -8140,6 +8180,9 @@ impl<'a> PassRecorder<'a> {
         vis_areas: &[vk::Rect2D],
         pass_area: vk::Rect2D,
     ) -> Result<()> {
+        if vis_areas.is_empty() {
+            return Ok(());
+        }
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
@@ -8541,7 +8584,9 @@ impl<'a> PassRecorder<'a> {
                             if !is_empty_rect(load_area) {
                                 let load_rect = self.target_rect(load_area);
                                 let seg_end = next_frost.unwrap_or(steps.len());
-                                let flat_interior = (self.from == 0 && material.window.is_none())
+                                let flat_interior = (self.from == 0
+                                    && material.window.is_none()
+                                    && material.visible.is_empty())
                                     .then(|| self.opaque_flat_interior(material.record))
                                     .flatten();
                                 let opaque_cover = flat_interior.is_some_and(|i| {
@@ -8873,6 +8918,38 @@ fn subtract_rect_strips(
     ]
     .into_iter()
     .filter(|&r| !is_empty_rect(r))
+}
+
+/// Subtracts 1..=3 disjoint `holes` from `outer` in memory coordinates and
+/// appends the surviving hollow border strips to `out`.
+fn subtract_multi_rect_strips(
+    outer: vk::Rect2D,
+    holes: &[vk::Rect2D],
+    out: &mut InlineRects<16>,
+) {
+    if holes.len() == 1 {
+        out.extend(subtract_rect_strips(outer, holes[0]));
+        return;
+    }
+    let mut current = InlineRects::<16>::new();
+    let mut next = InlineRects::<16>::new();
+    current.push(outer);
+    for &hole in holes {
+        next.clear();
+        for &piece in current.as_slice() {
+            let cut = intersect_rect(piece, hole);
+            if is_empty_rect(cut) {
+                next.push(piece);
+            } else {
+                next.extend(subtract_rect_strips(piece, cut));
+            }
+        }
+        std::mem::swap(&mut current, &mut next);
+        if current.is_empty() {
+            break;
+        }
+    }
+    out.extend(current.as_slice().iter().copied());
 }
 
 /// Target-space `[left, top, right, bottom]` (bottom-up y, as `FrostPlan::region`)

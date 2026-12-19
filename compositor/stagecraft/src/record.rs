@@ -3342,8 +3342,153 @@ impl Glass {
             && (self.mode != MODE_GLASS || self.material_opacity >= 1.0)
     }
 
-    /// Unclipped target-pixel flat interior of a glass surface's own shape
-    /// (without clamping to `self.quad`, which window materials leave empty).
+    /// Maps a centered material-space rectangle `[x0, y0, x1, y1]` (relative
+    /// to `(cx, cy)`) into target pixels when `self.to_material` is axis-aligned.
+    fn material_centered_rect_to_target(
+        &self,
+        [x0, y0, x1, y1]: [f32; 4],
+    ) -> Option<[f32; 4]> {
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let ax = self.to_material0[0];
+        let ay = self.to_material1[1];
+        if self.to_material0[1].abs() > 1e-6
+            || self.to_material1[0].abs() > 1e-6
+            || ax.abs() <= 1e-6
+            || ay.abs() <= 1e-6
+        {
+            return None;
+        }
+        let cx = self.half_size_light[0];
+        let cy = self.half_size_light[1];
+        let bx = self.to_material0[2];
+        let by = self.to_material1[2];
+        let tx0 = (cx + x0 - bx) / ax;
+        let tx1 = (cx + x1 - bx) / ax;
+        let ty0 = (cy + y0 - by) / ay;
+        let ty1 = (cy + y1 - by) / ay;
+        Some([tx0.min(tx1), ty0.min(ty1), tx0.max(tx1), ty0.max(ty1)])
+    }
+
+    /// Up to three disjoint unclipped target-pixel rectangles strictly inside
+    /// a glass surface's flat interior (signed_distance <= -inset, coverage ==
+    /// 1.0). For rounded rectangles and partially-rounded sheets (such as top-
+    /// or bottom-rounded drawers and shades), decomposing the flat interior
+    /// into a center band plus up to two corner-free caps lets `GlassFlat`
+    /// cover the cross interior while `Program::Glass` shades only the hollow
+    /// beveled rim and corner arcs. Circles and narrow pills fall back to the
+    /// largest corner-arc inscribed rectangle.
+    fn glass_shape_flat_rects(&self) -> [Option<[f32; 4]>; 3] {
+        let ax = self.to_material0[0];
+        let ay = self.to_material1[1];
+        if self.to_material0[1].abs() > 1e-6
+            || self.to_material1[0].abs() > 1e-6
+            || ax.abs() <= 1e-6
+            || ay.abs() <= 1e-6
+        {
+            return [None, None, None];
+        }
+        let [ix, iy, rx, ry] = self.interior;
+        if ix <= 0.0 || iy <= 0.0 {
+            return [None, None, None];
+        }
+        let cx = self.half_size_light[0];
+        let cy = self.half_size_light[1];
+        let limit = cx.min(cy);
+        let r_tl = self.radii[0].clamp(0.0, limit);
+        let r_tr = self.radii[1].clamp(0.0, limit);
+        let r_br = self.radii[2].clamp(0.0, limit);
+        let r_bl = self.radii[3].clamp(0.0, limit);
+        let rect_area = |[x0, y0, x1, y1]: [f32; 4]| {
+            if x1 > x0 && y1 > y0 {
+                (x1 - x0) * (y1 - y0)
+            } else {
+                0.0
+            }
+        };
+        let pack = |raw: [[f32; 4]; 3]| -> ([Option<[f32; 4]>; 3], f32) {
+            let mut out = [None; 3];
+            let mut count = 0usize;
+            let mut total = 0.0f32;
+            for r in raw {
+                let a = rect_area(r);
+                if a > 0.0 {
+                    out[count] = Some(r);
+                    count += 1;
+                    total += a;
+                }
+            }
+            (out, total)
+        };
+        // Horizontal-major 3-rect cross decomposition using exact per-corner
+        // radii: center full-width band between top/bottom corner arcs, plus
+        // top and bottom corner-free caps.
+        let y_top = (-iy).max(-(cy - r_tl.max(r_tr)));
+        let y_bot = iy.min(cy - r_bl.max(r_br));
+        let (h_rects, h_area) = if y_bot > y_top {
+            pack([
+                [-ix, y_top, ix, y_bot],
+                [(-ix).max(-(cx - r_tl)), -iy, ix.min(cx - r_tr), y_top],
+                [(-ix).max(-(cx - r_bl)), y_bot, ix.min(cx - r_br), iy],
+            ])
+        } else {
+            ([None; 3], 0.0)
+        };
+        // Vertical-major 3-rect cross decomposition: center full-height band
+        // between left/right corner arcs, plus left and right corner-free caps.
+        let x_left = (-ix).max(-(cx - r_tl.max(r_bl)));
+        let x_right = ix.min(cx - r_tr.max(r_br));
+        let (v_rects, v_area) = if x_right > x_left {
+            pack([
+                [x_left, -iy, x_right, iy],
+                [-ix, (-iy).max(-(cy - r_tl)), x_left, iy.min(cy - r_bl)],
+                [x_right, (-iy).max(-(cy - r_tr)), ix, iy.min(cy - r_br)],
+            ])
+        } else {
+            ([None; 3], 0.0)
+        };
+        // Single inscribed corner-arc candidate for circles and narrow pills
+        // where corner arcs meet before the bevel inset ends.
+        let bevel_inset = (cx - ix).max(cy - iy);
+        let max_r = (cx - rx).max(cy - ry).max(0.0);
+        let rf = (max_r - bevel_inset).max(0.0);
+        const COS_45: f32 = 0.707;
+        const COS_30: f32 = 0.865;
+        const SIN_30: f32 = 0.499;
+        let arc_candidates = [
+            ((rx + rf * COS_45).min(ix), (ry + rf * COS_45).min(iy)),
+            ((rx + rf * COS_30).min(ix), (ry + rf * SIN_30).min(iy)),
+            ((rx + rf * SIN_30).min(ix), (ry + rf * COS_30).min(iy)),
+        ];
+        let mut best_arc = None;
+        let mut best_arc_area = 0.0f32;
+        for (hw, hh) in arc_candidates {
+            if hw > 0.0 && hh > 0.0 {
+                let a = 4.0 * hw * hh;
+                if a > best_arc_area {
+                    best_arc_area = a;
+                    best_arc = Some([-hw, -hh, hw, hh]);
+                }
+            }
+        }
+        let chosen = if best_arc_area >= h_area && best_arc_area >= v_area {
+            [best_arc, None, None]
+        } else if h_area >= v_area {
+            h_rects
+        } else {
+            v_rects
+        };
+        [
+            chosen[0].and_then(|r| self.material_centered_rect_to_target(r)),
+            chosen[1].and_then(|r| self.material_centered_rect_to_target(r)),
+            chosen[2].and_then(|r| self.material_centered_rect_to_target(r)),
+        ]
+    }
+
+    /// Largest single unclipped target-pixel flat interior rectangle of a glass
+    /// surface's own shape (without clamping to `self.quad`, which window
+    /// materials leave empty).
     fn glass_shape_flat_interior(&self) -> Option<[f32; 4]> {
         let ax = self.to_material0[0];
         let ay = self.to_material1[1];
@@ -3360,12 +3505,11 @@ impl Glass {
         }
         let cx = self.half_size_light[0];
         let cy = self.half_size_light[1];
-        // The exact flat interior (signed_distance <= -bevel_inset) includes
-        // both axis-aligned cross bars AND the corner-arc region
-        // hypot(max(dx - rx, 0), max(dy - ry, 0)) <= max_r - bevel_inset.
-        // Checking cross bars plus 30/45/60-degree inscribed rectangles finds
-        // the largest flat interior for circles (where rx == ry == 0), pills,
-        // and rounded cards alike.
+        let limit = cx.min(cy);
+        let r_tl = self.radii[0].clamp(0.0, limit);
+        let r_tr = self.radii[1].clamp(0.0, limit);
+        let r_br = self.radii[2].clamp(0.0, limit);
+        let r_bl = self.radii[3].clamp(0.0, limit);
         let bevel_inset = (cx - ix).max(cy - iy);
         let max_r = (cx - rx).max(cy - ry).max(0.0);
         let rf = (max_r - bevel_inset).max(0.0);
@@ -3374,37 +3518,88 @@ impl Glass {
         const COS_45: f32 = 0.707;
         const COS_30: f32 = 0.865;
         const SIN_30: f32 = 0.499;
+        let y_top = (-iy).max(-(cy - r_tl.max(r_tr)));
+        let y_bot = iy.min(cy - r_bl.max(r_br));
+        let x_left = (-ix).max(-(cx - r_tl.max(r_bl)));
+        let x_right = ix.min(cx - r_tr.max(r_br));
         let candidates = [
-            (ix.min(rx), iy),
-            (ix, iy.min(ry)),
-            ((rx + rf * COS_45).min(ix), (ry + rf * COS_45).min(iy)),
-            ((rx + rf * COS_30).min(ix), (ry + rf * SIN_30).min(iy)),
-            ((rx + rf * SIN_30).min(ix), (ry + rf * COS_30).min(iy)),
+            [-ix, y_top, ix, y_bot],
+            [x_left, -iy, x_right, iy],
+            [
+                -((rx + rf * COS_45).min(ix)),
+                -((ry + rf * COS_45).min(iy)),
+                (rx + rf * COS_45).min(ix),
+                (ry + rf * COS_45).min(iy),
+            ],
+            [
+                -((rx + rf * COS_30).min(ix)),
+                -((ry + rf * SIN_30).min(iy)),
+                (rx + rf * COS_30).min(ix),
+                (ry + rf * SIN_30).min(iy),
+            ],
+            [
+                -((rx + rf * SIN_30).min(ix)),
+                -((ry + rf * COS_30).min(iy)),
+                (rx + rf * SIN_30).min(ix),
+                (ry + rf * COS_30).min(iy),
+            ],
         ];
-        let mut best_hw = 0.0f32;
-        let mut best_hh = 0.0f32;
+        let mut best: Option<[f32; 4]> = None;
         let mut best_area = 0.0f32;
-        for (hw, hh) in candidates {
-            if hw > 0.0 && hh > 0.0 {
-                let area = hw * hh;
+        for r in candidates {
+            if r[2] > r[0] && r[3] > r[1] {
+                let area = (r[2] - r[0]) * (r[3] - r[1]);
                 if area > best_area {
                     best_area = area;
-                    best_hw = hw;
-                    best_hh = hh;
+                    best = Some(r);
                 }
             }
         }
-        if best_area <= 0.0 {
-            return None;
+        self.material_centered_rect_to_target(best?)
+    }
+
+    /// Up to three disjoint integer target-pixel rectangles strictly inside an
+    /// axis-aligned material's flat interior (eligible for `GlassFlat` while
+    /// only the hollow bevel rim and corner squares use full `Program::Glass`).
+    pub(super) fn flat_interior_rects_with_edges(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+    ) -> [Option<[i32; 4]>; 3] {
+        if self.shaped_blur != 0 {
+            return [None; 3];
         }
-        let (hw, hh) = (best_hw, best_hh);
-        let bx = self.to_material0[2];
-        let by = self.to_material1[2];
-        let tx0 = (cx - hw - bx) / ax;
-        let tx1 = (cx + hw - bx) / ax;
-        let ty0 = (cy - hh - by) / ay;
-        let ty1 = (cy + hh - by) / ay;
-        Some([tx0.min(tx1), ty0.min(ty1), tx0.max(tx1), ty0.max(ty1)])
+        if self.mode != MODE_GLASS {
+            return [self.flat_interior_rect_with_edges(clips, edges), None, None];
+        }
+        let raw = self.glass_shape_flat_rects();
+        let mut out = [None; 3];
+        let mut count = 0usize;
+        for candidate in raw.into_iter().flatten() {
+            let Some(mut rect) = intersect(candidate, self.quad) else {
+                continue;
+            };
+            if self.clip_count > 0 {
+                let Some(clipped) = shrink_rect_by_clips(
+                    rect,
+                    &self.scene,
+                    ClipSpan {
+                        first: self.clip_first,
+                        count: self.clip_count,
+                    },
+                    clips,
+                    edges,
+                ) else {
+                    continue;
+                };
+                rect = clipped;
+            }
+            if let Some(px) = inscribed_pixels(rect, 32 * 32) {
+                out[count] = Some(px);
+                count += 1;
+            }
+        }
+        out
     }
 
     /// Integer target-pixel rectangle strictly inside an axis-aligned material's
@@ -4467,6 +4662,125 @@ impl Shape {
             && self.params0[0] <= 0.0
             && self.radii_top == [0.0; 4]
             && self.radii_bottom == [0.0; 4]
+    }
+
+    /// True when this shape is an opaque filled solid rect/rrect (possibly
+    /// rounded or clipped) that can occlude pixels strictly inside its corner-
+    /// and clip-free interior.
+    pub(super) fn is_opaque_filled_rrect(&self) -> bool {
+        self.flags[0] == SHAPE_KIND_RRECT
+            && self.flags[2] == 0
+            && self.params0[0] <= 0.0
+            && self.effective_alpha() >= 1.0 - 1e-4
+    }
+
+    /// Up to two target-pixel rectangles (horizontal and vertical corner-free
+    /// inscribed bars) strictly inside this opaque filled rect/rrect and any
+    /// axis-aligned clips, guaranteed to write alpha == 1.0 with full coverage.
+    pub(super) fn opaque_inscribed_rects(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        output_from_scene: &Matrix3,
+        size: (u32, u32),
+    ) -> [Option<[i32; 4]>; 2] {
+        if !self.is_opaque_filled_rrect() || self.quad == [0.0; 4] {
+            return [None, None];
+        }
+        let m = output_from_scene.0;
+        let upright = m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0;
+        let turned = m[0] == 0.0 && m[4] == 0.0 && m[1] != 0.0 && m[3] != 0.0;
+        if m[6] != 0.0 || m[7] != 0.0 || m[8] != 1.0 || (!upright && !turned) {
+            return [None, None];
+        }
+        let Some(base) = intersect(self.rect, self.quad) else {
+            return [None, None];
+        };
+        let target = [0, 0, size.0 as i32, size.1 as i32];
+        let scene_from_target = if self.flags[1] > 0 {
+            let Some(inv) = output_from_scene.inverse() else {
+                return [None, None];
+            };
+            Some(rows(&inv))
+        } else {
+            None
+        };
+        let aa = self.params0[1] > 0.5;
+        let left_r = self.radii_top[0].max(self.radii_bottom[2]);
+        let top_r = self.radii_top[1].max(self.radii_top[3]);
+        let right_r = self.radii_top[2].max(self.radii_bottom[0]);
+        let bot_r = self.radii_bottom[1].max(self.radii_bottom[3]);
+        let rounded = left_r > 0.0 || top_r > 0.0 || right_r > 0.0 || bot_r > 0.0;
+        // Inset corner-bounded sides by 1 scene unit when AA is active so no
+        // pixel center enters a corner arc quadrant (rrectCoverage == 1.0).
+        let aa_pad = if aa { 1.0 } else { 0.0 };
+        let scene_bars: [Option<[f32; 4]>; 2] = if !rounded {
+            [Some(base), None]
+        } else {
+            let h_bar = intersect(
+                base,
+                [
+                    self.rect[0] + aa_pad,
+                    self.rect[1] + if top_r > 0.0 { top_r + aa_pad } else { aa_pad },
+                    self.rect[2] - aa_pad,
+                    self.rect[3] - if bot_r > 0.0 { bot_r + aa_pad } else { aa_pad },
+                ],
+            );
+            let v_bar = intersect(
+                base,
+                [
+                    self.rect[0] + if left_r > 0.0 { left_r + aa_pad } else { aa_pad },
+                    self.rect[1] + aa_pad,
+                    self.rect[2] - if right_r > 0.0 { right_r + aa_pad } else { aa_pad },
+                    self.rect[3] - aa_pad,
+                ],
+            );
+            [h_bar, v_bar]
+        };
+        let to_target = |r: [f32; 4]| -> Option<[i32; 4]> {
+            let r0 = (m[0] * r[0] + m[1] * r[1] + m[2], m[3] * r[0] + m[4] * r[1] + m[5]);
+            let r1 = (m[0] * r[2] + m[1] * r[3] + m[2], m[3] * r[2] + m[4] * r[3] + m[5]);
+            let mut tr = [
+                r0.0.min(r1.0),
+                r0.1.min(r1.1),
+                r0.0.max(r1.0),
+                r0.1.max(r1.1),
+            ];
+            if let Some(sft) = &scene_from_target {
+                tr = shrink_rect_by_clips(
+                    tr,
+                    sft,
+                    ClipSpan {
+                        first: self.aux[0],
+                        count: self.flags[1],
+                    },
+                    clips,
+                    edges,
+                )?;
+            }
+            let px = pixels_intersect(
+                [
+                    tr[0].ceil() as i32,
+                    tr[1].ceil() as i32,
+                    tr[2].floor() as i32,
+                    tr[3].floor() as i32,
+                ],
+                target,
+            );
+            (!pixels_empty(px)).then_some(px)
+        };
+        let mut out = [None, None];
+        let mut count = 0usize;
+        for bar in scene_bars.into_iter().flatten() {
+            if let Some(px) = to_target(bar) {
+                if count == 1 && out[0] == Some(px) {
+                    continue;
+                }
+                out[count] = Some(px);
+                count += 1;
+            }
+        }
+        out
     }
 
     /// Feeds everything that decides the shape's pixels into `state`: the

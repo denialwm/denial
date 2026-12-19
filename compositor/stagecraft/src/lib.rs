@@ -3477,9 +3477,9 @@ impl SceneComposer {
             res?;
         }
         if from == 0 {
-            cull_after_frosts_with_scratch(staged, size, scratch);
             fold_glass_flat_overlays_with_scratch(staged, size, scratch);
             plan_chained_frosts(staged, size);
+            cull_after_frosts_with_scratch(staged, size, scratch);
         }
         // What the frame redraws: the buffer's damage, and every frost made
         // again with all it reads, so its copy sees this frame below it
@@ -7666,6 +7666,21 @@ trait DirectQuad: Copy {
     fn opaque_rect(&self) -> Option<[f32; 4]> {
         None
     }
+    fn opaque_rects(
+        &self,
+        _clips: &[record::ClipRecord],
+        _edges: &[[f32; 4]],
+        output_from_scene: &Matrix3,
+        size: (u32, u32),
+        _include_rounded: bool,
+    ) -> [Option<[i32; 4]>; 2] {
+        let Some(rect) = self.opaque_rect() else {
+            return [None, None];
+        };
+        let target = [0, 0, size.0 as i32, size.1 as i32];
+        let inner = scene_rect_inner_cover(output_from_scene, rect, target);
+        [(!record::pixels_empty(inner)).then_some(inner), None]
+    }
     /// What a render pass's clear can stand for (`Shape::is_clear_fill`):
     /// the rectangle it fills and whether it is opaque.
     fn clear_fill(&self) -> Option<([f32; 4], bool)> {
@@ -7681,7 +7696,7 @@ impl DirectQuad for record::Shape {
         self.quad = quad;
     }
     fn can_split(&self) -> bool {
-        self.is_flat_solid_rect()
+        self.flags[0] == record::SHAPE_KIND_RRECT || self.flags[0] == record::SHAPE_KIND_RRECT_BLUR
     }
     fn into_piece(mut self, sub_quad: [f32; 4]) -> Self {
         self.quad = sub_quad;
@@ -7689,6 +7704,25 @@ impl DirectQuad for record::Shape {
     }
     fn opaque_rect(&self) -> Option<[f32; 4]> {
         (self.is_flat_solid_rect() && self.effective_alpha() >= 1.0 - 1e-4).then_some(self.rect)
+    }
+    fn opaque_rects(
+        &self,
+        clips: &[record::ClipRecord],
+        edges: &[[f32; 4]],
+        output_from_scene: &Matrix3,
+        size: (u32, u32),
+        include_rounded: bool,
+    ) -> [Option<[i32; 4]>; 2] {
+        if include_rounded {
+            self.opaque_inscribed_rects(clips, edges, output_from_scene, size)
+        } else {
+            let Some(rect) = self.opaque_rect() else {
+                return [None, None];
+            };
+            let target = [0, 0, size.0 as i32, size.1 as i32];
+            let inner = scene_rect_inner_cover(output_from_scene, rect, target);
+            [(!record::pixels_empty(inner)).then_some(inner), None]
+        }
     }
     fn clear_fill(&self) -> Option<([f32; 4], bool)> {
         let [ql, qt, qr, qb] = self.quad;
@@ -7710,7 +7744,7 @@ impl DirectQuad for record::TexQuad {
         self.quad = quad;
     }
     fn can_split(&self) -> bool {
-        self.flags[0] == record::TEX_MODE_IMAGE && self.flags[1] == 0
+        self.flags[0] == record::TEX_MODE_IMAGE
     }
     fn into_piece(self, sub_quad: [f32; 4]) -> Self {
         tex_quad_piece(self, sub_quad)
@@ -7723,6 +7757,9 @@ fn cull_direct_step<T: DirectQuad>(
     culled_draws: &mut u32,
     split_draws: &mut u32,
     output_from_scene: &Matrix3,
+    clips: &[record::ClipRecord],
+    edges: &[[f32; 4]],
+    include_rounded_occluders: bool,
     first: u32,
     count: u32,
     size: (u32, u32),
@@ -7736,6 +7773,7 @@ fn cull_direct_step<T: DirectQuad>(
     mut emit: impl FnMut(u32, u32),
 ) {
     if !cull_off_target
+        && !include_rounded_occluders
         && above.is_empty()
         && above_below.as_deref().is_none_or(Vec::is_empty)
     {
@@ -7818,11 +7856,12 @@ fn cull_direct_step<T: DirectQuad>(
         // everything below it, including behind frosts above it.
         // Rounded/clipped shapes wait until `cull_after_frosts()` so sliding
         // tiles never mutate geometry before `resolve_frosts()`.
-        if axis_aligned
-            && let Some(rect) = item.opaque_rect()
-        {
-            let inner = scene_rect_inner_cover(output_from_scene, rect, target);
-            if !record::pixels_empty(inner) {
+        if axis_aligned {
+            for inner in item
+                .opaque_rects(clips, edges, output_from_scene, size, include_rounded_occluders)
+                .into_iter()
+                .flatten()
+            {
                 push_cover(above, inner);
                 if let Some(ab) = above_below.as_deref_mut() {
                     push_cover(ab, inner);
@@ -7900,6 +7939,9 @@ mod leading_clear_tests {
             &mut culled,
             &mut split,
             &Matrix3::IDENTITY,
+            &[],
+            &[],
+            false,
             0,
             count,
             SIZE,
@@ -8047,6 +8089,9 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
                 &staged.output_from_scene,
+                &staged.clips,
+                &staged.edges,
+                false,
                 first,
                 count,
                 size,
@@ -8075,6 +8120,9 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
                 &staged.output_from_scene,
+                &staged.clips,
+                &staged.edges,
+                false,
                 first,
                 count,
                 size,
@@ -8573,15 +8621,23 @@ fn cull_after_frosts_with_scratch(
     size: (u32, u32),
     scratch: &mut SubmitScratch,
 ) {
-    if staged.glasses.is_empty()
-        || !staged
-            .steps
-            .iter()
-            .any(|step| matches!(step, Step::Material(m) if !m.fresh || m.frozen.is_some()))
-    {
+    let has_non_target_material = !staged.glasses.is_empty()
+        && staged.steps.iter().any(|step| {
+            matches!(
+                step,
+                Step::Material(m) if !m.fresh || m.frozen.is_some() || m.chain_from.is_some()
+            )
+        });
+    let has_rounded_opaque_shape = staged
+        .shapes
+        .iter()
+        .any(|s| s.is_opaque_filled_rrect() && !s.is_flat_solid_rect());
+    if !has_non_target_material && !has_rounded_opaque_shape {
         return;
     }
-    staged.ensure_flat_covers(size);
+    if !staged.glasses.is_empty() {
+        staged.ensure_flat_covers(size);
+    }
     const MIN_MATERIAL_SPARED: i64 = 16384;
     let target = [0, 0, size.0 as i32, size.1 as i32];
     let rect_area = |r: [i32; 4]| -> i64 {
@@ -8689,28 +8745,44 @@ fn cull_after_frosts_with_scratch(
             ),
             Step::Material(mut material) => {
                 let is_anchor = staged.glasses[material.record as usize].is_anchor();
-                let fresh_non_frozen = material.fresh && material.frozen.is_none();
-                if is_anchor || fresh_non_frozen {
+                let reads_target =
+                    material.fresh && material.frozen.is_none() && material.chain_from.is_none();
+                let needed_by_above = kept.iter().any(|s| {
+                    matches!(
+                        s,
+                        Step::Material(other)
+                            if other.shared_with_leader == Some(material.record)
+                                || other
+                                    .chain_from
+                                    .is_some_and(|c| c.parent_record == material.record)
+                    )
+                });
+                if is_anchor || reads_target {
                     if !is_anchor {
                         let bounds = staged.material_bounds(&material, size);
-                        let shared_above = kept.iter().any(|s| {
-                            matches!(
-                                s,
-                                Step::Material(other)
-                                    if other.shared_with_leader == Some(material.record)
-                            )
-                        });
-                        if !shared_above
-                            && matches!(clip_against(above, bounds, split), Some((_, 0)))
-                        {
-                            staged.culled_materials += 1;
-                            if let Some(window) = &material.window {
-                                staged.draws[window.draw as usize].hide();
+                        match clip_against(above, bounds, split) {
+                            Some((_, 0)) => {
+                                if !needed_by_above {
+                                    staged.culled_materials += 1;
+                                    if let Some(window) = &material.window {
+                                        staged.draws[window.draw as usize].hide();
+                                    }
+                                    continue;
+                                }
+                                // Keep the step so its frost is built for the
+                                // chained/shared material above, but skip
+                                // drawing its own occluded glass/window.
+                                material.visible.clear();
+                                material.visible.push([0, 0, 0, 0]);
                             }
-                            continue;
+                            Some((pieces, len)) => {
+                                material.visible.clear();
+                                material.visible.extend_from_slice(&pieces[..len]);
+                            }
+                            None => {}
                         }
                     }
-                    if !is_anchor || (material.frost.is_some() && fresh_non_frozen) {
+                    if !is_anchor || (material.frost.is_some() && reads_target) {
                         // Covers collected so far sit above this fresh frost, so
                         // subtract its read region from them so everything below
                         // still renders what this frost reads.
@@ -8728,11 +8800,15 @@ fn cull_after_frosts_with_scratch(
                 let bounds = staged.material_bounds(&material, size);
                 match clip_against(above, bounds, split) {
                     Some((_, 0)) => {
-                        staged.culled_materials += 1;
-                        if let Some(window) = &material.window {
-                            staged.draws[window.draw as usize].hide();
+                        if !needed_by_above {
+                            staged.culled_materials += 1;
+                            if let Some(window) = &material.window {
+                                staged.draws[window.draw as usize].hide();
+                            }
+                            continue;
                         }
-                        continue;
+                        material.visible.clear();
+                        material.visible.push([0, 0, 0, 0]);
                     }
                     Some((pieces, len)) => {
                         material.visible.clear();
@@ -8761,6 +8837,9 @@ fn cull_after_frosts_with_scratch(
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
                 &staged.output_from_scene,
+                &staged.clips,
+                &staged.edges,
+                true,
                 first,
                 count,
                 size,
@@ -8789,6 +8868,9 @@ fn cull_after_frosts_with_scratch(
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
                 &staged.output_from_scene,
+                &staged.clips,
+                &staged.edges,
+                false,
                 first,
                 count,
                 size,
@@ -8812,6 +8894,33 @@ fn cull_after_frosts_with_scratch(
         }
     }
     kept.reverse();
+    // Remap `chain_from.parent_step` indices if steps shifted during culling
+    // or shape/quad splitting.
+    if kept
+        .iter()
+        .any(|s| matches!(s, Step::Material(m) if m.chain_from.is_some()))
+    {
+        for idx in 0..kept.len() {
+            let Some(parent_record) = (match &kept[idx] {
+                Step::Material(m) => m.chain_from.map(|c| c.parent_record),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let new_parent = kept[..idx].iter().position(|s| {
+                matches!(s, Step::Material(p) if p.record == parent_record)
+            });
+            if let Step::Material(m) = &mut kept[idx] {
+                if let Some(parent_step) = new_parent {
+                    if let Some(chain) = &mut m.chain_from {
+                        chain.parent_step = parent_step;
+                    }
+                } else {
+                    m.chain_from = None;
+                }
+            }
+        }
+    }
     staged.steps = std::mem::replace(kept, steps);
 }
 
@@ -9381,6 +9490,7 @@ fn plan_chained_frosts_with(staged: &mut Staged, size: (u32, u32), require_frost
             if !blocked {
                 found = Some(FrostChain {
                     parent_step: parent_idx,
+                    parent_record,
                     extra_overlay,
                 });
                 break;
