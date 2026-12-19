@@ -38,9 +38,9 @@ class UserVerificationSheet extends ConsumerStatefulWidget {
 
 class _UserVerificationSheetState extends ConsumerState<UserVerificationSheet>
     with TickerProviderStateMixin {
-  late final AnimationController _reveal = AnimationController(
+  late final AnimationController _reveal = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 240),
+    duration: Motion.scaled(const Duration(milliseconds: 240)),
   );
   late final Animation<double> _shown = CurvedAnimation(
     parent: _reveal,
@@ -48,9 +48,9 @@ class _UserVerificationSheetState extends ConsumerState<UserVerificationSheet>
     reverseCurve: Curves.easeInCubic,
   );
   late final Animation<Offset> _rise = _shown.drive(_pinStageRise);
-  late final AnimationController _shake = AnimationController(
+  late final AnimationController _shake = MotionController(
     vsync: this,
-    duration: _pinShakeDuration,
+    duration: Motion.scaled(_pinShakeDuration),
   );
   late final Animation<Offset> _shakeOffset = _shake.drive(
     const _PinShakeOffset(),

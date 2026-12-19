@@ -23,6 +23,7 @@ export 'src/theme/glass_configuration.dart'
 export 'src/theme/motion.dart'
     show
         Motion,
+        MotionController,
         MotionTelemetry,
         interval,
         springSettleDuration,

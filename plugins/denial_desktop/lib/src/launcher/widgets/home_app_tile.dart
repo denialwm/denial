@@ -7,6 +7,8 @@ import 'package:denial_flutter_sdk/tokens.dart';
 import '../home_grid_geometry.dart';
 import 'home_item_icon.dart';
 
+import 'package:denial_flutter_sdk/motion.dart';
+
 /// An app or folder as home shows it: its icon over its name.
 class HomeAppTile extends StatelessWidget {
   const HomeAppTile({
@@ -75,7 +77,9 @@ class HomeAppTile extends StatelessWidget {
                         ? AnimatedScale(
                             // A folder about to take an app swells to receive it.
                             scale: merging ? 1.1 : 1,
-                            duration: const Duration(milliseconds: 160),
+                            duration: Motion.scaled(
+                              const Duration(milliseconds: 160),
+                            ),
                             curve: Curves.easeOutCubic,
                             child: HomeItemIcon(item: item),
                           )
@@ -116,10 +120,10 @@ class _MergePlate extends StatelessWidget {
   Widget build(BuildContext context) {
     return AnimatedOpacity(
       opacity: visible ? 1 : 0,
-      duration: const Duration(milliseconds: 140),
+      duration: Motion.scaled(const Duration(milliseconds: 140)),
       child: AnimatedScale(
         scale: visible ? 1 : 0.86,
-        duration: const Duration(milliseconds: 200),
+        duration: Motion.scaled(const Duration(milliseconds: 200)),
         curve: Curves.easeOutBack,
         child: const SizedBox.square(
           dimension: HomeTileMetrics.icon * 1.18,

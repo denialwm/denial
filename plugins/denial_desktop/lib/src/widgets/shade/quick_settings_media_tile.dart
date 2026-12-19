@@ -14,6 +14,8 @@ import '../notification_media.dart' show MediaCoverBuilder;
 import 'shade_live_scope.dart';
 import 'shade_reference_geometry.dart';
 
+import 'package:denial_flutter_sdk/motion.dart';
+
 /// A square 2x2 MPRIS media control tile for the mobile quick-settings grid.
 ///
 /// Shows full-bleed album artwork with a directional slide transition between
@@ -310,7 +312,7 @@ class _MediaTileBackdrop extends StatefulWidget {
 class _MediaTileBackdropState extends State<_MediaTileBackdrop>
     with SingleTickerProviderStateMixin {
   late final _artwork = MediaTileArtwork<ResizeImage>(_show);
-  late final _controller = AnimationController(vsync: this, value: 1);
+  late final _controller = MotionController(vsync: this, value: 1);
   late final _progress = _controller.drive(
     CurveTween(curve: Curves.easeOutCubic),
   );
@@ -488,7 +490,7 @@ class _MediaTransportButtonState extends State<_MediaTransportButton> {
         onTap: widget.onTap,
         child: AnimatedScale(
           scale: _pressed ? 0.88 : 1.0,
-          duration: const Duration(milliseconds: 110),
+          duration: Motion.scaled(const Duration(milliseconds: 110)),
           curve: Curves.easeOutCubic,
           child: SizedBox(
             height: 48,

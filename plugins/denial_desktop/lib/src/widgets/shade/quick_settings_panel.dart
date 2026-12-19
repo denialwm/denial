@@ -610,7 +610,7 @@ class _ShadePagerState extends State<_ShadePager>
   @override
   void initState() {
     super.initState();
-    _settle = AnimationController(vsync: this, duration: Motion.cardSettle)
+    _settle = MotionController(vsync: this, duration: Motion.cardSettle)
       ..addListener(() {
         final animation = _settleValue;
         if (animation != null) _setDragFraction(animation.value);

@@ -45,7 +45,7 @@ class _NotificationTransitionState extends State<_NotificationTransition>
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
+    _controller = MotionController(
       vsync: this,
       duration: widget.duration,
       reverseDuration: widget.duration,

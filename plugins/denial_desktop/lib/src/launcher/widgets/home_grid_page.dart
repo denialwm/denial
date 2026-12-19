@@ -2,7 +2,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
-import 'package:denial_flutter_sdk/motion.dart' show SelectedListenable;
+import 'package:denial_flutter_sdk/motion.dart'
+    show Motion, MotionController, SelectedListenable;
 import 'package:denial_flutter_sdk/rendering.dart';
 
 import '../home_drag_controller.dart';
@@ -100,9 +101,9 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
     with SingleTickerProviderStateMixin {
   final _offset = ValueNotifier(Offset.zero);
   late final _slide =
-      AnimationController(
+      MotionController(
           vsync: this,
-          duration: const Duration(milliseconds: 260),
+          duration: Motion.scaled(const Duration(milliseconds: 260)),
         )
         ..addListener(_glide)
         ..addStatusListener(_slideStatus);

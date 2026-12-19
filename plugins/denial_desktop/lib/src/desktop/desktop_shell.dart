@@ -1113,7 +1113,6 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
             closeEffect: animations.windowCloseEffect,
             minimizedWindowPlacement: minimizedWindowPlacement,
             panelTravel: animations.panelTravel,
-            panelDurationScale: animations.durationScale,
             windowSwitcher: windowSwitcher,
             displayLayout: displayLayout,
             showFrameTimingOverlay: ref.watch(shellFrameTimingOverlayProvider),

@@ -44,7 +44,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
     final state = ref.read(referenceShellProvider);
     _drag = ref.read(referenceShellProvider.notifier).quickSettingsDrag
       ..addListener(_followDrag);
-    _controller = AnimationController(
+    _controller = MotionController(
       vsync: this,
       value: state.quickSettingsVisible ? 1.0 : _drag.value,
     )..addListener(_updateVisibility);

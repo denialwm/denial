@@ -1,6 +1,7 @@
 export 'src/theme/motion.dart'
     show
         Motion,
+        MotionController,
         MotionTelemetry,
         interval,
         springSettleDuration,

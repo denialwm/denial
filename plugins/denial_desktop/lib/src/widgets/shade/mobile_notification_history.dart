@@ -69,7 +69,7 @@ class _MobileNotificationHistoryState
   @override
   void initState() {
     super.initState();
-    _entrance = AnimationController(
+    _entrance = MotionController(
       vsync: this,
       duration:
           Motion.notificationHistorySlide +

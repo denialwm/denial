@@ -29,7 +29,7 @@ class _DesktopWidgetVerticalTransitionState
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
+    _controller = MotionController(
       duration: widget.duration,
       value: widget.entering ? 0.0 : 1.0,
       vsync: this,

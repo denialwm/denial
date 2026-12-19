@@ -59,7 +59,7 @@ class _ClipboardTrayLayerState extends ConsumerState<ClipboardTrayLayer>
   @override
   void initState() {
     super.initState();
-    _motion = AnimationController(vsync: this)..addListener(_publishMotion);
+    _motion = MotionController(vsync: this)..addListener(_publishMotion);
     _cursorPositionSubscription = ref
         .read(denialBridgeProvider)
         .cursorPositions

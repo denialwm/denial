@@ -1,8 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:denial_flutter_sdk/settings.dart';
-
 import '../state/desktop_visibility.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -24,15 +22,11 @@ class DesktopVisibilityTransition extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final hidden = ref.watch(desktopVisibleProvider);
-    final scale = ref.watch(
-      shellSettingsProvider.select(
-        (settings) => settings.animations.durationScale,
-      ),
-    );
-    final base = hidden ? Motion.showDesktopHide : Motion.showDesktopRestore;
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
-        : Duration(microseconds: (base.inMicroseconds * scale).round());
+        : hidden
+        ? Motion.showDesktopHide
+        : Motion.showDesktopRestore;
     final target = hidden ? 1.0 : 0.0;
     return IgnorePointer(
       ignoring: hidden,

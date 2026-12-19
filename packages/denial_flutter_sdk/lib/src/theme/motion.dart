@@ -11,61 +11,107 @@ import 'package:flutter/widgets.dart';
 class Motion {
   const Motion._();
 
-  // Scripted durations -------------------------------------------------------
-  static const Duration overviewOpen = Duration(milliseconds: 380);
-  static const Duration overviewClose = Duration(milliseconds: 280);
-  static const Duration workspaceSwitch = Duration(milliseconds: 500);
-  static const Duration workspaceIndicatorTakeoff = Duration(milliseconds: 72);
-  static const Duration workspaceIndicatorTravel = Duration(milliseconds: 168);
-  static const Duration workspaceIndicatorSettle = Duration(milliseconds: 80);
-  static const Duration launch = Duration(milliseconds: 430);
-  static const Duration launchReveal = Duration(milliseconds: 160);
-  static const Duration focusZoom = Duration(milliseconds: 320);
-  static const Duration shade = Duration(milliseconds: 230);
-  static const Duration desktopPanelOpen = Duration(milliseconds: 300);
-  static const Duration desktopPanelClose = Duration(milliseconds: 320);
-  static const Duration desktopPanelFadeOpen = Duration(milliseconds: 180);
-  static const Duration desktopPanelFadeClose = Duration(milliseconds: 150);
-  static const Duration homeFlyAway = Duration(milliseconds: 280);
-  static const Duration showDesktopHide = Duration(milliseconds: 220);
-  static const Duration showDesktopRestore = Duration(milliseconds: 260);
-  static const Duration windowEmphasis = Duration(milliseconds: 220);
-  static const Duration tile = Duration(milliseconds: 160);
-  static const Duration layoutTileReflow = Duration(milliseconds: 200);
-  static const Duration inputMethodPopup = Duration(milliseconds: 180);
-  static const Duration pill = Duration(milliseconds: 90);
-  static const Duration cardSettle = Duration(milliseconds: 220);
-  static const Duration wallpaperSelector = Duration(milliseconds: 360);
-  static const Duration wallpaperTilesFade = Duration(milliseconds: 300);
-  static const Duration wallpaperReveal = Duration(milliseconds: 720);
+  // Speed -------------------------------------------------------------------
+
+  /// The fastest and slowest the user may make scripted motion: half and
+  /// twice its tuned durations.
+  static const double minDurationScale = 0.5;
+  static const double maxDurationScale = 2.0;
+
+  /// How many times its tuned length scripted motion lasts
+  /// (`animations.durationScale`, Settings' animation speed). Every duration
+  /// below follows it, as do [MotionController] and [springTo] from rest; a
+  /// spring seeded by a gesture's velocity does not, so it carries on from
+  /// the finger.
+  static double get durationScale => _durationScale;
+  static double _durationScale = 1.0;
+
+  /// Sets [durationScale], brought within its bounds. Returns whether it
+  /// changed.
+  static bool useDurationScale(double value) {
+    final scale = value.isFinite
+        ? value.clamp(minDurationScale, maxDurationScale).toDouble()
+        : 1.0;
+    if (scale == _durationScale) return false;
+    _durationScale = scale;
+    return true;
+  }
+
+  /// [tuned], as long as the user's animation speed makes it.
+  static Duration scaled(Duration tuned) => _durationScale == 1.0
+      ? tuned
+      : Duration(microseconds: (tuned.inMicroseconds * _durationScale).round());
+
+  static Duration _ms(int milliseconds) =>
+      scaled(Duration(milliseconds: milliseconds));
+
+  /// [spring] stretched in time by [durationScale]: the same shape and
+  /// damping ratio, settling in [durationScale] times as long.
+  static SpringDescription scaledSpring(SpringDescription spring) {
+    final scale = _durationScale;
+    if (scale == 1.0) return spring;
+    return SpringDescription(
+      mass: spring.mass,
+      stiffness: spring.stiffness / (scale * scale),
+      damping: spring.damping / scale,
+    );
+  }
+
+  // Scripted durations: as long as [durationScale] makes them -------------
+  static Duration get overviewOpen => _ms(380);
+  static Duration get overviewClose => _ms(280);
+  static Duration get workspaceSwitch => _ms(500);
+  static Duration get workspaceIndicatorTakeoff => _ms(72);
+  static Duration get workspaceIndicatorTravel => _ms(168);
+  static Duration get workspaceIndicatorSettle => _ms(80);
+  static Duration get launch => _ms(430);
+  static Duration get launchReveal => _ms(160);
+  static Duration get focusZoom => _ms(320);
+  static Duration get shade => _ms(230);
+  static Duration get desktopPanelOpen => _ms(300);
+  static Duration get desktopPanelClose => _ms(320);
+  static Duration get desktopPanelFadeOpen => _ms(180);
+  static Duration get desktopPanelFadeClose => _ms(150);
+  static Duration get homeFlyAway => _ms(280);
+  static Duration get showDesktopHide => _ms(220);
+  static Duration get showDesktopRestore => _ms(260);
+  static Duration get windowEmphasis => _ms(220);
+  static Duration get tile => _ms(160);
+  static Duration get layoutTileReflow => _ms(200);
+  static Duration get inputMethodPopup => _ms(180);
+  static Duration get pill => _ms(90);
+  static Duration get cardSettle => _ms(220);
+  static Duration get wallpaperSelector => _ms(360);
+  static Duration get wallpaperTilesFade => _ms(300);
+  static Duration get wallpaperReveal => _ms(720);
+
+  /// A warm-up for a new window's first texture, not motion: unscaled.
   static const Duration desktopWindowRevealLeadIn = Duration(milliseconds: 64);
-  static const Duration desktopWindowReveal = Duration(milliseconds: 320);
-  static const Duration desktopWindowWidget = Duration(milliseconds: 360);
-  static const Duration desktopWindowLayerHandoff = desktopWindowWidget;
-  static const Duration desktopWindowWidgetEnter = Duration(milliseconds: 240);
-  static const Duration desktopWindowPlacementTransition = Duration(
-    milliseconds: 400,
-  );
-  static const Duration desktopWindowCloseExplosion = Duration(
-    milliseconds: 400,
-  );
-  static const Duration desktopWindowCloseImplode = Duration(milliseconds: 280);
-  static const Duration desktopWindowCloseFade = Duration(milliseconds: 220);
+  static Duration get desktopWindowReveal => _ms(320);
+  static Duration get desktopWindowWidget => _ms(360);
+  static Duration get desktopWindowLayerHandoff => desktopWindowWidget;
+  static Duration get desktopWindowWidgetEnter => _ms(240);
+  static Duration get desktopWindowPlacementTransition => _ms(400);
+  static Duration get desktopWindowCloseExplosion => _ms(400);
+  static Duration get desktopWindowCloseImplode => _ms(280);
+  static Duration get desktopWindowCloseFade => _ms(220);
+
+  /// How long a hold takes to count as one, not motion: unscaled.
   static const Duration windowSwitcherHoldDelay = Duration(milliseconds: 190);
-  static const Duration windowSwitcherQuick = Duration(milliseconds: 280);
-  static const Duration windowSwitcherExpand = Duration(milliseconds: 320);
-  static const Duration windowSwitcherCycle = Duration(milliseconds: 240);
-  static const Duration windowSwitcherCollapse = Duration(milliseconds: 280);
-  static const Duration systemLevelHud = Duration(milliseconds: 220);
-  static const Duration systemLevelHudValue = Duration(milliseconds: 260);
-  static const Duration systemLevelHudLimit = Duration(milliseconds: 260);
-  static const Duration notificationBanner = Duration(milliseconds: 260);
-  static const Duration mobileNotificationBanner = Duration(milliseconds: 400);
-  static const Duration notificationHistorySlide = Duration(milliseconds: 350);
-  static const Duration notificationHistoryStagger = Duration(milliseconds: 16);
+  static Duration get windowSwitcherQuick => _ms(280);
+  static Duration get windowSwitcherExpand => _ms(320);
+  static Duration get windowSwitcherCycle => _ms(240);
+  static Duration get windowSwitcherCollapse => _ms(280);
+  static Duration get systemLevelHud => _ms(220);
+  static Duration get systemLevelHudValue => _ms(260);
+  static Duration get systemLevelHudLimit => _ms(260);
+  static Duration get notificationBanner => _ms(260);
+  static Duration get mobileNotificationBanner => _ms(400);
+  static Duration get notificationHistorySlide => _ms(350);
+  static Duration get notificationHistoryStagger => _ms(16);
   static const int notificationHistoryMaxStagger = 5;
-  static const Duration screenshotTake = Duration(milliseconds: 220);
-  static const Duration unlock = Duration(milliseconds: 400);
+  static Duration get screenshotTake => _ms(220);
+  static Duration get unlock => _ms(400);
 
   // Curves -------------------------------------------------------------------
   static const Curve standard = Curves.easeOutCubic;
@@ -181,6 +227,10 @@ double interval(double value, double begin, double end) {
 /// suits unit progress; a controller in pixels should pass
 /// [Motion.pixelTolerance], so its invisible sub-pixel tail stops producing
 /// frames.
+///
+/// A spring from rest follows [Motion.durationScale]; one seeded by a
+/// gesture's [velocity] keeps its tuned stiffness, so it carries on from the
+/// finger at the finger's pace.
 TickerFuture springTo(
   AnimationController controller,
   double target, {
@@ -191,7 +241,7 @@ TickerFuture springTo(
 }) {
   final future = controller.animateWith(
     SpringSimulation(
-      spring,
+      velocity == 0.0 ? Motion.scaledSpring(spring) : spring,
       controller.value,
       target,
       velocity,
@@ -221,7 +271,7 @@ Duration springSettleDuration(
 }) {
   final pixels = extent > 0.0 ? extent : 1.0;
   final simulation = SpringSimulation(
-    spring,
+    velocity == 0.0 ? Motion.scaledSpring(spring) : spring,
     from * pixels,
     target * pixels,
     velocity * pixels,
@@ -237,6 +287,120 @@ Duration springSettleDuration(
     elapsed += step;
   }
   return elapsed;
+}
+
+/// An [AnimationController] that keeps up with the user's animation speed.
+///
+/// Give it durations as [Motion] has them when it is made: a [Motion]
+/// duration, or [Motion.scaled] of a tuned one. Each time it starts, it
+/// rescales them by however much [Motion.durationScale] changed since they
+/// were set, so a controller that lives for the whole session follows the
+/// setting without being made again.
+class MotionController extends AnimationController {
+  MotionController({
+    super.value,
+    this._duration,
+    this._reverseDuration,
+    super.debugLabel,
+    super.lowerBound,
+    super.upperBound,
+    super.animationBehavior,
+    required super.vsync,
+  }) : _durationScale = Motion.durationScale,
+       _reverseDurationScale = Motion.durationScale;
+
+  Duration? _duration;
+  double _durationScale;
+  Duration? _reverseDuration;
+  double _reverseDurationScale;
+
+  @override
+  Duration? get duration => _duration;
+
+  @override
+  set duration(Duration? value) {
+    _duration = value;
+    _durationScale = Motion.durationScale;
+  }
+
+  @override
+  Duration? get reverseDuration => _reverseDuration;
+
+  @override
+  set reverseDuration(Duration? value) {
+    _reverseDuration = value;
+    _reverseDurationScale = Motion.durationScale;
+  }
+
+  static Duration? _rescaled(Duration? duration, double ratio) =>
+      duration == null
+      ? null
+      : Duration(microseconds: (duration.inMicroseconds * ratio).round());
+
+  void _followSpeed() {
+    final scale = Motion.durationScale;
+    if (_durationScale != scale) {
+      _duration = _rescaled(_duration, scale / _durationScale);
+      _durationScale = scale;
+    }
+    if (_reverseDurationScale != scale) {
+      _reverseDuration = _rescaled(
+        _reverseDuration,
+        scale / _reverseDurationScale,
+      );
+      _reverseDurationScale = scale;
+    }
+  }
+
+  @override
+  TickerFuture forward({double? from}) {
+    _followSpeed();
+    return super.forward(from: from);
+  }
+
+  @override
+  TickerFuture reverse({double? from}) {
+    _followSpeed();
+    return super.reverse(from: from);
+  }
+
+  @override
+  TickerFuture animateTo(
+    double target, {
+    Duration? duration,
+    Curve curve = Curves.linear,
+  }) {
+    _followSpeed();
+    return super.animateTo(target, duration: duration, curve: curve);
+  }
+
+  @override
+  TickerFuture animateBack(
+    double target, {
+    Duration? duration,
+    Curve curve = Curves.linear,
+  }) {
+    _followSpeed();
+    return super.animateBack(target, duration: duration, curve: curve);
+  }
+
+  @override
+  TickerFuture repeat({
+    double? min,
+    double? max,
+    bool reverse = false,
+    Duration? period,
+    int? count,
+  }) {
+    _followSpeed();
+    return super.repeat(
+      min: min,
+      max: max,
+      reverse: reverse,
+      period: period,
+      count: count,
+    );
+  }
 }
 
 /// Opt-in animation and scheduler telemetry for the embedded shell.

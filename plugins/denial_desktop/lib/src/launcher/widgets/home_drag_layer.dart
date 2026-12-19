@@ -26,13 +26,13 @@ class _HomeDragLayerState extends State<HomeDragLayer>
   /// A lifted icon grows by this much.
   static const double _liftScale = 1.12;
 
-  late final _lift = AnimationController(
+  late final _lift = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 150),
+    duration: Motion.scaled(const Duration(milliseconds: 150)),
   );
-  late final _land = AnimationController(
+  late final _land = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 240),
+    duration: Motion.scaled(const Duration(milliseconds: 240)),
   )..addStatusListener(_landed);
   final _rect = ValueNotifier(Rect.zero);
   late final _opacity = _land.drive(
@@ -43,9 +43,9 @@ class _HomeDragLayerState extends State<HomeDragLayer>
 
   /// Catches the tile up with where it should be after a jump: the finger
   /// carrying it off its menu, or leaving it to rest.
-  late final _catchUp = AnimationController(
+  late final _catchUp = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 200),
+    duration: Motion.scaled(const Duration(milliseconds: 200)),
     value: 1,
   );
   late HomeDragController _drag;

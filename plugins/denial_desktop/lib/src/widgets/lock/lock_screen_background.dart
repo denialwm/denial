@@ -1271,10 +1271,10 @@ class _LockNotificationPressState extends State<_LockNotificationPress>
     with SingleTickerProviderStateMixin {
   static const double _pressedScale = 0.95;
 
-  late final AnimationController _press = AnimationController(
+  late final AnimationController _press = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 90),
-    reverseDuration: const Duration(milliseconds: 380),
+    duration: Motion.scaled(const Duration(milliseconds: 90)),
+    reverseDuration: Motion.scaled(const Duration(milliseconds: 380)),
   );
 
   // The release overshoots a little past full size before settling.

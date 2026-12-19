@@ -169,7 +169,7 @@ class _MediaStatusModuleState extends ConsumerState<_MediaStatusModule>
   @override
   void initState() {
     super.initState();
-    _popupMotion = AnimationController(
+    _popupMotion = MotionController(
       vsync: this,
       duration: Motion.cardSettle,
       reverseDuration: Motion.tile,

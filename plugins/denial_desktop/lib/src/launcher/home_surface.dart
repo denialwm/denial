@@ -36,6 +36,8 @@ import 'widgets/home_page_editor.dart';
 import 'widgets/home_resize_frame.dart';
 import 'widgets/home_widget_picker.dart';
 
+import 'package:denial_flutter_sdk/motion.dart';
+
 /// The mobile home screen: paged apps, folders and widgets over the
 /// wallpaper.
 class HomeSurface extends ConsumerStatefulWidget {
@@ -116,9 +118,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   /// 0 closed, 1 open: the drawer follows the finger between. Its ticks
   /// outlast home's muted tickers, so it slides away under recents.
-  final _drawer = AnimationController(
+  final _drawer = MotionController(
     vsync: const _UnmutedTickers(),
-    duration: const Duration(milliseconds: 320),
+    duration: Motion.scaled(const Duration(milliseconds: 320)),
   );
 
   /// A swipe up on home moves the drawer.
@@ -257,7 +259,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     unawaited(
       _pages.animateToPage(
         target,
-        duration: const Duration(milliseconds: 320),
+        duration: Motion.scaled(const Duration(milliseconds: 320)),
         curve: Curves.easeOutCubic,
       ),
     );
@@ -1213,7 +1215,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     // The editor shows the pages itself.
     final shown = AnimatedOpacity(
       opacity: _editing ? 0 : 1,
-      duration: const Duration(milliseconds: 200),
+      duration: Motion.scaled(const Duration(milliseconds: 200)),
       child: IgnorePointer(ignoring: _editing || _pickerOpen, child: grid),
     );
     // Include the movement that won the drag when deciding up or down.
@@ -1267,7 +1269,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                     onDragEnd: _settleDrawer,
                   ),
                 AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 220),
+                  duration: Motion.scaled(const Duration(milliseconds: 220)),
                   child: _editing
                       ? HomeInteractionScope(
                           key: const ValueKey('home-page-editor'),

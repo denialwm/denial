@@ -43,10 +43,10 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
   static const Color _scrim = Color(0x47000000);
   static const Color _tint = Color(0x24ffffff);
 
-  late final _open = AnimationController(
+  late final _open = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 380),
-    reverseDuration: const Duration(milliseconds: 300),
+    duration: Motion.scaled(const Duration(milliseconds: 380)),
+    reverseDuration: Motion.scaled(const Duration(milliseconds: 300)),
   );
 
   /// The contents appear once the panel has mostly grown, and leave before

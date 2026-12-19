@@ -61,15 +61,15 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
   @override
   void initState() {
     super.initState();
-    _entrance = AnimationController(
+    _entrance = MotionController(
       vsync: this,
-      duration: _entranceDuration,
-      reverseDuration: _exitDuration,
+      duration: Motion.scaled(_entranceDuration),
+      reverseDuration: Motion.scaled(_exitDuration),
       value: 0,
     )..addStatusListener(_onEntranceStatus);
-    _sampleBlend = AnimationController(
+    _sampleBlend = MotionController(
       vsync: this,
-      duration: _sampleBlendDuration,
+      duration: Motion.scaled(_sampleBlendDuration),
       value: 1,
     );
     _entranceCurve = CurvedAnimation(

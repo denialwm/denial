@@ -205,7 +205,7 @@ class _ColorOsShadeElementRevealState extends State<ColorOsShadeElementReveal>
     super.initState();
     _lastProgress = widget.progress.value;
     _shown = widget.progress.value >= widget.threshold;
-    _reveal = AnimationController(vsync: this, value: _shown ? 1 : 0);
+    _reveal = MotionController(vsync: this, value: _shown ? 1 : 0);
     widget.progress.addListener(_syncWithProgress);
   }
 

@@ -42,8 +42,7 @@ class _DesktopWorkspaceOverviewDeckState
   @override
   void initState() {
     super.initState();
-    _progress = AnimationController(vsync: this)
-      ..addStatusListener(_handleStatus);
+    _progress = MotionController(vsync: this)..addStatusListener(_handleStatus);
   }
 
   @override

@@ -52,18 +52,18 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
   static const Duration _handOff = Duration(milliseconds: 120);
   static const Duration _fold = Duration(milliseconds: 200);
 
-  late final _open = AnimationController(
+  late final _open = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 320),
+    duration: Motion.scaled(const Duration(milliseconds: 320)),
   );
 
   /// The rows appear once the island has mostly grown.
   late final _content = _open.drive(
     CurveTween(curve: const Interval(0.45, 1, curve: Curves.easeOut)),
   );
-  late final _fade = AnimationController(
+  late final _fade = MotionController(
     vsync: this,
-    duration: _handOff,
+    duration: Motion.scaled(_handOff),
     value: 1,
   );
   late final _dimming = AnimationMin<double>(_open, _fade);
@@ -139,7 +139,11 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
     } else if (carried) {
       // The finger carries the app on: the menu gives way at once.
       _fade
-          .animateTo(0, duration: _handOff, curve: Curves.easeOut)
+          .animateTo(
+            0,
+            duration: Motion.scaled(_handOff),
+            curve: Curves.easeOut,
+          )
           .whenComplete(_hide);
     } else {
       // Put back, or opened: the menu folds into the icon.
@@ -406,7 +410,7 @@ class _ActionRowState extends State<_ActionRow> {
           widget.onTap();
         },
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 90),
+          duration: Motion.scaled(const Duration(milliseconds: 90)),
           height: widget.height,
           padding: const EdgeInsets.symmetric(horizontal: 14),
           decoration: BoxDecoration(

@@ -279,7 +279,6 @@ class DesktopScene extends ConsumerStatefulWidget {
     required this.closeEffect,
     required this.minimizedWindowPlacement,
     required this.panelTravel,
-    required this.panelDurationScale,
     required this.windowSwitcher,
     required this.displayLayout,
     required this.showFrameTimingOverlay,
@@ -318,7 +317,6 @@ class DesktopScene extends ConsumerStatefulWidget {
   final DesktopWindowCloseEffect closeEffect;
   final MinimizedWindowPlacement minimizedWindowPlacement;
   final double panelTravel;
-  final double panelDurationScale;
   final DesktopWindowSwitcherState? windowSwitcher;
   final DisplayLayout? displayLayout;
   final bool showFrameTimingOverlay;
@@ -1269,7 +1267,6 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                   shellOutputRect: shellOutputRect,
                   shellMonitorId: displayLayout?.systemBarOutput?.monitorId,
                   panelTravel: widget.panelTravel,
-                  panelDurationScale: widget.panelDurationScale,
                   applicationSearchFocusNode: applicationSearchFocusNode,
                   onOpenLauncher: onOpenLauncher,
                   onDismissPanel: onDismissPanel,

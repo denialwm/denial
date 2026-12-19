@@ -11,6 +11,8 @@ import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
 import '../home_resize_controller.dart';
 
+import 'package:denial_flutter_sdk/motion.dart';
+
 /// The frame around a widget being resized, with a handle on each edge it
 /// can move.
 ///
@@ -62,22 +64,22 @@ class HomeResizeFrame extends ConsumerStatefulWidget {
 
 class _HomeResizeFrameState extends ConsumerState<HomeResizeFrame>
     with TickerProviderStateMixin {
-  late final _settle = AnimationController(
+  late final _settle = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 200),
+    duration: Motion.scaled(const Duration(milliseconds: 200)),
   );
 
   /// The frame and its handles fade in around the held widget and out
   /// when it is let go.
-  late final _appear = AnimationController(
+  late final _appear = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 180),
+    duration: Motion.scaled(const Duration(milliseconds: 180)),
   );
 
   /// The cells the widget will take show while a handle is held.
-  late final _fill = AnimationController(
+  late final _fill = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 160),
+    duration: Motion.scaled(const Duration(milliseconds: 160)),
   );
   late final _appearOpacity = _appear.drive(CurveTween(curve: Curves.easeOut));
   late final _fillOpacity = _fill.drive(CurveTween(curve: Curves.easeOut));
@@ -220,7 +222,7 @@ class _HomeResizeFrameState extends ConsumerState<HomeResizeFrame>
                   // The cells the widget takes while the frame moves freely.
                   AnimatedPositioned.fromRect(
                     rect: span,
-                    duration: const Duration(milliseconds: 140),
+                    duration: Motion.scaled(const Duration(milliseconds: 140)),
                     curve: Curves.easeOutCubic,
                     child: IgnorePointer(
                       child: FadeTransition(

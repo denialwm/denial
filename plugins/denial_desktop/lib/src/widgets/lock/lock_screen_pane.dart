@@ -122,9 +122,9 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
 
   /// Mobile: the PIN keypad or the password panel comes up as the face
   /// slides away.
-  late final AnimationController _credentialReveal = AnimationController(
+  late final AnimationController _credentialReveal = MotionController(
     vsync: this,
-    duration: _revealDuration,
+    duration: Motion.scaled(_revealDuration),
   )..addStatusListener(_credentialRevealStatusChanged);
   late final Animation<double> _pinStageReveal = CurvedAnimation(
     parent: _credentialReveal,

@@ -606,9 +606,9 @@ class _ScrollThumb extends ConsumerStatefulWidget {
 /// the view.
 class _ScrollThumbState extends ConsumerState<_ScrollThumb>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _nudge = AnimationController(
+  late final AnimationController _nudge = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 900),
+    duration: Motion.scaled(const Duration(milliseconds: 900)),
   );
   late final Animation<double> _lift = TweenSequence<double>([
     TweenSequenceItem(

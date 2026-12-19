@@ -18,7 +18,6 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
     required this.shellOutputRect,
     required this.shellMonitorId,
     required this.panelTravel,
-    required this.panelDurationScale,
     required this.applicationSearchFocusNode,
     required this.onOpenLauncher,
     required this.onDismissPanel,
@@ -37,7 +36,6 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
   /// The output that holds the panels; null before the display layout.
   final int? shellMonitorId;
   final double panelTravel;
-  final double panelDurationScale;
   final FocusNode applicationSearchFocusNode;
   final VoidCallback onOpenLauncher;
   final VoidCallback onDismissPanel;
@@ -216,7 +214,6 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
                 overlaySettings.launcher.anchor.vertical,
               ),
               entryDistance: widget.panelTravel,
-              durationScale: widget.panelDurationScale,
               onOpened: widget.onPanelOpened,
               onClosed: _handleLauncherClosed,
               child: _cachedApplicationLauncher(active: launcherActive),
@@ -237,7 +234,6 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
                 overlaySettings.dashboard.anchor.vertical,
               ),
               entryDistance: widget.panelTravel,
-              durationScale: widget.panelDurationScale,
               onOpened: widget.onPanelOpened,
               onClosed: _handleDashboardClosed,
               child: _cachedDashboard(active: dashboardActive),

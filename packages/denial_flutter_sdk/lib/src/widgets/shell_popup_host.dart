@@ -85,7 +85,7 @@ class ShellPopupController extends Notifier<List<ManagedShellPopup>> {
     ShellKeyboardPolicy keyboardPolicy = ShellKeyboardPolicy.capture,
     ShellCompositorPolicy compositorPolicy = ShellCompositorPolicy.normal,
     ShellDismissPolicy dismissPolicy = ShellDismissPolicy.outsideTapAndEscape,
-    Duration transitionDuration = Motion.cardSettle,
+    Duration? transitionDuration,
     Color? barrierColor,
   }) {
     if (keyName != null) {
@@ -106,7 +106,7 @@ class ShellPopupController extends Notifier<List<ManagedShellPopup>> {
       keyboardPolicy: keyboardPolicy,
       compositorPolicy: compositorPolicy,
       dismissPolicy: dismissPolicy,
-      transitionDuration: transitionDuration,
+      transitionDuration: transitionDuration ?? Motion.cardSettle,
       barrierColor: barrierColor,
       closing: false,
       restoreFocus: FocusManager.instance.primaryFocus,
@@ -242,7 +242,7 @@ class _ManagedShellPopupLayerState
         .platformDispatcher
         .accessibilityFeatures
         .disableAnimations;
-    _controller = AnimationController(
+    _controller = MotionController(
       vsync: this,
       duration: reduceMotion
           ? Duration.zero

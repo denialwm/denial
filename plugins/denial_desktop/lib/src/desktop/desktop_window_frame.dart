@@ -750,7 +750,7 @@ class _DesktopWorkspaceWindowTransitionState
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, value: 1)
+    _controller = MotionController(vsync: this, value: 1)
       ..addListener(_syncTranslation);
     _updateTransition();
   }

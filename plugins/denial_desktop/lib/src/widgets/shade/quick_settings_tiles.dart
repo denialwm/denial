@@ -1301,9 +1301,9 @@ class _ShadeActionsState extends State<ShadeActions>
   static const Duration _transitionDuration = Duration(milliseconds: 340);
   static const double _exitScale = 0.72;
 
-  late final AnimationController _controller = AnimationController(
+  late final AnimationController _controller = MotionController(
     vsync: this,
-    duration: _transitionDuration,
+    duration: Motion.scaled(_transitionDuration),
     value: widget.editing ? 1.0 : 0.0,
   );
 
