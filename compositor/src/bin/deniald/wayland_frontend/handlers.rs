@@ -1506,7 +1506,11 @@ impl CompositorHandler for RuntimeState {
                 }
             }
             if let Some(ref window) = window {
-                let previous_content_geometry = window.geometry();
+                let previous_content_geometry = if root_committed {
+                    super::app_scale::effective_window_geometry(&tree_root, window)
+                } else {
+                    window.geometry()
+                };
                 let previous_target_geometry = frontend.window_geometry_target(window);
                 // app_id, parent, constraints and explicit state requests are
                 // final for the XDG initial commit. Resolve placement here,
@@ -1533,6 +1537,9 @@ impl CompositorHandler for RuntimeState {
                     restored_window_state = Some((window.clone(), restored, target));
                 }
                 window.on_commit();
+                if root_committed {
+                    super::app_scale::snap_implicit_geometry(&tree_root, window.bbox());
+                }
                 if root_committed
                     && !buffer_removed
                     && let Some(managed) = ManagedWindow::new(window)
