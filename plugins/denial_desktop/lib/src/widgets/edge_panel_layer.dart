@@ -16,6 +16,7 @@ import 'liquid_pill.dart';
 import 'sampled_ink.dart';
 import 'osk/shell_osk_host.dart';
 import '../state/input_deck.dart';
+import '../state/osk_split.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/effects.dart';
@@ -125,11 +126,13 @@ class _MobileKeyboardViewportState
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
     );
+    final split = ref.watch(oskSplitProvider);
     return LayoutBuilder(
       builder: (context, constraints) {
         _panelHeight = ReferenceShellMetrics.edgePanelHeight(
           constraints.biggest,
           shortcuts: shortcuts,
+          split: split,
         );
         _syncTranslation();
         return CompositedTranslation(
@@ -199,6 +202,7 @@ class _KeyboardRideState extends ConsumerState<KeyboardRide> {
       shortcuts: ref.watch(
         referenceShellProvider.select((state) => state.oskShortcuts),
       ),
+      split: ref.watch(oskSplitProvider),
     );
     _sync();
     return CompositedTranslation(
@@ -258,12 +262,14 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
     _measure();
   }
 
-  /// The view or the shortcut row changed the keyboard's height.
+  /// The view, the shortcut row or the split choice changed the keyboard's
+  /// height.
   void _measure() {
     final state = ref.read(referenceShellProvider);
     _panelHeight = ReferenceShellMetrics.edgePanelHeight(
       MediaQuery.sizeOf(context),
       shortcuts: state.oskShortcuts,
+      split: ref.read(oskSplitProvider),
     );
     _updateTranslation();
     _reportMotion(state.edgePanelVisible);
@@ -343,6 +349,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
       referenceShellProvider.select((state) => state.oskShortcuts),
       (_, _) => _measure(),
     );
+    ref.listen(oskSplitProvider, (_, _) => _measure());
 
     return SizedBox.expand(
       child: Stack(
@@ -556,6 +563,7 @@ class _EdgePanelScrollStrip extends ConsumerWidget {
     final panelHeight = ReferenceShellMetrics.edgePanelHeight(
       size,
       shortcuts: shortcuts,
+      split: ref.watch(oskSplitProvider),
     );
 
     return Positioned(
@@ -724,9 +732,11 @@ class _EdgePanelSheet extends ConsumerWidget {
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
     );
+    final split = ref.watch(oskSplitProvider);
     final panelHeight = ReferenceShellMetrics.edgePanelHeight(
       size,
       shortcuts: shortcuts,
+      split: split,
     );
 
     return Align(

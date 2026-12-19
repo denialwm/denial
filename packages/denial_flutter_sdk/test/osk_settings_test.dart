@@ -67,4 +67,20 @@ void main() {
       'osk': {'resizeApps': true},
     });
   });
+
+  test('split is on by default and survives a save', () {
+    expect(const ShellOskSettings().split, isTrue);
+    expect(ShellOskSettings.fromJson({'split': 'no'}).split, isTrue);
+
+    final whole = ShellOskSettings.fromJson({'split': false});
+    expect(whole.split, isFalse);
+    expect(whole.toJson()['split'], isFalse);
+    expect(whole.cyclePredictionLanguage().split, isFalse);
+
+    const on = ShellSettings();
+    final off = on.copyWith(osk: on.osk.copyWith(split: false));
+    expect(off.differenceFrom(on), {
+      'osk': {'split': false},
+    });
+  });
 }

@@ -1426,10 +1426,15 @@ class ShellOskSettings {
     this.predictionLanguages = const <String>['en'],
     this.activePredictionLanguage,
     this.resizeApps = false,
+    this.split = true,
   });
 
   final bool autocorrect;
   final bool keyPopup;
+
+  /// A keyboard on a view wide enough for it parts in two halves, one under
+  /// each thumb. Off, it stays one board across the view.
+  final bool split;
 
   /// deniald resizes the phone app the keyboard types into to the space
   /// above it, once per keyboard motion, instead of the keyboard covering it.
@@ -1480,6 +1485,7 @@ class ShellOskSettings {
     String? activePredictionLanguage,
     bool clearActivePredictionLanguage = false,
     bool? resizeApps,
+    bool? split,
   }) {
     return ShellOskSettings(
       autocorrect: autocorrect ?? this.autocorrect,
@@ -1489,6 +1495,7 @@ class ShellOskSettings {
           ? null
           : activePredictionLanguage ?? this.activePredictionLanguage,
       resizeApps: resizeApps ?? this.resizeApps,
+      split: split ?? this.split,
     );
   }
 
@@ -1498,6 +1505,7 @@ class ShellOskSettings {
     'predictionLanguages': predictionLanguages,
     'activePredictionLanguage': activePredictionLanguage,
     'resizeApps': resizeApps,
+    'split': split,
   };
 
   factory ShellOskSettings.fromJson(Object? value) {
@@ -1540,6 +1548,7 @@ class ShellOskSettings {
       resizeApps: json['resizeApps'] is bool
           ? json['resizeApps'] as bool
           : defaults.resizeApps,
+      split: json['split'] is bool ? json['split'] as bool : defaults.split,
     );
   }
 
@@ -1550,7 +1559,8 @@ class ShellOskSettings {
         other.keyPopup == keyPopup &&
         listEquals(other.predictionLanguages, predictionLanguages) &&
         other.activePredictionLanguage == activePredictionLanguage &&
-        other.resizeApps == resizeApps;
+        other.resizeApps == resizeApps &&
+        other.split == split;
   }
 
   @override
@@ -1560,6 +1570,7 @@ class ShellOskSettings {
     Object.hashAll(predictionLanguages),
     activePredictionLanguage,
     resizeApps,
+    split,
   );
 }
 

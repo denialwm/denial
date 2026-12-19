@@ -7,6 +7,7 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/osk_split.dart';
 import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_profile.dart';
@@ -98,6 +99,7 @@ class ShellOskHost extends ConsumerWidget {
       onSwipeKey: vibrate && swipeVibrate ? haptics.textureTick : null,
       autocorrect: osk.autocorrect,
       showKeyPopup: osk.keyPopup,
+      split: ref.watch(oskSplitProvider),
       onKey: (intent) => sendShellOskIntent(activeBridge, intent),
       onSuperChanged: (pressed) {
         shell.noteKeyboardSuper(pressed);

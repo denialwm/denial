@@ -12,6 +12,7 @@ import '../features/default_shell/panel_composition.dart';
 import '../state/desktop_window_switcher.dart';
 import '../state/desktop_visibility.dart';
 import '../state/input_deck.dart';
+import '../state/osk_split.dart';
 import '../state/reference_shell_metrics.dart';
 
 import 'package:denial_flutter_sdk/state.dart';
@@ -94,6 +95,7 @@ class _DesktopInputLayoutPublisherState
         ),
       ),
     );
+    ref.watch(oskSplitProvider);
     ref.watch(desktopLauncherProvider);
     ref.watch(desktopWindowFrameProvider);
     ref.watch(deskDisplayLayoutProvider);
@@ -208,6 +210,7 @@ class _DesktopInputLayoutPublisherState
               ? 0.0
               : ref.read(referenceShellProvider.notifier).edgePanelProgress,
           shortcuts: shell.oskShortcuts,
+          split: ref.read(oskSplitProvider),
         ),
         panelSwipes: panelSwipes,
       );
@@ -241,6 +244,7 @@ class _DesktopInputLayoutPublisherState
             progress: source.softwareKeyboard.progress,
             scrollStripVisible: source.softwareKeyboard.visible,
             shortcuts: source.softwareKeyboard.shortcuts,
+            split: source.softwareKeyboard.split,
           )
         : const <Rect>[];
 
@@ -795,7 +799,13 @@ class _DesktopInputLayoutSource {
   final DisplayLayout? displayLayout;
   final Rect? phoneRect;
   final DesktopWindowLayout windowLayout;
-  final ({bool enabled, bool visible, double progress, bool shortcuts})
+  final ({
+    bool enabled,
+    bool visible,
+    double progress,
+    bool shortcuts,
+    bool split,
+  })
   softwareKeyboard;
   final ({DesktopPanelSwipe? launcher, DesktopPanelSwipe? dashboard})
   panelSwipes;

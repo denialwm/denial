@@ -9,6 +9,7 @@ import 'package:denial_flutter_sdk/applications.dart'
     show homeWidgetRegionsProvider;
 import 'package:denial_flutter_sdk/input.dart';
 
+import '../state/osk_split.dart';
 import '../state/over_lock_window.dart';
 import '../state/phone_desk.dart';
 
@@ -71,6 +72,7 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
         ),
       ),
     );
+    ref.watch(oskSplitProvider);
     ref.watch(shellInteractionRegistryProvider);
     ref.watch(overLockWindowProvider);
     ref.watch(homeWidgetRegionsProvider);
