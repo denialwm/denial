@@ -3,6 +3,7 @@
 
 mod access;
 mod app_chooser;
+mod file_chooser;
 mod inhibit;
 mod location;
 mod remote_desktop;
@@ -231,6 +232,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?
         .serve_at(
             OBJECT_PATH,
+            file_chooser::FileChooserInterface::new(dialog.clone()),
+        )?
+        .serve_at(
+            OBJECT_PATH,
             remote_desktop::RemoteDesktopInterface::new(dialog, Arc::clone(&broker)),
         )?
         .serve_at(
@@ -287,7 +292,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// `--dialog PROGRAM`: the program Access requests start as
-/// `PROGRAM --access`, and app choices as `PROGRAM --app-chooser`.
+/// `PROGRAM --access`, app choices as `PROGRAM --app-chooser` and file
+/// choices as `PROGRAM --file-chooser`.
 fn dialog_argument() -> Result<PathBuf, Box<dyn Error>> {
     let mut dialog = PathBuf::from(DEFAULT_DIALOG_PROGRAM);
     let mut arguments = std::env::args_os().skip(1);

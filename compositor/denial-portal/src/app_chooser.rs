@@ -106,6 +106,7 @@ impl AppChooserInterface {
             "--app-chooser",
             request,
             Some(updated),
+            access::MAX_MESSAGE_BYTES,
         )
         .await;
         let offered = self

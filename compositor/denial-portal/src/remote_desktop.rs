@@ -219,7 +219,10 @@ impl RemoteDesktopInterface {
                 let outcome =
                     access::ask_user(server, &handle, &self.dialog, request(&app_id, selected))
                         .await;
-                let Outcome::Answered { granted, selected } = outcome else {
+                let Outcome::Answered {
+                    granted, selected, ..
+                } = outcome
+                else {
                     return (RESPONSE_ENDED, Results::new());
                 };
                 let remember = selected
