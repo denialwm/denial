@@ -350,6 +350,22 @@ where
             has_protocol_endpoint = true;
             instance.touch_authorized = true;
         }
+        // A terminal (foot) enables its editor once, when it takes the
+        // keyboard, takes keys anywhere on its surface and sends nothing on a
+        // tap: the tap itself shows the panel.
+        if let Some(active) = self.active.as_ref()
+            && let Some(instance) = self.instances.iter_mut().find(|instance| {
+                &instance.id == active
+                    && instance.entered
+                    && instance.current.content_type.is_some_and(|(_, purpose)| {
+                        purpose == ContentPurpose::Terminal as u32
+                    })
+            })
+        {
+            instance.touch_authorized = false;
+            instance.touch_dismissed = false;
+            self.activation_serial = self.activation_serial.wrapping_add(1);
+        }
         has_protocol_endpoint
     }
 
@@ -1607,6 +1623,31 @@ mod tests {
         sessions.set_input_panel_hint(&1, true);
         sessions.commit(&1);
         assert_eq!(sessions.activation_serial, 2);
+    }
+
+    #[test]
+    fn a_tap_on_an_enabled_terminal_shows_the_panel() {
+        let mut sessions = focused();
+        sessions.request_enablement(&1, true);
+        sessions.set_content_type(&1, 0, ContentPurpose::Terminal as u32);
+        sessions.commit(&1);
+        assert!(sessions.instances[0].touch_dismissed);
+        let serial = sessions.activation_serial;
+        assert!(sessions.begin_touch_authorization());
+        assert!(!sessions.instances[0].touch_dismissed);
+        assert_eq!(sessions.activation_serial, serial.wrapping_add(1));
+    }
+
+    #[test]
+    fn a_tap_on_an_enabled_text_field_still_waits_for_the_editor() {
+        let mut sessions = focused();
+        sessions.request_enablement(&1, true);
+        sessions.set_content_type(&1, 0, ContentPurpose::Normal as u32);
+        sessions.commit(&1);
+        let serial = sessions.activation_serial;
+        assert!(sessions.begin_touch_authorization());
+        assert!(sessions.instances[0].touch_dismissed);
+        assert_eq!(sessions.activation_serial, serial);
     }
 
     #[test]
