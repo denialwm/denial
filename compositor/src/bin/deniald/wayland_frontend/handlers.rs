@@ -1332,6 +1332,17 @@ impl CompositorHandler for RuntimeState {
                     self_has_frame_callbacks,
                 )
             });
+        // A frameless-asking X11 window's frame follows whether it draws
+        // with alpha.
+        #[cfg(feature = "xwayland")]
+        if root_committed
+            && let Some(Some(buffer)) = buffer_update.as_ref()
+            && let Some(window) = window.as_ref()
+            && let Some(x11) = window.x11_surface()
+            && super::managed_window::note_x11_buffer_alpha(x11, buffer)
+        {
+            self.frontend_mut().reconcile_window_layout(window);
+        }
         let has_damage = commit_metadata.has_damage;
         let mut has_frame_callbacks =
             !synchronized && (commit_metadata.has_frame_callbacks || self_has_frame_callbacks);
