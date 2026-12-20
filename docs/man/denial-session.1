@@ -109,6 +109,14 @@ Declarative system output configuration used when no per-user source exists.
 Denial writes display changes to the state file below. A later change to this
 source replaces that writable state.
 .TP
+.I /etc/denial/outputs.conf.d/*.conf
+Drop-ins merged into the system output configuration in C collation order,
+for example a device's panel mode beside the packaged file. A drop-in replaces
+what the files before it say about each output it names (its position, mode,
+scale, transform, scrolling axis, and disabled or VRR entries) and the
+primary, system_bar and maximize_padding it sets. A change to a drop-in
+replaces the writable state like a change to the file itself.
+.TP
 .I $XDG_CONFIG_HOME/denial/outputs.conf
 Per-user output configuration. An ordinary writable file is used directly for
 backward compatibility. A symbolic link or read-only file, including a Home
