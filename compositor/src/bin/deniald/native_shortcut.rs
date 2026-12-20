@@ -104,6 +104,7 @@ const KEY_VOLUME_DOWN: u32 = 114;
 const KEY_VOLUME_UP: u32 = 115;
 const KEY_BRIGHTNESS_DOWN: u32 = 224;
 const KEY_BRIGHTNESS_UP: u32 = 225;
+const KEY_UNKNOWN: u32 = 240;
 const KEY_LEFT_CTRL: u32 = 29;
 const KEY_LEFT_ALT: u32 = 56;
 const KEY_RIGHT_CTRL: u32 = 97;
@@ -2140,7 +2141,10 @@ impl ShortcutEngine {
             return ShortcutDisposition::Consume;
         }
 
-        if pressed && self.logo_keys != 0 {
+        // KEY_UNKNOWN is a HID usage the kernel has no code for, so no one can
+        // press it on purpose. Some keyboards' second interface sends it all
+        // the time (#476): it must not take a SUPER tap away.
+        if pressed && self.logo_keys != 0 && evdev_keycode != KEY_UNKNOWN {
             self.logo_chorded = true;
         }
 

@@ -614,6 +614,38 @@ fn super_pointer_axis_suppresses_the_modifier_tap_action() {
     );
 }
 #[test]
+fn key_unknown_does_not_take_the_super_tap_away() {
+    let mut file = default_shortcut_file();
+    file.shortcuts = vec![ShortcutBinding {
+        shortcut: "Super".into(),
+        target: ShortcutTarget::DenialAction {
+            action: ShortcutAction::OpenOverview,
+        },
+    }];
+    let mut engine = ShortcutEngine::from_file(&file).unwrap();
+    engine.observe(KEY_LEFT_META, true);
+    for _ in 0..3 {
+        assert_eq!(
+            engine.observe(KEY_UNKNOWN, true),
+            ShortcutDisposition::Forward
+        );
+        engine.observe(KEY_UNKNOWN, false);
+    }
+    assert_eq!(
+        engine.observe(KEY_LEFT_META, false),
+        ShortcutDisposition::RequestOverview
+    );
+    // Any real key still makes a chord.
+    engine.observe(KEY_LEFT_META, true);
+    engine.observe(KEY_SPACE, true);
+    engine.observe(KEY_SPACE, false);
+    assert_eq!(
+        engine.observe(KEY_LEFT_META, false),
+        ShortcutDisposition::Consume
+    );
+}
+
+#[test]
 fn cancelling_a_virtual_modifier_hold_does_not_invoke_its_tap_action() {
     let mut file = default_shortcut_file();
     file.shortcuts = vec![ShortcutBinding {
