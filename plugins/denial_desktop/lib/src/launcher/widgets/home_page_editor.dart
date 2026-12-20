@@ -14,7 +14,8 @@ import 'home_grid_page.dart';
 
 /// Home's pages as cards, opened by a long press on home's background: a
 /// tap goes to a page, the round button over a card removes it, the last
-/// card adds one. Below them, the drawer and the shared bottom row.
+/// card adds one. Below them, the drawer, where new apps go while it is on,
+/// and the shared bottom row.
 class HomePageEditor extends StatelessWidget {
   const HomePageEditor({
     super.key,
@@ -23,11 +24,13 @@ class HomePageEditor extends StatelessWidget {
     required this.pageCount,
     required this.page,
     required this.drawer,
+    required this.newAppsOnHome,
     required this.sharedBottomRow,
     required this.onOpenPage,
     required this.onAddPage,
     required this.onRemovePage,
     required this.onDrawer,
+    required this.onNewAppsOnHome,
     required this.onSharedBottomRow,
     required this.onOpenWidgets,
     required this.onDone,
@@ -38,11 +41,13 @@ class HomePageEditor extends StatelessWidget {
   final int pageCount;
   final int page;
   final bool drawer;
+  final bool newAppsOnHome;
   final bool sharedBottomRow;
   final ValueChanged<int> onOpenPage;
   final VoidCallback onAddPage;
   final ValueChanged<int> onRemovePage;
   final ValueChanged<bool> onDrawer;
+  final ValueChanged<bool> onNewAppsOnHome;
   final ValueChanged<bool> onSharedBottomRow;
   final VoidCallback onOpenWidgets;
   final VoidCallback onDone;
@@ -121,8 +126,10 @@ class HomePageEditor extends StatelessWidget {
               const SizedBox(height: 24),
               _HomeEditorSettings(
                 drawer: drawer,
+                newAppsOnHome: newAppsOnHome,
                 sharedBottomRow: sharedBottomRow,
                 onDrawer: onDrawer,
+                onNewAppsOnHome: onNewAppsOnHome,
                 onSharedBottomRow: onSharedBottomRow,
                 onOpenWidgets: onOpenWidgets,
                 onDone: onDone,
@@ -261,16 +268,20 @@ class _HomePageCard extends StatelessWidget {
 class _HomeEditorSettings extends StatelessWidget {
   const _HomeEditorSettings({
     required this.drawer,
+    required this.newAppsOnHome,
     required this.sharedBottomRow,
     required this.onDrawer,
+    required this.onNewAppsOnHome,
     required this.onSharedBottomRow,
     required this.onOpenWidgets,
     required this.onDone,
   });
 
   final bool drawer;
+  final bool newAppsOnHome;
   final bool sharedBottomRow;
   final ValueChanged<bool> onDrawer;
+  final ValueChanged<bool> onNewAppsOnHome;
   final ValueChanged<bool> onSharedBottomRow;
   final VoidCallback onOpenWidgets;
   final VoidCallback onDone;
@@ -310,6 +321,15 @@ class _HomeEditorSettings extends StatelessWidget {
                       value: drawer,
                       onChanged: onDrawer,
                     ),
+                    // Without the drawer every app is on home.
+                    if (drawer)
+                      _HomeEditorSwitch(
+                        icon: Icons.add_to_home_screen_rounded,
+                        label: l10n.homeEditorNewApps,
+                        detail: l10n.homeEditorNewAppsDetail,
+                        value: newAppsOnHome,
+                        onChanged: onNewAppsOnHome,
+                      ),
                     _HomeEditorSwitch(
                       icon: Icons.dock_rounded,
                       label: l10n.homeEditorSharedRow,

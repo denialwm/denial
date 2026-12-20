@@ -9979,6 +9979,18 @@ abstract class AppLocalizations {
   /// **'Swipe up on home to see every app'**
   String get homeEditorDrawerDetail;
 
+  /// Home page editor: switch that puts newly installed apps on home; off, they show only in the app drawer.
+  ///
+  /// In en, this message translates to:
+  /// **'New apps on home'**
+  String get homeEditorNewApps;
+
+  /// Home page editor: what the new apps on home switch does.
+  ///
+  /// In en, this message translates to:
+  /// **'Off, new apps wait in the drawer'**
+  String get homeEditorNewAppsDetail;
+
   /// Home page editor: switch that keeps the bottom row of icons the same on every page.
   ///
   /// In en, this message translates to:

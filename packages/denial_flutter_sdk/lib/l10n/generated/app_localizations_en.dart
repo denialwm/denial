@@ -5594,6 +5594,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get homeEditorDrawerDetail => 'Swipe up on home to see every app';
 
   @override
+  String get homeEditorNewApps => 'New apps on home';
+
+  @override
+  String get homeEditorNewAppsDetail => 'Off, new apps wait in the drawer';
+
+  @override
   String get homeEditorSharedRow => 'Fixed bottom row';
 
   @override

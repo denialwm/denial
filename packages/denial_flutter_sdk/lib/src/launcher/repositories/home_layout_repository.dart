@@ -18,6 +18,7 @@ class HomeSavedLayouts {
     this.pages = const {},
     this.drawer = false,
     this.offHome = const [],
+    this.newAppsOnHome = true,
     this.sharedBottomRow = false,
     this.loadStatus = HomeLayoutLoadStatus.loaded,
   });
@@ -34,6 +35,10 @@ class HomeSavedLayouts {
   /// The apps taken off home, by item id, in the order they left. Only the
   /// drawer shows them; without the drawer every app is on home.
   final List<String> offHome;
+
+  /// Apps installed later go on home. Off, with the drawer on, only the
+  /// drawer shows them until the user puts them on home.
+  final bool newAppsOnHome;
 
   /// The bottom row of the first page shows on every page; the other pages
   /// leave their bottom row free.
@@ -95,6 +100,7 @@ class HomeLayoutRepository {
           ],
           _ => const [],
         },
+        newAppsOnHome: decoded['newAppsOnHome'] != false,
         sharedBottomRow: decoded['sharedBottomRow'] == true,
         loadStatus: HomeLayoutLoadStatus.loaded,
       );
@@ -133,6 +139,7 @@ class HomeLayoutRepository {
           },
         'drawer': saved.drawer,
         if (saved.offHome.isNotEmpty) 'offHome': saved.offHome,
+        if (!saved.newAppsOnHome) 'newAppsOnHome': false,
         'sharedBottomRow': saved.sharedBottomRow,
       });
       await file.writeAsString('$payload\n', flush: true);

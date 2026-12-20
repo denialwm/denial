@@ -1674,6 +1674,8 @@
   "homeEditorRemovePage": "移除页面",
   "homeEditorDrawer": "应用抽屉",
   "homeEditorDrawerDetail": "在主屏幕上滑查看所有应用",
+  "homeEditorNewApps": "新应用添加到主屏幕",
+  "homeEditorNewAppsDetail": "关闭后，新应用只出现在应用抽屉中",
   "homeEditorSharedRow": "固定底栏",
   "homeEditorSharedRowDetail": "切换页面时底栏保持不变",
   "homeEditorDone": "完成",

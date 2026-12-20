@@ -5330,6 +5330,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeEditorDrawerDetail => '在主屏幕上滑查看所有应用';
 
   @override
+  String get homeEditorNewApps => '新应用添加到主屏幕';
+
+  @override
+  String get homeEditorNewAppsDetail => '关闭后，新应用只出现在应用抽屉中';
+
+  @override
   String get homeEditorSharedRow => '固定底栏';
 
   @override

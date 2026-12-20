@@ -209,6 +209,29 @@ class HomeGridLayout {
     return next;
   }
 
+  /// The item ids of the installed apps that none of [layouts] places, in
+  /// a folder or not, and [offHome] does not hold: apps home has not seen.
+  static List<String> unseenAppIds(
+    List<DesktopApp> apps,
+    Iterable<LocalFlutterApplication> localApps,
+    Iterable<List<HomeLayoutSlot?>> layouts,
+    Iterable<String> offHome,
+  ) {
+    final seen = <String>{...offHome};
+    for (final layout in layouts) {
+      for (final slot in layout) {
+        if (slot == null) continue;
+        seen
+          ..add(slot.id)
+          ..addAll(slot.children ?? const []);
+      }
+    }
+    return [
+      for (final id in _appItemsById(apps, localApps).keys)
+        if (!seen.contains(id)) id,
+    ];
+  }
+
   /// The apps with item ids [ids] that are installed, in that order.
   static List<HomeGridItem> appItems(
     Iterable<String> ids,

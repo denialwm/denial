@@ -67,6 +67,7 @@ class HomeGridState {
     this.pages = 0,
     this.drawer = false,
     List<HomeGridItem> offHome = const [],
+    this.newAppsOnHome = true,
     this.sharedBottomRow = false,
     this.layoutAuthoritative = true,
   }) : slots = List.unmodifiable(slots),
@@ -78,6 +79,7 @@ class HomeGridState {
     required this.pages,
     required this.drawer,
     required this.offHome,
+    required this.newAppsOnHome,
     required this.sharedBottomRow,
     required this.layoutAuthoritative,
   });
@@ -96,6 +98,10 @@ class HomeGridState {
   /// the drawer.
   final List<HomeGridItem> offHome;
 
+  /// Apps installed later go on home; off, they wait in the drawer. Only
+  /// with the drawer on: without it every app is on home.
+  final bool newAppsOnHome;
+
   /// The first page's bottom row shows on every page.
   final bool sharedBottomRow;
 
@@ -106,6 +112,10 @@ class HomeGridState {
   /// Every application on the grid, folder contents included.
   Iterable<HomeGridItem> get apps => HomeGridLayout.appsIn(slots);
 
+  /// Every installed application home knows: on the grid, and off it in
+  /// the drawer.
+  Iterable<HomeGridItem> get catalog => apps.followedBy(offHome);
+
   /// Every placed external widget on the grid.
   Iterable<HomeGridItem> get widgets => HomeGridLayout.widgetsIn(slots);
 
@@ -115,6 +125,7 @@ class HomeGridState {
     int? pages,
     bool? drawer,
     List<HomeGridItem>? offHome,
+    bool? newAppsOnHome,
     bool? sharedBottomRow,
     bool? layoutAuthoritative,
   }) {
@@ -124,6 +135,7 @@ class HomeGridState {
       pages: pages ?? this.pages,
       drawer: drawer ?? this.drawer,
       offHome: offHome == null ? this.offHome : List.unmodifiable(offHome),
+      newAppsOnHome: newAppsOnHome ?? this.newAppsOnHome,
       sharedBottomRow: sharedBottomRow ?? this.sharedBottomRow,
       layoutAuthoritative: layoutAuthoritative ?? this.layoutAuthoritative,
     );
@@ -205,7 +217,19 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
           ? saved.unassigned
           : saved.layouts[orientation];
       // Without the drawer every app is on home.
-      final offHome = saved.drawer ? saved.offHome : const <String>[];
+      var offHome = saved.drawer ? saved.offHome : const <String>[];
+      // Apps installed while the shell was down wait in the drawer when
+      // new apps stay off home. Without a saved layout home takes them all.
+      final unseen =
+          saved.drawer &&
+              !saved.newAppsOnHome &&
+              saved.loadStatus == HomeLayoutLoadStatus.loaded
+          ? HomeGridLayout.unseenAppIds(apps, localApps, [
+              ...saved.layouts.values,
+              ?saved.unassigned,
+            ], offHome)
+          : const <String>[];
+      offHome = [...offHome, ...unseen];
       final slots = HomeGridLayout.initialSlotsForApps(
         apps,
         localApps,
@@ -218,6 +242,7 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
         pages: orientation == null ? 0 : saved.pages[orientation] ?? 0,
         drawer: saved.drawer,
         offHome: offHomeApps,
+        newAppsOnHome: saved.newAppsOnHome,
         sharedBottomRow: saved.sharedBottomRow,
         layoutAuthoritative: saved.isAuthoritative,
       );
@@ -230,13 +255,14 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       _offHome = [for (final app in offHomeApps) app.id];
       _lastDesktopRefresh = DateTime.now();
       if (saved.isAuthoritative &&
-          _savedLayoutNeedsRefresh(
-            apps,
-            localApps,
-            savedLayout,
-            slots,
-            offHome.toSet(),
-          )) {
+          (unseen.isNotEmpty ||
+              _savedLayoutNeedsRefresh(
+                apps,
+                localApps,
+                savedLayout,
+                slots,
+                offHome.toSet(),
+              ))) {
         _save(slots, state: loaded);
       }
       unawaited(_startDesktopRefreshTriggers(generation, appsRepository));
@@ -312,6 +338,14 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       final localApps = ref
           .read(localFlutterApplicationRegistryProvider)
           .applications;
+      if (current.drawer && !current.newAppsOnHome) {
+        // New apps wait in the drawer.
+        _offHome = [
+          ..._offHome,
+          for (final id in addedIds)
+            if (!_offHome.contains(id)) id,
+        ];
+      }
       final slots = HomeGridLayout.refreshSlotsForApps(
         current.slots,
         apps,
@@ -569,6 +603,15 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       ),
     );
     _save(slots);
+  }
+
+  /// Whether apps installed later go on home or wait in the drawer. Apps
+  /// already off home stay where they are.
+  void setNewAppsOnHome(bool onHome) {
+    final current = state.asData?.value;
+    if (current == null || current.newAppsOnHome == onHome) return;
+    state = AsyncData(current.copyWith(newAppsOnHome: onHome));
+    _save(current.slots);
   }
 
   /// Shares the first page's bottom row; items in the other pages' bottom
@@ -919,6 +962,7 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
               },
               drawer: shown?.drawer ?? false,
               offHome: _offHome,
+              newAppsOnHome: shown?.newAppsOnHome ?? true,
               sharedBottomRow: shown?.sharedBottomRow ?? false,
             ),
           ),

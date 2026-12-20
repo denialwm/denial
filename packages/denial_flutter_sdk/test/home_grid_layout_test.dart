@@ -235,6 +235,27 @@ void main() {
       ]);
     });
 
+    test('unseen apps are those no layout places and none took off', () {
+      expect(
+        HomeGridLayout.unseenAppIds(
+          [_app('a'), _app('b'), _app('c'), _app('d'), _app('e')],
+          const [],
+          const [
+            [HomeLayoutSlot(id: 'app:a'), null],
+            [
+              HomeLayoutSlot(
+                id: 'folder:x',
+                name: 'Games',
+                children: ['app:b'],
+              ),
+            ],
+          ],
+          ['app:c'],
+        ),
+        ['app:d', 'app:e'],
+      );
+    });
+
     test('off-home ids name only installed apps, in their order', () {
       expect(
         HomeGridLayout.appItems(
