@@ -1678,6 +1678,11 @@ impl CompositorHandler for RuntimeState {
         } else {
             false
         };
+        if let Some((layer_root, _)) = owning_layer.as_ref()
+            && layer_root == surface
+        {
+            self.settle_layer_keyboard(layer_root);
+        }
         if let Some(opened) = opened_away {
             super::window_rules::settle(self, opened);
         }
