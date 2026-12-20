@@ -3358,66 +3358,23 @@ class _SuggestionStrip extends StatelessWidget {
         clipboardPreview != null &&
         clipboardPreview!.isNotEmpty &&
         onPasteClipboard != null) {
-      final colors = context.shellColors;
-      final accent = context.shellTheme.accentPalette;
       return Row(
         children: [
           if (shortcuts != null) const SizedBox(width: _toggleWidth),
           Expanded(
             child: Center(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                child: Semantics(
-                  button: true,
-                  label: context.l10n.selectionActionPaste,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: onPasteClipboard,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: const BorderRadius.all(
-                          Radius.circular(18),
-                        ),
-                        border: Border.all(color: accent.outline),
-                        color: colors.surfaceContainerHigh.withValues(
-                          alpha: 0.72,
-                        ),
-                      ),
-                      child: Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: narrow ? 8 : 12,
-                          vertical: 6,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.content_paste_rounded,
-                              size: narrow ? 15 : 16,
-                              color: colors.panelText,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                narrow
-                                    ? context.l10n.selectionActionPaste
-                                    : clipboardPreview!,
-                                maxLines: 1,
-                                softWrap: false,
-                                overflow: TextOverflow.ellipsis,
-                                style: ShellText.cardTitle.copyWith(
-                                  color: colors.panelText,
-                                  fontSize: narrow ? 14 : 15,
-                                  fontWeight: FontWeight.w500,
-                                  height: 1.0,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 3,
+                ),
+                child: _ClipboardPasteChip(
+                  narrow: narrow,
+                  label: narrow
+                      ? context.l10n.selectionActionPaste
+                      : clipboardPreview!,
+                  semanticLabel: context.l10n.selectionActionPaste,
+                  onTap: onPasteClipboard!,
                 ),
               ),
             ),
@@ -3487,6 +3444,94 @@ class _SuggestionStrip extends StatelessWidget {
 
   Widget _fit(Widget text) =>
       narrow ? FittedBox(fit: BoxFit.scaleDown, child: text) : text;
+}
+
+class _ClipboardPasteChip extends StatefulWidget {
+  const _ClipboardPasteChip({
+    required this.narrow,
+    required this.label,
+    required this.semanticLabel,
+    required this.onTap,
+  });
+
+  final bool narrow;
+  final String label;
+  final String semanticLabel;
+  final VoidCallback onTap;
+
+  @override
+  State<_ClipboardPasteChip> createState() => _ClipboardPasteChipState();
+}
+
+class _ClipboardPasteChipState extends State<_ClipboardPasteChip> {
+  bool _pressed = false;
+
+  void _setPressed(bool pressed) {
+    if (_pressed != pressed) {
+      setState(() => _pressed = pressed);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = ShellTheme.of(context);
+    final colors = context.shellColors;
+    final radius = BorderRadius.circular(theme.chipRadius.clamp(16.0, 24.0));
+    final fill = theme.cardColor(
+      _pressed ? colors.surfaceContainerHighest : colors.surfaceContainerHigh,
+    );
+    return Semantics(
+      button: true,
+      label: widget.semanticLabel,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => _setPressed(true),
+        onTapCancel: () => _setPressed(false),
+        onTapUp: (_) => _setPressed(false),
+        onTap: widget.onTap,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: radius,
+            border: Border.all(
+              color: _pressed ? theme.accent : colors.hairlineSoft,
+            ),
+            color: fill,
+          ),
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: widget.narrow ? 14 : 20,
+              vertical: 8,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.content_paste_rounded,
+                  size: widget.narrow ? 20 : 22,
+                  color: colors.panelText,
+                ),
+                const SizedBox(width: 9),
+                Flexible(
+                  child: Text(
+                    widget.label,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: ShellText.cardTitle.copyWith(
+                      color: colors.panelText,
+                      fontSize: widget.narrow ? 19 : 21,
+                      fontWeight: FontWeight.w500,
+                      height: 1.0,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// An input method's candidates after the text they come from, scrolled

@@ -371,26 +371,32 @@ class _NameField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      type: MaterialType.transparency,
-      child: Semantics(
-        hint: context.l10n.homeFolderRename,
-        child: CallbackShortcuts(
-          bindings: <ShortcutActivator, VoidCallback>{
-            const SingleActivator(LogicalKeyboardKey.escape): onCancel,
-          },
-          child: TextField(
-            controller: controller,
-            focusNode: focusNode,
-            textAlign: TextAlign.center,
-            maxLength: 40,
-            maxLines: 1,
-            style: style,
-            cursorColor: ShellMediaColors.lightForeground,
-            textInputAction: TextInputAction.done,
-            decoration: const InputDecoration.collapsed(hintText: null)
-                .copyWith(counterText: ''),
-            onSubmitted: (_) => focusNode.unfocus(),
+    return Theme(
+      data: context.shellTheme.toMaterialTheme(),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Semantics(
+          hint: context.l10n.homeFolderRename,
+          child: CallbackShortcuts(
+            bindings: <ShortcutActivator, VoidCallback>{
+              const SingleActivator(LogicalKeyboardKey.escape): onCancel,
+            },
+            child: TextField(
+              controller: controller,
+              focusNode: focusNode,
+              // Denial's mobile selection overlay handles Copy/Cut/Paste/Select
+              // All system-wide; suppress Flutter's Material toolbar popup.
+              contextMenuBuilder: null,
+              textAlign: TextAlign.center,
+              maxLength: 40,
+              maxLines: 1,
+              style: style,
+              cursorColor: ShellMediaColors.lightForeground,
+              textInputAction: TextInputAction.done,
+              decoration: const InputDecoration.collapsed(hintText: null)
+                  .copyWith(counterText: ''),
+              onSubmitted: (_) => focusNode.unfocus(),
+            ),
           ),
         ),
       ),

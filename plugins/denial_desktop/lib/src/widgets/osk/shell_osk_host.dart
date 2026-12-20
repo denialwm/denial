@@ -16,6 +16,8 @@ import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_profile.dart';
 import '../input_deck/input_deck_touchpad.dart';
+import '../../features/mobile/mobile_selection_overlay_layer.dart'
+    show mobileSelectionOverlayVisibleProvider;
 import 'osk_layouts.dart';
 import 'shell_osk_panel.dart';
 
@@ -115,10 +117,15 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
     final clipboardSnapshot = ref.watch(
       clipboardHistoryProvider.select((state) => state.snapshot),
     );
+    final selectionOverlayVisible = ref.watch(
+      mobileSelectionOverlayVisibleProvider,
+    );
     final activeClipboard = _activeTextClipboardEntry(clipboardSnapshot);
     final clipboardRevision = clipboardSnapshot?.revision;
     final clipboardPreview =
-        activeClipboard != null && clipboardRevision != _pastedClipboardRevision
+        !selectionOverlayVisible &&
+            activeClipboard != null &&
+            clipboardRevision != _pastedClipboardRevision
         ? activeClipboard.preview.replaceAll(RegExp(r'\s+'), ' ').trim()
         : null;
 

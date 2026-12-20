@@ -329,9 +329,15 @@ class _ProfileScene extends StatelessWidget {
               child: ShellSecureStage(
                 useConfiguredLockAnimation:
                     policyProfile == ReferenceShellProfile.desktop,
-                scene: Stack(
-                  fit: StackFit.expand,
-                  children: [scene.content, ...scene.overlays],
+                scene: ShellOverlayHost(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      scene.content,
+                      ...scene.overlays,
+                      const MobileSelectionOverlayLayer(),
+                    ],
+                  ),
                 ),
                 chrome: scene.chrome,
               ),
@@ -342,7 +348,6 @@ class _ProfileScene extends StatelessWidget {
             const FirstUserSetupLayer(),
             // A PIN or password an application asks for, under the keyboard.
             const UserVerificationSheet(),
-            const MobileSelectionOverlayLayer(),
             const SystemKeyboardLayer(hints: true),
             // Above the keyboard so any gesture on the navigation pill closes
             // the keyboard and performs the gesture normally.
