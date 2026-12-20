@@ -163,7 +163,9 @@ sync_declarative_output_state() {
 # system_bar and maximize_padding it sets; an output's lines are those
 # deniald assigns to it (mode, scale, transform, scrolling_axis, disabled,
 # vrr and its position). A device's panel mode comes this way, beside the
-# package's file.
+# package's file. The packaged file itself stays byte for byte as it is: the
+# state follows its bytes, so an edit, even to a comment, would replace every
+# user's display state.
 system_output_dropins() {
   local file
 
