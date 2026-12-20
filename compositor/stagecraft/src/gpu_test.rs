@@ -8512,3 +8512,217 @@ fn hardware_underlay_backdrop_runs_trailing_chained_and_direct_source_frosts() {
         );
     }
 }
+
+/// Regression test for the Quick Settings tiles' glass while the shade's water
+/// reveal runs: the tiles' `BackdropGroup` leader is the pager's zero-draw
+/// anchor, whose fresh group frost chains off the full-screen shade frost
+/// below. The cull after frosts used to drop that anchor step because its
+/// frost does not read the target, so the frost was never made while the
+/// tiles drew it (and the cache kept it as made) until the underlay bake made
+/// the anchor read the target again. The anchor must stay, and the tiles must
+/// match a frame where the anchor's frost reads the target.
+#[test]
+#[ignore = "needs a GPU"]
+fn chained_group_anchor_survives_the_cull() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("gpu");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let whole = [0, 0, W as i32, H as i32];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+
+    let mut wp_buf = allocate(&gbm);
+    fill_with(&mut wp_buf, |x, y| {
+        let stripe = ((x / 16) + (y / 16)) % 2 == 0;
+        [
+            if stripe { 220 } else { 35 },
+            ((x * 200) / W) as u8,
+            ((y * 220) / H) as u8,
+            255,
+        ]
+    });
+    let wp_img = gpu
+        .import(&wp_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("import wallpaper");
+    let ref_buf = allocate(&gbm);
+    let ref_target = gpu
+        .import(&ref_buf.export().unwrap(), Usage::Target, None)
+        .expect("import ref target");
+    let out_buf = allocate(&gbm);
+    let out_target = gpu
+        .import(&out_buf.export().unwrap(), Usage::Target, None)
+        .expect("import target");
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H as usize {
+                for x in 0..W as usize {
+                    let o = y * stride + x * 4;
+                    out.push([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+                }
+            }
+            out
+        })
+        .expect("map")
+    };
+
+    const GROUP: i64 = 77;
+    let push_glass = |staged: &mut super::Staged,
+                      rect: [f32; 4],
+                      radii: [[f32; 2]; 4],
+                      group: Option<i64>,
+                      anchor: bool| {
+        let mut desc = record::tests::glass_material(rect, radii);
+        desc.sigma = [12.0, 12.0];
+        if radii == [[0.0; 2]; 4] {
+            desc.glass = None;
+        } else if let Some(g) = desc.glass.as_mut() {
+            g.tint = 0x6624_2838;
+            g.tint_strength = 0.4;
+        }
+        let mut draw = record::material(
+            &desc,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("material")
+        .expect("visible material");
+        if anchor {
+            draw.glass.set_anchor();
+        }
+        staged.push_material(draw, None, group, None, None);
+    };
+    // step 0: wallpaper
+    // step 1: full-screen shade frost (r0)
+    // step 2: the pager's zero-draw anchor, leader of the tiles' group (r1)
+    // steps 3, 4: two tiles sharing the anchor's frost (r2, r3)
+    let build = || {
+        let mut staged = empty_staged(1);
+        staged.direct_ndc = direct_ndc;
+        staged.output_from_scene = output_from_scene;
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xCC02,
+        });
+        push_glass(&mut staged, [0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4], None, false);
+        push_glass(&mut staged, [16.0, 12.0, 240.0, 116.0], [[0.0; 2]; 4], Some(GROUP), true);
+        push_glass(&mut staged, [24.0, 20.0, 112.0, 92.0], [[12.0, 12.0]; 4], Some(GROUP), false);
+        push_glass(&mut staged, [144.0, 28.0, 232.0, 108.0], [[24.0, 24.0]; 4], Some(GROUP), false);
+        let state = super::State::default();
+        super::SceneComposer::resolve_frosts(&state, &gpu, &mut staged, (W, H), 0, &[])
+            .expect("resolve frosts");
+        staged
+    };
+    let anchor_step = |staged: &super::Staged| -> Option<usize> {
+        staged.steps.iter().position(
+            |step| matches!(step, Step::Material(m) if staged.glasses[m.record as usize].is_anchor()),
+        )
+    };
+    let submit = |frame: &mut Frame, seq: u64, target: &Arc<Image>, staged: &super::Staged| {
+        let done = frame
+            .submit_with_shapes_and_bands(
+                seq,
+                target,
+                &staged.draws,
+                &staged.glasses,
+                &staged.flat_overlays,
+                Some(&staged.flat_covers),
+                &staged.clips,
+                &staged.edges,
+                &staged.shapes,
+                &staged.grad_stops,
+                &staged.tex_quads,
+                &staged.grades,
+                staged.direct_ndc,
+                &staged.merges,
+                &staged.steps,
+                &[],
+                &[],
+                whole,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+    };
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+    // Reference: the anchor's frost reads the target.
+    let mut reference = build();
+    let anchor = anchor_step(&reference).expect("anchor step");
+    assert!(
+        matches!(&reference.steps[anchor], Step::Material(m) if m.fresh && m.frost.is_some()),
+        "the anchor leads the group and makes its frost"
+    );
+    for step in &reference.steps[anchor + 1..] {
+        assert!(
+            matches!(step, Step::Material(m) if m.shared_with_leader.is_some() && !m.fresh),
+            "the tiles share the anchor's frost"
+        );
+    }
+    reference.ensure_flat_covers((W, H));
+    submit(&mut frame, 1, &ref_target, &reference);
+    let ref_px = read_buf(&ref_buf);
+
+    // The frame as the composer plans it: the anchor chains off the shade.
+    let mut staged = build();
+    crate::plan_direct_source_frosts_from(&mut staged, (W, H), None);
+    crate::plan_chained_frosts_from(&mut staged, (W, H), 0);
+    let anchor = anchor_step(&staged).expect("anchor step");
+    assert!(
+        matches!(&staged.steps[anchor], Step::Material(m) if m.chain_from.is_some()),
+        "the anchor's frost chains off the shade's"
+    );
+    super::cull_after_frosts(&mut staged, (W, H));
+    assert!(
+        anchor_step(&staged).is_some(),
+        "the cull keeps a fresh chained anchor: the tiles draw its frost"
+    );
+    staged.ensure_flat_covers((W, H));
+    submit(&mut frame, 2, &out_target, &staged);
+    let out_px = read_buf(&out_buf);
+
+    // Compare inside the tiles, where their glass samples the group frost.
+    let mut max_diff = 0u8;
+    for rect in [[24, 20, 112, 92], [144, 28, 232, 108]] {
+        for y in rect[1] + 4..rect[3] - 4 {
+            for x in rect[0] + 4..rect[2] - 4 {
+                let i = (y * W as i32 + x) as usize;
+                for c in 0..3 {
+                    max_diff = max_diff.max(ref_px[i][c].abs_diff(out_px[i][c]));
+                }
+            }
+        }
+    }
+    assert!(
+        max_diff <= 3,
+        "tiles sharing a chained anchor's frost must match the reference (max_diff={max_diff})"
+    );
+}

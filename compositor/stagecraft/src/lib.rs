@@ -735,10 +735,9 @@ pub struct Staged {
     /// Draws and materials hidden under opaque draws above them.
     culled_draws: u32,
     culled_materials: u32,
-    /// Fresh frosts the cull after frosts left out, for the frame log:
-    /// record, anchor, how the frost was to be made, and whether a material
-    /// above shares or chains it.
-    dropped_fresh: Vec<(u32, bool, &'static str, bool)>,
+    /// Materials with a fresh frost that the cull after frosts left out as
+    /// hidden, by record, for the frame log.
+    dropped_fresh: Vec<u32>,
     /// Draws drawn only where covers above leave them visible.
     split_draws: u32,
     /// Each client texture's draw record, in draw order.
@@ -1717,13 +1716,7 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
     let dropped = staged
         .dropped_fresh
         .iter()
-        .map(|(record, anchor, how, needed)| {
-            format!(
-                "r{record}{}:{how}{}",
-                if *anchor { ":anchor" } else { "" },
-                if *needed { ":needed" } else { "" }
-            )
-        })
+        .map(|record| format!("r{record}"))
         .collect::<Vec<_>>()
         .join(",");
     let (mut sh_rect, mut sh_path, mut sh_other) = (0u32, 0u32, 0u32);
@@ -9088,9 +9081,7 @@ fn cull_after_frosts_from_with_scratch(
                             Some((_, 0)) => {
                                 if !needed_by_above {
                                     staged.culled_materials += 1;
-                                    staged
-                                        .dropped_fresh
-                                        .push((material.record, false, "covered", false));
+                                    staged.dropped_fresh.push(material.record);
                                     if let Some(window) = &material.window {
                                         staged.draws[window.draw as usize].hide();
                                     }
@@ -9109,29 +9100,24 @@ fn cull_after_frosts_from_with_scratch(
                             None => {}
                         }
                     }
-                    if !is_anchor || (material.frost.is_some() && reads_target) {
-                        // Covers collected so far sit above this fresh frost, so
-                        // subtract its read region from them so everything below
-                        // still renders what this frost reads.
-                        let region = material.plan.region;
-                        above_next.clear();
-                        above_next.reserve(above.len());
-                        for cover in above.drain(..) {
-                            subtract_rect_i32(cover, region, pieces, above_next);
+                    // An anchor draws nothing, but its step makes a fresh frost
+                    // of its group whether that frost reads the target, chains
+                    // off a frost below or samples a source: the members draw
+                    // it, and the cache keeps it as made.
+                    if !is_anchor || (material.frost.is_some() && material.fresh) {
+                        if reads_target {
+                            // Covers collected so far sit above this fresh
+                            // frost, so subtract its read region from them so
+                            // everything below still renders what it reads.
+                            let region = material.plan.region;
+                            above_next.clear();
+                            above_next.reserve(above.len());
+                            for cover in above.drain(..) {
+                                subtract_rect_i32(cover, region, pieces, above_next);
+                            }
+                            std::mem::swap(above, above_next);
                         }
-                        std::mem::swap(above, above_next);
                         kept.push(Step::Material(material));
-                    } else if material.fresh {
-                        let how = if material.chain_from.is_some() {
-                            "chain"
-                        } else if material.direct_source.is_some() {
-                            "dsrc"
-                        } else {
-                            "frozen"
-                        };
-                        staged
-                            .dropped_fresh
-                            .push((material.record, true, how, needed_by_above));
                     }
                     continue;
                 }
