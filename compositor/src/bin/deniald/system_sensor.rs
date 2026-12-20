@@ -124,11 +124,13 @@ pub(super) struct SystemSensor {
 
 impl SystemSensor {
     /// Claims the sensor, or releases it. The last reading stays applied
-    /// while the claim is released.
-    pub(super) fn set_wanted(&self, wanted: bool) {
-        if self.wanted.swap(wanted, Ordering::AcqRel) != wanted {
+    /// while the claim is released. True when this starts a claim.
+    pub(super) fn set_wanted(&self, wanted: bool) -> bool {
+        let changed = self.wanted.swap(wanted, Ordering::AcqRel) != wanted;
+        if changed {
             self.hub.changed.wake();
         }
+        changed && wanted
     }
 }
 

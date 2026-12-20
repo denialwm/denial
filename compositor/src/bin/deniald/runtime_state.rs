@@ -169,6 +169,7 @@ pub(super) struct RuntimeState {
     pub(super) call_notifications: HashMap<u32, CallNotification>,
     pub(super) control: ControlRequests,
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
+    pub(super) wake_orientation: orientation_sensor::WakeOrientation,
     pub(super) automatic_brightness: automatic_brightness::AutomaticBrightness,
     pub(super) call_proximity: call_proximity::CallProximity,
     /// Power plus Volume Down asked for a full-screen screenshot.

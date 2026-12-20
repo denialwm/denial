@@ -504,6 +504,7 @@ impl Session<'_, '_> {
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        timeout = events.wake_orientation.limit_dispatch_timeout(now, timeout);
         timeout = self.heap_trim.limit_dispatch_timeout(now, timeout);
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
@@ -589,6 +590,7 @@ impl Session<'_, '_> {
             );
             self.events.frontend_mut().settings.current_sensor_rotation =
                 self.output_configuration.sensor_rotation;
+            self.events.wake_orientation.expire(iteration_now);
             if let Some(orientation) = self.events.pending_orientation.take() {
                 orientation.update_rotation(&mut self.pending_sensor_rotation);
                 debug!(?orientation, rotation = ?self.pending_sensor_rotation, "observed device orientation");

@@ -689,6 +689,22 @@ impl ReadyFenceSlot {
     }
 }
 
+/// A panel the sensor turns, woken for the user, waits to light the way the
+/// device is held now (`WakeOrientation`). A fingerprint or ambient wake
+/// lights only part of it and does not wait.
+fn waits_for_orientation(
+    pipeline: &OutputPipeline,
+    scanouts: &[Scanout],
+    events: &RuntimeState,
+) -> bool {
+    pipeline.wake_frame_pending
+        && crate::output_topology::orientation_sensor_output(
+            &scanouts[pipeline.scanout_index].output.name,
+        )
+        && !events.fingerprint.exclusive_for(pipeline.output_id)
+        && !events.ambient_display.refreshing(pipeline.output_id)
+}
+
 fn discard_ready_frame(
     runtime: &FlutterRuntime,
     output: OutputId,
@@ -3427,6 +3443,13 @@ impl OutputScheduler {
                 )?;
                 continue;
             }
+            // A panel waiting to wake the way the device is held keeps its
+            // frame ready meanwhile.
+            if events.wake_orientation.holds(Instant::now())
+                && waits_for_orientation(pipeline, scanouts, events)
+            {
+                continue;
+            }
             if let Some(scanout) = scanouts.get(pipeline.scanout_index)
                 && let Some(pool_size) = swapchains
                     .for_output(pipeline.output_id)
@@ -4392,6 +4415,57 @@ impl OutputScheduler {
             .iter()
             .find(|pipeline| pipeline.output_id == output)
             .is_some_and(|pipeline| pipeline.wake_modeset.is_some())
+    }
+
+    /// The output is on and has shown a frame since it woke.
+    pub(super) fn shows_frames(&self, output: OutputId) -> bool {
+        self.pipelines
+            .iter()
+            .any(|pipeline| pipeline.output_id == output && !pipeline.wake_frame_pending)
+    }
+
+    /// Drops the wake frames the orientation holds, drawn the old way up,
+    /// and names their outputs.
+    pub(super) fn discard_wake_frames(
+        &mut self,
+        runtime: &FlutterRuntime,
+        scanouts: &[Scanout],
+        events: &RuntimeState,
+    ) -> Result<Vec<OutputId>, Box<dyn Error>> {
+        let mut discarded = Vec::new();
+        for pipeline in &mut self.pipelines {
+            if !waits_for_orientation(pipeline, scanouts, events)
+                || pipeline.frames.in_flight.is_some()
+            {
+                continue;
+            }
+            let Some(held) = pipeline.frames.take_ready() else {
+                continue;
+            };
+            let fences = self
+                .ready_fences
+                .iter_mut()
+                .find(|pool| pool.output_id == pipeline.output_id)
+                .ok_or("waking output lost its render-fence pool")?;
+            if let Some(trace) = self.delivery_trace.as_mut() {
+                trace.finish(
+                    held.delivery,
+                    DeliveryOutcome::InvalidWakeOrFingerprint,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            discard_ready_frame(
+                runtime,
+                pipeline.output_id,
+                &mut fences.slots,
+                held,
+                &mut self.pending_fence_watches,
+            )?;
+            discarded.push(pipeline.output_id);
+        }
+        Ok(discarded)
     }
 
     pub(super) fn ready_for_unlock(&self, output: OutputId) -> bool {

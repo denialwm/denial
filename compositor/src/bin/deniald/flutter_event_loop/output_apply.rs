@@ -430,7 +430,11 @@ impl Session<'_, '_> {
         self.scheduler
             .prepare_reconfiguration(self.scanouts, &mut self.events)?;
         let transition = if transform_only {
-            crate::flutter_settings_sync::rotation_transition(&outputs, self.scanouts)
+            crate::flutter_settings_sync::rotation_transition(
+                &outputs,
+                self.scanouts,
+                &self.scheduler,
+            )
         } else {
             flutter_runtime::OutputGeometryTransition::Immediate
         };
@@ -609,9 +613,20 @@ impl Session<'_, '_> {
     /// while a panel that turns with it is lit.
     pub(super) fn synchronize_sensors(&mut self) {
         if let Some(sensor) = &self.sensors.orientation {
-            sensor.set_wanted(self.scanouts.iter().any(|scanout| {
+            let claimed = sensor.set_wanted(self.scanouts.iter().any(|scanout| {
                 scanout.powered && output_topology::orientation_sensor_output(&scanout.output.name)
             }));
+            // A rotation lock keeps the panel as it was.
+            if claimed
+                && self
+                    .events
+                    .frontend()
+                    .settings
+                    .locked_sensor_rotation()
+                    .is_none()
+            {
+                self.events.wake_orientation.begin(Instant::now());
+            }
         }
         if let Some(sensor) = &self.sensors.light {
             automatic_brightness::synchronize(sensor, &self.scanouts, &mut self.events);
@@ -637,6 +652,7 @@ impl Session<'_, '_> {
             bypass_tracker,
             flutter,
             events,
+            event_loop,
             ..
         } = self;
         let pending_sensor_rotation = *pending_sensor_rotation;
@@ -644,8 +660,25 @@ impl Session<'_, '_> {
             pending_sensor_rotation,
             events.frontend().settings.locked_sensor_rotation(),
         );
-        if requested_rotation == output_configuration.sensor_rotation
-            || scheduler.has_pending_scanout_work()
+        let wake_answered = events.wake_orientation.answered();
+        if requested_rotation == output_configuration.sensor_rotation {
+            if wake_answered {
+                // The wake frame was drawn the way the device is held.
+                events.wake_orientation.end();
+            }
+            return Ok(());
+        }
+        if wake_answered {
+            // Drawn the old way up: the panel lights with the turn applied,
+            // or with a new frame should the device turn back first.
+            for output in scheduler.discard_wake_frames(flutter, scanouts, events)? {
+                frame_scheduler.mark_output_dirty(output);
+            }
+            for watch in scheduler.drain_ready_fence_watches() {
+                install_ready_fence_watch(event_loop, watch)?;
+            }
+        }
+        if scheduler.has_pending_scanout_work()
             || scanouts
                 .iter()
                 .any(|scanout| !flutter.output_target_available(scanout.output.id))
@@ -659,9 +692,13 @@ impl Session<'_, '_> {
             topology,
             output_configuration,
             requested_rotation,
+            scheduler,
             events,
             flutter,
         )?;
+        if wake_answered {
+            events.wake_orientation.end();
+        }
         if let Some(pending) = active_output_confirmation.as_mut() {
             pending.rollback_configuration.sensor_rotation = requested_rotation;
         }

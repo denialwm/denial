@@ -1249,17 +1249,20 @@ pub(super) fn send_flutter_window_event(
 }
 
 /// How outputs take a new rotation: the animated turn draws on the outputs
-/// that turn, so it runs only when one of them is lit. An output that is off
-/// draws nothing, and its turn would wait for ROTATION_LIMIT after the wake.
+/// that turn, so it runs only when one of them is lit. An output that is off,
+/// or waking with no frame shown yet, draws nothing, and its turn would wait
+/// for ROTATION_LIMIT after the wake.
 pub(super) fn rotation_transition<'a>(
     outputs: impl IntoIterator<Item = &'a ConnectedOutput>,
     scanouts: &[Scanout],
+    scheduler: &output_scheduler::OutputScheduler,
 ) -> flutter_runtime::OutputGeometryTransition {
     let lit_turn = outputs.into_iter().any(|output| {
         scanouts.iter().any(|scanout| {
             scanout.output.id == output.id
                 && scanout.output.transform != output.transform
                 && scanout.powered
+                && scheduler.shows_frames(output.id)
         })
     });
     if lit_turn {
@@ -1275,6 +1278,7 @@ pub(super) fn apply_automatic_orientation(
     topology: &mut TopologyManager,
     configuration: &mut RuntimeOutputConfiguration,
     rotation: OutputTransform,
+    scheduler: &output_scheduler::OutputScheduler,
     events: &mut RuntimeState,
     flutter: &mut flutter_runtime::FlutterRuntime,
 ) -> Result<(), Box<dyn Error>> {
@@ -1297,7 +1301,7 @@ pub(super) fn apply_automatic_orientation(
         return Ok(());
     }
 
-    let transition = rotation_transition(&outputs, scanouts);
+    let transition = rotation_transition(&outputs, scanouts, scheduler);
     apply_resident_output_geometry(
         scanouts,
         swapchain,
