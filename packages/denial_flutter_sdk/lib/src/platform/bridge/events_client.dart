@@ -186,6 +186,8 @@ final class BridgeEventsClient {
             textBeforeCursor: payload.textBeforeCursor,
             textBeforeCursorAtStart: payload.textBeforeCursorAtStart,
             enterAction: _decodeEnterAction(payload.enterAction),
+            selectionSerial: payload.selectionSerial,
+            selectionEditable: payload.selectionEditable,
           );
           _currentTextInputState = state;
           _textInputStates.add(state);

@@ -14,6 +14,7 @@ import 'package:denial_flutter_sdk/input.dart';
 import '../desktop/desktop_input_layout_publisher.dart';
 import '../diagnostics/desktop_benchmark_binding.dart';
 import '../desktop/desktop_pet_holds.dart';
+import '../features/mobile/mobile_selection_overlay_layer.dart';
 import '../features/mobile/mobile_system_overlay_layer.dart';
 import '../state/phone_desk.dart';
 
@@ -341,6 +342,7 @@ class _ProfileScene extends StatelessWidget {
             const FirstUserSetupLayer(),
             // A PIN or password an application asks for, under the keyboard.
             const UserVerificationSheet(),
+            const MobileSelectionOverlayLayer(),
             const SystemKeyboardLayer(hints: true),
             // Above the keyboard so any gesture on the navigation pill closes
             // the keyboard and performs the gesture normally.

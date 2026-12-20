@@ -1,5 +1,9 @@
 import 'package:denial_flutter_sdk/models.dart'
-    show DenialKeyboardConfiguration;
+    show
+        ClipboardHistoryContentKind,
+        ClipboardHistoryEntry,
+        ClipboardHistorySnapshot,
+        DenialKeyboardConfiguration;
 import 'package:denial_flutter_sdk/platform.dart';
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
@@ -16,11 +20,11 @@ import 'osk_layouts.dart';
 import 'shell_osk_panel.dart';
 
 /// Connects [ShellOskPanel] to the compositor bridge, haptics, active layout,
-/// predictions, glide typing, and fcitx5 input methods.
+/// predictions, glide typing, clipboard quick-paste, and fcitx5 input methods.
 ///
 /// Shared by both the slide-in edge sheet and the input-deck keyboard so both
 /// presentations behave identically and differ only in layout and chrome.
-class ShellOskHost extends ConsumerWidget {
+class ShellOskHost extends ConsumerStatefulWidget {
   const ShellOskHost({
     super.key,
     this.presentation = ShellOskPresentation.sheet,
@@ -43,8 +47,40 @@ class ShellOskHost extends ConsumerWidget {
   final VoidCallback? onStripDragCancel;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final DenialBridge activeBridge = bridge ?? ref.read(denialBridgeProvider);
+  ConsumerState<ShellOskHost> createState() => _ShellOskHostState();
+}
+
+class _ShellOskHostState extends ConsumerState<ShellOskHost> {
+  int? _pastedClipboardRevision;
+
+  static ClipboardHistoryEntry? _activeTextClipboardEntry(
+    ClipboardHistorySnapshot? snapshot,
+  ) {
+    if (snapshot == null || snapshot.locked || snapshot.entries.isEmpty) {
+      return null;
+    }
+    ClipboardHistoryEntry? current;
+    final activeId = snapshot.activeId;
+    if (activeId != null) {
+      for (final entry in snapshot.entries) {
+        if (entry.id == activeId) {
+          current = entry;
+          break;
+        }
+      }
+    }
+    current ??= snapshot.entries.first;
+    if (current.kind != ClipboardHistoryContentKind.text) {
+      return null;
+    }
+    final preview = current.preview.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return preview.isEmpty ? null : current;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final DenialBridge activeBridge =
+        widget.bridge ?? ref.read(denialBridgeProvider);
     final haptics = ref.read(hapticsServiceProvider);
     // Read now: the keyboard lets go of Super as it closes, after this
     // widget is gone.
@@ -67,7 +103,7 @@ class ShellOskHost extends ConsumerWidget {
     // In desktop mode the sheet carries the input deck's touchpad, where
     // its split board has the room.
     final desktop =
-        presentation == ShellOskPresentation.sheet &&
+        widget.presentation == ShellOskPresentation.sheet &&
         ref.watch(effectiveShellPresentationProvider) ==
             ReferenceShellProfile.desktop;
     final touchpadSettings = desktop
@@ -76,6 +112,15 @@ class ShellOskHost extends ConsumerWidget {
           )
         : null;
     final settingsController = ref.read(shellSettingsProvider.notifier);
+    final clipboardSnapshot = ref.watch(
+      clipboardHistoryProvider.select((state) => state.snapshot),
+    );
+    final activeClipboard = _activeTextClipboardEntry(clipboardSnapshot);
+    final clipboardRevision = clipboardSnapshot?.revision;
+    final clipboardPreview =
+        activeClipboard != null && clipboardRevision != _pastedClipboardRevision
+        ? activeClipboard.preview.replaceAll(RegExp(r'\s+'), ' ').trim()
+        : null;
 
     final String? layoutName;
     final VoidCallback? onNextLayout;
@@ -91,7 +136,7 @@ class ShellOskHost extends ConsumerWidget {
     }
 
     return ShellOskPanel(
-      presentation: presentation,
+      presentation: widget.presentation,
       layout: oskLetterLayout(layout.layout, layout.variant),
       layoutName: layoutName,
       onNextLayout: onNextLayout,
@@ -109,12 +154,12 @@ class ShellOskHost extends ConsumerWidget {
           activeBridge.releaseKeyboardKey('Super');
         }
       },
-      shortcuts: shortcuts,
-      onShortcutsChanged: onShortcutsChanged,
-      onStripDragStart: onStripDragStart,
-      onStripDragUpdate: onStripDragUpdate,
-      onStripDragEnd: onStripDragEnd,
-      onStripDragCancel: onStripDragCancel,
+      shortcuts: widget.shortcuts,
+      onShortcutsChanged: widget.onShortcutsChanged,
+      onStripDragStart: widget.onStripDragStart,
+      onStripDragUpdate: widget.onStripDragUpdate,
+      onStripDragEnd: widget.onStripDragEnd,
+      onStripDragCancel: widget.onStripDragCancel,
       touchpad: touchpadSettings == null
           ? null
           : InputDeckTouchpad(bridge: activeBridge, settings: touchpadSettings),
@@ -134,6 +179,16 @@ class ShellOskHost extends ConsumerWidget {
         y: swipe.y,
         milliseconds: swipe.milliseconds,
       ),
+      clipboardPreview: clipboardPreview,
+      onPasteClipboard: clipboardPreview == null
+          ? null
+          : () {
+              if (vibrate) haptics.tick();
+              activeBridge.sendKeyboardPaste();
+              setState(() {
+                _pastedClipboardRevision = clipboardRevision;
+              });
+            },
       inputMethodPanels: activeBridge.inputMethodPanels,
       inputMethodPanel: activeBridge.currentInputMethodPanel,
       onInputMethod: activeBridge.switchInputMethod,

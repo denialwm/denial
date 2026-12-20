@@ -158,7 +158,16 @@ enum KeyboardCommandKind : ubyte {
   // autocorrection or a picked suggestion.
   Replace = 4,
   // Switches the keyboard to its next configured layout, as Super+Space.
-  NextLayout = 5
+  NextLayout = 5,
+  // Copies the focused client or shell editor's current selection to the
+  // clipboard without losing focus.
+  Copy = 6,
+  // Cuts the focused editor's current selection to the clipboard.
+  Cut = 7,
+  // Pastes the active clipboard contents into the focused editor or client.
+  Paste = 8,
+  // Selects all text in the focused editor or client.
+  SelectAll = 9
 }
 
 enum SettingsRequestKind : ubyte {
@@ -766,6 +775,15 @@ table TextInputState {
   text_before_cursor_at_start:bool;
   // Visual and semantic role of the software keyboard's Enter key.
   enter_action:TextInputEnterAction = Default;
+  // Non-zero when the focused editor or client currently exposes a non-sensitive
+  // text selection (from text-input-v3 surrounding text, Flutter text input,
+  // primary-selection-v1 or X11 PRIMARY). Increments on each new selection so
+  // the shell can dismiss and reopen overlays cleanly even when a client leaves
+  // primary selection populated after deselect.
+  selection_serial:ulong;
+  // True when the current selection belongs to an editable non-terminal field
+  // where Cut, Paste and SelectAll apply.
+  selection_editable:bool;
 }
 
 // KeyboardCommand.flags: bit 0 means Ctrl is held; bit 1 is key press; bit 2

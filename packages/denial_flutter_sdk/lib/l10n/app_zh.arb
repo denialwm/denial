@@ -1708,5 +1708,10 @@
   "homeWidgetConfigure": "配置",
   "homeWidgetTapToStart": "点按以启动",
   "homeWidgetUnavailable": "小组件不可用",
-  "homeWidgetNeedsSetup": "点按以设置"
+  "homeWidgetNeedsSetup": "点按以设置",
+  "selectionActionCopy": "复制",
+  "selectionActionCut": "剪切",
+  "selectionActionPaste": "粘贴",
+  "selectionActionSelectAll": "全选",
+  "selectionActionDismiss": "关闭选择操作"
 }

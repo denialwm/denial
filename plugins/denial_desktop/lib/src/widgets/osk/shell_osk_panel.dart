@@ -187,6 +187,8 @@ class ShellOskPanel extends StatefulWidget {
     this.predictions,
     this.onPredict,
     this.onSwipe,
+    this.clipboardPreview,
+    this.onPasteClipboard,
     this.inputMethodPanels,
     this.onCandidate,
     this.onCandidatePage,
@@ -244,6 +246,11 @@ class ShellOskPanel extends StatefulWidget {
   final Stream<DenialTextPrediction>? predictions;
   final ValueChanged<ShellOskWordRequest>? onPredict;
   final ValueChanged<ShellOskSwipe>? onSwipe;
+
+  /// Latest plain-text clipboard entry offered for one-tap paste when the
+  /// suggestion strip has no active word predictions.
+  final String? clipboardPreview;
+  final VoidCallback? onPasteClipboard;
 
   /// An input method's candidates while it composes: the strip shows them
   /// in place of suggestions, and [onCandidate] picks one by its index.
@@ -1852,6 +1859,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                 shortcuts: shortcuts,
                 onShortcuts: _toggleShortcuts,
                 narrow: narrow,
+                clipboardPreview: widget.clipboardPreview,
+                onPasteClipboard: widget.onPasteClipboard,
               ),
             ),
     );
@@ -3324,6 +3333,8 @@ class _SuggestionStrip extends StatelessWidget {
     required this.shortcuts,
     required this.onShortcuts,
     this.narrow = false,
+    this.clipboardPreview,
+    this.onPasteClipboard,
   });
 
   final List<String> words;
@@ -3335,10 +3346,91 @@ class _SuggestionStrip extends StatelessWidget {
   /// Between a split board's halves: a long word shrinks to fit its slot.
   final bool narrow;
 
+  final String? clipboardPreview;
+  final VoidCallback? onPasteClipboard;
+
   static const double _toggleWidth = 56;
 
   @override
   Widget build(BuildContext context) {
+    final shortcuts = this.shortcuts;
+    if (words.isEmpty &&
+        clipboardPreview != null &&
+        clipboardPreview!.isNotEmpty &&
+        onPasteClipboard != null) {
+      final colors = context.shellColors;
+      final accent = context.shellTheme.accentPalette;
+      return Row(
+        children: [
+          if (shortcuts != null) const SizedBox(width: _toggleWidth),
+          Expanded(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                child: Semantics(
+                  button: true,
+                  label: context.l10n.selectionActionPaste,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onPasteClipboard,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: const BorderRadius.all(
+                          Radius.circular(18),
+                        ),
+                        border: Border.all(color: accent.outline),
+                        color: colors.surfaceContainerHigh.withValues(
+                          alpha: 0.72,
+                        ),
+                      ),
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: narrow ? 8 : 12,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.content_paste_rounded,
+                              size: narrow ? 15 : 16,
+                              color: colors.panelText,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                narrow
+                                    ? context.l10n.selectionActionPaste
+                                    : clipboardPreview!,
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
+                                style: ShellText.cardTitle.copyWith(
+                                  color: colors.panelText,
+                                  fontSize: narrow ? 14 : 15,
+                                  fontWeight: FontWeight.w500,
+                                  height: 1.0,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (shortcuts != null)
+            _ShortcutsToggle(
+              width: _toggleWidth,
+              shown: shortcuts,
+              onTap: onShortcuts,
+            ),
+        ],
+      );
+    }
     String? at(int index) => index < words.length ? words[index] : null;
     final slots = [at(1), at(0), at(2)];
     final divider = SizedBox(
@@ -3346,7 +3438,6 @@ class _SuggestionStrip extends StatelessWidget {
       height: 26,
       child: ColoredBox(color: context.shellColors.hairline),
     );
-    final shortcuts = this.shortcuts;
     return Row(
       children: [
         // The middle suggestion stays over the space bar.

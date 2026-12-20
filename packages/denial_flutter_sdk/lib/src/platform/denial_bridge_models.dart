@@ -122,6 +122,8 @@ class DenialTextInputState {
     this.textBeforeCursor,
     this.textBeforeCursorAtStart = false,
     this.enterAction = DenialTextInputEnterAction.standard,
+    this.selectionSerial = 0,
+    this.selectionEditable = false,
   });
 
   final bool active;
@@ -145,6 +147,15 @@ class DenialTextInputState {
 
   /// Visual and semantic role of the software keyboard's Enter key.
   final DenialTextInputEnterAction enterAction;
+
+  /// Non-zero while the focused editor or client exposes a non-sensitive text
+  /// selection. Increments for each new selection.
+  final int selectionSerial;
+
+  /// True when the active selection belongs to an editable non-terminal field.
+  final bool selectionEditable;
+
+  bool get hasSelection => selectionSerial != 0;
 }
 
 /// Suggestions for the word the software keyboard is typing.

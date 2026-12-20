@@ -25,11 +25,13 @@ use smithay::wayland::selection::data_device::{
     clear_data_device_selection, current_data_device_selection_userdata,
     request_data_device_client_selection, set_data_device_selection,
 };
+use smithay::wayland::selection::primary_selection::request_primary_client_selection;
 use tracing::{debug, warn};
 
 use super::super::clipboard::{
     ClipboardAction, ClipboardCapturePlan, ClipboardDragPayload, ClipboardOrigin,
-    ClipboardSelection, ClipboardSourceIdentity,
+    ClipboardSelection, ClipboardSourceIdentity, MAX_TEXT_BYTES,
+    is_sensitive_selection_mime_types,
 };
 use super::input_method::input_key;
 use super::{RuntimeState, WaylandFrontend};
@@ -166,6 +168,215 @@ pub(crate) struct DeferredClipboardCapture {
     owner: CaptureOwner,
     plan: ClipboardCapturePlan,
     source_surface: WlSurface,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PrimarySelectionSourceInfo {
+    owner: CaptureOwner,
+    mime_type: String,
+    identity: Option<ClipboardSourceIdentity>,
+}
+
+/// Tracks the focused client's `primary-selection-unstable-v1` / X11 `PRIMARY`
+/// offer without copying highlights into clipboard history automatically.
+#[derive(Debug, Default)]
+pub(super) struct PrimarySelectionTracker {
+    next_serial: u64,
+    overlay_serial: Option<u64>,
+    source: Option<PrimarySelectionSourceInfo>,
+}
+
+impl PrimarySelectionTracker {
+    pub(super) fn observe(
+        &mut self,
+        owner: CaptureOwner,
+        mime_types: &[String],
+        identity: Option<ClipboardSourceIdentity>,
+    ) {
+        if mime_types.is_empty() || is_sensitive_selection_mime_types(mime_types) {
+            self.clear();
+            return;
+        }
+        let Some(mime_type) = select_primary_text_mime(mime_types) else {
+            self.clear();
+            return;
+        };
+        self.next_serial = self.next_serial.wrapping_add(1).max(1);
+        self.overlay_serial = Some(self.next_serial);
+        self.source = Some(PrimarySelectionSourceInfo {
+            owner,
+            mime_type,
+            identity,
+        });
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.overlay_serial = None;
+        self.source = None;
+    }
+
+    /// Suppresses overlay re-triggering (for example when `text-input-v3`
+    /// collapses a selection while a client leaves primary selection populated)
+    /// without dropping the underlying selection source.
+    pub(super) fn suppress_overlay(&mut self) {
+        self.overlay_serial = None;
+    }
+
+    pub(super) fn overlay_serial(&self) -> Option<u64> {
+        self.overlay_serial
+    }
+}
+
+fn primary_text_mime_priority(mime_type: &str) -> Option<u8> {
+    if mime_type.is_empty()
+        || mime_type.len() > 256
+        || !mime_type.is_ascii()
+        || mime_type.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    let lowered = mime_type.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "text/plain;charset=utf-8" | "text/plain;charset=utf8" => Some(0),
+        "utf8_string" => Some(1),
+        "text/plain" => Some(2),
+        value if value.starts_with("text/plain;") => Some(3),
+        "string" => Some(4),
+        "text" => Some(5),
+        _ => None,
+    }
+}
+
+fn select_primary_text_mime(mime_types: &[String]) -> Option<String> {
+    mime_types
+        .iter()
+        .take(256)
+        .filter_map(|mime_type| {
+            primary_text_mime_priority(mime_type).map(|priority| (priority, mime_type))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, mime_type)| mime_type.clone())
+}
+
+pub(super) fn observe_primary_selection(
+    state: &mut RuntimeState,
+    owner: CaptureOwner,
+    mime_types: &[String],
+) {
+    cancel_primary_copy(state);
+    let Some(frontend) = state.wayland.as_mut() else {
+        return;
+    };
+    let identity = focused_source_identity(frontend);
+    frontend.primary_selection.observe(owner, mime_types, identity);
+}
+
+pub(crate) fn cancel_primary_copy(state: &mut RuntimeState) {
+    if state.primary_copy_tokens.is_empty() {
+        return;
+    }
+    let Some(handle) = state
+        .wayland
+        .as_ref()
+        .map(|frontend| frontend.loop_handle.clone())
+    else {
+        state.primary_copy_tokens.clear();
+        return;
+    };
+    for token in state.primary_copy_tokens.drain(..) {
+        handle.remove(token);
+    }
+}
+
+fn start_primary_copy(
+    state: &mut RuntimeState,
+    source: PrimarySelectionSourceInfo,
+) -> Result<(), Box<dyn std::error::Error>> {
+    cancel_primary_copy(state);
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let manager = state.clipboard.clone();
+    let completed = Arc::new(AtomicBool::new(false));
+    let reader_completed = Arc::clone(&completed);
+    let origin = source.owner.origin();
+    let identity = source.identity.clone();
+    let mime_type = source.mime_type.clone();
+    let mut payload = Vec::new();
+    let reader_token = state.frontend().loop_handle.insert_source(
+        Generic::new(reader, Interest::READ, Mode::Level),
+        move |_, reader, _| {
+            let mut chunk = [0u8; TRANSFER_CHUNK_BYTES];
+            loop {
+                match read(reader.as_fd(), &mut chunk) {
+                    Ok(0) => {
+                        if !reader_completed.swap(true, Ordering::AcqRel)
+                            && let Ok(text) = std::str::from_utf8(&payload)
+                            && !text.is_empty()
+                            && let Err(error) =
+                                manager.set_text_from(text, origin, identity.clone())
+                        {
+                            debug!(?error, "could not store copied primary selection");
+                        }
+                        return Ok(PostAction::Remove);
+                    }
+                    Ok(length) => {
+                        let Some(next) = payload.len().checked_add(length) else {
+                            reader_completed.store(true, Ordering::Release);
+                            return Ok(PostAction::Remove);
+                        };
+                        if next > MAX_TEXT_BYTES {
+                            reader_completed.store(true, Ordering::Release);
+                            return Ok(PostAction::Remove);
+                        }
+                        payload.extend_from_slice(&chunk[..length]);
+                    }
+                    Err(Errno::AGAIN) => return Ok(PostAction::Continue),
+                    Err(error) => {
+                        debug!(%error, "primary selection copy read failed");
+                        reader_completed.store(true, Ordering::Release);
+                        return Ok(PostAction::Remove);
+                    }
+                }
+            }
+        },
+    )?;
+    state.primary_copy_tokens.push(reader_token);
+
+    let request = match source.owner {
+        CaptureOwner::Wayland => {
+            let frontend = state.frontend();
+            request_primary_client_selection(
+                &frontend.seat,
+                mime_type.clone(),
+                OwnedFd::from(writer),
+            )
+            .map_err(|error| error.to_string())
+        }
+        #[cfg(feature = "xwayland")]
+        CaptureOwner::Xwayland => state.frontend_mut().xwayland.send_selection(
+            SelectionTarget::Primary,
+            mime_type.clone(),
+            OwnedFd::from(writer),
+        ),
+    };
+    if let Err(error) = request {
+        state.frontend().loop_handle.remove(reader_token);
+        completed.store(true, Ordering::Release);
+        return Err(error.into());
+    }
+
+    let timeout_completed = Arc::clone(&completed);
+    let timeout_handle = state.frontend().loop_handle.clone();
+    let removal_handle = timeout_handle.clone();
+    let timer_token =
+        timeout_handle.insert_source(Timer::from_duration(CAPTURE_TIMEOUT), move |_, _, _| {
+            if !timeout_completed.swap(true, Ordering::AcqRel) {
+                removal_handle.remove(reader_token);
+            }
+            TimeoutAction::Drop
+        })?;
+    state.primary_copy_tokens.push(timer_token);
+    Ok(())
 }
 
 impl CaptureOwner {
@@ -474,7 +685,7 @@ pub(crate) fn apply_clipboard_actions(state: &mut RuntimeState, actions: Vec<Cli
                     }
                 }
                 if paste {
-                    paste_into_focused_client(state);
+                    let _ = paste_into_focused_client(state);
                 }
             }
             ClipboardAction::Clear { epoch } => {
@@ -499,10 +710,87 @@ pub(crate) fn apply_clipboard_actions(state: &mut RuntimeState, actions: Vec<Cli
     }
 }
 
-fn paste_into_focused_client(state: &mut RuntimeState) {
-    const XKB_LEFT_CTRL: u32 = 29 + 8;
-    const XKB_V: u32 = 47 + 8;
+const XKB_LEFT_CTRL: u32 = 29 + 8;
+const XKB_LEFT_SHIFT: u32 = 42 + 8;
+const XKB_A: u32 = 30 + 8;
+const XKB_X: u32 = 45 + 8;
+const XKB_C: u32 = 46 + 8;
+const XKB_V: u32 = 47 + 8;
 
+pub(super) fn copy_focused_selection(state: &mut RuntimeState) -> bool {
+    if state.secure_session_locked() {
+        return false;
+    }
+    let (surrounding, primary, identity, is_terminal) = {
+        let frontend = state.frontend();
+        (
+            frontend.text_input.wayland_selected_text(),
+            frontend.primary_selection.source.clone(),
+            focused_source_identity(frontend),
+            is_focused_terminal(frontend),
+        )
+    };
+    if let Some((text, possibly_truncated)) = surrounding
+        && (!possibly_truncated || primary.is_none())
+    {
+        if state
+            .clipboard
+            .set_text_from(&text, ClipboardOrigin::Wayland, identity)
+            .is_ok()
+        {
+            let actions = state.clipboard.take_actions();
+            apply_clipboard_actions(state, actions);
+            return true;
+        }
+        return false;
+    }
+    if let Some(primary) = primary {
+        if let Err(error) = start_primary_copy(state, primary) {
+            warn!(%error, "could not copy primary selection into clipboard");
+            return false;
+        }
+        return true;
+    }
+    if is_terminal {
+        return false;
+    }
+    send_ctrl_shortcut(state, XKB_C, false)
+}
+
+pub(super) fn cut_focused_selection(state: &mut RuntimeState) -> bool {
+    if state.secure_session_locked() || is_focused_terminal(state.frontend()) {
+        return false;
+    }
+    send_ctrl_shortcut(state, XKB_X, false)
+}
+
+pub(super) fn select_all_focused_client(state: &mut RuntimeState) -> bool {
+    if state.secure_session_locked() || is_focused_terminal(state.frontend()) {
+        return false;
+    }
+    send_ctrl_shortcut(state, XKB_A, false)
+}
+
+pub(super) fn paste_into_focused_client(state: &mut RuntimeState) -> bool {
+    if state.secure_session_locked() {
+        return false;
+    }
+    if state.frontend().text_input_targets_flutter() {
+        if let Some(text) = state.clipboard.current_text() {
+            state.pending_flutter_paste = Some(text);
+            return true;
+        }
+        return false;
+    }
+    let terminal = is_focused_terminal(state.frontend());
+    let delivered = send_ctrl_shortcut(state, XKB_V, terminal);
+    if delivered {
+        debug!(terminal, "pasted clipboard item into focused client");
+    }
+    delivered
+}
+
+fn send_ctrl_shortcut(state: &mut RuntimeState, key_code: u32, shift: bool) -> bool {
     let (keyboard, time) = {
         let frontend = state.frontend();
         (
@@ -511,16 +799,19 @@ fn paste_into_focused_client(state: &mut RuntimeState) {
         )
     };
     if keyboard.current_focus().is_none() {
-        debug!("clipboard activation has no focused client to paste into");
-        return;
+        debug!("shortcut injection has no focused client");
+        return false;
     }
     let ctrl = Keycode::new(XKB_LEFT_CTRL);
-    let v = Keycode::new(XKB_V);
-    if keyboard.pressed_keys().contains(&v) {
-        warn!("clipboard activation skipped paste while V is already pressed");
-        return;
+    let shift_key = Keycode::new(XKB_LEFT_SHIFT);
+    let key = Keycode::new(key_code);
+    if keyboard.pressed_keys().contains(&key) {
+        warn!(key_code, "skipped synthetic shortcut while target key is pressed");
+        return false;
     }
-    let inject_ctrl = !keyboard.modifier_state().ctrl;
+    let modifiers = keyboard.modifier_state();
+    let inject_ctrl = !modifiers.ctrl;
+    let inject_shift = shift && !modifiers.shift;
     if inject_ctrl {
         input_key(
             state,
@@ -532,10 +823,21 @@ fn paste_into_focused_client(state: &mut RuntimeState) {
             |_, _, _| FilterResult::Forward,
         );
     }
+    if inject_shift {
+        input_key(
+            state,
+            &keyboard,
+            shift_key,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            time,
+            |_, _, _| FilterResult::Forward,
+        );
+    }
     input_key(
         state,
         &keyboard,
-        v,
+        key,
         KeyState::Pressed,
         SERIAL_COUNTER.next_serial(),
         time,
@@ -544,12 +846,23 @@ fn paste_into_focused_client(state: &mut RuntimeState) {
     input_key(
         state,
         &keyboard,
-        v,
+        key,
         KeyState::Released,
         SERIAL_COUNTER.next_serial(),
         time,
         |_, _, _| FilterResult::Forward,
     );
+    if inject_shift {
+        input_key(
+            state,
+            &keyboard,
+            shift_key,
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+            time,
+            |_, _, _| FilterResult::Forward,
+        );
+    }
     if inject_ctrl {
         input_key(
             state,
@@ -561,7 +874,7 @@ fn paste_into_focused_client(state: &mut RuntimeState) {
             |_, _, _| FilterResult::Forward,
         );
     }
-    debug!("pasted activated clipboard item into focused client");
+    true
 }
 
 fn start_retained_drag(state: &mut RuntimeState, item_id: u64) {
@@ -662,9 +975,87 @@ fn focused_source(
     (focused_source_identity(frontend), surface)
 }
 
+pub(super) fn is_focused_terminal(frontend: &WaylandFrontend) -> bool {
+    if frontend.text_input.is_terminal_editor() {
+        return true;
+    }
+    let Some(identity) = focused_source_identity(frontend) else {
+        return false;
+    };
+    matches!(
+        identity.app_id.trim().to_ascii_lowercase().as_str(),
+        "kitty"
+            | "foot"
+            | "footclient"
+            | "alacritty"
+            | "com.mitchellh.ghostty"
+            | "ghostty"
+            | "org.wezfurlong.wezterm"
+            | "wezterm"
+            | "konsole"
+            | "org.kde.konsole"
+            | "org.gnome.console"
+            | "org.gnome.terminal"
+            | "kgx"
+            | "xfce4-terminal"
+            | "rio"
+            | "contour"
+            | "xterm"
+            | "urxvt"
+            | "st"
+    )
+}
+
 fn telegram_source(source: &ClipboardSourceIdentity) -> bool {
     matches!(
         source.app_id.trim().to_ascii_lowercase().as_str(),
         "org.telegram.desktop" | "telegramdesktop" | "telegram-desktop"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_selection_tracker_picks_utf8_text_and_rejects_sensitive() {
+        let mut tracker = PrimarySelectionTracker::default();
+        tracker.observe(
+            CaptureOwner::Wayland,
+            &[
+                "STRING".to_owned(),
+                "text/plain".to_owned(),
+                "text/plain;charset=utf-8".to_owned(),
+            ],
+            None,
+        );
+        let first = tracker.overlay_serial().expect("text selection serial");
+        assert_eq!(
+            tracker.source.as_ref().map(|s| s.mime_type.as_str()),
+            Some("text/plain;charset=utf-8")
+        );
+
+        tracker.suppress_overlay();
+        assert!(tracker.overlay_serial().is_none());
+        assert!(tracker.source.is_some());
+
+        tracker.observe(
+            CaptureOwner::Wayland,
+            &["UTF8_STRING".to_owned()],
+            None,
+        );
+        let second = tracker.overlay_serial().expect("new text selection serial");
+        assert!(second > first);
+
+        tracker.observe(
+            CaptureOwner::Wayland,
+            &[
+                "text/plain;charset=utf-8".to_owned(),
+                "x-kde-passwordManagerHint".to_owned(),
+            ],
+            None,
+        );
+        assert!(tracker.overlay_serial().is_none());
+        assert!(tracker.source.is_none());
+    }
 }

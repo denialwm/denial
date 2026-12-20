@@ -82,6 +82,51 @@ impl FlutterRuntime {
         Ok(delivered)
     }
 
+    pub fn flutter_copy_selection(&self) -> Option<String> {
+        self.text_input.selected_text()
+    }
+
+    pub fn flutter_cut_selection(&mut self) -> Result<Option<String>, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let (selected, messages) = self.text_input.cut_selected();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(selected)
+    }
+
+    pub fn flutter_paste_text(&mut self, text: &str) -> Result<bool, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let messages = self.text_input.paste_text(text);
+        let delivered = !messages.is_empty();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(delivered)
+    }
+
+    pub fn flutter_select_all(&mut self) -> Result<bool, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let messages = self.text_input.select_all();
+        let delivered = !messages.is_empty();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(delivered)
+    }
+
     pub fn drain_notification_commands(
         &mut self,
     ) -> impl Iterator<Item = wire::NotificationCommand> + '_ {

@@ -355,6 +355,64 @@ impl TextInputPlugin {
         &self.messages[..1]
     }
 
+    pub fn selected_text(&self) -> Option<String> {
+        let client = self.client.as_ref()?;
+        if client.obscure_text {
+            return None;
+        }
+        client.model.selected_text()
+    }
+
+    pub fn cut_selected(&mut self) -> (Option<String>, &[Vec<u8>]) {
+        let Some(client) = self.client.as_mut() else {
+            return (None, &[]);
+        };
+        if client.obscure_text {
+            return (None, &[]);
+        }
+        let Some(selected) = client.model.selected_text() else {
+            return (None, &[]);
+        };
+        if !client.model.delete_selected() {
+            return (Some(selected), &[]);
+        }
+        update_editing_state(client, &mut self.text_utf8_scratch, &mut self.messages[0]);
+        self.note_state_change();
+        (Some(selected), &self.messages[..1])
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> &[Vec<u8>] {
+        let Some(client) = self.client.as_mut() else {
+            return &[];
+        };
+        if text.is_empty() {
+            return &[];
+        }
+        let transaction = InputMethodTransaction {
+            commit_string: Some(text.to_owned()),
+            preedit_string: None,
+            delete_surrounding: None,
+        };
+        if !client.model.apply_input_method(&transaction) {
+            return &[];
+        }
+        update_editing_state(client, &mut self.text_utf8_scratch, &mut self.messages[0]);
+        self.note_state_change();
+        &self.messages[..1]
+    }
+
+    pub fn select_all(&mut self) -> &[Vec<u8>] {
+        let Some(client) = self.client.as_mut() else {
+            return &[];
+        };
+        if !client.model.select_all() {
+            return &[];
+        }
+        update_editing_state(client, &mut self.text_utf8_scratch, &mut self.messages[0]);
+        self.note_state_change();
+        &self.messages[..1]
+    }
+
     fn set_client(&mut self, arguments: &Value) -> Result<(), (&'static str, &'static str)> {
         let Some(arguments) = arguments
             .as_array()
@@ -955,6 +1013,27 @@ impl TextInputModel {
         self.selection_base.max(self.selection_extent)
     }
 
+    fn selected_text(&self) -> Option<String> {
+        let start = self.selection_start();
+        let end = self.selection_end();
+        if start == end || end > self.text.len() {
+            return None;
+        }
+        String::from_utf16(&self.text[start..end]).ok()
+    }
+
+    fn select_all(&mut self) -> bool {
+        if self.text.is_empty()
+            || (self.selection_start() == 0 && self.selection_end() == self.text.len())
+        {
+            return false;
+        }
+        self.selection_base = 0;
+        self.selection_extent = self.text.len();
+        self.composing = None;
+        true
+    }
+
     fn delete_selected(&mut self) -> bool {
         let start = self.selection_start();
         let end = self.selection_end();
@@ -1228,5 +1307,37 @@ mod tests {
         assert_eq!(update["method"], UPDATE_EDITING_STATE);
         assert_eq!(update["args"][1]["text"], "secret\n");
         assert_action(&messages[1], "TextInputAction.newline");
+    }
+
+    #[test]
+    fn select_all_copy_cut_and_paste_operate_on_flutter_text_model() {
+        let mut plugin = configured_plugin("TextInputType.text", "TextInputAction.done");
+        assert_eq!(plugin.selected_text(), None);
+
+        let messages = plugin.select_all();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(plugin.selected_text().as_deref(), Some("secret"));
+
+        let (cut, messages) = plugin.cut_selected();
+        assert_eq!(cut.as_deref(), Some("secret"));
+        assert_eq!(messages.len(), 1);
+        let update: Value = serde_json::from_slice(&messages[0]).unwrap();
+        assert_eq!(update["args"][1]["text"], "");
+
+        let messages = plugin.paste_text("hello");
+        assert_eq!(messages.len(), 1);
+        let update: Value = serde_json::from_slice(&messages[0]).unwrap();
+        assert_eq!(update["args"][1]["text"], "hello");
+    }
+
+    #[test]
+    fn obscured_flutter_field_never_exposes_selected_text_to_copy_or_cut() {
+        let mut plugin = configured_plugin("TextInputType.text", "TextInputAction.done");
+        plugin.client.as_mut().unwrap().obscure_text = true;
+        let _ = plugin.select_all();
+        assert_eq!(plugin.selected_text(), None);
+        let (cut, messages) = plugin.cut_selected();
+        assert_eq!(cut, None);
+        assert!(messages.is_empty());
     }
 }

@@ -64,13 +64,21 @@ class ReferenceInputLayoutCoordinator {
       split: splitKeyboard,
     );
     List<Rect> softwareKeyboardRegions({required bool scrollStripVisible}) =>
-        ReferenceShellMetrics.softwareKeyboardRegions(
-          viewSize,
-          progress: resolvedEdgePanelProgress,
-          scrollStripVisible: scrollStripVisible,
-          shortcuts: shortcuts,
-          split: splitKeyboard,
-        );
+        <Rect>[
+          ...ReferenceShellMetrics.softwareKeyboardRegions(
+            viewSize,
+            progress: resolvedEdgePanelProgress,
+            scrollStripVisible: scrollStripVisible,
+            shortcuts: shortcuts,
+            split: splitKeyboard,
+          ),
+          for (final region in interactions.keepEditorFocusRegions)
+            if (!region
+                .shift(-_sceneOrigin)
+                .intersect(Offset.zero & viewSize)
+                .isEmpty)
+              region.shift(-_sceneOrigin).intersect(Offset.zero & viewSize),
+        ];
     // The calls app's window over the lock screen takes its touches; the
     // keyboard stays with the lock screen.
     if (state.lockLayerVisible && overLockWindow != null) {

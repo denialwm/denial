@@ -635,6 +635,18 @@ class DenialBridge {
   void sendKeyboardReplace(String replaced, String text) =>
       _input.sendKeyboardReplace(replaced, text);
 
+  /// Copies the focused editor or client's active selection to the clipboard.
+  void sendKeyboardCopy() => _input.sendKeyboardCopy();
+
+  /// Cuts the focused editor's active selection to the clipboard.
+  void sendKeyboardCut() => _input.sendKeyboardCut();
+
+  /// Pastes the active clipboard contents into the focused editor or client.
+  void sendKeyboardPaste() => _input.sendKeyboardPaste();
+
+  /// Selects all text in the focused editor or client.
+  void sendKeyboardSelectAll() => _input.sendKeyboardSelectAll();
+
   /// Asks for suggestions for [word]; only the newest request is answered,
   /// on [textPredictions].
   void requestTextPrediction({

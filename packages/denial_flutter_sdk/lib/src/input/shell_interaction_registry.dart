@@ -21,6 +21,7 @@ class ShellInteractionSurface {
     this.bounds,
     this.observeClientPointerPresses = false,
     this.belowWindows = false,
+    this.keepEditorFocus = false,
   });
 
   final int id;
@@ -35,6 +36,10 @@ class ShellInteractionSurface {
   /// a window over these bounds takes the pointer there.
   final bool belowWindows;
 
+  /// Keeps the focused client's text-input session alive when touched, as the
+  /// software keyboard does.
+  final bool keepEditorFocus;
+
   @override
   bool operator ==(Object other) {
     return other is ShellInteractionSurface &&
@@ -45,7 +50,8 @@ class ShellInteractionSurface {
         other.compositorPolicy == compositorPolicy &&
         other.bounds == bounds &&
         other.observeClientPointerPresses == observeClientPointerPresses &&
-        other.belowWindows == belowWindows;
+        other.belowWindows == belowWindows &&
+        other.keepEditorFocus == keepEditorFocus;
   }
 
   @override
@@ -58,6 +64,7 @@ class ShellInteractionSurface {
     bounds,
     observeClientPointerPresses,
     belowWindows,
+    keepEditorFocus,
   );
 }
 
@@ -103,6 +110,11 @@ class ShellInteractionSnapshot {
   /// over them cover.
   List<Rect> get childRegionsBelowWindows =>
       _childRegions((surface) => surface.belowWindows);
+
+  /// Child-bound regions whose touches should not dismiss the active client
+  /// editor or steal its text-input session.
+  List<Rect> get keepEditorFocusRegions =>
+      _childRegions((surface) => surface.keepEditorFocus);
 
   List<Rect> _childRegions(bool Function(ShellInteractionSurface) test) =>
       orderedSurfaces
@@ -216,6 +228,7 @@ class ShellInputRegion extends ConsumerStatefulWidget {
     this.keyboardPolicy = ShellKeyboardPolicy.none,
     this.compositorPolicy = ShellCompositorPolicy.normal,
     this.observeClientPointerPresses = false,
+    this.keepEditorFocus = false,
   });
 
   final String debugLabel;
@@ -225,6 +238,7 @@ class ShellInputRegion extends ConsumerStatefulWidget {
   final ShellKeyboardPolicy keyboardPolicy;
   final ShellCompositorPolicy compositorPolicy;
   final bool observeClientPointerPresses;
+  final bool keepEditorFocus;
 
   @override
   ConsumerState<ShellInputRegion> createState() => _ShellInputRegionState();
@@ -270,7 +284,8 @@ class _ShellInputRegionState extends ConsumerState<ShellInputRegion> {
         oldWidget.keyboardPolicy != widget.keyboardPolicy ||
         oldWidget.compositorPolicy != widget.compositorPolicy ||
         oldWidget.observeClientPointerPresses !=
-            widget.observeClientPointerPresses) {
+            widget.observeClientPointerPresses ||
+        oldWidget.keepEditorFocus != widget.keepEditorFocus) {
       _schedulePublish();
     }
   }
@@ -339,6 +354,7 @@ class _ShellInputRegionState extends ConsumerState<ShellInputRegion> {
           observeClientPointerPresses: widget.observeClientPointerPresses,
           bounds: bounds,
           belowWindows: _belowWindows,
+          keepEditorFocus: widget.keepEditorFocus,
         ),
       );
     });

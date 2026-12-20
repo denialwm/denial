@@ -1035,6 +1035,42 @@ class DenialWireCodec {
     );
   }
 
+  Uint8List encodeKeyboardCopy() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.Copy,
+      ),
+    );
+  }
+
+  Uint8List encodeKeyboardCut() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.Cut,
+      ),
+    );
+  }
+
+  Uint8List encodeKeyboardPaste() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.Paste,
+      ),
+    );
+  }
+
+  Uint8List encodeKeyboardSelectAll() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.SelectAll,
+      ),
+    );
+  }
+
   Uint8List encodeKeyboardPanelMotion(int height, Duration duration) {
     return _encodeEnvelope(
       generated.PayloadTypeId.KeyboardCommand,

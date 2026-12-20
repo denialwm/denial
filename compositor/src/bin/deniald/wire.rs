@@ -321,6 +321,14 @@ pub enum KeyboardCommand {
     },
     /// Switches to the next configured keyboard layout.
     NextLayout,
+    /// Copies the focused client or shell editor's current selection.
+    Copy,
+    /// Cuts the focused editor's current selection.
+    Cut,
+    /// Pastes the active clipboard contents into the focused editor or client.
+    Paste,
+    /// Selects all text in the focused editor or client.
+    SelectAll,
 }
 
 /// Pointer settings the shell edits, and whether a device of each kind exists.

@@ -485,7 +485,11 @@ enum KeyboardCommandKind {
   DismissPanel(2),
   PanelMotion(3),
   Replace(4),
-  NextLayout(5);
+  NextLayout(5),
+  Copy(6),
+  Cut(7),
+  Paste(8),
+  SelectAll(9);
 
   final int value;
   const KeyboardCommandKind(this.value);
@@ -498,6 +502,10 @@ enum KeyboardCommandKind {
       case 3: return KeyboardCommandKind.PanelMotion;
       case 4: return KeyboardCommandKind.Replace;
       case 5: return KeyboardCommandKind.NextLayout;
+      case 6: return KeyboardCommandKind.Copy;
+      case 7: return KeyboardCommandKind.Cut;
+      case 8: return KeyboardCommandKind.Paste;
+      case 9: return KeyboardCommandKind.SelectAll;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -506,7 +514,7 @@ enum KeyboardCommandKind {
       value == null ? null : KeyboardCommandKind.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 5;
+  static const int maxValue = 9;
   static const fb.Reader<KeyboardCommandKind> reader = _KeyboardCommandKindReader();
 }
 
@@ -4597,10 +4605,12 @@ class TextInputState {
   String? get textBeforeCursor => const fb.StringReader().vTableGetNullable(_bc, _bcOffset, 18);
   bool get textBeforeCursorAtStart => const fb.BoolReader().vTableGet(_bc, _bcOffset, 20, false);
   TextInputEnterAction get enterAction => TextInputEnterAction.fromValue(const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 22, 0));
+  int get selectionSerial => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 24, 0);
+  bool get selectionEditable => const fb.BoolReader().vTableGet(_bc, _bcOffset, 26, false);
 
   @override
   String toString() {
-    return 'TextInputState{active: ${active}, inputPanelVisible: ${inputPanelVisible}, legacy: ${legacy}, contentHint: ${contentHint}, contentPurpose: ${contentPurpose}, activationSerial: ${activationSerial}, inputMethod: ${inputMethod}, textBeforeCursor: ${textBeforeCursor}, textBeforeCursorAtStart: ${textBeforeCursorAtStart}, enterAction: ${enterAction}}';
+    return 'TextInputState{active: ${active}, inputPanelVisible: ${inputPanelVisible}, legacy: ${legacy}, contentHint: ${contentHint}, contentPurpose: ${contentPurpose}, activationSerial: ${activationSerial}, inputMethod: ${inputMethod}, textBeforeCursor: ${textBeforeCursor}, textBeforeCursorAtStart: ${textBeforeCursorAtStart}, enterAction: ${enterAction}, selectionSerial: ${selectionSerial}, selectionEditable: ${selectionEditable}}';
   }
 }
 
@@ -4618,7 +4628,7 @@ class TextInputStateBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(10);
+    fbBuilder.startTable(12);
   }
 
   int addActive(bool? active) {
@@ -4661,6 +4671,14 @@ class TextInputStateBuilder {
     fbBuilder.addUint8(9, enterAction?.value);
     return fbBuilder.offset;
   }
+  int addSelectionSerial(int? selectionSerial) {
+    fbBuilder.addUint64(10, selectionSerial);
+    return fbBuilder.offset;
+  }
+  int addSelectionEditable(bool? selectionEditable) {
+    fbBuilder.addBool(11, selectionEditable);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -4678,6 +4696,8 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
   final String? _textBeforeCursor;
   final bool? _textBeforeCursorAtStart;
   final TextInputEnterAction? _enterAction;
+  final int? _selectionSerial;
+  final bool? _selectionEditable;
 
   TextInputStateObjectBuilder({
     bool? active,
@@ -4690,6 +4710,8 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
     String? textBeforeCursor,
     bool? textBeforeCursorAtStart,
     TextInputEnterAction? enterAction,
+    int? selectionSerial,
+    bool? selectionEditable,
   })
       : _active = active,
         _inputPanelVisible = inputPanelVisible,
@@ -4700,14 +4722,16 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
         _inputMethod = inputMethod,
         _textBeforeCursor = textBeforeCursor,
         _textBeforeCursorAtStart = textBeforeCursorAtStart,
-        _enterAction = enterAction;
+        _enterAction = enterAction,
+        _selectionSerial = selectionSerial,
+        _selectionEditable = selectionEditable;
 
   /// Finish building, and store into the [fbBuilder].
   @override
   int finish(fb.Builder fbBuilder) {
     final int? textBeforeCursorOffset = _textBeforeCursor == null ? null
         : fbBuilder.writeString(_textBeforeCursor!);
-    fbBuilder.startTable(10);
+    fbBuilder.startTable(12);
     fbBuilder.addBool(0, _active);
     fbBuilder.addBool(1, _inputPanelVisible);
     fbBuilder.addBool(2, _legacy);
@@ -4718,6 +4742,8 @@ class TextInputStateObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addOffset(7, textBeforeCursorOffset);
     fbBuilder.addBool(8, _textBeforeCursorAtStart);
     fbBuilder.addUint8(9, _enterAction?.value);
+    fbBuilder.addUint64(10, _selectionSerial);
+    fbBuilder.addBool(11, _selectionEditable);
     return fbBuilder.endTable();
   }
 

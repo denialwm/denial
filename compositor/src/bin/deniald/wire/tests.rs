@@ -1255,6 +1255,34 @@ fn next_layout_decodes_without_a_payload() {
     assert!(bridge.pending_keyboard_commands.is_empty());
 }
 
+#[test]
+fn clipboard_selection_keyboard_commands_decode_without_a_payload() {
+    let mut bridge = bridge();
+    let cases = [
+        (fb::KeyboardCommandKind::Copy, KeyboardCommand::Copy),
+        (fb::KeyboardCommandKind::Cut, KeyboardCommand::Cut),
+        (fb::KeyboardCommandKind::Paste, KeyboardCommand::Paste),
+        (fb::KeyboardCommandKind::SelectAll, KeyboardCommand::SelectAll),
+    ];
+    for (kind, expected) in cases {
+        bridge
+            .handle(&keyboard_command(kind, None, None, 0))
+            .unwrap();
+        assert_eq!(
+            bridge.pending_keyboard_commands.pop_front().unwrap(),
+            expected
+        );
+        for (text, key, flags) in [(Some("a"), None, 0), (None, Some("a"), 0), (None, None, 1)] {
+            assert!(
+                bridge
+                    .handle(&keyboard_command(kind, text, key, flags))
+                    .is_err()
+            );
+        }
+    }
+    assert!(bridge.pending_keyboard_commands.is_empty());
+}
+
 fn keyboard_command(
     kind: fb::KeyboardCommandKind,
     text: Option<&str>,

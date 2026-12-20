@@ -851,7 +851,11 @@ fn decode_keyboard_command(command: fb::KeyboardCommand<'_>) -> Result<KeyboardC
                 duration_ms: command.panel_duration_ms(),
             })
         }
-        fb::KeyboardCommandKind::NextLayout => {
+        fb::KeyboardCommandKind::NextLayout
+        | fb::KeyboardCommandKind::Copy
+        | fb::KeyboardCommandKind::Cut
+        | fb::KeyboardCommandKind::Paste
+        | fb::KeyboardCommandKind::SelectAll => {
             if command.flags() != 0
                 || command.text().is_some()
                 || command.key().is_some()
@@ -859,7 +863,14 @@ fn decode_keyboard_command(command: fb::KeyboardCommand<'_>) -> Result<KeyboardC
             {
                 return Err(WireError::Payload);
             }
-            Ok(KeyboardCommand::NextLayout)
+            Ok(match command.kind() {
+                fb::KeyboardCommandKind::NextLayout => KeyboardCommand::NextLayout,
+                fb::KeyboardCommandKind::Copy => KeyboardCommand::Copy,
+                fb::KeyboardCommandKind::Cut => KeyboardCommand::Cut,
+                fb::KeyboardCommandKind::Paste => KeyboardCommand::Paste,
+                fb::KeyboardCommandKind::SelectAll => KeyboardCommand::SelectAll,
+                _ => unreachable!(),
+            })
         }
         fb::KeyboardCommandKind::Text => {
             if command.flags() != 0 {

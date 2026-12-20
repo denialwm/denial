@@ -751,6 +751,18 @@ pub(crate) fn dispatch_shell_keyboard(
             cycle_keyboard_layout(state, true);
             true
         }
+        super::super::wire::KeyboardCommand::Copy => {
+            super::clipboard_io::copy_focused_selection(state)
+        }
+        super::super::wire::KeyboardCommand::Cut => {
+            super::clipboard_io::cut_focused_selection(state)
+        }
+        super::super::wire::KeyboardCommand::Paste => {
+            super::clipboard_io::paste_into_focused_client(state)
+        }
+        super::super::wire::KeyboardCommand::SelectAll => {
+            super::clipboard_io::select_all_focused_client(state)
+        }
         super::super::wire::KeyboardCommand::Text(text) => {
             let super_held = state.native_escape_shortcut.super_held();
             if !super_held && fcitx::takes_keys(state) {

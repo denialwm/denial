@@ -117,10 +117,18 @@ pub(super) fn synchronize_clipboard(
         wayland_frontend::cancel_clipboard_captures(events);
     }
     if locked {
+        wayland_frontend::cancel_primary_copy(events);
+        if let Some(frontend) = events.wayland.as_mut() {
+            frontend.clear_primary_selection_tracker();
+        }
+        events.pending_flutter_paste = None;
         events.clipboard.take_actions();
     } else {
         let actions = events.clipboard.take_actions();
         wayland_frontend::apply_clipboard_actions(events, actions);
+        if let Some(text) = events.pending_flutter_paste.take() {
+            let _ = runtime.flutter_paste_text(&text)?;
+        }
     }
     runtime.publish_clipboard_state()
 }
@@ -543,7 +551,45 @@ pub(super) fn synchronize_shell_keyboard(
     // router used by libinput; there is no separate text-delivery path.
     let mut flush_wayland_clients = false;
     for command in commands {
-        let delivered = wayland_frontend::dispatch_shell_keyboard(events, &command);
+        let flutter_target = events
+            .wayland
+            .as_ref()
+            .is_some_and(wayland_frontend::WaylandFrontend::text_input_targets_flutter);
+        let delivered = match (&command, flutter_target) {
+            (wire::KeyboardCommand::Copy, true) => {
+                if !events.secure_session_locked()
+                    && let Some(selected) = runtime.flutter_copy_selection()
+                {
+                    let _ = events.clipboard.set_text(&selected);
+                    true
+                } else {
+                    false
+                }
+            }
+            (wire::KeyboardCommand::Cut, true) => {
+                if !events.secure_session_locked()
+                    && let Some(selected) = runtime.flutter_cut_selection()?
+                {
+                    let _ = events.clipboard.set_text(&selected);
+                    true
+                } else {
+                    false
+                }
+            }
+            (wire::KeyboardCommand::Paste, true) => {
+                if !events.secure_session_locked()
+                    && let Some(text) = events.clipboard.current_text()
+                {
+                    runtime.flutter_paste_text(&text)?
+                } else {
+                    false
+                }
+            }
+            (wire::KeyboardCommand::SelectAll, true) => {
+                !events.secure_session_locked() && runtime.flutter_select_all()?
+            }
+            _ => wayland_frontend::dispatch_shell_keyboard(events, &command),
+        };
         flush_wayland_clients |= delivered;
         if !delivered {
             warn!(
@@ -552,7 +598,19 @@ pub(super) fn synchronize_shell_keyboard(
             );
         }
     }
-    // Shell-keyboard text committed to a Flutter editor.
+    // Shell-keyboard text committed to a Flutter editor, or a Copy/Cut that
+    // updated clipboard state.
+    if let Some((generation, snapshot)) = runtime.take_text_input_state() {
+        if events
+            .wayland
+            .as_mut()
+            .is_some_and(|frontend| frontend.observe_flutter_text_editor(generation, snapshot))
+        {
+            events.scene_sync.mark_dirty();
+        }
+        publish_software_keyboard_state(runtime, events)?;
+    }
+    synchronize_clipboard(runtime, events)?;
     deliver_flutter_input_method_transactions(runtime, events)?;
     if flush_wayland_clients && let Some(frontend) = events.wayland.as_mut() {
         frontend.display_handle.flush_clients()?;

@@ -5433,4 +5433,19 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get homeWidgetNeedsSetup => '点按以设置';
+
+  @override
+  String get selectionActionCopy => '复制';
+
+  @override
+  String get selectionActionCut => '剪切';
+
+  @override
+  String get selectionActionPaste => '粘贴';
+
+  @override
+  String get selectionActionSelectAll => '全选';
+
+  @override
+  String get selectionActionDismiss => '关闭选择操作';
 }

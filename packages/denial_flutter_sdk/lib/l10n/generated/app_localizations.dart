@@ -10188,6 +10188,36 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Tap to set up'**
   String get homeWidgetNeedsSetup;
+
+  /// Action button on the mobile text selection overlay that copies selected text.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy'**
+  String get selectionActionCopy;
+
+  /// Action button on the mobile text selection overlay that cuts selected text.
+  ///
+  /// In en, this message translates to:
+  /// **'Cut'**
+  String get selectionActionCut;
+
+  /// Action button on the mobile text selection overlay or keyboard strip that pastes clipboard text.
+  ///
+  /// In en, this message translates to:
+  /// **'Paste'**
+  String get selectionActionPaste;
+
+  /// Action button on the mobile text selection overlay that selects all text in the focused field.
+  ///
+  /// In en, this message translates to:
+  /// **'Select all'**
+  String get selectionActionSelectAll;
+
+  /// Accessible label for the button that hides the mobile text selection overlay.
+  ///
+  /// In en, this message translates to:
+  /// **'Dismiss selection actions'**
+  String get selectionActionDismiss;
 }
 
 class _AppLocalizationsDelegate

@@ -1576,6 +1576,8 @@ fn encode_text_input_state(
         ref text_before_cursor,
         text_before_cursor_at_start,
         enter_action,
+        selection_serial,
+        selection_editable,
     } = *state;
     let enter_action = match enter_action {
         crate::wayland_frontend::TextInputEnterAction::Default => {
@@ -1609,6 +1611,8 @@ fn encode_text_input_state(
             text_before_cursor,
             text_before_cursor_at_start,
             enter_action,
+            selection_serial,
+            selection_editable,
         },
     );
     let envelope = fb::Envelope::create(

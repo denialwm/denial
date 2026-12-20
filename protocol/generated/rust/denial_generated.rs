@@ -1160,16 +1160,20 @@ impl flatbuffers::SimpleToVerifyInSlice for ShellActionKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_KEYBOARD_COMMAND_KIND: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_KEYBOARD_COMMAND_KIND: u8 = 5;
+pub const ENUM_MAX_KEYBOARD_COMMAND_KIND: u8 = 9;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_KEYBOARD_COMMAND_KIND: [KeyboardCommandKind; 6] = [
+pub const ENUM_VALUES_KEYBOARD_COMMAND_KIND: [KeyboardCommandKind; 10] = [
   KeyboardCommandKind::Text,
   KeyboardCommandKind::Key,
   KeyboardCommandKind::DismissPanel,
   KeyboardCommandKind::PanelMotion,
   KeyboardCommandKind::Replace,
   KeyboardCommandKind::NextLayout,
+  KeyboardCommandKind::Copy,
+  KeyboardCommandKind::Cut,
+  KeyboardCommandKind::Paste,
+  KeyboardCommandKind::SelectAll,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1183,9 +1187,13 @@ impl KeyboardCommandKind {
   pub const PanelMotion: Self = Self(3);
   pub const Replace: Self = Self(4);
   pub const NextLayout: Self = Self(5);
+  pub const Copy: Self = Self(6);
+  pub const Cut: Self = Self(7);
+  pub const Paste: Self = Self(8);
+  pub const SelectAll: Self = Self(9);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 5;
+  pub const ENUM_MAX: u8 = 9;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::Text,
     Self::Key,
@@ -1193,6 +1201,10 @@ impl KeyboardCommandKind {
     Self::PanelMotion,
     Self::Replace,
     Self::NextLayout,
+    Self::Copy,
+    Self::Cut,
+    Self::Paste,
+    Self::SelectAll,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -1203,6 +1215,10 @@ impl KeyboardCommandKind {
       Self::PanelMotion => Some("PanelMotion"),
       Self::Replace => Some("Replace"),
       Self::NextLayout => Some("NextLayout"),
+      Self::Copy => Some("Copy"),
+      Self::Cut => Some("Cut"),
+      Self::Paste => Some("Paste"),
+      Self::SelectAll => Some("SelectAll"),
       _ => None,
     }
   }
@@ -8867,6 +8883,8 @@ impl<'a> TextInputState<'a> {
   pub const VT_TEXT_BEFORE_CURSOR: flatbuffers::VOffsetT = 18;
   pub const VT_TEXT_BEFORE_CURSOR_AT_START: flatbuffers::VOffsetT = 20;
   pub const VT_ENTER_ACTION: flatbuffers::VOffsetT = 22;
+  pub const VT_SELECTION_SERIAL: flatbuffers::VOffsetT = 24;
+  pub const VT_SELECTION_EDITABLE: flatbuffers::VOffsetT = 26;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -8878,10 +8896,12 @@ impl<'a> TextInputState<'a> {
     args: &'args TextInputStateArgs<'args>
   ) -> flatbuffers::WIPOffset<TextInputState<'bldr>> {
     let mut builder = TextInputStateBuilder::new(_fbb);
+    builder.add_selection_serial(args.selection_serial);
     builder.add_activation_serial(args.activation_serial);
     if let Some(x) = args.text_before_cursor { builder.add_text_before_cursor(x); }
     builder.add_content_purpose(args.content_purpose);
     builder.add_content_hint(args.content_hint);
+    builder.add_selection_editable(args.selection_editable);
     builder.add_enter_action(args.enter_action);
     builder.add_text_before_cursor_at_start(args.text_before_cursor_at_start);
     builder.add_input_method(args.input_method);
@@ -8962,6 +8982,20 @@ impl<'a> TextInputState<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<TextInputEnterAction>(TextInputState::VT_ENTER_ACTION, Some(TextInputEnterAction::Default)).unwrap()}
   }
+  #[inline]
+  pub fn selection_serial(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(TextInputState::VT_SELECTION_SERIAL, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn selection_editable(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(TextInputState::VT_SELECTION_EDITABLE, Some(false)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for TextInputState<'_> {
@@ -8981,6 +9015,8 @@ impl flatbuffers::Verifiable for TextInputState<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<&str>>("text_before_cursor", Self::VT_TEXT_BEFORE_CURSOR, false)?
      .visit_field::<bool>("text_before_cursor_at_start", Self::VT_TEXT_BEFORE_CURSOR_AT_START, false)?
      .visit_field::<TextInputEnterAction>("enter_action", Self::VT_ENTER_ACTION, false)?
+     .visit_field::<u64>("selection_serial", Self::VT_SELECTION_SERIAL, false)?
+     .visit_field::<bool>("selection_editable", Self::VT_SELECTION_EDITABLE, false)?
      .finish();
     Ok(())
   }
@@ -8996,6 +9032,8 @@ pub struct TextInputStateArgs<'a> {
     pub text_before_cursor: Option<flatbuffers::WIPOffset<&'a str>>,
     pub text_before_cursor_at_start: bool,
     pub enter_action: TextInputEnterAction,
+    pub selection_serial: u64,
+    pub selection_editable: bool,
 }
 impl<'a> Default for TextInputStateArgs<'a> {
   #[inline]
@@ -9011,6 +9049,8 @@ impl<'a> Default for TextInputStateArgs<'a> {
       text_before_cursor: None,
       text_before_cursor_at_start: false,
       enter_action: TextInputEnterAction::Default,
+      selection_serial: 0,
+      selection_editable: false,
     }
   }
 }
@@ -9061,6 +9101,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> TextInputStateBuilder<'a, 'b, A
     self.fbb_.push_slot::<TextInputEnterAction>(TextInputState::VT_ENTER_ACTION, enter_action, TextInputEnterAction::Default);
   }
   #[inline]
+  pub fn add_selection_serial(&mut self, selection_serial: u64) {
+    self.fbb_.push_slot::<u64>(TextInputState::VT_SELECTION_SERIAL, selection_serial, 0);
+  }
+  #[inline]
+  pub fn add_selection_editable(&mut self, selection_editable: bool) {
+    self.fbb_.push_slot::<bool>(TextInputState::VT_SELECTION_EDITABLE, selection_editable, false);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> TextInputStateBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     TextInputStateBuilder {
@@ -9088,6 +9136,8 @@ impl core::fmt::Debug for TextInputState<'_> {
       ds.field("text_before_cursor", &self.text_before_cursor());
       ds.field("text_before_cursor_at_start", &self.text_before_cursor_at_start());
       ds.field("enter_action", &self.enter_action());
+      ds.field("selection_serial", &self.selection_serial());
+      ds.field("selection_editable", &self.selection_editable());
       ds.finish()
   }
 }

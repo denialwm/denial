@@ -119,6 +119,8 @@ pub(super) struct RuntimeState {
     pub(super) clipboard: clipboard::ClipboardManager,
     pub(super) clipboard_capture_tokens: Vec<RegistrationToken>,
     pub(super) clipboard_deferred_capture: Option<wayland_frontend::DeferredClipboardCapture>,
+    pub(super) primary_copy_tokens: Vec<RegistrationToken>,
+    pub(super) pending_flutter_paste: Option<String>,
     pub(super) scene_sync: SceneSyncState,
     pub(super) system_controls: Option<SystemControls>,
     /// An app asked through the inhibit portal to keep the system awake.

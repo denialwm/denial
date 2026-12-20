@@ -81,6 +81,9 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::ext_data_control::{
     DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
 };
+use smithay::wayland::selection::primary_selection::{
+    PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+};
 use smithay::wayland::selection::wlr_data_control::{
     DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
 };
@@ -267,7 +270,9 @@ mod workspace;
 mod xwayland;
 
 pub(super) use clipboard_io::DeferredClipboardCapture;
-pub(super) use clipboard_io::{apply_clipboard_actions, cancel_clipboard_captures};
+pub(super) use clipboard_io::{
+    apply_clipboard_actions, cancel_clipboard_captures, cancel_primary_copy,
+};
 use focus::{ClientSurface, KeyboardFocusTarget};
 use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
 use idle_inhibit::IdleInhibitors;
@@ -688,6 +693,8 @@ pub(super) struct WaylandFrontend {
     pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<RuntimeState>,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    primary_selection: clipboard_io::PrimarySelectionTracker,
     ext_data_control_state: ExtDataControlState,
     wlr_data_control_state: WlrDataControlState,
     pub popups: PopupManager,
