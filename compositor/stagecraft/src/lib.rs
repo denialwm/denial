@@ -735,6 +735,10 @@ pub struct Staged {
     /// Draws and materials hidden under opaque draws above them.
     culled_draws: u32,
     culled_materials: u32,
+    /// Fresh frosts the cull after frosts left out, for the frame log:
+    /// record, anchor, how the frost was to be made, and whether a material
+    /// above shares or chains it.
+    dropped_fresh: Vec<(u32, bool, &'static str, bool)>,
     /// Draws drawn only where covers above leave them visible.
     split_draws: u32,
     /// Each client texture's draw record, in draw order.
@@ -802,6 +806,7 @@ impl Staged {
             covers,
             culled_draws,
             culled_materials,
+            dropped_fresh,
             split_draws,
             client_draws,
             shown_textures,
@@ -849,6 +854,7 @@ impl Staged {
         covers.clear();
         *culled_draws = 0;
         *culled_materials = 0;
+        dropped_fresh.clear();
         *split_draws = 0;
         client_draws.clear();
         shown_textures.clear();
@@ -1690,15 +1696,36 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
                         .unwrap_or_default(),
                 }
             };
+            let anchor_tag = if staged.glasses[m.record as usize].is_anchor() {
+                ":anchor"
+            } else {
+                ""
+            };
             fresh_desc.push(format!(
-                "r{}:g{}:h{}:{}x{}:s{:.1}{}",
-                m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0], chain_tag
+                "r{}:g{}:h{}:{}x{}:s{:.1}{}{}",
+                m.record, gid, m.plan.halvings, w, h, m.plan.raw_sigma[0], chain_tag, anchor_tag
             ));
         }
     }
-    if fresh == 0 && mats <= 2 && staged.slices_rewritten == 0 {
+    if fresh == 0
+        && mats <= 2
+        && staged.slices_rewritten == 0
+        && staged.dropped_fresh.is_empty()
+    {
         return;
     }
+    let dropped = staged
+        .dropped_fresh
+        .iter()
+        .map(|(record, anchor, how, needed)| {
+            format!(
+                "r{record}{}:{how}{}",
+                if *anchor { ":anchor" } else { "" },
+                if *needed { ":needed" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let (mut sh_rect, mut sh_path, mut sh_other) = (0u32, 0u32, 0u32);
     for sh in &staged.shapes {
         if sh.flags[0] == record::SHAPE_KIND_PATH {
@@ -1723,6 +1750,7 @@ fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, siz
         fresh,
         why = format!("{:?}", staged.remade_why),
         frosts = fresh_desc.join(","),
+        dropped,
         sh_rect,
         sh_path,
         sh_other,
@@ -9060,6 +9088,9 @@ fn cull_after_frosts_from_with_scratch(
                             Some((_, 0)) => {
                                 if !needed_by_above {
                                     staged.culled_materials += 1;
+                                    staged
+                                        .dropped_fresh
+                                        .push((material.record, false, "covered", false));
                                     if let Some(window) = &material.window {
                                         staged.draws[window.draw as usize].hide();
                                     }
@@ -9090,6 +9121,17 @@ fn cull_after_frosts_from_with_scratch(
                         }
                         std::mem::swap(above, above_next);
                         kept.push(Step::Material(material));
+                    } else if material.fresh {
+                        let how = if material.chain_from.is_some() {
+                            "chain"
+                        } else if material.direct_source.is_some() {
+                            "dsrc"
+                        } else {
+                            "frozen"
+                        };
+                        staged
+                            .dropped_fresh
+                            .push((material.record, true, how, needed_by_above));
                     }
                     continue;
                 }
