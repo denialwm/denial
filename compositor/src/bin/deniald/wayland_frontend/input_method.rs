@@ -40,8 +40,7 @@ use smithay::wayland::compositor::{get_role, give_role};
 use smithay::wayland::input_method::INPUT_POPUP_SURFACE_ROLE;
 use tracing::{debug, info, warn};
 
-use super::RuntimeState;
-use super::handlers::DenialClientState;
+use super::{RuntimeState, security_context};
 
 const MANAGER_VERSION: u32 = 1;
 const MAX_INPUT_METHOD_TEXT_BYTES: usize = 4000;
@@ -52,15 +51,6 @@ const MAX_VIRTUAL_KEYCODE: u32 = 0x2ff;
 const XKB_KEYCODE_OFFSET: u32 = 8;
 const PASSWORD_PURPOSE: u32 = 8;
 const PIN_PURPOSE: u32 = 9;
-
-fn is_public_session_client(client: &Client) -> bool {
-    // Connections accepted on Denial's public socket carry this state.
-    // Compositor-owned clients such as Xwayland use separate client data, and
-    // sandboxed clients carry a security context.
-    client
-        .get_data::<DenialClientState>()
-        .is_some_and(|state| state.security_context.is_none())
-}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct InputMethodTransaction {
@@ -829,14 +819,18 @@ pub(super) struct InputMethodKeyboardUserData {
 #[derive(Debug)]
 pub(super) struct VirtualKeyboardUserData {
     accepted: bool,
+    /// A program's keyboard while the automation protocols are on, served
+    /// by `input/virtual_keyboard.rs`, rather than the input method's.
+    program: bool,
     keymap_ready: AtomicBool,
     companion: Mutex<CompanionKeys>,
 }
 
 impl VirtualKeyboardUserData {
-    fn new(accepted: bool) -> Self {
+    fn new(accepted: bool, program: bool) -> Self {
         Self {
             accepted,
+            program,
             keymap_ready: AtomicBool::new(false),
             companion: Mutex::default(),
         }
@@ -931,7 +925,7 @@ impl GlobalDispatch<ZwpVirtualKeyboardManagerV1, ()> for RuntimeState {
     }
 
     fn can_view(client: Client, _global_data: &()) -> bool {
-        is_public_session_client(&client)
+        security_context::is_public_session_client(&client)
     }
 }
 
@@ -947,22 +941,37 @@ impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for RuntimeState {
     ) {
         match request {
             zwp_virtual_keyboard_manager_v1::Request::CreateVirtualKeyboard { seat, id } => {
-                let accepted = state.wayland.as_ref().is_some_and(|frontend| {
-                    Seat::<RuntimeState>::from_resource(&seat)
-                        .is_some_and(|seat| seat == frontend.seat)
-                        && frontend
-                            .input_method
-                            .can_register_virtual_keyboard(&client.id())
-                });
-                let keyboard = data_init.init(id, VirtualKeyboardUserData::new(accepted));
-                if accepted {
+                let (on_seat, input_method) =
+                    state.wayland.as_ref().map_or((false, false), |frontend| {
+                        (
+                            Seat::<RuntimeState>::from_resource(&seat)
+                                .is_some_and(|seat| seat == frontend.seat),
+                            frontend
+                                .input_method
+                                .can_register_virtual_keyboard(&client.id()),
+                        )
+                    });
+                if on_seat && input_method {
+                    let keyboard = data_init.init(id, VirtualKeyboardUserData::new(true, false));
                     if let Some(frontend) = state.wayland.as_mut() {
                         frontend.input_method.register_virtual_keyboard(keyboard);
                     }
-                } else {
+                    return;
+                }
+                // Any other program, while the user allows automation.
+                let keyboard = data_init.init(id, VirtualKeyboardUserData::new(on_seat, true));
+                let admitted = on_seat
+                    && state.wayland.as_mut().is_some_and(|frontend| {
+                        let automation_on = frontend.settings.automation_protocols();
+                        frontend
+                            .virtual_keyboards
+                            .admit(automation_on, client, &keyboard)
+                    });
+                if !admitted {
                     resource.post_error(
                         zwp_virtual_keyboard_manager_v1::Error::Unauthorized,
-                        "virtual keyboard is restricted to Denial's active input method",
+                        "virtual keyboard is restricted to Denial's active input method, \
+                         and to programs while the automation protocols are on in Settings",
                     );
                 }
             }
@@ -982,6 +991,10 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for RuntimeState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         if !data.accepted {
+            return;
+        }
+        if data.program {
+            super::input::virtual_keyboard::request(state, resource, request);
             return;
         }
         match request {
@@ -1105,7 +1118,9 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for RuntimeState {
         resource: &ZwpVirtualKeyboardV1,
         data: &VirtualKeyboardUserData,
     ) {
-        if data.accepted
+        if data.program {
+            super::input::virtual_keyboard::destroyed(state, resource);
+        } else if data.accepted
             && let Some(frontend) = state.wayland.as_mut()
         {
             frontend.input_method.unregister_virtual_keyboard(resource);
@@ -1126,7 +1141,7 @@ impl GlobalDispatch<ZwpInputMethodManagerV2, ()> for RuntimeState {
     }
 
     fn can_view(client: Client, _global_data: &()) -> bool {
-        is_public_session_client(&client)
+        security_context::is_public_session_client(&client)
     }
 }
 

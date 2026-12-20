@@ -15,34 +15,33 @@ import 'transient_family_order.dart';
 
 part 'desktop_workspace_controller.dart';
 
-/// A frame's margins, maximized margins, reach and border on one output.
+/// A frame's margins, maximized margins and reach on one output.
 @immutable
 final class _OutputFrames {
   const _OutputFrames({
     required this.margins,
     required this.maximized,
     required this.reach,
-    required this.border,
   });
 
   final EdgeInsets margins;
   final EdgeInsets? maximized;
   final EdgeInsets reach;
-  final double border;
 }
 
 /// A screen-edge strip a finger swipes in from, and the edge it starts at.
 typedef DesktopPanelSwipe = ({Rect rect, InputEdge edge});
 
 abstract final class DesktopMetrics {
-  /// The width of the frame the desktop draws itself.
-  static const double frameBorder = 1.0;
-
   /// What the selected window frame takes around a decorated window's
   /// content. The compiled application sets it once, before the shell starts,
   /// through [useWindowFrameMargins].
+  ///
+  /// The desktop's own frame takes nothing: its border is painted outside
+  /// the window, so the content is the whole window and a wider border
+  /// changes no window's size.
   static EdgeInsets get frameMargins => _frameMargins;
-  static EdgeInsets _frameMargins = const EdgeInsets.all(frameBorder);
+  static EdgeInsets _frameMargins = EdgeInsets.zero;
 
   /// What the selected window frame takes around a maximized window. Null
   /// when it has no frame of its own for one: stacking then draws none and a
@@ -85,9 +84,7 @@ abstract final class DesktopMetrics {
     }
 
     _customWindowFrame = margins != null;
-    _frameMargins = margins == null
-        ? const EdgeInsets.all(frameBorder)
-        : insets(margins);
+    _frameMargins = margins == null ? EdgeInsets.zero : insets(margins);
     _maximizedFrameMargins = margins == null || maximized == null
         ? null
         : insets(maximized);
@@ -98,17 +95,15 @@ abstract final class DesktopMetrics {
       margins: _frameMargins,
       maximized: _maximizedFrameMargins,
       reach: _frameReach,
-      border: frameBorder,
     );
     _outputFrames.clear();
   }
 
   /// The frames where the shell's scale is 1.
   static _OutputFrames _baseFrames = const _OutputFrames(
-    margins: EdgeInsets.all(frameBorder),
+    margins: EdgeInsets.zero,
     maximized: null,
     reach: EdgeInsets.zero,
-    border: frameBorder,
   );
 
   /// The shell's own scale and the screen's scale on every output where the
@@ -139,7 +134,7 @@ abstract final class DesktopMetrics {
   static double shellScaleOf(int monitorId) =>
       _outputScales[monitorId]?.shell ?? 1.0;
 
-  /// The frame margins, maximized margins, reach and border on the output
+  /// The frame margins, maximized margins and reach on the output
   /// [monitorId]: the frame's own, times the shell's scale there, each a
   /// whole number of screen units and of pixels.
   static _OutputFrames _framesOn(int monitorId) {
@@ -155,7 +150,6 @@ abstract final class DesktopMetrics {
         margins: scaled(_frameMargins),
         maximized: maximized == null ? null : scaled(maximized),
         reach: scaled(_frameReach),
-        border: ShellScale.length(frameBorder, scales.shell, scales.screen),
       );
     });
   }
@@ -172,8 +166,33 @@ abstract final class DesktopMetrics {
   /// [frameReach] on the output [monitorId].
   static EdgeInsets frameReachOn(int monitorId) => _framesOn(monitorId).reach;
 
-  /// [frameBorder] on the output [monitorId].
-  static double frameBorderOn(int monitorId) => _framesOn(monitorId).border;
+  /// Whether a window live on the desktop has a frame: a shadow, and the
+  /// desktop's border outside it or the selected frame around its content.
+  ///
+  /// A decorated window has one, except fullscreen, and maximized unless
+  /// the layout keeps frames around maximized windows or the selected frame
+  /// has something of its own for one. Whether it has one does not follow
+  /// from its margins: the desktop's own frame takes none.
+  static bool windowFramed({
+    required bool serverSideDecorated,
+    required bool maximized,
+    required bool serverFrameWhileMaximized,
+    bool clientTitleBar = false,
+    bool fullscreen = false,
+    int monitorId = -1,
+  }) {
+    if (!serverSideDecorated || fullscreen) {
+      return false;
+    }
+    if (!maximized || serverFrameWhileMaximized) {
+      return true;
+    }
+    final frame = _framesOn(monitorId).maximized;
+    if (frame == null) {
+      return false;
+    }
+    return (clientTitleBar ? withoutTitleBar(frame) : frame) != EdgeInsets.zero;
+  }
 
   /// The frame around a window's content while it is live on the desktop, by
   /// the compositor's own rule, on the output [monitorId].
@@ -782,7 +801,23 @@ class DesktopWindowPlacement {
   final Rect? restoreFrame;
   final Rect? fullscreenRestoreFrame;
 
-  bool get drawsLiveServerFrame => frameMargins != EdgeInsets.zero;
+  /// Whether the window has a frame while it is live: see
+  /// [DesktopMetrics.windowFramed].
+  bool get drawsLiveServerFrame => DesktopMetrics.windowFramed(
+    serverSideDecorated: serverSideDecorated,
+    maximized: maximized,
+    serverFrameWhileMaximized: serverFrameWhileMaximized,
+    clientTitleBar: clientTitleBar,
+    fullscreen: fullscreen,
+    monitorId: monitorId,
+  );
+
+  /// Whether the window is drawn with a frame. The overview and the switcher
+  /// show the desktop's own frame around every decorated window, also one
+  /// that has none while live; a plugin's frame only where it is live.
+  bool drawsServerFrame({required bool transformed}) =>
+      drawsLiveServerFrame ||
+      (transformed && serverSideDecorated && !DesktopMetrics.customWindowFrame);
 
   /// What the frame takes around the content while the window is live.
   EdgeInsets get frameMargins => DesktopMetrics.windowFrameMargins(
@@ -793,21 +828,6 @@ class DesktopWindowPlacement {
     fullscreen: fullscreen,
     monitorId: monitorId,
   );
-
-  /// What the frame takes around the content as the window is drawn. The
-  /// overview and the switcher show the desktop's own frame around every
-  /// decorated window, also one that has none while live.
-  EdgeInsets drawnFrameMargins({required bool transformed}) {
-    final live = frameMargins;
-    if (!transformed ||
-        live != EdgeInsets.zero ||
-        !serverSideDecorated ||
-        DesktopMetrics.customWindowFrame) {
-      return live;
-    }
-    final margins = DesktopMetrics.frameMarginsOn(monitorId);
-    return clientTitleBar ? DesktopMetrics.withoutTitleBar(margins) : margins;
-  }
 
   Rect get contentRect => frameMargins.deflateRect(frame);
 
@@ -991,6 +1011,20 @@ class DesktopWorkspaceState {
   }
 
   bool isInOverview(int objectId) => overview?.contains(objectId) ?? false;
+
+  /// Whether a full-screen window shows on [monitorId]'s active workspace;
+  /// on any output when [monitorId] is null (no display layout yet).
+  bool showsFullscreenOn(int? monitorId) {
+    for (final placement in placements.values) {
+      if (placement.fullscreen &&
+          !placement.minimized &&
+          (monitorId == null || placement.monitorId == monitorId) &&
+          isPlacementOnActiveWorkspace(placement)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   Rect visualFrame(DesktopWindowPlacement placement) {
     return overview?.frames[placement.objectId] ?? placement.frame;

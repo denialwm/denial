@@ -159,6 +159,86 @@ pub(super) fn convert_committed(surface: &WlSurface) {
     });
 }
 
+fn resolve_implicit_geometry_size(
+    asked: &VecDeque<(Size<i32, Logical>, Size<i32, Logical>)>,
+    bbox: Size<i32, Logical>,
+    factor: f64,
+) -> Option<Size<i32, Logical>> {
+    if factor == 1.0 || bbox.w <= 0 || bbox.h <= 0 {
+        return None;
+    }
+    asked.iter().rev().find_map(|&(sent, size)| {
+        (scale_size(sent, factor) == bbox
+            && size != bbox
+            && size.w > 0
+            && size.h > 0
+            && size.w <= bbox.w
+            && size.h <= bbox.h)
+            .then_some(size)
+    })
+}
+
+/// Effective window geometry before `snap_implicit_geometry` applies on a root
+/// commit, so unchanged implicit-geometry frames do not appear to change size.
+pub(super) fn effective_window_geometry(
+    surface: &WlSurface,
+    window: &smithay::desktop::Window,
+) -> Rectangle<i32, Logical> {
+    let geometry = window.geometry();
+    let factor = factor(surface);
+    if factor == 1.0 || geometry.size.w <= 0 || geometry.size.h <= 0 {
+        return geometry;
+    }
+    with_states(surface, |states| {
+        if states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .is_some()
+        {
+            return geometry;
+        }
+        let Some(asked) = states.data_map.get::<AskedSizes>() else {
+            return geometry;
+        };
+        let asked = asked
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resolve_implicit_geometry_size(&asked, geometry.size, factor)
+            .map_or(geometry, |size| Rectangle::new(geometry.loc, size))
+    })
+}
+
+/// Snaps an undeclared window geometry (client omitted `set_window_geometry`)
+/// whose scaled surface bbox matches the rounded size Denial asked for back to
+/// the exact logical size asked. Prevents configure loops and 1-pixel overflow
+/// clips on scaled mobile and desktop apps.
+pub(super) fn snap_implicit_geometry(surface: &WlSurface, bbox: Rectangle<i32, Logical>) {
+    let factor = factor(surface);
+    if factor == 1.0 || bbox.size.w <= 0 || bbox.size.h <= 0 {
+        return;
+    }
+    with_states(surface, |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        let current = cached.current();
+        if current.geometry.is_some() {
+            return;
+        }
+        let Some(asked) = states.data_map.get::<AskedSizes>() else {
+            return;
+        };
+        let asked = asked
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(size) = resolve_implicit_geometry_size(&asked, bbox.size, factor) {
+            current.geometry = Some(Rectangle::new(bbox.loc, size));
+        }
+    });
+}
+
 /// A point of `surface`'s client, such as a popup's offset, in logical pixels.
 pub(super) fn logical_point(
     surface: &WlSurface,
@@ -231,5 +311,36 @@ mod tests {
         assert_eq!(length_in(1.5, 48), 32);
         assert_eq!(length_in(1.0, 414), 414);
         assert_eq!(length_in(1.25, 0), 0);
+    }
+
+    #[test]
+    fn implicit_geometry_snaps_rounded_client_bbox_back_to_asked_size() {
+        // At apps_scale = 1.5, asking for 610x1308 sends 407x872, whose scaled
+        // surface bbox rounds to 611x1308.
+        let mut asked = VecDeque::new();
+        let logical = Size::from((610, 1308));
+        let sent = scale_size(logical, 1.5_f64.recip());
+        assert_eq!(sent, Size::from((407, 872)));
+        asked.push_back((sent, logical));
+
+        let bbox = scale_size(sent, 1.5);
+        assert_eq!(bbox, Size::from((611, 1308)));
+        assert_eq!(resolve_implicit_geometry_size(&asked, bbox, 1.5), Some(logical));
+
+        // An unrelated client size is never snapped.
+        assert_eq!(
+            resolve_implicit_geometry_size(&asked, Size::from((600, 900)), 1.5),
+            None
+        );
+
+        // If rounding produced a smaller bbox than asked (e.g. 1.75 scale),
+        // snapping is skipped so geometry never exceeds the surface bbox.
+        let mut asked_down = VecDeque::new();
+        let logical_down = Size::from((608, 1308));
+        let sent_down = scale_size(logical_down, 1.75_f64.recip());
+        asked_down.push_back((sent_down, logical_down));
+        let bbox_down = scale_size(sent_down, 1.75);
+        assert_eq!(bbox_down.w, 607);
+        assert_eq!(resolve_implicit_geometry_size(&asked_down, bbox_down, 1.75), None);
     }
 }

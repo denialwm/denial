@@ -14,7 +14,8 @@ import 'home_grid_page.dart';
 
 /// Home's pages as cards, opened by a long press on home's background: a
 /// tap goes to a page, the round button over a card removes it, the last
-/// card adds one. Below them, the drawer and the shared bottom row.
+/// card adds one. Below them, the drawer, where new apps go while it is on,
+/// and the shared bottom row.
 class HomePageEditor extends StatelessWidget {
   const HomePageEditor({
     super.key,
@@ -23,12 +24,15 @@ class HomePageEditor extends StatelessWidget {
     required this.pageCount,
     required this.page,
     required this.drawer,
+    required this.newAppsOnHome,
     required this.sharedBottomRow,
     required this.onOpenPage,
     required this.onAddPage,
     required this.onRemovePage,
     required this.onDrawer,
+    required this.onNewAppsOnHome,
     required this.onSharedBottomRow,
+    required this.onOpenWidgets,
     required this.onDone,
   });
 
@@ -37,12 +41,15 @@ class HomePageEditor extends StatelessWidget {
   final int pageCount;
   final int page;
   final bool drawer;
+  final bool newAppsOnHome;
   final bool sharedBottomRow;
   final ValueChanged<int> onOpenPage;
   final VoidCallback onAddPage;
   final ValueChanged<int> onRemovePage;
   final ValueChanged<bool> onDrawer;
+  final ValueChanged<bool> onNewAppsOnHome;
   final ValueChanged<bool> onSharedBottomRow;
+  final VoidCallback onOpenWidgets;
   final VoidCallback onDone;
 
   @override
@@ -119,9 +126,12 @@ class HomePageEditor extends StatelessWidget {
               const SizedBox(height: 24),
               _HomeEditorSettings(
                 drawer: drawer,
+                newAppsOnHome: newAppsOnHome,
                 sharedBottomRow: sharedBottomRow,
                 onDrawer: onDrawer,
+                onNewAppsOnHome: onNewAppsOnHome,
                 onSharedBottomRow: onSharedBottomRow,
+                onOpenWidgets: onOpenWidgets,
                 onDone: onDone,
               ),
             ],
@@ -151,7 +161,12 @@ class _PageThumbnail extends StatelessWidget {
         child: SizedBox(
           width: geometry.width,
           height: geometry.pageHeight,
-          child: HomeGridPage(slots: slots, page: page, geometry: geometry),
+          child: HomeGridPage(
+            slots: slots,
+            page: page,
+            geometry: geometry,
+            isThumbnail: true,
+          ),
         ),
       ),
     );
@@ -253,16 +268,22 @@ class _HomePageCard extends StatelessWidget {
 class _HomeEditorSettings extends StatelessWidget {
   const _HomeEditorSettings({
     required this.drawer,
+    required this.newAppsOnHome,
     required this.sharedBottomRow,
     required this.onDrawer,
+    required this.onNewAppsOnHome,
     required this.onSharedBottomRow,
+    required this.onOpenWidgets,
     required this.onDone,
   });
 
   final bool drawer;
+  final bool newAppsOnHome;
   final bool sharedBottomRow;
   final ValueChanged<bool> onDrawer;
+  final ValueChanged<bool> onNewAppsOnHome;
   final ValueChanged<bool> onSharedBottomRow;
+  final VoidCallback onOpenWidgets;
   final VoidCallback onDone;
 
   @override
@@ -300,12 +321,27 @@ class _HomeEditorSettings extends StatelessWidget {
                       value: drawer,
                       onChanged: onDrawer,
                     ),
+                    // Without the drawer every app is on home.
+                    if (drawer)
+                      _HomeEditorSwitch(
+                        icon: Icons.add_to_home_screen_rounded,
+                        label: l10n.homeEditorNewApps,
+                        detail: l10n.homeEditorNewAppsDetail,
+                        value: newAppsOnHome,
+                        onChanged: onNewAppsOnHome,
+                      ),
                     _HomeEditorSwitch(
                       icon: Icons.dock_rounded,
                       label: l10n.homeEditorSharedRow,
                       detail: l10n.homeEditorSharedRowDetail,
                       value: sharedBottomRow,
                       onChanged: onSharedBottomRow,
+                    ),
+                    _HomeEditorAction(
+                      icon: Icons.widgets_rounded,
+                      label: l10n.homeEditorWidgets,
+                      detail: l10n.homeEditorWidgetsDetail,
+                      onTap: onOpenWidgets,
                     ),
                     const SizedBox(height: 10),
                     Semantics(
@@ -435,6 +471,81 @@ class _HomeEditorSwitch extends StatelessWidget {
                   ),
                   child: const SizedBox.square(dimension: 22),
                 ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HomeEditorAction extends StatelessWidget {
+  const _HomeEditorAction({
+    required this.icon,
+    required this.label,
+    required this.detail,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final String detail;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.shellColors;
+    return Semantics(
+      button: true,
+      label: label,
+      hint: detail,
+      excludeSemantics: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Row(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors.chip,
+                  shape: BoxShape.circle,
+                ),
+                child: SizedBox.square(
+                  dimension: 40,
+                  child: Icon(icon, size: 21, color: colors.panelText),
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: ShellText.cardTitle.copyWith(
+                        color: colors.panelText,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      detail,
+                      style: ShellText.base.copyWith(
+                        color: colors.textSecondary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 14),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 22,
+                color: colors.textSecondary,
               ),
             ],
           ),

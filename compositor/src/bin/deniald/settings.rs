@@ -877,6 +877,8 @@ struct TypedSettings {
     focus_follows_cursor: bool,
     /// `osk.resizeApps`, read for every phone window description.
     resize_apps_above_keyboard: bool,
+    /// `automation.protocols`, read on every virtual pointer event.
+    automation_protocols: bool,
     window_layout_kind: WindowLayoutKind,
     scrolling_layout_default_column_width: f64,
     workspace_settings: WorkspaceSettings,
@@ -1368,6 +1370,12 @@ impl SettingsManager {
         self.typed.resize_apps_above_keyboard
     }
 
+    /// Programs that are not sandboxed may drive the pointer through
+    /// `zwlr_virtual_pointer_manager_v1`. The user turns it on in Settings.
+    pub(super) fn automation_protocols(&self) -> bool {
+        self.typed.automation_protocols
+    }
+
     pub(super) fn cursor_size(&self) -> u32 {
         parse_cursor_size(&self.document).unwrap_or(DEFAULT_CURSOR_SIZE)
     }
@@ -1717,6 +1725,7 @@ impl SettingsManager {
         let workspace_settings = parse_workspace_settings(&incoming)?;
         let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
         let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&incoming)?;
+        let automation_protocols = parse_automation_protocols(&incoming)?;
         let (prediction_languages, active_prediction_language) =
             parse_prediction_languages(&incoming)?;
         self.prepare_against(
@@ -1726,6 +1735,7 @@ impl SettingsManager {
                 allow_client_cursor_surfaces,
                 focus_follows_cursor,
                 resize_apps_above_keyboard,
+                automation_protocols,
                 window_layout_kind,
                 scrolling_layout_default_column_width,
                 workspace_settings,
@@ -2425,6 +2435,7 @@ fn parse_document_map(
     set_workspace_settings(&mut document, workspace_settings)?;
     let focus_follows_cursor = parse_focus_follows_cursor(&document)?;
     let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&document)?;
+    let automation_protocols = parse_automation_protocols(&document)?;
     migrate_idle_timeouts(&mut document);
     let migrated = version != SETTINGS_SCHEMA_VERSION
         || !document.contains_key("revision")
@@ -2473,6 +2484,7 @@ fn parse_document_map(
             allow_client_cursor_surfaces,
             focus_follows_cursor,
             resize_apps_above_keyboard,
+            automation_protocols,
             window_layout_kind: window_layout,
             scrolling_layout_default_column_width,
             workspace_settings,
@@ -2656,6 +2668,7 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         allow_client_cursor_surfaces,
         focus_follows_cursor: false,
         resize_apps_above_keyboard: false,
+        automation_protocols: false,
         window_layout_kind: WindowLayoutKind::Stacking,
         scrolling_layout_default_column_width: DEFAULT_SCROLLING_COLUMN_FRACTION,
         workspace_settings: WorkspaceSettings::default(),
@@ -2982,6 +2995,20 @@ fn parse_resize_apps_above_keyboard(document: &Map<String, Value>) -> Result<boo
         Some(value) => value
             .as_bool()
             .ok_or_else(|| SettingsError::Document("osk.resizeApps must be a boolean".to_owned())),
+    }
+}
+
+/// `automation.protocols`: off when absent.
+fn parse_automation_protocols(document: &Map<String, Value>) -> Result<bool, SettingsError> {
+    match document
+        .get("automation")
+        .and_then(Value::as_object)
+        .and_then(|automation| automation.get("protocols"))
+    {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            SettingsError::Document("automation.protocols must be a boolean".to_owned())
+        }),
     }
 }
 

@@ -957,6 +957,9 @@ impl FlutterGlHandler {
     ) -> Result<super::stagecraft::Client, super::stagecraft::Decline> {
         use super::stagecraft::{Client, Placement, SampledClient};
         if texture_id == crate::flutter_runtime::cursor_scene::TEXTURE {
+            if self.cursor_placement().is_none() {
+                return Ok(Client::Missing);
+            }
             let Some((id, source, presentation)) = self.direct_cursor() else {
                 return Err("replay cursor unavailable");
             };

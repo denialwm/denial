@@ -11,7 +11,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/media_tile_artwork.dart';
 import '../notification_media.dart' show MediaCoverBuilder;
+import 'shade_live_scope.dart';
 import 'shade_reference_geometry.dart';
+
+import 'package:denial_flutter_sdk/motion.dart';
 
 /// A square 2x2 MPRIS media control tile for the mobile quick-settings grid.
 ///
@@ -35,6 +38,7 @@ class _QuickSettingsMediaTileState
   MediaTileTrack? _lastTrack;
   bool _reverse = false;
   bool _pendingReverse = false;
+  Widget? _frozen;
 
   void _previous(MediaPlayerService service) {
     _pendingReverse = true;
@@ -52,8 +56,8 @@ class _QuickSettingsMediaTileState
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.active) {
-      return const SizedBox.shrink();
+    if (!widget.active || !ShadeLiveScope.of(context)) {
+      return _frozen ?? const SizedBox.shrink();
     }
     final playback =
         ref.watch(mediaPlaybackProvider).value ??
@@ -91,7 +95,7 @@ class _QuickSettingsMediaTileState
         hasMedia && (playback.playing ? playback.canPause : playback.canPlay);
     final nextEnabled = hasMedia && playback.canGoNext;
 
-    return Semantics(
+    return _frozen = Semantics(
       container: true,
       explicitChildNodes: true,
       label: hasMedia
@@ -308,7 +312,7 @@ class _MediaTileBackdrop extends StatefulWidget {
 class _MediaTileBackdropState extends State<_MediaTileBackdrop>
     with SingleTickerProviderStateMixin {
   late final _artwork = MediaTileArtwork<ResizeImage>(_show);
-  late final _controller = AnimationController(vsync: this, value: 1);
+  late final _controller = MotionController(vsync: this, value: 1);
   late final _progress = _controller.drive(
     CurveTween(curve: Curves.easeOutCubic),
   );
@@ -486,7 +490,7 @@ class _MediaTransportButtonState extends State<_MediaTransportButton> {
         onTap: widget.onTap,
         child: AnimatedScale(
           scale: _pressed ? 0.88 : 1.0,
-          duration: const Duration(milliseconds: 110),
+          duration: Motion.scaled(const Duration(milliseconds: 110)),
           curve: Curves.easeOutCubic,
           child: SizedBox(
             height: 48,

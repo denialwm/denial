@@ -165,7 +165,6 @@ class _SurfaceInstanceState extends State<_SurfaceInstance> {
     final entry = widget.entry;
     return ShellSurfaceTransition(
       visible: entry.placement.visible,
-      durationScale: entry.environment.settings.animations.durationScale,
       child: Builder(
         builder: (context) {
           final child = entry.surface.build(

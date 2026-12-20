@@ -85,6 +85,12 @@ const MAX_PENDING_KEYBOARD_COMMANDS: usize = 256;
 const MAX_PENDING_NOTIFICATION_COMMANDS: usize = 256;
 const MAX_PENDING_XEMBED_TRAY_COMMANDS: usize = 256;
 const MAX_PENDING_SETTINGS_COMMANDS: usize = 64;
+const MAX_PENDING_WIDGET_COMMANDS: usize = 1024;
+const MAX_WIDGETS: usize = 256;
+const MAX_WIDGET_SIZES: usize = 16;
+const MAX_WIDGET_GESTURE_REGIONS: usize = 64;
+const MAX_WIDGET_ID_BYTES: usize = 128;
+const MAX_WIDGET_KIND_BYTES: usize = 256;
 const MAX_SETTINGS_DOCUMENT_BYTES: usize = 256 * 1024;
 const MAX_LOCAL_APP_ID_BYTES: usize = 256;
 const MAX_LOCAL_WINDOW_TITLE_BYTES: usize = 1024;
@@ -111,6 +117,11 @@ pub const INPUT_LAYOUT_MOBILE_PRESENTATION: u32 = 1 << 4;
 pub const INPUT_WINDOW_VISIBLE: u32 = 1 << 0;
 pub const INPUT_WINDOW_HIT_TEST_DISABLED: u32 = 1 << 1;
 pub const INPUT_WINDOW_GEOMETRY_LOCKED: u32 = 1 << 2;
+pub const INPUT_WINDOW_SHARED_TOUCH: u32 = 1 << 3;
+
+pub const WIDGET_STATUS_TIME_SENSITIVE: u32 = 1 << 0;
+pub const WIDGET_STATUS_RECONFIGURABLE: u32 = 1 << 1;
+pub const WIDGET_APPEARANCE_ON_LIGHT_BACKGROUND: u32 = 1 << 0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputRect {
@@ -601,6 +612,13 @@ impl InputWindowRegion {
     pub fn geometry_locked(&self) -> bool {
         self.flags & INPUT_WINDOW_GEOMETRY_LOCKED != 0
     }
+
+    /// Touch contacts on this region are delivered to the client surface while
+    /// Flutter simultaneously observes them so the shell's gesture arena can
+    /// claim drags or long presses with per-instance cancellation.
+    pub fn shared_touch(&self) -> bool {
+        self.flags & INPUT_WINDOW_SHARED_TOUCH != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -900,6 +918,177 @@ pub struct PetDescription {
     pub held: Option<(u64, u32, f64)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WidgetAxis {
+    Vertical,
+    Horizontal,
+}
+
+impl WidgetAxis {
+    pub(super) fn wire(self) -> fb::WidgetAxis {
+        match self {
+            Self::Vertical => fb::WidgetAxis::Vertical,
+            Self::Horizontal => fb::WidgetAxis::Horizontal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WidgetStatus {
+    #[default]
+    Loading,
+    Ready,
+    NeedsSetup,
+    Unavailable,
+    Gone,
+}
+
+impl WidgetStatus {
+    pub(super) fn wire(self) -> fb::WidgetStatus {
+        match self {
+            Self::Loading => fb::WidgetStatus::Loading,
+            Self::Ready => fb::WidgetStatus::Ready,
+            Self::NeedsSetup => fb::WidgetStatus::NeedsSetup,
+            Self::Unavailable => fb::WidgetStatus::Unavailable,
+            Self::Gone => fb::WidgetStatus::Gone,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WidgetState {
+    #[default]
+    Frozen,
+    Live,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidgetGestureRegion {
+    pub axis: WidgetAxis,
+    pub rect: InputRect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WidgetSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetDescription {
+    pub widget_id: u64,
+    pub instance_id: String,
+    pub provider_id: String,
+    pub kind: String,
+    pub surface_id: u64,
+    pub texture_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub surface_width: f64,
+    pub surface_height: f64,
+    pub texture_source_x: f64,
+    pub texture_source_y: f64,
+    pub texture_source_width: f64,
+    pub texture_source_height: f64,
+    pub transform: u32,
+    pub scale_120: u32,
+    pub surfaces: Vec<SurfaceLayerDescription>,
+    pub status: WidgetStatus,
+    pub status_flags: u32,
+    pub live_surface: bool,
+    pub source_connected: bool,
+    pub gesture_regions: Vec<WidgetGestureRegion>,
+    pub snapshot_path: Option<String>,
+    pub snapshot_generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetInstanceSpec {
+    pub instance_id: String,
+    pub provider_id: String,
+    pub kind: String,
+    pub width: u32,
+    pub height: u32,
+    pub sizes: Vec<WidgetSize>,
+    pub state: WidgetState,
+    pub appearance_flags: u32,
+    pub monitor_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WidgetCommand {
+    SyncInstances {
+        authoritative: bool,
+        instances: Vec<WidgetInstanceSpec>,
+    },
+    CreateInstance {
+        instance: WidgetInstanceSpec,
+    },
+    Configure {
+        instance_id: String,
+        width: u32,
+        height: u32,
+        monitor_id: Option<i64>,
+    },
+    UpdateSizes {
+        instance_id: String,
+        sizes: Vec<WidgetSize>,
+    },
+    SetState {
+        instance_id: String,
+        state: WidgetState,
+        monitor_id: Option<i64>,
+    },
+    SetAppearance {
+        instance_id: String,
+        flags: u32,
+    },
+    Reconfigure {
+        instance_id: String,
+    },
+    Remove {
+        instance_id: String,
+    },
+    RequestPreview {
+        provider_id: String,
+        widget_kind: String,
+        width: u32,
+        height: u32,
+        scale_120: u32,
+        serial: u32,
+    },
+    RefreshCatalog {
+        provider_id: Option<String>,
+    },
+    ClaimTouch {
+        widget_id: u64,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WidgetEvent {
+    SourceConnected {
+        provider_id: String,
+    },
+    SourceDisconnected {
+        provider_id: String,
+    },
+    CatalogChanged {
+        provider_id: String,
+        generation: u32,
+    },
+    PreviewReady {
+        provider_id: String,
+        serial: u32,
+        widget_kind: String,
+    },
+    PreviewFailed {
+        provider_id: String,
+        serial: u32,
+        widget_kind: String,
+    },
+}
+
 #[derive(Debug)]
 pub enum WireError {
     Size(usize),
@@ -969,6 +1158,7 @@ pub struct WireBridge {
     atlas: AtlasPlan,
     work_area: WorkAreaOptions,
     windows: Vec<WindowDescription>,
+    widgets: Vec<WidgetDescription>,
     windows_revision: Option<u64>,
     window_deltas: bool,
     restored_window_ids: Vec<u64>,
@@ -998,6 +1188,7 @@ pub struct WireBridge {
     pending_notification_commands: VecDeque<NotificationCommand>,
     pending_xembed_tray_commands: VecDeque<XEmbedTrayCommand>,
     pending_settings_commands: VecDeque<SettingsCommand>,
+    pending_widget_commands: VecDeque<WidgetCommand>,
     pending_theme_accent: Option<u32>,
     pending_plugin_actions: Option<crate::plugin_actions::ActionCatalog>,
     pending_settings_pages: Option<Vec<serde_json::Value>>,
@@ -1027,6 +1218,7 @@ impl WireBridge {
             atlas: atlas.clone(),
             work_area,
             windows: Vec::new(),
+            widgets: Vec::new(),
             windows_revision: None,
             window_deltas: false,
             restored_window_ids: Vec::new(),
@@ -1050,6 +1242,7 @@ impl WireBridge {
             pending_notification_commands: VecDeque::new(),
             pending_xembed_tray_commands: VecDeque::new(),
             pending_settings_commands: VecDeque::new(),
+            pending_widget_commands: VecDeque::new(),
             pending_theme_accent: None,
             pending_plugin_actions: None,
             pending_settings_pages: None,
@@ -1068,6 +1261,11 @@ impl WireBridge {
 
     pub fn window_descriptions(&self) -> &[WindowDescription] {
         &self.windows
+    }
+
+    #[cfg(test)]
+    pub fn widget_descriptions(&self) -> &[WidgetDescription] {
+        &self.widgets
     }
 
     pub fn take_input_layout_update(&mut self) -> Option<InputLayoutSnapshot> {
@@ -1103,6 +1301,10 @@ impl WireBridge {
 
     pub fn drain_settings_commands(&mut self) -> impl Iterator<Item = SettingsCommand> + '_ {
         self.pending_settings_commands.drain(..)
+    }
+
+    pub fn drain_widget_commands(&mut self) -> impl Iterator<Item = WidgetCommand> + '_ {
+        self.pending_widget_commands.drain(..)
     }
 
     pub fn take_plugin_actions(&mut self) -> Option<crate::plugin_actions::ActionCatalog> {

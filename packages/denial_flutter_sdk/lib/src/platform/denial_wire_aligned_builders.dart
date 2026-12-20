@@ -660,7 +660,8 @@ bool _nativePayloadType(generated.PayloadTypeId type) {
       type == generated.PayloadTypeId.TextPrediction ||
       type == generated.PayloadTypeId.DesktopNotificationEvent ||
       type == generated.PayloadTypeId.SettingsResponse ||
-      type == generated.PayloadTypeId.XEmbedTrayEvent;
+      type == generated.PayloadTypeId.XEmbedTrayEvent ||
+      type == generated.PayloadTypeId.WidgetEvent;
 }
 
 DenialSurfaceLayer _decodeSurfaceLayer(generated.SurfaceLayer layer) {
@@ -789,20 +790,4 @@ bool _validSurfaceLayer(DenialSurfaceLayer layer) {
               layer.height > 0 &&
               layer.textureSourceWidth > 0.0 &&
               layer.textureSourceHeight > 0.0));
-}
-
-int _compareInputWindows(InputWindowRegion left, InputWindowRegion right) {
-  final zOrder = right.z.compareTo(left.z);
-  return zOrder != 0
-      ? zOrder
-      : right.targetSurfaceId.compareTo(left.targetSurfaceId);
-}
-
-bool _inputWindowsAreOrdered(List<InputWindowRegion> windows) {
-  for (var index = 1; index < windows.length; index += 1) {
-    if (_compareInputWindows(windows[index - 1], windows[index]) > 0) {
-      return false;
-    }
-  }
-  return true;
 }

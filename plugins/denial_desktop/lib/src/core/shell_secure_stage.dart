@@ -140,7 +140,7 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
+    _controller = MotionController(
       vsync: this,
       duration: Motion.unlock,
       value: widget.lockLayerVisible ? 0.0 : 1.0,

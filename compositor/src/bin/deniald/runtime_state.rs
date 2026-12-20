@@ -144,6 +144,9 @@ pub(super) struct RuntimeState {
     pub(super) input_devices: InputDevices,
     pub(super) input_device_capabilities_changed: bool,
     pub(super) settings_external_change_pending: bool,
+    /// The PIN unlocked the encrypted home that was locked when Denial
+    /// started: its files are read at the next Flutter event batch.
+    pub(super) home_unlock_pending: bool,
     pub(super) window_events: WindowEventState,
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,
@@ -166,6 +169,7 @@ pub(super) struct RuntimeState {
     pub(super) call_notifications: HashMap<u32, CallNotification>,
     pub(super) control: ControlRequests,
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
+    pub(super) wake_orientation: orientation_sensor::WakeOrientation,
     pub(super) automatic_brightness: automatic_brightness::AutomaticBrightness,
     pub(super) call_proximity: call_proximity::CallProximity,
     /// Power plus Volume Down asked for a full-screen screenshot.
@@ -198,6 +202,12 @@ impl RuntimeState {
                 control.output_confirmations.push_back(request);
             }
             ControlEvent::Settings(request) => control.settings.push_back(request),
+            // Without a frontend the request drops, and its worker says so.
+            ControlEvent::RecordShortcut(request) => {
+                if let Some(frontend) = self.wayland.as_mut() {
+                    frontend.start_shortcut_recording(request);
+                }
+            }
             ControlEvent::SystemControl(request) => control.system.push_back(request),
             ControlEvent::SoftwareDimming(request) => control.software_dimming.push_back(request),
             ControlEvent::UiDevelopment(request) => control.ui_development.push_back(request),
@@ -484,7 +494,7 @@ impl RuntimeState {
 
     const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
 
-    fn output_wake_needed(&self) -> bool {
+    pub(super) fn output_wake_needed(&self) -> bool {
         let phone = self.idle_policy.phone_output();
         if self
             .output_power_requests

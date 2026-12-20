@@ -20,7 +20,11 @@ List<String?> _ids(List<HomeGridItem?> slots) => [
 void main() {
   const pageSize = 16;
 
-  setUp(() => HomeGridLayout.columns = 4);
+  setUp(() {
+    HomeGridLayout.columns = 4;
+    HomeGridLayout.rows = 0;
+    HomeGridLayout.sharedBottomRow = false;
+  });
 
   group('folders', () {
     test('an app dropped on an app makes a folder in the target cell', () {
@@ -202,6 +206,66 @@ void main() {
         'app:c',
       ]);
     });
+
+    test('apps taken off home stay off it, new apps still arrive', () {
+      final slots = HomeGridLayout.initialSlotsForApps(
+        [_app('a'), _app('b'), _app('c')],
+        const [],
+        const [
+          HomeLayoutSlot(id: 'widget:clock', colSpan: 2, rowSpan: 1),
+          null,
+          HomeLayoutSlot(id: 'app:b'),
+        ],
+        offHome: {'app:b'},
+      );
+      expect(_ids(slots), ['widget:clock', null, null, 'app:a', 'app:c']);
+      final refreshed = HomeGridLayout.refreshSlotsForApps(
+        slots,
+        [_app('a'), _app('b'), _app('c'), _app('d')],
+        const [],
+        offHome: {'app:b'},
+      );
+      expect(_ids(refreshed), [
+        'widget:clock',
+        null,
+        null,
+        'app:a',
+        'app:c',
+        'app:d',
+      ]);
+    });
+
+    test('unseen apps are those no layout places and none took off', () {
+      expect(
+        HomeGridLayout.unseenAppIds(
+          [_app('a'), _app('b'), _app('c'), _app('d'), _app('e')],
+          const [],
+          const [
+            [HomeLayoutSlot(id: 'app:a'), null],
+            [
+              HomeLayoutSlot(
+                id: 'folder:x',
+                name: 'Games',
+                children: ['app:b'],
+              ),
+            ],
+          ],
+          ['app:c'],
+        ),
+        ['app:d', 'app:e'],
+      );
+    });
+
+    test('off-home ids name only installed apps, in their order', () {
+      expect(
+        HomeGridLayout.appItems(
+          ['app:c', 'app:gone', 'app:a'],
+          [_app('a'), _app('b'), _app('c')],
+          const [],
+        ).map((item) => item.id),
+        ['app:c', 'app:a'],
+      );
+    });
   });
 
   group('orientations', () {
@@ -238,6 +302,158 @@ void main() {
         HomeGridItem.clock(colSpan: 2, rowSpan: 3),
       ], 12);
       expect([next[0]!.colSpan, next[0]!.rowSpan], [2, 2]);
+    });
+
+    test('a reflow shrinks a widget to fit above the bottom row', () {
+      HomeGridLayout.columns = 4;
+      HomeGridLayout.rows = 2;
+      for (final shared in [false, true]) {
+        HomeGridLayout.sharedBottomRow = shared;
+        final next = HomeGridLayout.reflowSlots([
+          HomeGridItem.clock(colSpan: 2, rowSpan: 2),
+          _item('a'),
+          _item('b'),
+        ], 8);
+        expect([next[0]!.colSpan, next[0]!.rowSpan], [2, 1]);
+        expect(HomeGridLayout.appsIn(next).map((item) => item.id), [
+          'app:a',
+          'app:b',
+        ]);
+      }
+
+      HomeGridLayout.rows = 3;
+      HomeGridLayout.sharedBottomRow = false;
+      final threeRows = HomeGridLayout.reflowSlots([
+        HomeGridItem.clock(colSpan: 2, rowSpan: 3),
+      ], 12);
+      expect([threeRows[0]!.colSpan, threeRows[0]!.rowSpan], [2, 2]);
+    });
+
+    test('restoring and conforming shrink widgets that cannot fit above the bottom row', () {
+      HomeGridLayout.columns = 4;
+      HomeGridLayout.rows = 2;
+      for (final shared in [false, true]) {
+        HomeGridLayout.sharedBottomRow = shared;
+        final restored = HomeGridLayout.initialSlotsForApps(
+          [_app('a'), _app('b')],
+          const [],
+          const [
+            HomeLayoutSlot(id: 'widget:clock', colSpan: 2, rowSpan: 2),
+            null,
+            HomeLayoutSlot(id: 'app:a'),
+          ],
+        );
+        expect([restored[0]!.colSpan, restored[0]!.rowSpan], [2, 1]);
+        expect(HomeGridLayout.appsIn(restored).map((item) => item.id).toSet(), {
+          'app:a',
+          'app:b',
+        });
+
+        final conformed = HomeGridLayout.conform([
+          HomeGridItem.clock(colSpan: 2, rowSpan: 2),
+          null,
+          _item('a'),
+        ]);
+        expect([conformed[0]!.colSpan, conformed[0]!.rowSpan], [2, 1]);
+        expect(identical(HomeGridLayout.conform(conformed), conformed), isTrue);
+      }
+    });
+
+    test('external widgets with larger min spans still fit a smaller grid', () {
+      HomeGridLayout.columns = 4;
+      HomeGridLayout.rows = 2;
+      HomeGridLayout.sharedBottomRow = true;
+      final widget = HomeGridItem.widget(
+        instanceId: 'w-1',
+        providerId: 'droidloom',
+        kind: 'com.example/.Tall',
+        colSpan: 5,
+        rowSpan: 2,
+        minColSpan: 5,
+        maxColSpan: 6,
+        minRowSpan: 2,
+        maxRowSpan: 4,
+      );
+      final reflowed = HomeGridLayout.reflowSlots([widget, _item('a')], 8);
+      expect([reflowed[0]!.colSpan, reflowed[0]!.rowSpan], [4, 1]);
+      expect(HomeGridLayout.appsIn(reflowed).single.id, 'app:a');
+
+      final placed = HomeGridLayout.placeItemInFirstFreeSlot(const [], widget);
+      expect([placed[0]!.colSpan, placed[0]!.rowSpan], [4, 1]);
+    });
+
+    test('placement and reflow stay bounded across grid shapes and degenerate bounds', () {
+      for (var cols = 4; cols <= 14; cols += 1) {
+        for (var rows = 1; rows <= 16; rows += 1) {
+          for (final shared in [false, true]) {
+            HomeGridLayout.columns = cols;
+            HomeGridLayout.rows = rows;
+            HomeGridLayout.sharedBottomRow = shared;
+            final pageSize = cols * rows;
+            final expectedMaxRows = rows < 2 ? 1 : rows - 1;
+            for (var colSpan = 2; colSpan <= 4; colSpan += 1) {
+              for (var rowSpan = 1; rowSpan <= 3; rowSpan += 1) {
+                final clock = HomeGridItem.clock(
+                  colSpan: colSpan,
+                  rowSpan: rowSpan,
+                );
+                final reflowed = HomeGridLayout.reflowSlots([
+                  clock,
+                  _item('a'),
+                ], pageSize);
+                expect(reflowed[0]!.colSpan, colSpan <= cols ? colSpan : cols);
+                expect(
+                  reflowed[0]!.rowSpan,
+                  rowSpan <= expectedMaxRows ? rowSpan : expectedMaxRows,
+                );
+                expect(HomeGridLayout.appsIn(reflowed).single.id, 'app:a');
+
+                final restored = HomeGridLayout.initialSlotsForApps(
+                  [_app('a')],
+                  const [],
+                  [
+                    HomeLayoutSlot(
+                      id: HomeGridItem.clockId,
+                      colSpan: colSpan,
+                      rowSpan: rowSpan,
+                    ),
+                  ],
+                );
+                expect(
+                  restored[0]!.rowSpan,
+                  rowSpan <= expectedMaxRows ? rowSpan : expectedMaxRows,
+                );
+                expect(HomeGridLayout.appsIn(restored).single.id, 'app:a');
+              }
+            }
+          }
+        }
+      }
+
+      // Pathological 1-column grid where clockMinColSpan (2) cannot legally fit.
+      HomeGridLayout.columns = 1;
+      HomeGridLayout.rows = 2;
+      HomeGridLayout.sharedBottomRow = true;
+      final impossibleReflow = HomeGridLayout.reflowSlots([
+        HomeGridItem.clock(rowSpan: 2),
+        _item('a'),
+      ], 2);
+      expect(impossibleReflow[0]!.rowSpan, 1);
+      expect(HomeGridLayout.appsIn(impossibleReflow).single.id, 'app:a');
+      expect(
+        identical(HomeGridLayout.conform(impossibleReflow), impossibleReflow),
+        isTrue,
+      );
+
+      final impossibleRestore = HomeGridLayout.initialSlotsForApps(
+        [_app('a')],
+        const [],
+        const [
+          HomeLayoutSlot(id: HomeGridItem.clockId, colSpan: 2, rowSpan: 2),
+        ],
+      );
+      expect(impossibleRestore[0]!.rowSpan, 1);
+      expect(HomeGridLayout.appsIn(impossibleRestore).single.id, 'app:a');
     });
 
     test('each orientation saves its own layout', () async {

@@ -127,6 +127,9 @@ pub struct ReadyOutputFrame {
     /// The game buffer for the primary plane and the region of this buffer
     /// for an overlay; only that region of this buffer was drawn.
     pub(crate) direct: Option<denial_stagecraft::plane_candidates::Direct>,
+    /// True when produced by Stagecraft's zero-Flutter retained scene replay
+    /// path rather than a normal Flutter raster pass.
+    pub(crate) retained_replay: bool,
 }
 
 /// What a slot keeps once its frame is rendered: the fence that signals
@@ -571,7 +574,9 @@ impl OutputBufferBroker {
         ) {
             return None;
         }
-        self.take_ready_frames(Some(framebuffer)).into_iter().next()
+        let mut ready = self.take_ready_frames(Some(framebuffer)).into_iter().next()?;
+        ready.retained_replay = true;
+        Some(ready)
     }
 
     pub(super) fn mark_ready_with_feedback(
@@ -677,6 +682,7 @@ impl OutputBufferBroker {
                 request,
                 feedback: std::mem::take(&mut slot.feedback),
                 direct: slot.direct.take(),
+                retained_replay: false,
             });
         }
         outputs
@@ -803,6 +809,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: Duration::from_millis(16),
+                effective_interval: Duration::from_millis(16),
                 interval: Duration::from_millis(16),
                 render_deadline: now,
                 presentation_target: now + Duration::from_millis(16),
@@ -898,6 +905,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: Duration::from_micros(4167),
+                effective_interval: Duration::from_micros(4167),
                 interval: Duration::from_micros(4167),
                 render_deadline: now,
                 presentation_target: now + Duration::from_micros(4167),
@@ -949,6 +957,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: Duration::from_micros(4167),
+                effective_interval: Duration::from_micros(4167),
                 interval: Duration::from_micros(4167),
                 render_deadline: now,
                 presentation_target: now + Duration::from_micros(4167),
@@ -989,6 +998,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: Duration::from_micros(4167),
+                effective_interval: Duration::from_micros(4167),
                 interval: Duration::from_micros(4167),
                 render_deadline: now,
                 presentation_target: now + Duration::from_micros(4167),
@@ -1038,6 +1048,7 @@ mod capture_tests {
                     output,
                     sequence,
                     nominal_interval: Duration::from_millis(16),
+                    effective_interval: Duration::from_millis(16),
                     interval: Duration::from_millis(16),
                     render_deadline: now,
                     presentation_target: now + Duration::from_millis(16),
@@ -1098,6 +1109,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: Duration::from_millis(16),
+                effective_interval: Duration::from_millis(16),
                 interval: Duration::from_millis(16),
                 render_deadline: now,
                 presentation_target: now + Duration::from_millis(16),
@@ -1170,6 +1182,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: Duration::from_millis(16),
+                effective_interval: Duration::from_millis(16),
                 interval: Duration::from_millis(16),
                 render_deadline: now,
                 presentation_target: now + Duration::from_millis(16),
@@ -1249,6 +1262,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: Duration::from_millis(16),
+                effective_interval: Duration::from_millis(16),
                 interval: Duration::from_millis(16),
                 render_deadline: now,
                 presentation_target: now + Duration::from_millis(16),
@@ -1296,6 +1310,7 @@ mod capture_tests {
                 output,
                 sequence: 1,
                 nominal_interval: interval,
+                effective_interval: interval,
                 interval,
                 render_deadline: now,
                 presentation_target: now + interval,

@@ -3,12 +3,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/localization.dart';
+import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
 import '../home_resize_controller.dart';
+
+import 'package:denial_flutter_sdk/motion.dart';
 
 /// The frame around a widget being resized, with a handle on each edge it
 /// can move.
@@ -30,6 +33,30 @@ class HomeResizeFrame extends ConsumerStatefulWidget {
   /// Touch target of a handle; the dot drawn in it is much smaller.
   static const double handleExtent = 56;
   static const double _dot = 16;
+  static const double _actionBarHeight = 40;
+  static const double _actionBarGap = 14;
+
+  /// Bounds of the floating Remove/Configure action bar around [frame] in
+  /// [bounds], used both to position the bar and to keep taps on it from
+  /// dismissing the resize frame.
+  static Rect actionBarRect(Rect frame, Size bounds, {bool wide = false}) {
+    final width = wide ? 228.0 : 124.0;
+    final centerX = frame.center.dx.clamp(
+      width / 2 + 12,
+      (bounds.width - width / 2 - 12).clamp(width / 2 + 12, double.infinity),
+    );
+    final aboveTop = frame.top - _actionBarGap - _actionBarHeight;
+    final top = aboveTop >= 56
+        ? aboveTop
+        : (frame.bottom + _actionBarGap).clamp(
+            56.0,
+            (bounds.height - _actionBarHeight - 16).clamp(
+              56.0,
+              double.infinity,
+            ),
+          );
+    return Rect.fromLTWH(centerX - width / 2, top, width, _actionBarHeight);
+  }
 
   @override
   ConsumerState<HomeResizeFrame> createState() => _HomeResizeFrameState();
@@ -37,22 +64,22 @@ class HomeResizeFrame extends ConsumerStatefulWidget {
 
 class _HomeResizeFrameState extends ConsumerState<HomeResizeFrame>
     with TickerProviderStateMixin {
-  late final _settle = AnimationController(
+  late final _settle = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 200),
+    duration: Motion.scaled(const Duration(milliseconds: 200)),
   );
 
   /// The frame and its handles fade in around the held widget and out
   /// when it is let go.
-  late final _appear = AnimationController(
+  late final _appear = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 180),
+    duration: Motion.scaled(const Duration(milliseconds: 180)),
   );
 
   /// The cells the widget will take show while a handle is held.
-  late final _fill = AnimationController(
+  late final _fill = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 160),
+    duration: Motion.scaled(const Duration(milliseconds: 160)),
   );
   late final _appearOpacity = _appear.drive(CurveTween(curve: Curves.easeOut));
   late final _fillOpacity = _fill.drive(CurveTween(curve: Curves.easeOut));
@@ -188,57 +215,196 @@ class _HomeResizeFrameState extends ConsumerState<HomeResizeFrame>
           ignoring: !ready,
           child: FadeTransition(
             opacity: _appearOpacity,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                // The cells the widget takes while the frame moves freely.
-                AnimatedPositioned.fromRect(
-                  rect: span,
-                  duration: const Duration(milliseconds: 140),
-                  curve: Curves.easeOutCubic,
-                  child: IgnorePointer(
-                    child: FadeTransition(
-                      opacity: _fillOpacity,
+            child: LayoutBuilder(
+              builder: (context, constraints) => Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // The cells the widget takes while the frame moves freely.
+                  AnimatedPositioned.fromRect(
+                    rect: span,
+                    duration: Motion.scaled(const Duration(milliseconds: 140)),
+                    curve: Curves.easeOutCubic,
+                    child: IgnorePointer(
+                      child: FadeTransition(
+                        opacity: _fillOpacity,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: ShellMediaColors.lightForeground.withValues(
+                              alpha: 0.12,
+                            ),
+                            borderRadius: BorderRadius.circular(radius),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned.fromRect(
+                    rect: frame,
+                    child: IgnorePointer(
                       child: DecoratedBox(
                         decoration: BoxDecoration(
-                          color: ShellMediaColors.lightForeground.withValues(
-                            alpha: 0.12,
-                          ),
                           borderRadius: BorderRadius.circular(radius),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned.fromRect(
-                  rect: frame,
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(radius),
-                        border: Border.all(
-                          color: ShellMediaColors.contrastLight.withValues(
-                            alpha: 0.92,
+                          border: Border.all(
+                            color: ShellMediaColors.contrastLight.withValues(
+                              alpha: 0.92,
+                            ),
+                            width: 2.5,
                           ),
-                          width: 2.5,
                         ),
                       ),
                     ),
                   ),
-                ),
-                if (item.minColSpan < item.maxColSpan) ...[
-                  _handle(HomeResizeEdge.left, frame),
-                  _handle(HomeResizeEdge.right, frame),
+                  if (item.minColSpan < item.maxColSpan) ...[
+                    _handle(HomeResizeEdge.left, frame),
+                    _handle(HomeResizeEdge.right, frame),
+                  ],
+                  if (item.minRowSpan < item.maxRowSpan) ...[
+                    _handle(HomeResizeEdge.top, frame),
+                    _handle(HomeResizeEdge.bottom, frame),
+                  ],
+                  if (item.isWidget)
+                    _WidgetFrameActions(
+                      item: item,
+                      frame: frame,
+                      bounds: constraints.biggest,
+                      interactions: HomeInteractionScope.of(context),
+                    ),
                 ],
-                if (item.minRowSpan < item.maxRowSpan) ...[
-                  _handle(HomeResizeEdge.top, frame),
-                  _handle(HomeResizeEdge.bottom, frame),
-                ],
-              ],
+              ),
             ),
           ),
         );
       },
+    );
+  }
+}
+
+class _WidgetFrameActions extends ConsumerWidget {
+  const _WidgetFrameActions({
+    required this.item,
+    required this.frame,
+    required this.bounds,
+    required this.interactions,
+  });
+
+  final HomeGridItem item;
+  final Rect frame;
+  final Size bounds;
+  final HomeInteractions interactions;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final instanceId = item.widgetInstanceId;
+    final providerId = item.widgetProviderId;
+    final kind = item.widgetKind;
+    final live = instanceId == null
+        ? null
+        : ref.watch(
+            denialWidgetsProvider.select(
+              (async) => async.asData?.value[instanceId],
+            ),
+          );
+    final entry = providerId != null && kind != null
+        ? ref.watch(
+            widgetCatalogProvider.select(
+              (async) =>
+                  async.asData?.value.snapshot.entryFor(providerId, kind),
+            ),
+          )
+        : null;
+    final canConfigure =
+        (live?.sourceConnected ?? false) &&
+        ((live?.reconfigurable ?? false) ||
+            (entry?.reconfigurable ?? false) ||
+            live?.status == DenialWidgetStatus.needsSetup);
+    final barRect = HomeResizeFrame.actionBarRect(
+      frame,
+      bounds,
+      wide: canConfigure,
+    );
+    final colors = context.shellColors;
+    final l10n = context.l10n;
+    return Positioned.fromRect(
+      rect: barRect,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: colors.surfaceContainerHighest.withValues(alpha: 0.94),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: colors.hairline),
+          boxShadow: const [
+            BoxShadow(color: ShellMediaColors.shadow, blurRadius: 12),
+          ],
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (canConfigure) ...[
+              Expanded(
+                child: _ActionPillButton(
+                  icon: Icons.tune_rounded,
+                  label: l10n.homeWidgetConfigure,
+                  onTap: () => interactions.reconfigureWidget(item),
+                ),
+              ),
+              Container(width: 1, height: 20, color: colors.hairline),
+            ],
+            Expanded(
+              child: _ActionPillButton(
+                icon: Icons.delete_outline_rounded,
+                label: l10n.homeWidgetRemove,
+                onTap: () => interactions.removeWidget(item),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ActionPillButton extends StatelessWidget {
+  const _ActionPillButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.shellColors;
+    return Semantics(
+      button: true,
+      label: label,
+      excludeSemantics: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Center(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 17, color: colors.panelText),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ShellText.base.copyWith(
+                    color: colors.panelText,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

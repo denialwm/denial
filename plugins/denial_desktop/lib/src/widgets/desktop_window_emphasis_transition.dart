@@ -1,8 +1,6 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:denial_flutter_sdk/settings.dart';
-
 import '../state/window_emphasis.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -26,20 +24,12 @@ class DesktopWindowEmphasisTransition extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final faded = ref.watch(windowDeemphasizedProvider(windowId));
-    final scale = ref.watch(
-      shellSettingsProvider.select(
-        (settings) => settings.animations.durationScale,
-      ),
-    );
     final target = faded ? 0.25 : 1.0;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: target, end: target),
       duration: MediaQuery.disableAnimationsOf(context)
           ? Duration.zero
-          : Duration(
-              microseconds: (Motion.windowEmphasis.inMicroseconds * scale)
-                  .round(),
-            ),
+          : Motion.windowEmphasis,
       curve: Motion.standard,
       child: child,
       builder: (context, opacity, child) => DesktopPresentationOpacity(

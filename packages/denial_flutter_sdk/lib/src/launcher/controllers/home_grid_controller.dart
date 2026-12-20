@@ -66,15 +66,22 @@ class HomeGridState {
     this.page = 0,
     this.pages = 0,
     this.drawer = false,
+    List<HomeGridItem> offHome = const [],
+    this.newAppsOnHome = true,
     this.sharedBottomRow = false,
-  }) : slots = List.unmodifiable(slots);
+    this.layoutAuthoritative = true,
+  }) : slots = List.unmodifiable(slots),
+       offHome = List.unmodifiable(offHome);
 
   HomeGridState._({
     required this.slots,
     required this.page,
     required this.pages,
     required this.drawer,
+    required this.offHome,
+    required this.newAppsOnHome,
     required this.sharedBottomRow,
+    required this.layoutAuthoritative,
   });
 
   final List<HomeGridItem?> slots;
@@ -87,25 +94,50 @@ class HomeGridState {
   /// A swipe up on home opens every app in a drawer.
   final bool drawer;
 
+  /// The apps taken off home, which only the drawer shows. Empty without
+  /// the drawer.
+  final List<HomeGridItem> offHome;
+
+  /// Apps installed later go on home; off, they wait in the drawer. Only
+  /// with the drawer on: without it every app is on home.
+  final bool newAppsOnHome;
+
   /// The first page's bottom row shows on every page.
   final bool sharedBottomRow;
 
+  /// False when `layout.json` failed to read or parse on startup so widget
+  /// syncs stay non-authoritative and do not orphan provider bindings.
+  final bool layoutAuthoritative;
+
   /// Every application on the grid, folder contents included.
   Iterable<HomeGridItem> get apps => HomeGridLayout.appsIn(slots);
+
+  /// Every installed application home knows: on the grid, and off it in
+  /// the drawer.
+  Iterable<HomeGridItem> get catalog => apps.followedBy(offHome);
+
+  /// Every placed external widget on the grid.
+  Iterable<HomeGridItem> get widgets => HomeGridLayout.widgetsIn(slots);
 
   HomeGridState copyWith({
     List<HomeGridItem?>? slots,
     int? page,
     int? pages,
     bool? drawer,
+    List<HomeGridItem>? offHome,
+    bool? newAppsOnHome,
     bool? sharedBottomRow,
+    bool? layoutAuthoritative,
   }) {
     return HomeGridState._(
       slots: slots == null ? this.slots : List.unmodifiable(slots),
       page: page ?? this.page,
       pages: pages ?? this.pages,
       drawer: drawer ?? this.drawer,
+      offHome: offHome == null ? this.offHome : List.unmodifiable(offHome),
+      newAppsOnHome: newAppsOnHome ?? this.newAppsOnHome,
       sharedBottomRow: sharedBottomRow ?? this.sharedBottomRow,
+      layoutAuthoritative: layoutAuthoritative ?? this.layoutAuthoritative,
     );
   }
 }
@@ -137,6 +169,10 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
 
   /// Pages the user made in each orientation.
   Map<HomeOrientation, int> _pages = {};
+
+  /// The item ids of the apps taken off home that are installed: one
+  /// installed again later is back on home.
+  List<String> _offHome = const [];
 
   @override
   Future<HomeGridState> build() async {
@@ -180,16 +216,35 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       final savedLayout = orientation == null
           ? saved.unassigned
           : saved.layouts[orientation];
+      // Without the drawer every app is on home.
+      var offHome = saved.drawer ? saved.offHome : const <String>[];
+      // Apps installed while the shell was down wait in the drawer when
+      // new apps stay off home. Without a saved layout home takes them all.
+      final unseen =
+          saved.drawer &&
+              !saved.newAppsOnHome &&
+              saved.loadStatus == HomeLayoutLoadStatus.loaded
+          ? HomeGridLayout.unseenAppIds(apps, localApps, [
+              ...saved.layouts.values,
+              ?saved.unassigned,
+            ], offHome)
+          : const <String>[];
+      offHome = [...offHome, ...unseen];
       final slots = HomeGridLayout.initialSlotsForApps(
         apps,
         localApps,
         savedLayout,
+        offHome: offHome.toSet(),
       );
+      final offHomeApps = HomeGridLayout.appItems(offHome, apps, localApps);
       final loaded = HomeGridState(
         slots: slots,
         pages: orientation == null ? 0 : saved.pages[orientation] ?? 0,
         drawer: saved.drawer,
+        offHome: offHomeApps,
+        newAppsOnHome: saved.newAppsOnHome,
         sharedBottomRow: saved.sharedBottomRow,
+        layoutAuthoritative: saved.isAuthoritative,
       );
       if (!_isBuildActive(generation)) {
         return loaded;
@@ -197,8 +252,17 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       _orientation = orientation;
       _layouts = {...saved.layouts};
       _pages = {...saved.pages};
+      _offHome = [for (final app in offHomeApps) app.id];
       _lastDesktopRefresh = DateTime.now();
-      if (_savedLayoutNeedsRefresh(apps, localApps, savedLayout, slots)) {
+      if (saved.isAuthoritative &&
+          (unseen.isNotEmpty ||
+              _savedLayoutNeedsRefresh(
+                apps,
+                localApps,
+                savedLayout,
+                slots,
+                offHome.toSet(),
+              ))) {
         _save(slots, state: loaded);
       }
       unawaited(_startDesktopRefreshTriggers(generation, appsRepository));
@@ -249,7 +313,8 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
         return;
       }
 
-      final currentApps = _appsByGridId(current.apps);
+      // Apps off home are known too: they are not new.
+      final currentApps = _appsByGridId([...current.apps, ...current.offHome]);
       final refreshedApps = _appsByGridId(apps.map(HomeGridItem.app));
 
       final addedIds = refreshedApps.keys
@@ -273,12 +338,23 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       final localApps = ref
           .read(localFlutterApplicationRegistryProvider)
           .applications;
+      if (current.drawer && !current.newAppsOnHome) {
+        // New apps wait in the drawer.
+        _offHome = [
+          ..._offHome,
+          for (final id in addedIds)
+            if (!_offHome.contains(id)) id,
+        ];
+      }
       final slots = HomeGridLayout.refreshSlotsForApps(
         current.slots,
         apps,
         localApps,
+        offHome: _offHome.toSet(),
       );
-      state = AsyncData(current.copyWith(slots: slots));
+      final offHome = HomeGridLayout.appItems(_offHome, apps, localApps);
+      _offHome = [for (final app in offHome) app.id];
+      state = AsyncData(current.copyWith(slots: slots, offHome: offHome));
       _save(slots);
     } finally {
       if (_isBuildActive(generation)) {
@@ -386,20 +462,42 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
     _orientation = orientation;
     if (shown == null) {
       // The slots are this orientation's layout from now on.
-      _save(current.slots);
+      final slots = HomeGridLayout.conform(current.slots);
+      if (!identical(slots, current.slots)) {
+        state = AsyncData(current.copyWith(slots: slots));
+      }
+      _save(slots);
       return;
     }
 
     _layouts[shown] = _layoutOf(current.slots);
     _pages[shown] = current.pages;
     final saved = _layouts[orientation];
-    final slots = saved == null
+    var slots = saved == null
         ? HomeGridLayout.reflowSlots(current.slots, pageSize)
         : HomeGridLayout.initialSlotsForApps(
             [for (final item in current.apps) ?item.app],
             ref.read(localFlutterApplicationRegistryProvider).applications,
             saved,
+            offHome: _offHome.toSet(),
           );
+    if (saved != null) {
+      // Keep the union of placed widget instanceIds across portrait and
+      // landscape: retain any widget already present in this orientation and
+      // add any widget from the previous orientation that is missing here.
+      // Explicit removal always deletes from every orientation in removeWidget.
+      final existingIds = <String>{
+        for (final item in slots)
+          if (item != null && item.isWidget) ?item.widgetInstanceId,
+      };
+      for (final widget in current.widgets) {
+        final id = widget.widgetInstanceId;
+        if (id == null || existingIds.contains(id)) continue;
+        existingIds.add(id);
+        final clamped = HomeGridLayout.fitItem(widget, pageSize: pageSize);
+        slots = HomeGridLayout.placeItemInFirstFreeSlot(slots, clamped);
+      }
+    }
     state = AsyncData(
       current.copyWith(slots: slots, pages: _pages[orientation] ?? 0),
     );
@@ -446,10 +544,73 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
     _save(slots);
   }
 
+  /// Turning the drawer off puts every app taken off home back on it,
+  /// after the last item.
   void setDrawer(bool drawer) {
     final current = state.asData?.value;
     if (current == null || current.drawer == drawer) return;
-    state = AsyncData(current.copyWith(drawer: drawer));
+    var slots = current.slots;
+    if (!drawer) {
+      for (final app in current.offHome) {
+        slots = HomeGridLayout.placeItemAfter(slots, slots.length, app);
+      }
+      _offHome = const [];
+    }
+    state = AsyncData(
+      current.copyWith(
+        slots: slots,
+        drawer: drawer,
+        offHome: drawer ? null : const [],
+      ),
+    );
+    _save(slots);
+  }
+
+  /// Takes the app with item id [id] off home, while the drawer is on: the
+  /// drawer keeps it, and dragging it from there puts it back.
+  void removeFromHome(String id) {
+    final current = state.asData?.value;
+    if (current == null || !current.drawer) return;
+    final index = current.slots.indexWhere((slot) => slot?.id == id);
+    final app = index < 0 ? null : current.slots[index];
+    if (app == null || !app.isApp) return;
+    final slots = [...current.slots]..[index] = null;
+    _offHome = [..._offHome.where((each) => each != id), id];
+    state = AsyncData(
+      current.copyWith(
+        slots: slots,
+        offHome: [...current.offHome.where((each) => each.id != id), app],
+      ),
+    );
+    _save(slots);
+  }
+
+  /// Puts the app with item id [id], off home, back on it at [index], or
+  /// the first free cell after it.
+  void putOnHome(String id, int index) {
+    final current = state.asData?.value;
+    final app = current?.offHome.where((each) => each.id == id).firstOrNull;
+    if (current == null || app == null) return;
+    final placed = HomeGridLayout.placeItemAt(current.slots, index, app);
+    final slots = identical(placed, current.slots)
+        ? HomeGridLayout.placeItemAfter(current.slots, index, app)
+        : placed;
+    _offHome = [..._offHome.where((each) => each != id)];
+    state = AsyncData(
+      current.copyWith(
+        slots: slots,
+        offHome: [...current.offHome.where((each) => each.id != id)],
+      ),
+    );
+    _save(slots);
+  }
+
+  /// Whether apps installed later go on home or wait in the drawer. Apps
+  /// already off home stay where they are.
+  void setNewAppsOnHome(bool onHome) {
+    final current = state.asData?.value;
+    if (current == null || current.newAppsOnHome == onHome) return;
+    state = AsyncData(current.copyWith(newAppsOnHome: onHome));
     _save(current.slots);
   }
 
@@ -589,6 +750,180 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
     _update((slots) => HomeGridLayout.renameFolder(slots, folderIndex, name));
   }
 
+  /// Places a new grid widget [item] on [page] (or the next free cells) in the
+  /// active orientation, mirrors it into any already-saved other orientation
+  /// layouts so the shared `instanceId` stays present across orientations, and
+  /// persists the result.
+  void addWidget(HomeGridItem item, {required int pageSize, int? page}) {
+    assert(item.isWidget);
+    final current = state.asData?.value;
+    if (current == null) return;
+    final targetPage = page ?? current.page;
+    final slots = HomeGridLayout.placeWidgetOnPage(
+      current.slots,
+      item,
+      targetPage,
+      pageSize,
+    );
+    final instanceId = item.widgetInstanceId;
+    if (instanceId != null) {
+      final slot = HomeLayoutSlot.of(item);
+      for (final orientation in HomeOrientation.values) {
+        if (orientation == _orientation) continue;
+        final other = _layouts[orientation];
+        if (other == null) continue;
+        final alreadyPresent = other.any(
+          (entry) => entry != null && entry.instanceId == instanceId,
+        );
+        if (!alreadyPresent) {
+          // Append after trailing slots so we never overlap any existing
+          // multi-cell span in the other orientation; arrange() reflows on
+          // rotation if needed.
+          _layouts[orientation] = <HomeLayoutSlot?>[...other, slot];
+        }
+      }
+    }
+    state = AsyncData(current.copyWith(slots: slots));
+    _save(slots);
+  }
+
+  /// Returns the union of every placed widget across the active orientation
+  /// and all saved orientations, keyed uniquely by `widgetInstanceId`.
+  ///
+  /// Widgets present in the active orientation carry their active spans;
+  /// widgets saved only in another orientation are included so startup syncs
+  /// never orphan them and visibility updates freeze them when rotated away.
+  List<HomeGridItem> allPlacedWidgets() {
+    final current = state.asData?.value;
+    if (current == null) return const <HomeGridItem>[];
+    final byId = <String, HomeGridItem>{};
+    for (final item in current.widgets) {
+      final id = item.widgetInstanceId;
+      if (id != null) {
+        byId[id] = item;
+      }
+    }
+    for (final saved in _layouts.values) {
+      for (final slot in saved) {
+        if (slot == null) continue;
+        final id = slot.instanceId;
+        final providerId = slot.providerId;
+        final kind = slot.widgetKind;
+        if (id == null ||
+            providerId == null ||
+            kind == null ||
+            byId.containsKey(id)) {
+          continue;
+        }
+        byId[id] = HomeGridItem.widget(
+          instanceId: id,
+          providerId: providerId,
+          kind: kind,
+          colSpan: slot.colSpan ?? 2,
+          rowSpan: slot.rowSpan ?? 2,
+        );
+      }
+    }
+    return List<HomeGridItem>.unmodifiable(byId.values);
+  }
+
+  /// Removes widget [instanceId] from every orientation's saved layout.
+  bool removeWidget(String instanceId) {
+    final current = state.asData?.value;
+    if (current == null) return false;
+    var removedOther = false;
+    for (final orientation in HomeOrientation.values) {
+      final saved = _layouts[orientation];
+      if (saved == null) continue;
+      final next = <HomeLayoutSlot?>[
+        for (final slot in saved)
+          if (slot != null && slot.instanceId == instanceId) ...[
+            (() {
+              removedOther = true;
+              return null;
+            })(),
+          ] else
+            slot,
+      ];
+      _layouts[orientation] = next;
+    }
+    final nextSlots = HomeGridLayout.removeWidget(current.slots, instanceId);
+    if (nextSlots == null && !removedOther) return false;
+    final updated = nextSlots ?? current.slots;
+    if (nextSlots != null) {
+      state = AsyncData(current.copyWith(slots: updated));
+    }
+    _save(updated);
+    return true;
+  }
+
+  /// Updates the dynamic span constraints of placed widget items once
+  /// catalog metadata and cell geometry are known.
+  void updateWidgetSpanBounds(
+    Map<
+      String,
+      ({int minColSpan, int maxColSpan, int minRowSpan, int maxRowSpan})
+    >
+    boundsByInstanceId,
+  ) {
+    final current = state.asData?.value;
+    if (current == null || boundsByInstanceId.isEmpty) return;
+    var changed = false;
+    final next = List<HomeGridItem?>.of(current.slots, growable: false);
+    for (var i = 0; i < next.length; i++) {
+      final item = next[i];
+      if (item == null || !item.isWidget) continue;
+      final bounds = boundsByInstanceId[item.widgetInstanceId];
+      if (bounds == null) continue;
+      if (item.minColSpan == bounds.minColSpan &&
+          item.maxColSpan == bounds.maxColSpan &&
+          item.minRowSpan == bounds.minRowSpan &&
+          item.maxRowSpan == bounds.maxRowSpan) {
+        continue;
+      }
+      changed = true;
+      next[i] = item.withWidgetSpanBounds(
+        minColSpan: bounds.minColSpan,
+        maxColSpan: bounds.maxColSpan,
+        minRowSpan: bounds.minRowSpan,
+        maxRowSpan: bounds.maxRowSpan,
+      );
+    }
+    if (!changed) return;
+    state = AsyncData(current.copyWith(slots: next));
+  }
+
+  /// Returns every orientation's saved `(colSpan, rowSpan)` for each placed
+  /// widget `instanceId` so the compositor can forward all known orientation
+  /// sizes in `denial_widget_v1.sizes`.
+  Map<String, Map<HomeOrientation, ({int colSpan, int rowSpan})>>
+  widgetSpansByOrientation() {
+    final current = state.asData?.value;
+    final result =
+        <String, Map<HomeOrientation, ({int colSpan, int rowSpan})>>{};
+    for (final MapEntry(:key, :value) in _layouts.entries) {
+      for (final slot in value) {
+        if (slot == null || slot.instanceId == null) continue;
+        result.putIfAbsent(slot.instanceId!, () => {})[key] = (
+          colSpan: slot.colSpan ?? 2,
+          rowSpan: slot.rowSpan ?? 1,
+        );
+      }
+    }
+    final activeOrientation = _orientation;
+    if (current != null && activeOrientation != null) {
+      for (final widget in current.widgets) {
+        final id = widget.widgetInstanceId;
+        if (id == null) continue;
+        result.putIfAbsent(id, () => {})[activeOrientation] = (
+          colSpan: widget.colSpan,
+          rowSpan: widget.rowSpan,
+        );
+      }
+    }
+    return result;
+  }
+
   /// Applies one layout operation and saves its result; a null result is a
   /// change that was not possible.
   void _update(List<HomeGridItem?>? Function(List<HomeGridItem?> slots) edit) {
@@ -626,6 +961,8 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
                   if (value > 0) key: value,
               },
               drawer: shown?.drawer ?? false,
+              offHome: _offHome,
+              newAppsOnHome: shown?.newAppsOnHome ?? true,
               sharedBottomRow: shown?.sharedBottomRow ?? false,
             ),
           ),
@@ -650,7 +987,8 @@ bool _sameDesktopApp(DesktopApp a, DesktopApp b) {
       a.iconPath != b.iconPath ||
       a.startupWmClass != b.startupWmClass ||
       a.categories.length != b.categories.length ||
-      a.keywords.length != b.keywords.length) {
+      a.keywords.length != b.keywords.length ||
+      a.actions.length != b.actions.length) {
     return false;
   }
 
@@ -664,6 +1002,11 @@ bool _sameDesktopApp(DesktopApp a, DesktopApp b) {
       return false;
     }
   }
+  for (var index = 0; index < a.actions.length; index += 1) {
+    if (a.actions[index] != b.actions[index]) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -672,6 +1015,7 @@ bool _savedLayoutNeedsRefresh(
   Iterable<LocalFlutterApplication> localApps,
   List<HomeLayoutSlot?>? savedLayout,
   List<HomeGridItem?> slots,
+  Set<String> offHome,
 ) {
   if (savedLayout == null || savedLayout.length != slots.length) {
     return true;
@@ -680,6 +1024,7 @@ bool _savedLayoutNeedsRefresh(
   final savedIds = <String>{
     for (final slot in savedLayout) ...?slot?.children,
     for (final slot in savedLayout) ?slot?.id,
+    ...offHome,
   };
   if (savedIds.contains('widget:frame-time') ||
       savedIds.contains('widget:battery-discharge')) {

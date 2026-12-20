@@ -321,6 +321,7 @@ impl FlutterRuntime {
             pending_audio_requests: VecDeque::with_capacity(16),
             pending_brightness_requests: VecDeque::with_capacity(16),
             pending_flashlight_requests: VecDeque::with_capacity(8),
+            pending_activation_tokens: VecDeque::with_capacity(MAX_PENDING_ACTIVATION_TOKENS),
             pending_software_dimming_requests: VecDeque::with_capacity(16),
             pending_ui_development_commands: VecDeque::with_capacity(8),
             input_deck_commands: VecDeque::new(),
@@ -689,6 +690,13 @@ impl FlutterRuntime {
         let ready = self.handler.take_ready_frame(output_available);
         self.frame_ready_observed = self.handler.has_ready_frames();
         ready
+    }
+
+    /// Queues a compositor-thread retained scene replay frame for handoff once
+    /// the output's Ready slot opens under `DENIAL_RENDER_AHEAD`.
+    pub(crate) fn enqueue_retained_ready_frame(&mut self, ready: ReadyOutputFrame) {
+        self.handler.enqueue_ready_frame(ready);
+        self.frame_ready_observed = true;
     }
 
     pub fn take_noop_renders(&mut self, complete: impl FnMut(OutputId, u64)) {

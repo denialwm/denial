@@ -1,5 +1,6 @@
 import 'dart:ui' show lerpDouble;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
@@ -17,6 +18,7 @@ class RetainedWindowMotion extends SingleChildRenderObjectWidget {
     this.curve = Curves.linear,
     this.transformChild = true,
     this.cover = false,
+    this.shadows = const <BoxShadow>[],
     super.child,
   });
 
@@ -39,6 +41,9 @@ class RetainedWindowMotion extends SingleChildRenderObjectWidget {
   /// square icon keeps its proportions.
   final bool cover;
 
+  /// Cast by the moving rounded rectangle, outside its clip.
+  final List<BoxShadow> shadows;
+
   @override
   RenderObject createRenderObject(BuildContext context) => _RenderWindowMotion(
     progress,
@@ -50,6 +55,7 @@ class RetainedWindowMotion extends SingleChildRenderObjectWidget {
     curve,
     transformChild,
     cover,
+    shadows,
   );
 
   @override
@@ -64,6 +70,7 @@ class RetainedWindowMotion extends SingleChildRenderObjectWidget {
       curve,
       transformChild,
       cover,
+      shadows,
     );
   }
 }
@@ -79,6 +86,7 @@ class _RenderWindowMotion extends RenderProxyBox {
     this.curve,
     this.transformChild,
     this.cover,
+    this.shadows,
   );
 
   Animation<double> _progress;
@@ -90,6 +98,7 @@ class _RenderWindowMotion extends RenderProxyBox {
   Curve curve;
   bool transformChild;
   bool cover;
+  List<BoxShadow> shadows;
   final LayerHandle<ClipRRectLayer> _clip = LayerHandle<ClipRRectLayer>();
   final LayerHandle<TransformLayer> _transform = LayerHandle<TransformLayer>();
 
@@ -103,6 +112,7 @@ class _RenderWindowMotion extends RenderProxyBox {
     Curve nextCurve,
     bool nextTransformChild,
     bool nextCover,
+    List<BoxShadow> nextShadows,
   ) {
     if (_progress == progress &&
         begin == nextBegin &&
@@ -112,7 +122,8 @@ class _RenderWindowMotion extends RenderProxyBox {
         endRadius == nextEndRadius &&
         curve == nextCurve &&
         transformChild == nextTransformChild &&
-        cover == nextCover) {
+        cover == nextCover &&
+        listEquals(shadows, nextShadows)) {
       return;
     }
     if (_progress != progress) {
@@ -128,6 +139,7 @@ class _RenderWindowMotion extends RenderProxyBox {
     curve = nextCurve;
     transformChild = nextTransformChild;
     cover = nextCover;
+    shadows = nextShadows;
     _changed();
   }
 
@@ -183,27 +195,30 @@ class _RenderWindowMotion extends RenderProxyBox {
     final t = _t;
     final rect = _rectAt(t);
     final radius = lerpDouble(beginRadius, endRadius, t)!;
-    _clip.layer = context.pushClipRRect(
-      needsCompositing,
+    final shape = RRect.fromRectAndRadius(rect, Radius.circular(radius));
+    for (final shadow in shadows) {
+      context.canvas.drawRRect(
+        shape.shift(offset + shadow.offset).inflate(shadow.spreadRadius),
+        shadow.toPaint(),
+      );
+    }
+    _clip.layer = context.pushClipRRect(needsCompositing, offset, rect, shape, (
+      context,
       offset,
-      rect,
-      RRect.fromRectAndRadius(rect, Radius.circular(radius)),
-      (context, offset) {
-        if (!transformChild) {
-          _transform.layer = null;
-          context.paintChild(child!, offset);
-          return;
-        }
-        _transform.layer = context.pushTransform(
-          needsCompositing,
-          offset,
-          _matrixFor(rect),
-          (context, offset) => context.paintChild(child!, offset),
-          oldLayer: _transform.layer,
-        );
-      },
-      oldLayer: _clip.layer,
-    );
+    ) {
+      if (!transformChild) {
+        _transform.layer = null;
+        context.paintChild(child!, offset);
+        return;
+      }
+      _transform.layer = context.pushTransform(
+        needsCompositing,
+        offset,
+        _matrixFor(rect),
+        (context, offset) => context.paintChild(child!, offset),
+        oldLayer: _transform.layer,
+      );
+    }, oldLayer: _clip.layer);
   }
 
   @override

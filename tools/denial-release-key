@@ -21,6 +21,8 @@ created_public_key=0
 signing_cleanup_root=''
 signing_cleanup_tag=''
 signing_cleanup_tag_created=0
+signing_root=''
+signing_fingerprint=''
 
 fail() {
   printf 'denial-release-key: %s\n' "$*" >&2
@@ -33,6 +35,7 @@ Usage:
   tools/denial-release-key create BACKUP_DIRECTORY RECOVERY_FILE
   tools/denial-release-key verify-backup BACKUP_ARCHIVE RECOVERY_FILE
   tools/denial-release-key sign-tag TAG BACKUP_ARCHIVE RECOVERY_FILE
+  tools/denial-release-key sign-file FILE BACKUP_ARCHIVE RECOVERY_FILE
   tools/denial-release-key status
 
 create generates a five-year certification key and a one-year release-signing
@@ -52,6 +55,10 @@ the identity and verify it periodically.
 sign-tag temporarily opens the encrypted backup, imports only its signing
 subkey, creates and verifies one annotated version tag at clean local main,
 then erases the temporary keyring. It does not push the tag.
+
+sign-file opens the backup the same way and writes FILE.asc, FILE
+clear-signed, verified against packaging/arch/denial-repo-key.asc alone:
+the phones' signed list of boot images (Phonewave's image/publish).
 EOF
 }
 
@@ -481,44 +488,42 @@ verify_backup() {
   printf 'Backup verified for %s.\n' "$expected_fingerprint"
 }
 
-sign_release_tag() {
-  local archive
+cleanup_signing() {
+  local exit_status=$?
+  local cleanup_root="${signing_cleanup_root:-}"
+  local cleanup_tag="${signing_cleanup_tag:-}"
+  local cleanup_tag_created="${signing_cleanup_tag_created:-0}"
+
+  gpgconf --kill all >/dev/null 2>&1 || true
+  if ((exit_status != 0 && cleanup_tag_created)); then
+    git -C "$ROOT" tag --delete "$cleanup_tag" >/dev/null 2>&1 || true
+  fi
+  if [[ "$cleanup_root" == /tmp/denial-release-tag.* ]]; then
+    rm -rf --one-file-system -- "$cleanup_root"
+  fi
+  return "$exit_status"
+}
+
+# Opens the encrypted backup and imports only its signing subkey into a
+# temporary keyring, ready to sign without a prompt: sets GNUPGHOME,
+# signing_root and signing_fingerprint. The caller traps cleanup_signing
+# on EXIT first, which erases it.
+open_signing_key() {
+  local archive="$1"
+  local recovery_file="$2"
   local archive_passphrase
-  local branch
-  local expected_fingerprint
   local key_passphrase
   local keygrip
   local preset_passphrase=''
-  local recovery_file
-  local signing_root
-  local tag_name
 
-  (($# == 3)) \
-    || fail 'sign-tag requires TAG, BACKUP_ARCHIVE, and RECOVERY_FILE'
-  tag_name="$1"
-  archive="$2"
-  recovery_file="$3"
-  [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-    || fail 'tag must have the form vMAJOR.MINOR.PATCH'
   [[ -f "$archive" ]] || fail "backup archive is missing: $archive"
   [[ -f "$recovery_file" ]] \
     || fail "recovery file is missing: $recovery_file"
-
-  for command_name in bsdtar git gpg gpg-connect-agent gpgconf mktemp sha256sum; do
+  for command_name in bsdtar gpg gpg-connect-agent gpgconf mktemp sha256sum; do
     require_command "$command_name"
   done
-  branch="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD || true)"
-  [[ "$branch" == main ]] || fail "current branch is $branch, expected main"
-  [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=normal)" ]] \
-    || fail 'refusing to sign a tag from a dirty checkout'
-  [[ "$(git -C "$ROOT" rev-parse HEAD)" \
-    == "$(git -C "$ROOT" rev-parse refs/remotes/origin/main)" ]] \
-    || fail 'local main does not exactly match origin/main'
-  if git -C "$ROOT" show-ref --verify --quiet "refs/tags/${tag_name}"; then
-    fail "tag already exists: $tag_name"
-  fi
 
-  expected_fingerprint="$(
+  signing_fingerprint="$(
     read_recovery_value DENIAL_RELEASE_KEY_FINGERPRINT "$recovery_file"
   )"
   archive_passphrase="$(
@@ -527,7 +532,7 @@ sign_release_tag() {
   key_passphrase="$(
     read_recovery_value SIGNING_KEY_PASSPHRASE "$recovery_file"
   )"
-  [[ "$expected_fingerprint" =~ ^[0-9A-F]{40,64}$ ]] \
+  [[ "$signing_fingerprint" =~ ^[0-9A-F]{40,64}$ ]] \
     || fail 'recovery file contains no valid fingerprint'
   [[ "$archive_passphrase" =~ ^[A-Za-z0-9+/=]+$ ]] \
     || fail 'recovery file contains no valid backup passphrase'
@@ -535,6 +540,7 @@ sign_release_tag() {
     || fail 'recovery file contains no valid signing-key passphrase'
 
   signing_root="$(mktemp -d /tmp/denial-release-tag.XXXXXX)"
+  signing_cleanup_root="$signing_root"
   export GNUPGHOME="${signing_root}/gnupg"
   install -d -m 0700 "$GNUPGHOME" "${signing_root}/kit"
   printf '%s\n' "$archive_passphrase" >"${signing_root}/archive-passphrase"
@@ -542,26 +548,6 @@ sign_release_tag() {
   chmod 0600 \
     "${signing_root}/archive-passphrase" \
     "${signing_root}/key-passphrase"
-  signing_cleanup_root="$signing_root"
-  signing_cleanup_tag="$tag_name"
-  signing_cleanup_tag_created=0
-
-  cleanup_signing() {
-    local exit_status=$?
-    local cleanup_root="${signing_cleanup_root:-}"
-    local cleanup_tag="${signing_cleanup_tag:-}"
-    local cleanup_tag_created="${signing_cleanup_tag_created:-0}"
-
-    gpgconf --kill all >/dev/null 2>&1 || true
-    if ((exit_status != 0 && cleanup_tag_created)); then
-      git -C "$ROOT" tag --delete "$cleanup_tag" >/dev/null 2>&1 || true
-    fi
-    if [[ "$cleanup_root" == /tmp/denial-release-tag.* ]]; then
-      rm -rf --one-file-system -- "$cleanup_root"
-    fi
-    return "$exit_status"
-  }
-  trap cleanup_signing EXIT
 
   gpg \
     --batch \
@@ -577,7 +563,7 @@ sign_release_tag() {
     sha256sum --check --strict --quiet SHA256SUMS
   )
   [[ "$(public_key_fingerprint "${signing_root}/kit/public-key.asc")" \
-    == "$expected_fingerprint" ]] \
+    == "$signing_fingerprint" ]] \
     || fail 'backup public key does not match the recovery fingerprint'
   gpg --batch --import "${signing_root}/kit/public-key.asc"
   gpg \
@@ -612,15 +598,53 @@ sign_release_tag() {
       --with-colons \
       --with-keygrip \
       --list-secret-keys \
-      "$expected_fingerprint" \
+      "$signing_fingerprint" \
       | awk -F: '$1 == "grp" { print $10 }'
   )
+  archive_passphrase=''
+  key_passphrase=''
+  unset archive_passphrase key_passphrase
+}
+
+sign_release_tag() {
+  local archive
+  local branch
+  local recovery_file
+  local tag_name
+
+  (($# == 3)) \
+    || fail 'sign-tag requires TAG, BACKUP_ARCHIVE, and RECOVERY_FILE'
+  tag_name="$1"
+  archive="$2"
+  recovery_file="$3"
+  [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail 'tag must have the form vMAJOR.MINOR.PATCH'
+  [[ -f "$archive" ]] || fail "backup archive is missing: $archive"
+  [[ -f "$recovery_file" ]] \
+    || fail "recovery file is missing: $recovery_file"
+
+  require_command git
+  branch="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD || true)"
+  [[ "$branch" == main ]] || fail "current branch is $branch, expected main"
+  [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=normal)" ]] \
+    || fail 'refusing to sign a tag from a dirty checkout'
+  [[ "$(git -C "$ROOT" rev-parse HEAD)" \
+    == "$(git -C "$ROOT" rev-parse refs/remotes/origin/main)" ]] \
+    || fail 'local main does not exactly match origin/main'
+  if git -C "$ROOT" show-ref --verify --quiet "refs/tags/${tag_name}"; then
+    fail "tag already exists: $tag_name"
+  fi
+
+  signing_cleanup_tag="$tag_name"
+  signing_cleanup_tag_created=0
+  trap cleanup_signing EXIT
+  open_signing_key "$archive" "$recovery_file"
 
   git -C "$ROOT" \
     -c gpg.program=gpg \
     tag \
     --sign \
-    --local-user "$expected_fingerprint" \
+    --local-user "$signing_fingerprint" \
     --message "Denial ${tag_name#v}" \
     "$tag_name"
   signing_cleanup_tag_created=1
@@ -632,15 +656,61 @@ sign_release_tag() {
   signing_root=''
   signing_cleanup_root=''
   signing_cleanup_tag=''
-  archive_passphrase=''
-  key_passphrase=''
-  unset archive_passphrase key_passphrase
 
   printf '%s\n' \
     "Signed tag created and verified: $tag_name" \
     "Source commit: $(git -C "$ROOT" rev-parse "${tag_name}^{commit}")" \
-    "Signer: $expected_fingerprint" \
+    "Signer: $signing_fingerprint" \
     "Review it, then push explicitly with: git push origin $tag_name"
+}
+
+# Writes FILE.asc, FILE clear-signed with the release key, and checks it
+# against the tracked public key alone: what image/publish puts beside the
+# phones' boot images as their signed list.
+sign_file() {
+  local archive
+  local file
+  local recovery_file
+  local check_root
+
+  (($# == 3)) \
+    || fail 'sign-file requires FILE, BACKUP_ARCHIVE, and RECOVERY_FILE'
+  file="$1"
+  archive="$2"
+  recovery_file="$3"
+  [[ -f "$file" ]] || fail "no such file: $file"
+  [[ -f "$PUBLIC_KEY_PATH" ]] || fail "public key is missing: $PUBLIC_KEY_PATH"
+  require_command gpgv
+
+  signing_cleanup_tag=''
+  signing_cleanup_tag_created=0
+  trap cleanup_signing EXIT
+  open_signing_key "$archive" "$recovery_file"
+  rm -f -- "${file}.asc"
+  gpg \
+    --batch \
+    --yes \
+    --local-user "$signing_fingerprint" \
+    --output "${file}.asc" \
+    --clearsign \
+    "$file"
+
+  # Verified as a phone does: gpgv with this key and nothing else.
+  check_root="${signing_root}/check"
+  install -d -m 0700 "$check_root"
+  gpg --batch --quiet --homedir "$check_root" --output "${check_root}/key.gpg" \
+    --dearmor "$PUBLIC_KEY_PATH"
+  gpgv --homedir "$check_root" --keyring "${check_root}/key.gpg" \
+    --output "${check_root}/signed" "${file}.asc" 2>/dev/null \
+    || { rm -f -- "${file}.asc"; fail 'the signature does not verify'; }
+  cmp -s "${check_root}/signed" "$file" \
+    || { rm -f -- "${file}.asc"; fail 'the signed text differs from the file'; }
+
+  cleanup_signing
+  trap - EXIT
+  signing_root=''
+  signing_cleanup_root=''
+  printf '%s\n' "Signed and verified: ${file}.asc" "Signer: $signing_fingerprint"
 }
 
 show_status() {
@@ -683,6 +753,10 @@ case "${1:-}" in
   sign-tag)
     shift
     sign_release_tag "$@"
+    ;;
+  sign-file)
+    shift
+    sign_file "$@"
     ;;
   status)
     (($# == 1)) || fail 'status takes no arguments'

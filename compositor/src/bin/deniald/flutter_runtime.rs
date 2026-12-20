@@ -135,6 +135,12 @@ const BRIGHTNESS_CHANNEL: &CStr = c"denial/brightness";
 const BRIGHTNESS_STATE_CHANNEL: &CStr = c"denial/brightness_state";
 const FLASHLIGHT_CHANNEL: &CStr = c"denial/flashlight";
 const FLASHLIGHT_STATE_CHANNEL: &CStr = c"denial/flashlight_state";
+/// The shell asks for an XDG activation token (a request id, u64 LE) before
+/// it asks an app to show itself, as a tray click does; deniald answers on
+/// [`ACTIVATION_TOKEN_STATE_CHANNEL`] with the id and the token.
+const ACTIVATION_TOKEN_CHANNEL: &CStr = c"denial/activation_token";
+const ACTIVATION_TOKEN_STATE_CHANNEL: &CStr = c"denial/activation_token_state";
+const MAX_PENDING_ACTIVATION_TOKENS: usize = 8;
 const SOFTWARE_DIMMING_CHANNEL: &CStr = c"denial/software_dimming";
 const SOFTWARE_DIMMING_STATE_CHANNEL: &CStr = c"denial/software_dimming_state";
 const WINDOW_CLOSE_COMPLETE_CHANNEL: &CStr = c"denial/window_close_complete";
@@ -567,6 +573,7 @@ pub struct FlutterRuntime {
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,
     pending_brightness_requests: VecDeque<super::system_controls::BrightnessRequest>,
     pending_flashlight_requests: VecDeque<super::system_controls::FlashlightRequest>,
+    pending_activation_tokens: VecDeque<u64>,
     pending_software_dimming_requests: VecDeque<super::gamma_control::SoftwareDimmingRequest>,
     pending_ui_development_commands: VecDeque<super::ui_development::UiDevelopmentCommand>,
     pub(super) input_deck_commands: VecDeque<super::input_deck::Command>,
@@ -757,6 +764,15 @@ impl FlutterRuntime {
             .register_output_overlays(output_id, render_view_id, overlays)
     }
 
+    pub(super) fn register_output_underlay(
+        &self,
+        render_view_id: RenderViewId,
+        underlay: &Dmabuf,
+    ) -> bool {
+        self.handler
+            .register_output_underlay(render_view_id, underlay)
+    }
+
     pub(super) fn screens_off(&self) -> bool {
         self.outputs_visible == Some(false)
     }
@@ -917,6 +933,66 @@ impl FlutterRuntime {
         );
         self.stage_changed_textures();
         self.handler.try_replay_retained(output, request)
+    }
+
+    /// Audit-only diagnostic explaining why `try_replay_retained_scene` declined.
+    pub(super) fn diagnose_retained_replay_decline(
+        &self,
+        output: OutputId,
+        dirty_textures: &[i64],
+    ) -> &'static str {
+        if dirty_textures.is_empty() {
+            return "empty_dirty";
+        }
+        if !self.kms_frame_clock_enabled {
+            return "no_kms_clock";
+        }
+        if self.output_rotation_animation_active() {
+            return "rotation";
+        }
+        if self.handler.has_pending_vsync() {
+            return "pending_vsync";
+        }
+        if self
+            .lock_frame_gate
+            .render_token(self.authentication.locked_epoch())
+            != 0
+        {
+            return "lock_gate";
+        }
+        if self.fingerprint_scene.render_epoch(output) != 0 {
+            return "fp_epoch";
+        }
+        if !self.handler.output_target_available(output) {
+            return "target_unavail";
+        }
+        if self.handler.has_ready_frame_for(output) {
+            return "has_ready_frame";
+        }
+        let Some(view_id) = self
+            .render_outputs
+            .iter()
+            .find(|candidate| candidate.output_id == output)
+            .map(|candidate| candidate.render_view_id.get())
+        else {
+            return "no_view";
+        };
+        for &texture_id in dirty_textures {
+            if texture_id == cursor_scene::TEXTURE
+                || texture_id == cursor_scene::ARTWORK
+                || self.cursor_texture_ids.contains(&texture_id)
+            {
+                return "cursor_tex";
+            }
+            if !self.registered_external_textures.contains(&texture_id) {
+                return "unregistered_tex";
+            }
+            if !self.texture_exclusive_to_output(texture_id, output) {
+                return "not_exclusive_tex";
+            }
+        }
+        self.handler
+            .diagnose_can_replay_retained(output, view_id, dirty_textures)
     }
 }
 

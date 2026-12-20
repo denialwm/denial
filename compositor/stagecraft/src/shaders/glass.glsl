@@ -62,18 +62,20 @@ struct Glass {
   // A blur turned off the target's axes: it covers `shape`, not all of
   // `quad`.
   uint shaped_blur;
-  uint pad0;
-  uint pad1;
+  // Premultiplied additive RGB bias applied with `frost_scale` when reusing a
+  // cached frost across an animating uniform translucent scrim (0 otherwise).
+  float frost_bias_r;
+  float frost_bias_g;
   // Frozen glass: drawn over the material within its shape, premultiplied;
   // zero otherwise.
   vec4 overlay;
   // Fades the material under the overlay; 1 for every other material.
   float material_opacity;
   uint color_identity;
-  // Linear brightness multiplier applied to sampled frost RGB when reusing a
-  // cached frost across an animating uniform black dim scrim (1.0 otherwise).
+  // Linear RGB multiplier applied to sampled frost RGB when reusing a cached
+  // frost across an animating uniform translucent scrim (1.0 otherwise).
   float frost_scale;
-  uint pad3;
+  float frost_bias_b;
   // Flat-interior half-extents: xy = half_size - max(bevel, 2),
   // zw = half_size - max_clamped_radius.
   vec4 interior;

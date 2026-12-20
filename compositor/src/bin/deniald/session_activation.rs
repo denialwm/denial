@@ -7,10 +7,22 @@ const GRAPHICAL_SESSION_TARGET: &str = "graphical-session.target";
 const SYSTEMD_DBUS_NAME: &str = "org.freedesktop.systemd1";
 
 const PORTAL_DBUS_NAME: &str = "org.freedesktop.impl.portal.desktop.denial";
+/// PipeWire's session manager by the alias every one of them takes.
+const AUDIO_SESSION_MANAGER: &str = "pipewire-session-manager.service";
+
+/// The session's programs read the person's files, so while an encrypted
+/// home is locked they wait: these say what started late.
+static TARGET_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PORTAL_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Start Denial's portal through D-Bus activation, systemd or not, off the
-/// frame loop: it connects back to deniald before it owns its names.
+/// frame loop: it connects back to deniald before it owns its names. While
+/// an encrypted home is locked it starts with the unlock instead.
 pub(super) fn start_portal() {
+    if crate::authentication::home_key::locked() {
+        PORTAL_DEFERRED.store(true, std::sync::atomic::Ordering::Release);
+        return;
+    }
     let started = std::thread::Builder::new()
         .name("portal-start".to_owned())
         .spawn(|| {
@@ -27,6 +39,60 @@ pub(super) fn start_portal() {
     if let Err(error) = started {
         warn!(%error, "could not start the portal");
     }
+}
+
+/// The PIN unlocked the encrypted home that was locked when Denial started.
+/// The user manager reloads so the person's own units and autostart entries
+/// exist, PipeWire's session manager, which ran before it could read their
+/// volumes and devices, restarts, and the session target and the portal
+/// start. Off the frame loop.
+pub(super) fn start_unlocked_session() {
+    use std::sync::atomic::Ordering;
+    let target = TARGET_DEFERRED.swap(false, Ordering::AcqRel);
+    if PORTAL_DEFERRED.swap(false, Ordering::AcqRel) {
+        start_portal();
+    }
+    if !target {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("session-start".to_owned())
+        .spawn(|| {
+            let result = crate::bus::blocking_session()
+                .map_err(Box::<dyn Error>::from)
+                .and_then(|connection| start_unlocked_target(&connection));
+            if let Err(error) = result {
+                warn!(%error, "could not start the session after the home unlocked");
+            }
+        });
+    if let Err(error) = started {
+        warn!(%error, "could not start the session after the home unlocked");
+    }
+}
+
+fn start_unlocked_target(connection: &zbus::blocking::Connection) -> Result<(), Box<dyn Error>> {
+    let manager = uncached_proxy(
+        connection,
+        SYSTEMD_DBUS_NAME,
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+    )?;
+    let reloaded: Result<(), zbus::Error> = manager.call("Reload", &());
+    if let Err(error) = reloaded {
+        warn!(%error, "could not reload the user manager after the home unlocked");
+    }
+    let restarted: Result<zbus::zvariant::OwnedObjectPath, zbus::Error> =
+        manager.call("TryRestartUnit", &(AUDIO_SESSION_MANAGER, "replace"));
+    if let Err(error) = restarted {
+        warn!(%error, "could not restart PipeWire's session manager after the home unlocked");
+    }
+    let job = start_systemd_graphical_session(connection)?;
+    info!(
+        target = DENIAL_SESSION_TARGET,
+        job = %job,
+        "queued the graphical-session target after the home unlocked"
+    );
+    Ok(())
 }
 
 pub(super) fn preserves_predecessor_kms_state(
@@ -402,6 +468,15 @@ pub(super) fn publish_session_activation_environment(
     update_systemd_activation_environment(&connection, &environment).map_err(|error| {
         format!("could not publish the session environment to systemd: {error}")
     })?;
+    if crate::authentication::home_key::locked() {
+        TARGET_DEFERRED.store(true, std::sync::atomic::Ordering::Release);
+        info!(
+            wayland_display = ?wayland_display,
+            target = DENIAL_SESSION_TARGET,
+            "published the compositor session; its graphical-session target waits for the encrypted home"
+        );
+        return Ok(SessionActivation::Systemd(restore));
+    }
     let job = match start_systemd_graphical_session(&connection) {
         Ok(job) => job,
         Err(start_error) => {

@@ -22,7 +22,9 @@ mediump vec4 sampleFrost(vec2 target) {
   // One level: no derivatives, so it may run in non-uniform control flow.
   const mediump vec4 s = textureLod(
       frost_texture, clamp(uv, GLASS_PUSHED.frost_limits.xy, GLASS_PUSHED.frost_limits.zw), 0.0);
-  return vec4(s.rgb * GLASS.frost_scale, s.a);
+  const mediump vec3 bias =
+      vec3(GLASS.frost_bias_r, GLASS.frost_bias_g, GLASS.frost_bias_b);
+  return vec4(clamp(s.rgb * GLASS.frost_scale + bias * s.a, vec3(0.0), vec3(s.a)), s.a);
 }
 
 #include "glass_color.glsl"

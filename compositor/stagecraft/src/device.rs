@@ -292,6 +292,12 @@ const _: () = {
 /// Embedded SPIR-V for the fused compute frost shader (`frost_fused.comp`).
 const FROST_FUSED_SPV: &[u8] = include_bytes!("shaders/frost_fused.comp.spv");
 
+/// Embedded SPIR-V for the zero-apron compute downsample shader (`frost_downsample.comp`).
+const FROST_DOWNSAMPLE_SPV: &[u8] = include_bytes!("shaders/frost_downsample.comp.spv");
+
+/// Embedded SPIR-V for the stacked frost chaining compute shader (`frost_chain.comp`).
+const FROST_CHAIN_SPV: &[u8] = include_bytes!("shaders/frost_chain.comp.spv");
+
 /// Embedded SPIR-V for the backdrop sample shader (`backdrop_sample.comp`).
 const BACKDROP_SAMPLE_SPV: &[u8] = include_bytes!("shaders/backdrop_sample.comp.spv");
 
@@ -313,6 +319,8 @@ fn shaders_spv_hash() -> u64 {
         mix(spec.frag_spv);
     }
     mix(FROST_FUSED_SPV);
+    mix(FROST_DOWNSAMPLE_SPV);
+    mix(FROST_CHAIN_SPV);
     mix(BACKDROP_SAMPLE_SPV);
     h
 }
@@ -416,7 +424,7 @@ pub(super) struct DownsamplePass {
 const _: () = assert!(std::mem::size_of::<DownsamplePass>() == 40);
 
 /// The fused compute frost pass's push constants (`FrostFusedPass` in
-/// `frost_fused.comp`): 64 bytes.
+/// `frost_fused.comp`): 112 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrostFusedPass {
@@ -430,10 +438,53 @@ pub(super) struct FrostFusedPass {
     pub(super) sigma_y: f32,
     pub(super) rx: u32,
     pub(super) ry: u32,
-    pub(super) _pad: u32,
+    pub(super) flags: u32,
+    pub(super) uv_limits: [f32; 4],
+    pub(super) strip: [f32; 4],
+    pub(super) strip_texel: [f32; 2],
+    pub(super) _pad2: [u32; 2],
 }
 
-const _: () = assert!(std::mem::size_of::<FrostFusedPass>() == 64);
+const _: () = assert!(std::mem::size_of::<FrostFusedPass>() == 112);
+
+/// Push constants for `frost_downsample.comp`: 96 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrostDownsamplePass {
+    pub(super) origin: [f32; 2],
+    pub(super) pixel_step: [f32; 2],
+    pub(super) tap_step: [f32; 2],
+    pub(super) out_size: [u32; 2],
+    pub(super) taps: [u32; 2],
+    pub(super) inv_count: f32,
+    pub(super) flags: u32,
+    pub(super) uv_limits: [f32; 4],
+    pub(super) strip: [f32; 4],
+    pub(super) strip_texel: [f32; 2],
+    pub(super) _pad2: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<FrostDownsamplePass>() == 96);
+
+/// Push constants for `frost_chain.comp`: 120 bytes (within 128-byte core min).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrostChainPass {
+    pub(super) parent_limits: [f32; 4],
+    pub(super) color_r: [f32; 4],
+    pub(super) color_g: [f32; 4],
+    pub(super) color_b: [f32; 4],
+    pub(super) overlay: [f32; 4],
+    pub(super) origin: [f32; 2],
+    pub(super) pixel_step: [f32; 2],
+    pub(super) out_size: [u32; 2],
+    pub(super) sigma_x: f32,
+    pub(super) sigma_y: f32,
+    pub(super) rx_ry_flags: u32,
+    pub(super) mat_scale: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<FrostChainPass>() == 120);
 
 /// The backdrop sample shader's push constants (`SamplePass` in
 /// `backdrop_sample.comp`): 48 bytes.
@@ -1075,15 +1126,20 @@ pub(super) struct GpuInner {
     bindless_descriptor_pool: vk::DescriptorPool,
     /// Optional async upload queue + Vulkan 1.2 timeline semaphores.
     upload_queue: Option<UploadQueue>,
-    /// Push-descriptor set layout and pipeline layout for the fused compute
-    /// frost shader (`frost_fused.comp`): binding 0 sampled target, binding 1
-    /// storage frost tile, 64-byte compute push constants.
+    /// Push-descriptor set layout and pipeline layout shared by the compute
+    /// frost shaders (`frost_fused.comp`, `frost_downsample.comp`,
+    /// `frost_chain.comp`): binding 0 sampled source, binding 1 storage frost
+    /// tile, 120-byte compute push constants.
     frost_compute_set_layout: vk::DescriptorSetLayout,
     pub(super) frost_compute_layout: vk::PipelineLayout,
-    /// Shader module for `frost_fused.comp` (also stored in `unique_modules`).
+    /// Shader modules for compute frost shaders (also stored in `unique_modules`).
     frost_compute_module: vk::ShaderModule,
-    /// Lazily created compute pipeline for `frost_fused.comp`.
+    frost_downsample_module: vk::ShaderModule,
+    frost_chain_module: vk::ShaderModule,
+    /// Lazily created compute pipelines for compute frost shaders.
     frost_compute_pipeline: Mutex<vk::Pipeline>,
+    frost_downsample_pipeline: Mutex<vk::Pipeline>,
+    frost_chain_pipeline: Mutex<vk::Pipeline>,
     /// Push-descriptor set layout and pipeline layout of the backdrop sample
     /// shader (`backdrop_sample.comp`): binding 0 sampled frost, binding 1
     /// the frame's sample buffer, `SamplePass` push constants.
@@ -1175,6 +1231,16 @@ impl Drop for GpuInner {
                 vk::Pipeline::null(),
             );
             self.device.destroy_pipeline(compute_pipeline, None);
+            let downsample_pipeline = std::mem::replace(
+                &mut *lock(&self.frost_downsample_pipeline),
+                vk::Pipeline::null(),
+            );
+            self.device.destroy_pipeline(downsample_pipeline, None);
+            let chain_pipeline = std::mem::replace(
+                &mut *lock(&self.frost_chain_pipeline),
+                vk::Pipeline::null(),
+            );
+            self.device.destroy_pipeline(chain_pipeline, None);
             let sample_pipeline =
                 std::mem::replace(&mut *lock(&self.sample_pipeline), vk::Pipeline::null());
             self.device.destroy_pipeline(sample_pipeline, None);
@@ -1453,9 +1519,14 @@ impl Gpu {
         let timeline_semaphores = supported12.timeline_semaphore == vk::TRUE;
         let upload_choice = select_upload_queue_family(family, &families, timeline_semaphores);
         // The driver reports every memory object to the ledger, for the
-        // log's memory breakdown (memory_ledger.rs).
-        let ledger = (reports && supported_reports.device_memory_report == vk::TRUE)
-            .then(|| Box::new(MemoryLedger::new(&memory)));
+        // log's memory breakdown (memory_ledger.rs). Turnip before Mesa
+        // 26.3.0 reads a null BO when it reports lazily allocated memory,
+        // which Impeller allocates, and crashes (#392).
+        let broken_reports = props12.driver_id == vk::DriverId::MESA_TURNIP
+            && properties.driver_version < vk::make_api_version(0, 26, 3, 0);
+        let ledger =
+            (reports && supported_reports.device_memory_report == vk::TRUE && !broken_reports)
+                .then(|| Box::new(MemoryLedger::new(&memory)));
         if ledger.is_some() {
             device_extensions.push(ash::ext::device_memory_report::NAME);
         }
@@ -1582,7 +1653,11 @@ impl Gpu {
             frost_compute_set_layout: vk::DescriptorSetLayout::null(),
             frost_compute_layout: vk::PipelineLayout::null(),
             frost_compute_module: vk::ShaderModule::null(),
+            frost_downsample_module: vk::ShaderModule::null(),
+            frost_chain_module: vk::ShaderModule::null(),
             frost_compute_pipeline: Mutex::new(vk::Pipeline::null()),
+            frost_downsample_pipeline: Mutex::new(vk::Pipeline::null()),
+            frost_chain_pipeline: Mutex::new(vk::Pipeline::null()),
             sample_set_layout: vk::DescriptorSetLayout::null(),
             sample_layout: vk::PipelineLayout::null(),
             sample_module: vk::ShaderModule::null(),
@@ -1660,7 +1735,6 @@ impl Gpu {
         Ok(Self(Arc::new(inner)))
     }
 
-    #[cfg(test)]
     pub(super) fn bindless_slots(&self) -> u32 {
         self.0.bindless_slots
     }
@@ -1858,7 +1932,7 @@ impl GpuInner {
             let compute_sets = [self.frost_compute_set_layout];
             let compute_constants = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(std::mem::size_of::<FrostFusedPass>() as u32)];
+                .size(std::mem::size_of::<FrostChainPass>() as u32)];
             self.frost_compute_layout = self
                 .device
                 .create_pipeline_layout(
@@ -2006,6 +2080,8 @@ impl GpuInner {
                 self.modules[program as usize] = (v, f);
             }
             self.frost_compute_module = module("frost_fused.comp", FROST_FUSED_SPV)?;
+            self.frost_downsample_module = module("frost_downsample.comp", FROST_DOWNSAMPLE_SPV)?;
+            self.frost_chain_module = module("frost_chain.comp", FROST_CHAIN_SPV)?;
             self.sample_module = module("backdrop_sample.comp", BACKDROP_SAMPLE_SPV)?;
             self.command_pool = d
                 .create_command_pool(
@@ -2128,16 +2204,20 @@ impl GpuInner {
         }
     }
 
-    /// Lazily created compute pipeline for the single-dispatch fused frost
-    /// shader (`frost_fused.comp`).
-    pub(super) fn frost_compute_pipeline(&self) -> Result<vk::Pipeline> {
-        let mut slot = lock(&self.frost_compute_pipeline);
-        if *slot != vk::Pipeline::null() {
-            return Ok(*slot);
+    /// Lazily creates a compute pipeline using `self.frost_compute_layout`.
+    fn get_or_create_frost_pipeline(
+        &self,
+        slot: &Mutex<vk::Pipeline>,
+        module: vk::ShaderModule,
+        label: &'static str,
+    ) -> Result<vk::Pipeline> {
+        let mut guard = lock(slot);
+        if *guard != vk::Pipeline::null() {
+            return Ok(*guard);
         }
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(self.frost_compute_module)
+            .module(module)
             .name(c"main");
         let create = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
@@ -2147,10 +2227,40 @@ impl GpuInner {
             self.device
                 .create_compute_pipelines(self.pipeline_cache, &[create], None)
         }
-        .map_err(|(_, e)| vk_error("frost compute pipeline", e))?[0];
+        .map_err(|(_, e)| vk_error(label, e))?[0];
         self.pipeline_cache_dirty.store(true, Ordering::Release);
-        *slot = pipeline;
+        *guard = pipeline;
         Ok(pipeline)
+    }
+
+    /// Lazily created compute pipeline for the fused LDS frost shader
+    /// (`frost_fused.comp`).
+    pub(super) fn frost_compute_pipeline(&self) -> Result<vk::Pipeline> {
+        self.get_or_create_frost_pipeline(
+            &self.frost_compute_pipeline,
+            self.frost_compute_module,
+            "frost compute pipeline",
+        )
+    }
+
+    /// Lazily created compute pipeline for the zero-apron compute downsample
+    /// shader (`frost_downsample.comp`).
+    pub(super) fn frost_downsample_pipeline(&self) -> Result<vk::Pipeline> {
+        self.get_or_create_frost_pipeline(
+            &self.frost_downsample_pipeline,
+            self.frost_downsample_module,
+            "frost downsample compute pipeline",
+        )
+    }
+
+    /// Lazily created compute pipeline for stacked frost-to-frost chaining
+    /// (`frost_chain.comp`).
+    pub(super) fn frost_chain_pipeline(&self) -> Result<vk::Pipeline> {
+        self.get_or_create_frost_pipeline(
+            &self.frost_chain_pipeline,
+            self.frost_chain_module,
+            "frost chain compute pipeline",
+        )
     }
 
     /// The backdrop sample pipeline (`backdrop_sample.comp`), created the
@@ -3512,6 +3622,39 @@ pub(super) fn same_layers(a: &Option<Layers>, b: &Option<Layers>) -> bool {
     }
 }
 
+/// Chained frost descriptor: derives a fresh stacked material's frost directly
+/// from an earlier covering opaque-flat material's frost tile.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FrostChain {
+    /// Step index of the earlier covering opaque-flat `Step::Material`.
+    pub(super) parent_step: usize,
+    /// Glass record index of the parent `Step::Material`, used to remap
+    /// `parent_step` if `cull_after_frosts` removes or splits earlier steps.
+    pub(super) parent_record: u32,
+    /// Premultiplied uniform translucent overlay above the parent's flat pass
+    /// (`[0.0; 4]` when none).
+    pub(super) extra_overlay: [f32; 4],
+}
+
+/// Direct compute frost source: samples a covering opaque client window or
+/// image directly via `frost_downsample.comp` / `frost_fused.comp` without
+/// rendering the source into the render target or backdrop buffer first.
+#[derive(Clone)]
+pub(super) struct DirectFrostSource {
+    pub(super) image: Arc<Image>,
+    /// Linear mapping from Stagecraft bottom-up target pixels `(tx, ty)` to
+    /// normalized source UV: `u = origin[0] + tx * scale[0]`,
+    /// `v = origin[1] + ty * scale[1]`.
+    pub(super) origin: [f32; 2],
+    pub(super) scale: [f32; 2],
+    /// Normalized clamp bounds `[min_u, min_v, max_u, max_v]`.
+    pub(super) uv_limits: [f32; 4],
+    /// Optional inset backing strip in normalized UV space + fill texel center.
+    pub(super) strip: Option<([f32; 4], [f32; 2])>,
+    /// Force output alpha to 1.0 (opaque client surface in an alpha format).
+    pub(super) force_opaque: bool,
+}
+
 /// A material: its frost (made first when `fresh`), then its glass record.
 pub(super) struct MaterialStep {
     /// Index of its glass record; also its order among the frame's
@@ -3535,6 +3678,14 @@ pub(super) struct MaterialStep {
     /// When set, this material shares the frost made by an earlier leader
     /// material (record index) in the same `BackdropGroup`.
     pub(super) shared_with_leader: Option<u32>,
+    /// When set on a fresh material, computes its frost directly from an
+    /// earlier covering opaque-flat material's frost tile (`frost_chain.comp`),
+    /// avoiding a target render-pass split and full-resolution downsample.
+    pub(super) chain_from: Option<FrostChain>,
+    /// When set on a fresh material, computes its frost directly from a single
+    /// covering opaque client or underlay image (`frost_downsample.comp` /
+    /// `frost_fused.comp`) without drawing that source to the target first.
+    pub(super) direct_source: Option<DirectFrostSource>,
     /// Target-space visible scissor rects set by `cull_after_frosts` when a
     /// cached material is partially covered by opaque cached glass above it.
     /// Empty means unclipped (draw the whole material).
@@ -3564,6 +3715,15 @@ pub(super) struct WindowDraw {
 pub(super) struct Repair<'a> {
     pub(super) source: &'a Arc<Image>,
     pub(super) rects: &'a [[i32; 4]],
+}
+
+/// Optional static underlay plane pass: bakes `steps[0..split_step]` into
+/// `image` once when `bake` is true, and skips `steps[0..split_step]` when
+/// drawing into the transparent overlay target.
+pub(super) struct UnderlayPass<'a> {
+    pub(super) image: &'a Arc<Image>,
+    pub(super) split_step: usize,
+    pub(super) bake: bool,
 }
 
 /// Specialized pipelines a submission remembers; past these it asks the
@@ -3669,7 +3829,7 @@ pub(super) unsafe fn push_compute_constants<T: Copy>(
     layout: vk::PipelineLayout,
     value: &T,
 ) {
-    debug_assert!(std::mem::size_of::<T>() <= std::mem::size_of::<FrostFusedPass>());
+    debug_assert!(std::mem::size_of::<T>() <= std::mem::size_of::<FrostChainPass>());
     // SAFETY: upheld by caller; `value` is a live reference of size `size_of::<T>()`.
     unsafe {
         let bytes = std::slice::from_raw_parts(
@@ -3780,7 +3940,10 @@ unsafe fn record_merges(
                 )
                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
                 .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                )
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
             }
         }));
@@ -4107,6 +4270,7 @@ struct RecordScratch {
     frost_done: Vec<bool>,
     written: Vec<[i32; 4]>,
     batch_materials: Vec<usize>,
+    chained_materials: Vec<usize>,
     material_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
     merge_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
     upload_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -4834,6 +4998,7 @@ impl Frame {
             &[],
             area,
             from,
+            None,
             backdrop,
             repair,
             &[],
@@ -4841,6 +5006,7 @@ impl Frame {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_with_shapes(
         &mut self,
@@ -4863,6 +5029,67 @@ impl Frame {
         look_uploads: &[LookUpload],
         area: [i32; 4],
         from: u32,
+        cover_strip: Option<(u32, [i32; 4])>,
+        backdrop: Option<(&Arc<Image>, [i32; 4])>,
+        repair: Option<Repair<'_>>,
+        samples: &[SampleJob],
+        wait: Option<OwnedFd>,
+    ) -> Result<Option<OwnedFd>> {
+        self.submit_with_shapes_and_bands(
+            serial,
+            target,
+            draws,
+            glasses,
+            flat_overlays,
+            flat_covers,
+            clips,
+            edges,
+            shapes,
+            grad_stops,
+            tex_quads,
+            grades,
+            direct_ndc,
+            merges,
+            steps,
+            uploads,
+            look_uploads,
+            area,
+            None,
+            from,
+            cover_strip,
+            None,
+            backdrop,
+            repair,
+            samples,
+            wait,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_with_shapes_and_bands(
+        &mut self,
+        serial: u64,
+        target: &Arc<Image>,
+        draws: &[Draw],
+        glasses: &[Glass],
+        flat_overlays: &[[f32; 4]],
+        flat_covers: Option<&[Option<[i32; 4]>]>,
+        clips: &[ClipRecord],
+        edges: &[Edge],
+        shapes: &[Shape],
+        grad_stops: &[GradStop],
+        tex_quads: &[TexQuad],
+        grades: &[ColorGrade],
+        direct_ndc: [[f32; 4]; 2],
+        merges: &[Merge],
+        steps: &[Step],
+        uploads: &[Upload],
+        look_uploads: &[LookUpload],
+        area: [i32; 4],
+        extra_area: Option<[i32; 4]>,
+        from: u32,
+        cover_strip: Option<(u32, [i32; 4])>,
+        underlay: Option<UnderlayPass<'_>>,
         backdrop: Option<(&Arc<Image>, [i32; 4])>,
         repair: Option<Repair<'_>>,
         samples: &[SampleJob],
@@ -4895,13 +5122,36 @@ impl Frame {
         // the whole target replaces its contents, part of it keeps the rest,
         // nothing leaves the target alone.
         let (width, height) = target.size;
-        let whole =
-            area[0] <= 0 && area[1] <= 0 && area[2] >= width as i32 && area[3] >= height as i32;
+        let extra_area = extra_area
+            .map(|r| target_to_vk_rect(r, (width, height)))
+            .filter(|&r| !is_empty_rect(r));
+        let whole = extra_area.is_none()
+            && area[0] <= 0
+            && area[1] <= 0
+            && area[2] >= width as i32
+            && area[3] >= height as i32;
         let area = target_to_vk_rect(area, (width, height));
-        let draws_target = !is_empty_rect(area);
+        let draws_target = !is_empty_rect(area) || extra_area.is_some();
+        let from_step = underlay
+            .as_ref()
+            .map_or(0, |u| u.split_step.min(steps.len()));
+        let underlay_bake = underlay
+            .as_ref()
+            .filter(|u| u.bake && u.split_step > 0 && u.split_step <= steps.len() && u.image.size == target.size);
         let backdrop_last = steps
             .iter()
-            .rposition(|step| matches!(step, Step::Material(m) if m.fresh && m.frozen.is_none()))
+            .enumerate()
+            .rposition(|(idx, step)| {
+                idx >= from_step
+                    && matches!(
+                        step,
+                        Step::Material(m)
+                            if m.fresh
+                                && m.frozen.is_none()
+                                && m.chain_from.is_none()
+                                && m.direct_source.is_none()
+                    )
+            })
             .map_or(0, |last| last + 1);
         let backdrop = backdrop
             .map(|(image, reads)| (image, target_to_vk_rect(reads, (width, height))))
@@ -4911,6 +5161,46 @@ impl Frame {
                     && !is_empty_rect(reads)
                     && image.size == target.size
             });
+        // When an underlay plane is active and copyable, initialize `backdrop`
+        // by copying `reads` from the baked underlay image instead of redrawing
+        // `steps[0..from_step]` (which avoids re-rendering the static prefix
+        // and prevents corrupting cached frosts below `from_step`).
+        let backdrop_copies_underlay = matches!(
+            (&underlay, &backdrop),
+            (Some(u), Some((image, _)))
+                if from_step > 0
+                    && u.image.copyable
+                    && image.copyable
+                    && u.image.format == image.format
+                    && u.image.size == image.size
+        );
+        let underlay_sampled = underlay.as_ref().is_some_and(|u| {
+            steps.iter().skip(from_step).any(|step| {
+                matches!(
+                    step,
+                    Step::Material(m)
+                        if m.fresh
+                            && m.frozen.is_none()
+                            && m.direct_source
+                                .as_ref()
+                                .is_some_and(|src| Arc::ptr_eq(&src.image, u.image))
+                )
+            })
+        });
+        let underlay_read = underlay_sampled || backdrop_copies_underlay;
+        let underlay_bake_read = underlay_bake.is_some() && underlay_read;
+        let underlay_read_unbaked =
+            underlay.is_some() && underlay_bake.is_none() && underlay_read;
+        // When an underlay is already baked and neither backdrop nor samples
+        // read steps below `from_step`, skip retaining or binding them.
+        let skip_steps_below = if underlay_bake.is_none()
+            && (backdrop.is_none() || backdrop_copies_underlay)
+            && samples.is_empty()
+        {
+            from_step
+        } else {
+            0
+        };
         // The rest of what the frame changes comes from the buffer shown
         // before it, copied in before the frame draws.
         let repair = repair.filter(|repair| {
@@ -5023,7 +5313,10 @@ impl Frame {
         self.tex_slots
             .resize(scene.tex_quads.len() + scene.draws.len(), BINDLESS_NONE);
         if use_bindless {
-            for step in steps {
+            for (step_idx, step) in steps.iter().enumerate() {
+                if step_idx < skip_steps_below {
+                    continue;
+                }
                 if let Step::TexQuads {
                     image,
                     nearest,
@@ -5051,6 +5344,9 @@ impl Frame {
             // so multi-slice frames collapse into one instanced bindless draw
             // while single slices keep using the zero-SSBO push-constant path.
             let is_simple_draw_step = |idx: usize| -> bool {
+                if idx < skip_steps_below {
+                    return false;
+                }
                 let Some(Step::Draws(batch)) = steps.get(idx) else {
                     return false;
                 };
@@ -5062,6 +5358,9 @@ impl Frame {
             };
             let draw_base = scene.tex_quads.len();
             for (idx, step) in steps.iter().enumerate() {
+                if idx < skip_steps_below {
+                    continue;
+                }
                 let Step::Draws(batch) = step else {
                     continue;
                 };
@@ -5166,7 +5465,10 @@ impl Frame {
             Some(merge) => gpu.pipeline(Program::Compose, merge.image.format)?,
             None => vk::Pipeline::null(),
         };
-        for step in steps {
+        for (step_idx, step) in steps.iter().enumerate() {
+            if step_idx < skip_steps_below {
+                continue;
+            }
             let layers = match step {
                 Step::Draws(batch) => batch.layers.as_ref(),
                 Step::Material(material) => material
@@ -5204,13 +5506,42 @@ impl Frame {
                 }) => [Some(&window.image), Some(&window.look)],
                 _ => [None, None],
             };
-            for image in images.into_iter().chain(window).flatten() {
+            let direct_src = match step {
+                Step::Material(MaterialStep {
+                    direct_source: Some(src),
+                    ..
+                }) => Some(&src.image),
+                _ => None,
+            };
+            for image in images
+                .into_iter()
+                .chain(window)
+                .chain(std::iter::once(direct_src))
+                .flatten()
+            {
                 retain_image(&mut self.keep, image);
             }
         }
+        let is_target_frost = |step: &Step| {
+            matches!(
+                step,
+                Step::Material(material)
+                    if material.fresh
+                        && material.frozen.is_none()
+                        && material.chain_from.is_none()
+                        && material.direct_source.is_none()
+            )
+        };
+        if let Some(u) = underlay_bake
+            && steps[..u.split_step].iter().any(is_target_frost)
+            && !u.image.copyable
+        {
+            return Err("Stagecraft: materials on an underlay it cannot copy".into());
+        }
         let fresh_frost = steps
             .iter()
-            .any(|step| matches!(step, Step::Material(material) if material.fresh));
+            .enumerate()
+            .any(|(idx, step)| idx >= from_step && is_target_frost(step));
         if fresh_frost && !backdrop.map_or(target, |(image, _)| image).copyable {
             return Err("Stagecraft: materials on a target it cannot copy".into());
         }
@@ -5222,10 +5553,14 @@ impl Frame {
         // frost reads before transitioning from UNDEFINED.
         let backdrop_acquire = || {
             let img = backdrop.map_or(vk::Image::null(), |(image, _)| image.image);
-            image_barrier(
+            let barrier = image_barrier(
                 img,
                 vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                if backdrop_copies_underlay {
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL
+                } else {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                },
             )
             .src_stage_mask(
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
@@ -5233,25 +5568,62 @@ impl Frame {
                     | vk::PipelineStageFlags2::FRAGMENT_SHADER
                     | vk::PipelineStageFlags2::COMPUTE_SHADER,
             )
-            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .src_access_mask(
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            if backdrop_copies_underlay {
+                barrier
+                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            } else {
+                barrier
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            }
         };
+        let is_copied_underlay = |image: &Arc<Image>| {
+            backdrop_copies_underlay
+                && underlay
+                    .as_ref()
+                    .is_some_and(|u| Arc::ptr_eq(image, u.image))
+        };
+        if backdrop_copies_underlay
+            && underlay_bake.is_none()
+            && let Some(u) = &underlay
+        {
+            retain_image(&mut self.keep, u.image);
+        }
         // Sampled images stay GENERAL: ownership moves, the layout does not,
         // so the barriers carry no decompression.
-        let sampled_barrier = |image: vk::Image, acquire: bool| {
-            let barrier = image_barrier(image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL);
+        let sampled_barrier = |image: &Arc<Image>, acquire: bool| {
+            let barrier =
+                image_barrier(image.image, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL);
+            let copy = is_copied_underlay(image);
+            let stages = vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COMPUTE_SHADER
+                | if copy {
+                    vk::PipelineStageFlags2::COPY
+                } else {
+                    vk::PipelineStageFlags2::empty()
+                };
             if acquire {
                 barrier
                     .src_queue_family_index(foreign)
                     .dst_queue_family_index(gpu.family)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .dst_stage_mask(stages)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_SAMPLED_READ
+                            | if copy {
+                                vk::AccessFlags2::TRANSFER_READ
+                            } else {
+                                vk::AccessFlags2::empty()
+                            },
+                    )
             } else {
                 barrier
                     .src_queue_family_index(gpu.family)
                     .dst_queue_family_index(foreign)
-                    .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .src_stage_mask(stages)
             }
         };
         let target_acquire = if repair.is_some() {
@@ -5302,21 +5674,69 @@ impl Frame {
             )
         }
         .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+        let underlay_bake_acquire = underlay_bake.map(|u| {
+            image_barrier(
+                u.image.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            )
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags2::COPY
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        });
+        let underlay_bake_release = underlay_bake.map(|u| {
+            if underlay_bake_read {
+                image_barrier(
+                    u.image.image,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                )
+                .src_queue_family_index(gpu.family)
+                .dst_queue_family_index(foreign)
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags2::COPY
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                )
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            } else {
+                image_barrier(
+                    u.image.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                )
+                .src_queue_family_index(gpu.family)
+                .dst_queue_family_index(foreign)
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            }
+        });
+        let is_baking_underlay =
+            |image: &Arc<Image>| underlay_bake.is_some_and(|u| Arc::ptr_eq(image, u.image));
         self.scratch.acquire.clear();
         self.scratch.acquire.extend(
             self.keep[1..]
                 .iter()
-                .filter(|image| image.external)
-                .map(|image| sampled_barrier(image.image, true))
+                .filter(|image| image.external && !is_baking_underlay(image))
+                .map(|image| sampled_barrier(image, true))
                 .chain(draws_target.then_some(target_acquire))
+                .chain(underlay_bake_acquire)
                 .chain(backdrop.map(|_| backdrop_acquire())),
         );
         self.scratch.release.clear();
         self.scratch.release.extend(
             self.keep[1..]
                 .iter()
-                .filter(|image| image.external)
-                .map(|image| sampled_barrier(image.image, false))
+                .filter(|image| image.external && !is_baking_underlay(image))
+                .map(|image| sampled_barrier(image, false))
+                .chain(underlay_bake_release)
                 .chain(draws_target.then(|| {
                     image_barrier(
                         target.image,
@@ -5329,6 +5749,9 @@ impl Frame {
                     .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
                 })),
         );
+        if let Some(u) = underlay_bake {
+            retain_image(&mut self.keep, u.image);
+        }
         if let Some(repair) = &repair {
             self.scratch.release.push(
                 image_barrier(
@@ -5460,13 +5883,16 @@ impl Frame {
             // barrier AND this submission actually samples an Impeller image
             // (skipped completely on client-only / fullscreen game frames).
             // Post-copy upload barriers are merged into `acquire` above.
-            let mut memory_barriers = [vk::MemoryBarrier2::default(); 2];
+            let mut memory_barriers = [vk::MemoryBarrier2::default(); 3];
             let mut memory_barrier_count = 0usize;
             if emit_shell_barrier {
                 memory_barriers[memory_barrier_count] = vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                     .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    )
                     .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ);
                 memory_barrier_count += 1;
             }
@@ -5475,6 +5901,18 @@ impl Frame {
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                     vk::AccessFlags2::COLOR_ATTACHMENT_READ
                         | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                );
+                memory_barrier_count += 1;
+            }
+            if underlay_read_unbaked {
+                // `FOREIGN -> gpu.family` acquires ignore `src_stage_mask`, so
+                // order compute/copy reads of an already-baked underlay image
+                // after any earlier submission on this queue that baked it.
+                memory_barriers[memory_barrier_count] = prior_target_work_barrier(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
                 );
                 memory_barrier_count += 1;
             }
@@ -5514,7 +5952,10 @@ impl Frame {
             } else {
                 vk::DescriptorSet::null()
             };
-            let (query_kinds, query_instances) = if draws_target {
+            let draws_any = draws_target || underlay_bake.is_some();
+            let (query_kinds, query_instances) = if draws_any {
+                self.scratch.frost_done.clear();
+                self.scratch.frost_done.resize(steps.len(), false);
                 let mut recorder = PassRecorder::new(
                     &gpu,
                     command,
@@ -5524,26 +5965,154 @@ impl Frame {
                     frame_bindless_set,
                     &self.tex_slots,
                 );
-                if let Some((image, reads)) = backdrop {
+                if let Some(u) = underlay_bake {
+                    let whole_vk = vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width, height },
+                    };
                     recorder.record_into(
-                        image,
+                        u.image,
                         0,
+                        0,
+                        None,
                         true,
-                        reads,
-                        &steps[..backdrop_last],
                         false,
+                        whole_vk,
+                        &steps[..u.split_step],
+                        true,
+                        &mut self.scratch,
+                    )?;
+                    if underlay_bake_read {
+                        image_barriers(
+                            d,
+                            command,
+                            &[image_barrier(
+                                u.image.image,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                                vk::ImageLayout::GENERAL,
+                            )
+                            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                            .dst_stage_mask(
+                                vk::PipelineStageFlags2::COMPUTE_SHADER
+                                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                                    | vk::PipelineStageFlags2::COPY,
+                            )
+                            .dst_access_mask(
+                                vk::AccessFlags2::SHADER_SAMPLED_READ
+                                    | vk::AccessFlags2::TRANSFER_READ,
+                            )],
+                        );
+                    }
+                }
+                if from_step > 0 {
+                    // Steps below `from_step` are already in the underlay image
+                    // (baked above or in a prior frame): never re-run their
+                    // frosts from a partial backdrop pass.
+                    self.scratch.frost_done[..from_step].fill(true);
+                }
+                if let Some((image, reads)) = backdrop {
+                    if backdrop_copies_underlay
+                        && let Some(u) = &underlay
+                    {
+                        let offset = vk::Offset3D {
+                            x: reads.offset.x,
+                            y: reads.offset.y,
+                            z: 0,
+                        };
+                        let copy = vk::ImageCopy::default()
+                            .src_subresource(color_layers())
+                            .dst_subresource(color_layers())
+                            .src_offset(offset)
+                            .dst_offset(offset)
+                            .extent(vk::Extent3D {
+                                width: reads.extent.width,
+                                height: reads.extent.height,
+                                depth: 1,
+                            });
+                        d.cmd_copy_image(
+                            command,
+                            u.image.image,
+                            vk::ImageLayout::GENERAL,
+                            image.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[copy],
+                        );
+                        image_barriers(
+                            d,
+                            command,
+                            &[image_barrier(
+                                image.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            )
+                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                            .dst_access_mask(
+                                vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                            )],
+                        );
+                        recorder.record_into(
+                            image,
+                            0,
+                            from_step,
+                            None,
+                            true,
+                            true,
+                            reads,
+                            &steps[..backdrop_last],
+                            false,
+                            &mut self.scratch,
+                        )?;
+                    } else {
+                        recorder.record_into(
+                            image,
+                            0,
+                            0,
+                            None,
+                            true,
+                            false,
+                            reads,
+                            &steps[..backdrop_last],
+                            false,
+                            &mut self.scratch,
+                        )?;
+                    }
+                }
+                // Keep `frosts = true` on the target passes: `frost_done` tracks
+                // every frost already completed by `underlay_bake` or `backdrop`,
+                // so any direct-source or chained frost sitting at `idx >= backdrop_last`
+                // still runs here while target-sampling frosts are never repeated.
+                if !is_empty_rect(area) {
+                    recorder.record_into(
+                        target,
+                        from,
+                        from_step,
+                        cover_strip,
+                        true,
+                        false,
+                        area,
+                        steps,
+                        true,
                         &mut self.scratch,
                     )?;
                 }
-                recorder.record_into(
-                    target,
-                    from,
-                    backdrop.is_none(),
-                    area,
-                    steps,
-                    true,
-                    &mut self.scratch,
-                )?;
+                if let Some(extra) = extra_area {
+                    recorder.record_into(
+                        target,
+                        from,
+                        from_step,
+                        cover_strip,
+                        true,
+                        false,
+                        extra,
+                        steps,
+                        true,
+                        &mut self.scratch,
+                    )?;
+                }
                 // A backdrop sample: the steps below the surface that asked
                 // drawn again over its area, read there, and the area drawn
                 // again as the frame shows it.
@@ -5552,7 +6121,7 @@ impl Frame {
                 let timed = recorder.stamps.enabled;
                 recorder.stamps.enabled = false;
                 let mut sampled = false;
-                for job in samples {
+                for job in samples.iter().filter(|_| draws_target) {
                     let rect = target_to_vk_rect(job.area, (width, height));
                     if is_empty_rect(rect) {
                         continue;
@@ -5577,6 +6146,9 @@ impl Frame {
                     let redrawn = recorder.record_into(
                         target,
                         0,
+                        0,
+                        None,
+                        false,
                         false,
                         rect,
                         &steps[..job.below.min(steps.len())],
@@ -5627,6 +6199,9 @@ impl Frame {
                     recorder.record_into(
                         target,
                         from,
+                        from_step,
+                        cover_strip,
+                        false,
                         false,
                         rect,
                         steps,
@@ -6044,7 +6619,10 @@ unsafe fn submit_async_uploads(
                 )
                 .src_queue_family_index(uq.family)
                 .dst_queue_family_index(gpu.family)
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                )
                 .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
             );
         } else {
@@ -6257,7 +6835,10 @@ unsafe fn record_uploads(
             )
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
             .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ),
         );
     }
@@ -6417,6 +6998,13 @@ impl<const N: usize> InlineRects<N> {
         }
     }
 
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(vec) = &mut self.overflow {
+            vec.clear();
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
     }
@@ -6501,6 +7089,7 @@ struct PassRecorder<'a> {
     into: &'a Image,
     pipelines: FormatPipelines<'a>,
     from: u32,
+    from_step: usize,
     frosts: bool,
     stamps: GpuStamps<'a>,
     instances: u32,
@@ -6583,6 +7172,7 @@ impl<'a> PassRecorder<'a> {
             into: target,
             pipelines: FormatPipelines::new(gpu, target.format),
             from: 0,
+            from_step: 0,
             frosts: false,
             stamps,
             instances: 0,
@@ -6707,15 +7297,18 @@ impl<'a> PassRecorder<'a> {
     /// Whether the very first step overwrites every pixel of `area_rect` with
     /// blending disabled, letting the initial render pass use `DONT_CARE`.
     fn first_overwrites(&self, steps: &[Step], area_rect: [i32; 4]) -> bool {
-        if self.from != 0 {
+        if self.from != 0 || self.from_step != 0 {
             return false;
         }
         let scene = self.scene;
+        let prebuilt = |m: &MaterialStep| {
+            !m.fresh
+                || m.frozen.is_some()
+                || (self.frosts && (m.direct_source.is_some() || m.chain_from.is_some()))
+        };
         match steps.first() {
             Some(Step::Material(m))
-                if (!m.fresh || m.frozen.is_some())
-                    && m.visible.is_empty()
-                    && m.window.is_some() =>
+                if prebuilt(m) && m.visible.is_empty() && m.window.is_some() =>
             {
                 let window = m.window.as_ref().unwrap();
                 window.layers.is_none()
@@ -6731,9 +7324,7 @@ impl<'a> PassRecorder<'a> {
                         .any(|c| super::record::pixels_contain(c, area_rect))
             }
             Some(Step::Material(m))
-                if (!m.fresh || m.frozen.is_some())
-                    && m.visible.is_empty()
-                    && m.window.is_none() =>
+                if prebuilt(m) && m.visible.is_empty() && m.window.is_none() =>
             {
                 self.opaque_flat_interior(m.record)
                     .is_some_and(|c| super::record::pixels_contain(c, area_rect))
@@ -6748,7 +7339,7 @@ impl<'a> PassRecorder<'a> {
                     && ((d0.is_simple_slice()
                         && is_full_opacity(d0.opacity())
                         && d0
-                            .opaque(None, self.size)
+                            .opaque(None, None, self.size)
                             .into_iter()
                             .flatten()
                             .any(|c| super::record::pixels_contain(c, area_rect)))
@@ -6991,7 +7582,29 @@ impl<'a> PassRecorder<'a> {
             Step::TexQuads { first, count, .. } => (*first..*first + *count).any(|index| {
                 self.quad_overlaps_padded(self.scene.tex_quads[index as usize].quad, region)
             }),
-            Step::Material(_) => false,
+            Step::Material(m) => {
+                if self.scene.glasses[m.record as usize].is_anchor() {
+                    return false;
+                }
+                if !m.visible.is_empty() {
+                    m.visible
+                        .iter()
+                        .any(|&v| super::record::pixels_overlap(v, region))
+                } else if let Some(w) = &m.window {
+                    super::record::pixels_overlap(
+                        pad_bounds(self.scene.draws[w.draw as usize].bounds(self.size)),
+                        region,
+                    ) || super::record::pixels_overlap(
+                        self.scene.glasses[m.record as usize].output_bounds(self.size),
+                        region,
+                    )
+                } else {
+                    super::record::pixels_overlap(
+                        self.scene.glasses[m.record as usize].output_bounds(self.size),
+                        region,
+                    )
+                }
+            }
         }
     }
 
@@ -7079,17 +7692,9 @@ impl<'a> PassRecorder<'a> {
         &self,
         flat_interior: Option<[i32; 4]>,
         load_area: vk::Rect2D,
-        later_steps: &[Step],
+        _later_steps: &[Step],
     ) -> Option<vk::Rect2D> {
         if !self.gpu.tbdr {
-            return None;
-        }
-        if !later_steps.iter().all(|s| {
-            matches!(
-                s,
-                Step::Draws(_) | Step::Shapes { .. } | Step::TexQuads { .. }
-            )
-        }) {
             return None;
         }
         let interior = flat_interior?;
@@ -7389,11 +7994,31 @@ impl<'a> PassRecorder<'a> {
             Program::GlassFlat
         };
         let plain_flat = g.is_plain_flat();
-        let flat_interior = (!plain_flat)
-            .then(|| self.flat_cover_of(record).map(|r| self.vk_rect(r)))
-            .flatten();
+        let has_folded_overlay = scene
+            .flat_overlays
+            .get(record as usize)
+            .is_some_and(|ov| ov[3] > 0.0);
+        let mut flat_interiors = [vk::Rect2D::default(); 3];
+        let mut flat_interior_count = 0usize;
+        if !plain_flat {
+            if has_folded_overlay {
+                if let Some(r) = self.flat_cover_of(record) {
+                    flat_interiors[0] = self.vk_rect(r);
+                    flat_interior_count = 1;
+                }
+            } else {
+                for r in g
+                    .flat_interior_rects_with_edges(scene.clips, scene.edges)
+                    .into_iter()
+                    .flatten()
+                {
+                    flat_interiors[flat_interior_count] = self.vk_rect(r);
+                    flat_interior_count += 1;
+                }
+            }
+        }
         let flat_pass =
-            (plain_flat || flat_interior.is_some()).then(|| self.glass_flat_pass(record));
+            (plain_flat || flat_interior_count > 0).then(|| self.glass_flat_pass(record));
         let mut flat_rects = InlineRects::<16>::new();
         let mut glass_rects = InlineRects::<16>::new();
         for &area_i in vis_areas {
@@ -7403,14 +8028,24 @@ impl<'a> PassRecorder<'a> {
             }
             if plain_flat {
                 flat_rects.push(clipped);
-            } else if let Some(interior_vk) = flat_interior {
+            } else if flat_interior_count > 0 {
                 let outer = clipped;
-                let inner = intersect_rect(interior_vk, outer);
-                if inner == outer {
-                    flat_rects.push(inner);
-                } else if (inner.extent.width as u64) * (inner.extent.height as u64) >= 32 * 32 {
-                    flat_rects.push(inner);
-                    glass_rects.extend(subtract_rect_strips(outer, inner));
+                let mut active_holes = [vk::Rect2D::default(); 3];
+                let mut hole_count = 0usize;
+                for &interior_vk in &flat_interiors[..flat_interior_count] {
+                    let inner = intersect_rect(interior_vk, outer);
+                    if (inner.extent.width as u64) * (inner.extent.height as u64) >= 32 * 32 {
+                        active_holes[hole_count] = inner;
+                        hole_count += 1;
+                    }
+                }
+                if hole_count == 1 && active_holes[0] == outer {
+                    flat_rects.push(outer);
+                } else if hole_count > 0 {
+                    for &h in &active_holes[..hole_count] {
+                        flat_rects.push(h);
+                    }
+                    subtract_multi_rect_strips(outer, &active_holes[..hole_count], &mut glass_rects);
                 } else {
                     glass_rects.push(clipped);
                 }
@@ -7450,12 +8085,23 @@ impl<'a> PassRecorder<'a> {
     }
 
     unsafe fn draw_batch(&mut self, batch: &Batch, cur_area: vk::Rect2D) -> Result<()> {
+        let first = batch.first.max(self.from);
+        let count = batch.first + batch.count - first;
+        // SAFETY: forwarded from active render pass.
+        unsafe { self.draw_batch_range(batch, first, count, cur_area) }
+    }
+
+    unsafe fn draw_batch_range(
+        &mut self,
+        batch: &Batch,
+        first: u32,
+        count: u32,
+        cur_area: vk::Rect2D,
+    ) -> Result<()> {
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
         let scene = self.scene;
-        let first = batch.first.max(self.from);
-        let count = batch.first + batch.count - first;
         // The cases the batch's draws need: the compose pipelines are
         // specialized for them.
         let features = (first..first + count).fold(0, |features, i| {
@@ -7796,8 +8442,155 @@ impl<'a> PassRecorder<'a> {
         }
     }
 
-    /// Replays draws, shapes, and textured quads in `steps` that overlap `region`
-    /// (target space corresponding to `cur_area` in memory space).
+    /// Draws an already-prepared `MaterialStep` (frozen, cached, or freshly
+    /// resolved) inside the currently active render pass scoped to `pass_area`.
+    unsafe fn draw_material_step(
+        &mut self,
+        material: &MaterialStep,
+        pass_area: vk::Rect2D,
+    ) -> Result<()> {
+        if let Some((image, _)) = &material.frozen {
+            let vis_areas = self.visible_areas(&material.visible, pass_area);
+            // SAFETY: upheld by caller.
+            unsafe {
+                self.draw_standalone_glass(
+                    material.record,
+                    image,
+                    vis_areas.as_slice(),
+                    pass_area,
+                    false,
+                )?;
+            }
+            return Ok(());
+        }
+        if self.scene.glasses[material.record as usize].is_anchor() {
+            return Ok(());
+        }
+        let vis_areas = self.visible_areas(&material.visible, pass_area);
+        if vis_areas.is_empty() {
+            return Ok(());
+        }
+        let Some(frost) = &material.frost else {
+            unreachable!("material frost resolved before drawing");
+        };
+        // SAFETY: upheld by caller.
+        unsafe {
+            if let Some(window) = &material.window {
+                self.draw_window_material(
+                    material,
+                    window,
+                    frost,
+                    vis_areas.as_slice(),
+                    pass_area,
+                )?;
+            } else {
+                self.draw_standalone_glass(
+                    material.record,
+                    &frost.tile,
+                    vis_areas.as_slice(),
+                    pass_area,
+                    self.from == 0,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatches fresh compute frosts that sample directly from an opaque
+    /// client window or underlay image (`m.direct_source.is_some()`) before
+    /// the render pass starts, avoiding a target draw + barrier + reload.
+    unsafe fn record_direct_source_frosts(
+        &mut self,
+        steps: &[Step],
+        frost_done: &mut [bool],
+        direct_materials: &mut Vec<usize>,
+        barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+    ) -> Result<()> {
+        direct_materials.clear();
+        for (idx, step) in steps.iter().enumerate().skip(self.from_step) {
+            if let Step::Material(m) = step
+                && m.fresh
+                && m.frozen.is_none()
+                && m.direct_source.is_some()
+                && !frost_done[idx]
+            {
+                direct_materials.push(idx);
+                frost_done[idx] = true;
+            }
+        }
+        if direct_materials.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: recording outside rendering; all source images were acquired
+        // for COMPUTE_SHADER reads before `record_into`.
+        unsafe {
+            material::record_direct_source_batch(
+                self.gpu,
+                self.command,
+                steps,
+                direct_materials,
+                barriers,
+            )?;
+            self.stamps.stamp(Some(gpu_timing::FROST));
+        }
+        Ok(())
+    }
+
+    /// Dispatches one or more topological waves of chained compute frosts
+    /// (`frost_chain.comp`) whose parent materials are already finished
+    /// (cached or marked in `frost_done`), outside any active render pass.
+    unsafe fn record_ready_chained_frosts(
+        &mut self,
+        steps: &[Step],
+        frost_done: &mut [bool],
+        chained_materials: &mut Vec<usize>,
+        barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+    ) -> Result<()> {
+        loop {
+            chained_materials.clear();
+            for (idx, step) in steps.iter().enumerate().skip(self.from_step) {
+                if let Step::Material(m) = step
+                    && m.fresh
+                    && m.frozen.is_none()
+                    && !frost_done[idx]
+                    && let Some(chain) = m.chain_from
+                    && let Step::Material(parent) = &steps[chain.parent_step]
+                    && (!parent.fresh || frost_done[chain.parent_step])
+                {
+                    chained_materials.push(idx);
+                }
+            }
+            if chained_materials.is_empty() {
+                break;
+            }
+            // SAFETY: upheld by caller.
+            unsafe {
+                material::record_chained_batch(
+                    self.gpu,
+                    self.command,
+                    steps,
+                    self.scene.glasses,
+                    self.scene.flat_overlays,
+                    chained_materials.as_slice(),
+                    barriers,
+                )?;
+            }
+            for &idx in chained_materials.iter() {
+                frost_done[idx] = true;
+            }
+            // SAFETY: upheld by caller.
+            unsafe {
+                self.stamps.stamp(Some(gpu_timing::FROST));
+            }
+            self.bound_pipeline = vk::Pipeline::null();
+            self.bound_layout = vk::PipelineLayout::null();
+            self.invalidate_descriptors();
+        }
+        Ok(())
+    }
+
+    /// Replays draws, shapes, textured quads, and prepared materials in `steps`
+    /// that overlap `region` (target space corresponding to `cur_area` in memory space).
     unsafe fn replay_overlapping_steps(
         &mut self,
         steps: &[Step],
@@ -7829,7 +8622,7 @@ impl<'a> PassRecorder<'a> {
                             self.draw_tex_quads_step(image, *nearest, *first, *count)?;
                         }
                     }
-                    Step::Material(_) => {}
+                    Step::Material(m) => self.draw_material_step(m, cur_area)?,
                 }
             }
         }
@@ -7884,6 +8677,9 @@ impl<'a> PassRecorder<'a> {
         vis_areas: &[vk::Rect2D],
         pass_area: vk::Rect2D,
     ) -> Result<()> {
+        if vis_areas.is_empty() {
+            return Ok(());
+        }
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
@@ -8000,11 +8796,15 @@ impl<'a> PassRecorder<'a> {
     /// backdrop before. When `draw_after_last_frost` is false (the backdrop
     /// pass), stops as soon as every fresh frost is made instead of reopening
     /// a LOAD pass to draw the final material into an image nothing reads again.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn record_into(
         &mut self,
         into: &'a Image,
         from: u32,
+        from_step: usize,
+        cover_strip: Option<(u32, [i32; 4])>,
         frosts: bool,
+        preserve_existing: bool,
         area: vk::Rect2D,
         steps: &[Step],
         draw_after_last_frost: bool,
@@ -8015,6 +8815,7 @@ impl<'a> PassRecorder<'a> {
         }
         self.into = into;
         self.from = from;
+        self.from_step = from_step;
         self.frosts = frosts;
         self.bound_layout = vk::PipelineLayout::null();
         self.invalidate_descriptors();
@@ -8023,39 +8824,97 @@ impl<'a> PassRecorder<'a> {
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
-        let scene = self.scene;
         let area_rect = self.target_rect(area);
-        let first_overwrites = self.first_overwrites(steps, area_rect);
-        let clear_fold = if self.from == 0 && !first_overwrites {
-            self.fold_leading_clear(steps, area_rect)
+        let first_overwrites = !preserve_existing && self.first_overwrites(steps, area_rect);
+        let clear_fold =
+            if !preserve_existing && self.from == 0 && self.from_step == 0 && !first_overwrites {
+                self.fold_leading_clear(steps, area_rect)
+            } else {
+                None
+            };
+        let (load, clear_rgba) = if preserve_existing {
+            (vk::AttachmentLoadOp::LOAD, [0.0; 4])
         } else {
-            None
+            match clear_fold {
+                Some((_, rgba)) => (vk::AttachmentLoadOp::CLEAR, rgba),
+                None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
+                None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
+            }
         };
-        let (load, clear_rgba) = match clear_fold {
-            Some((_, rgba)) => (vk::AttachmentLoadOp::CLEAR, rgba),
-            None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
-            None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
-        };
-        let last_fresh_frost = frosts
+        if scratch.frost_done.len() < steps.len() {
+            scratch.frost_done.resize(steps.len(), false);
+        }
+        // SAFETY: recording outside rendering; compute direct-source frosts
+        // (sampling client/underlay images directly) and then any chained
+        // frosts whose parents are already cached or just completed, so none
+        // of them split the main render pass.
+        if frosts {
+            unsafe {
+                self.record_direct_source_frosts(
+                    steps,
+                    &mut scratch.frost_done,
+                    &mut scratch.batch_materials,
+                    &mut scratch.material_barriers,
+                )?;
+                self.record_ready_chained_frosts(
+                    steps,
+                    &mut scratch.frost_done,
+                    &mut scratch.chained_materials,
+                    &mut scratch.material_barriers,
+                )?;
+            }
+        }
+        let last_target_frost = frosts
             .then(|| {
-                steps
-                    .iter()
-                    .rposition(|step| matches!(step, Step::Material(m) if m.fresh && m.frozen.is_none()))
+                steps.iter().enumerate().rposition(|(idx, step)| {
+                    idx >= from_step
+                        && matches!(
+                            step,
+                            Step::Material(m)
+                                if m.fresh
+                                    && m.frozen.is_none()
+                                    && m.chain_from.is_none()
+                                    && m.direct_source.is_none()
+                                    && !scratch.frost_done[idx]
+                        )
+                })
             })
             .flatten();
+        if !draw_after_last_frost && last_target_frost.is_none() {
+            return Ok(());
+        }
         // SAFETY: recording into a command buffer with live resources retained by Frame::keep.
         unsafe {
             self.begin_rendering(area, load, clear_rgba);
             self.skip_shapes_before = clear_fold.map(|(end, _)| end);
             let mut pass_area = area;
             let mut rendering = true;
-            // A transparent overlay draws from draw `from` up: whatever lies
-            // below, materials included, shows on another plane. Materials
-            // count from the cover's batch on.
+            // For a transparent overlay over an inset direct-scanout client,
+            // paint only the cover's backing strip scissored to its strip rect
+            // so the primary client body stays alpha=0 underneath.
+            if let Some((cover_idx, strip_rect)) = cover_strip {
+                let strip_scissor = intersect_rect(self.vk_rect(strip_rect), pass_area);
+                if !is_empty_rect(strip_scissor)
+                    && let Some(batch) = steps.iter().find_map(|step| match step {
+                        Step::Draws(batch)
+                            if batch.first <= cover_idx
+                                && cover_idx < batch.first + batch.count =>
+                        {
+                            Some(batch)
+                        }
+                        _ => None,
+                    })
+                {
+                    self.set_scissor(strip_scissor);
+                    self.draw_batch_range(batch, cover_idx, 1, strip_scissor)?;
+                    self.set_scissor(pass_area);
+                }
+            }
+            // A transparent overlay draws from draw `from` / step `from_step`
+            // up: whatever lies below, materials included, shows on another
+            // plane. Materials count from the cover's batch on.
             let mut reached = self.from == 0;
-            scratch.frost_done.clear();
-            scratch.frost_done.resize(steps.len(), false);
-            let mut skip_until = 0usize;
+            let mut skip_until = self.from_step;
             for (step_index, step) in steps.iter().enumerate() {
                 if let Step::Draws(batch) = step {
                     reached |= batch.first + batch.count >= self.from;
@@ -8132,20 +8991,8 @@ impl<'a> PassRecorder<'a> {
                             self.draw_tex_quads_step(image, *nearest, *first, *count)?;
                         }
                     }
-                    Step::Material(MaterialStep {
-                        frozen: Some((image, _)),
-                        record,
-                        visible,
-                        ..
-                    }) => {
-                        let vis_areas = self.visible_areas(visible, pass_area);
-                        self.draw_standalone_glass(
-                            *record,
-                            image,
-                            vis_areas.as_slice(),
-                            pass_area,
-                            false,
-                        )?;
+                    Step::Material(material) if material.frozen.is_some() => {
+                        self.draw_material_step(material, pass_area)?;
                     }
                     Step::Material(material) => {
                         let Some(frost) = &material.frost else {
@@ -8159,11 +9006,11 @@ impl<'a> PassRecorder<'a> {
                             scratch.batch_materials.clear();
                             scratch.batch_materials.push(step_index);
                             scratch.frost_done[step_index] = true;
-                            // Batch any later fresh frosts whose read region is
-                            // untouched by intervening draws or materials,
-                            // sharing one target transition and merged barriers.
-                            let mut next_frost = None;
-                            if last_fresh_frost != Some(step_index) {
+                            // Batch any later independent non-chained fresh frosts
+                            // whose read region is untouched by intervening draws
+                            // or materials, sharing one target transition and
+                            // merged barriers.
+                            if last_target_frost != Some(step_index) {
                                 scratch.written.clear();
                                 self.push_step_bounds(step, &mut scratch.written);
                                 for (later_index, later) in
@@ -8172,25 +9019,39 @@ impl<'a> PassRecorder<'a> {
                                     if let Step::Material(other) = later
                                         && other.fresh
                                         && other.frozen.is_none()
+                                        && other.chain_from.is_none()
+                                        && other.direct_source.is_none()
                                         && !scratch.frost_done[later_index]
-                                    {
-                                        if !scratch.written.iter().any(|&w| {
+                                        && !scratch.written.iter().any(|&w| {
                                             super::record::pixels_overlap(w, other.plan.region)
-                                        }) {
-                                            scratch.batch_materials.push(later_index);
-                                            scratch.frost_done[later_index] = true;
-                                        } else if next_frost.is_none() {
-                                            next_frost = Some(later_index);
-                                        }
+                                        })
+                                    {
+                                        scratch.batch_materials.push(later_index);
+                                        scratch.frost_done[later_index] = true;
                                     }
-                                    if last_fresh_frost == Some(later_index) {
+                                    if last_target_frost == Some(later_index) {
                                         break;
                                     }
                                     self.push_step_bounds(later, &mut scratch.written);
                                 }
                             }
+                            let has_later_target_frost = steps
+                                .iter()
+                                .enumerate()
+                                .skip(step_index + 1)
+                                .any(|(idx, s)| {
+                                    matches!(
+                                        s,
+                                        Step::Material(m)
+                                            if m.fresh
+                                                && m.frozen.is_none()
+                                                && m.chain_from.is_none()
+                                                && m.direct_source.is_none()
+                                                && !scratch.frost_done[idx]
+                                    )
+                                });
                             let restore_target_attachment =
-                                draw_after_last_frost || next_frost.is_some();
+                                draw_after_last_frost || has_later_target_frost;
                             material::record_batch(
                                 gpu,
                                 command,
@@ -8201,8 +9062,31 @@ impl<'a> PassRecorder<'a> {
                                 &mut scratch.material_barriers,
                             )?;
                             self.stamps.stamp(Some(gpu_timing::FROST));
-                            // The frost passes bound the downsample/blur pipelines,
-                            // pushed binding 0, and pushed BlurPass/DownsamplePass.
+                            // Immediately compute any downstream chained frosts
+                            // derived from the newly produced parent frost(s),
+                            // avoiding a target round-trip and render-pass split.
+                            self.record_ready_chained_frosts(
+                                steps,
+                                &mut scratch.frost_done,
+                                &mut scratch.chained_materials,
+                                &mut scratch.material_barriers,
+                            )?;
+                            let next_frost = steps
+                                .iter()
+                                .enumerate()
+                                .skip(step_index + 1)
+                                .find_map(|(idx, s)| {
+                                    matches!(
+                                        s,
+                                        Step::Material(m)
+                                            if m.fresh
+                                                && m.frozen.is_none()
+                                                && !scratch.frost_done[idx]
+                                    )
+                                    .then_some(idx)
+                                });
+                            // The frost passes bound compute/downsample/blur pipelines,
+                            // pushed binding 0, and pushed compute/blur constants.
                             self.bound_pipeline = vk::Pipeline::null();
                             self.bound_layout = vk::PipelineLayout::null();
                             self.invalidate_descriptors();
@@ -8217,7 +9101,9 @@ impl<'a> PassRecorder<'a> {
                             if !is_empty_rect(load_area) {
                                 let load_rect = self.target_rect(load_area);
                                 let seg_end = next_frost.unwrap_or(steps.len());
-                                let flat_interior = (self.from == 0 && material.window.is_none())
+                                let flat_interior = (self.from == 0
+                                    && material.window.is_none()
+                                    && material.visible.is_empty())
                                     .then(|| self.opaque_flat_interior(material.record))
                                     .flatten();
                                 let opaque_cover = flat_interior.is_some_and(|i| {
@@ -8251,30 +9137,10 @@ impl<'a> PassRecorder<'a> {
                                 rendering = true;
                             }
                         }
-                        if !rendering || scene.glasses[material.record as usize].is_anchor() {
+                        if !rendering {
                             continue;
                         }
-                        let vis_areas = self.visible_areas(&material.visible, pass_area);
-                        if vis_areas.is_empty() {
-                            continue;
-                        }
-                        if let Some(window) = &material.window {
-                            self.draw_window_material(
-                                material,
-                                window,
-                                frost,
-                                vis_areas.as_slice(),
-                                pass_area,
-                            )?;
-                        } else {
-                            self.draw_standalone_glass(
-                                material.record,
-                                &frost.tile,
-                                vis_areas.as_slice(),
-                                pass_area,
-                                self.from == 0,
-                            )?;
-                        }
+                        self.draw_material_step(material, pass_area)?;
                     }
                 }
             }
@@ -8569,6 +9435,38 @@ fn subtract_rect_strips(
     ]
     .into_iter()
     .filter(|&r| !is_empty_rect(r))
+}
+
+/// Subtracts 1..=3 disjoint `holes` from `outer` in memory coordinates and
+/// appends the surviving hollow border strips to `out`.
+fn subtract_multi_rect_strips(
+    outer: vk::Rect2D,
+    holes: &[vk::Rect2D],
+    out: &mut InlineRects<16>,
+) {
+    if holes.len() == 1 {
+        out.extend(subtract_rect_strips(outer, holes[0]));
+        return;
+    }
+    let mut current = InlineRects::<16>::new();
+    let mut next = InlineRects::<16>::new();
+    current.push(outer);
+    for &hole in holes {
+        next.clear();
+        for &piece in current.as_slice() {
+            let cut = intersect_rect(piece, hole);
+            if is_empty_rect(cut) {
+                next.push(piece);
+            } else {
+                next.extend(subtract_rect_strips(piece, cut));
+            }
+        }
+        std::mem::swap(&mut current, &mut next);
+        if current.is_empty() {
+            break;
+        }
+    }
+    out.extend(current.as_slice().iter().copied());
 }
 
 /// Target-space `[left, top, right, bottom]` (bottom-up y, as `FrostPlan::region`)

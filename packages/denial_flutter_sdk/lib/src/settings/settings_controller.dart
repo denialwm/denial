@@ -17,6 +17,7 @@ import '../platform/denial_bridge.dart';
 import '../platform/denial_bridge_provider.dart';
 import '../state/desktop_window_close_effect.dart';
 import '../theme/cursor_themes.dart';
+import '../theme/motion.dart' show Motion;
 import 'settings_store.dart';
 import 'shell_settings.dart';
 
@@ -96,6 +97,11 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     _hasAuthoritativeState = false;
     _pendingMutationPatch.clear();
     _initialLoad = Completer<void>();
+    // Every scripted animation in the shell takes the user's speed from
+    // Motion.
+    listenSelf(
+      (_, next) => Motion.useDurationScale(next.animations.durationScale),
+    );
     final buildSerial = ++_buildSerial;
     final nativeDocumentSerial = _nativeDocumentSerial;
     ref.onDispose(() {
@@ -258,6 +264,19 @@ class ShellSettingsController extends Notifier<ShellSettings> {
 
   void setFocusedWindowBorderEnabled(bool value) {
     _updateAppearance(focusedWindowBorderEnabled: value);
+  }
+
+  void setFocusedWindowBorderWidth(double value) {
+    _updateAppearance(
+      focusedWindowBorderWidth: value.isFinite
+          ? value
+                .clamp(
+                  ShellAppearanceSettings.minFocusedWindowBorderWidth,
+                  ShellAppearanceSettings.maxFocusedWindowBorderWidth,
+                )
+                .toDouble()
+          : ShellAppearanceSettings.defaultFocusedWindowBorderWidth,
+    );
   }
 
   void setFocusedWindowOpacity(double value) {
@@ -441,7 +460,9 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     _update(
       state.copyWith(
         animations: state.animations.copyWith(
-          durationScale: value.clamp(0.5, 2).toDouble(),
+          durationScale: value
+              .clamp(Motion.minDurationScale, Motion.maxDurationScale)
+              .toDouble(),
         ),
       ),
     );
@@ -839,6 +860,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     ShellGlassConfiguration? glass,
     bool? applicationThemingEnabled,
     bool? focusedWindowBorderEnabled,
+    double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
     double? cursorSize,
@@ -857,6 +879,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
           glass: glass,
           applicationThemingEnabled: applicationThemingEnabled,
           focusedWindowBorderEnabled: focusedWindowBorderEnabled,
+          focusedWindowBorderWidth: focusedWindowBorderWidth,
           focusedWindowOpacity: focusedWindowOpacity,
           unfocusedWindowOpacity: unfocusedWindowOpacity,
           cursorSize: cursorSize,

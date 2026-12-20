@@ -1,6 +1,9 @@
 //! Which way up the device is held, from steinerd or iio-sensor-proxy.
 
+use std::time::{Duration, Instant};
+
 use denial_core::topology::OutputTransform;
+use tracing::debug;
 
 use super::system_sensor::{ProxySensor, Reading};
 
@@ -62,6 +65,79 @@ pub(super) fn select_rotation(
     locked.unwrap_or(latest)
 }
 
+/// How long a panel's wake waits for the device's orientation at most.
+const WAKE_BOUND: Duration = Duration::from_millis(150);
+
+/// A panel the sensor turns wakes the way the device is held now. The
+/// sensor is released while the panel is dark, so the wake claims it again,
+/// and the wake frame waits for that claim's reading, at most WAKE_BOUND,
+/// while Flutter draws it. steinerd and iio-sensor-proxy answer a claim
+/// that starts the sensor once it has read; an older steinerd answers with
+/// the last reading, and the panel turns after it lights, as it did before.
+#[derive(Debug, Default)]
+pub(super) struct WakeOrientation {
+    /// The sensor has read an orientation: a device without one never
+    /// holds a wake.
+    reads: bool,
+    hold: Option<WakeHold>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WakeHold {
+    until: Instant,
+    /// The claim's reading came: what it asks for is applied before the
+    /// panel lights.
+    answered: bool,
+}
+
+impl WakeOrientation {
+    /// The wake claimed the sensor.
+    pub(super) fn begin(&mut self, now: Instant) {
+        if self.reads {
+            self.hold = Some(WakeHold {
+                until: now + WAKE_BOUND,
+                answered: false,
+            });
+        }
+    }
+
+    /// A message from the sensor, a reading or the news that none comes.
+    pub(super) fn note(&mut self, orientation: Orientation) {
+        self.reads |= orientation != Orientation::Undefined;
+        if let Some(hold) = self.hold.as_mut() {
+            hold.answered = true;
+        }
+    }
+
+    /// Wake frames of panels the sensor turns wait.
+    pub(super) fn holds(&self, now: Instant) -> bool {
+        self.hold.is_some_and(|hold| now < hold.until)
+    }
+
+    /// The claim's reading came while the wake waits.
+    pub(super) fn answered(&self) -> bool {
+        self.hold.is_some_and(|hold| hold.answered)
+    }
+
+    /// The panel can light as the reading asks.
+    pub(super) fn end(&mut self) {
+        self.hold = None;
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        if self.hold.is_some() && !self.holds(now) {
+            debug!("the orientation sensor did not read before the wake bound");
+            self.hold = None;
+        }
+    }
+
+    pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
+        self.hold.map_or(timeout, |hold| {
+            timeout.min(hold.until.saturating_duration_since(now))
+        })
+    }
+}
+
 impl Reading for Orientation {
     const SENSOR: &'static str = "orientation";
     const PRESENT: &'static str = "HasOrientation";
@@ -110,6 +186,47 @@ mod tests {
         assert_eq!(select_rotation(latest, None), OutputTransform::Rotate270);
         Orientation::Normal.update_rotation(&mut latest);
         assert_eq!(select_rotation(latest, None), OutputTransform::Normal);
+    }
+
+    #[test]
+    fn a_wake_waits_for_the_claims_reading_within_its_bound() {
+        let start = Instant::now();
+        let mut wake = WakeOrientation::default();
+        // Nothing read yet: a device without a sensor never waits.
+        wake.begin(start);
+        assert!(!wake.holds(start));
+        wake.note(Orientation::Undefined);
+        wake.begin(start);
+        assert!(!wake.holds(start));
+
+        wake.note(Orientation::Normal);
+        wake.begin(start);
+        assert!(wake.holds(start) && !wake.answered());
+        assert_eq!(
+            wake.limit_dispatch_timeout(start, Duration::from_secs(1)),
+            WAKE_BOUND
+        );
+        wake.note(Orientation::LeftUp);
+        assert!(wake.holds(start) && wake.answered());
+        wake.end();
+        assert!(!wake.holds(start));
+
+        // A sensor that does not read in time lets the panel light.
+        wake.begin(start);
+        wake.expire(start + WAKE_BOUND / 2);
+        assert!(wake.holds(start + WAKE_BOUND / 2));
+        assert!(!wake.holds(start + WAKE_BOUND));
+        wake.expire(start + WAKE_BOUND);
+        assert!(!wake.answered());
+        assert_eq!(
+            wake.limit_dispatch_timeout(start, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+
+        // The news that no reading comes ends the wait too.
+        wake.begin(start);
+        wake.note(Orientation::Undefined);
+        assert!(wake.answered());
     }
 
     #[test]

@@ -7,6 +7,7 @@ import '../models/audio.dart';
 import '../models/denial_cursor_state.dart';
 import '../models/denial_drag_icon.dart';
 import '../models/denial_pet.dart';
+import '../models/denial_widget.dart';
 import '../models/denial_window.dart';
 import '../models/denial_window_event.dart';
 import '../models/denial_window_place.dart';
@@ -27,6 +28,7 @@ import 'bridge/configuration_client.dart';
 import 'bridge/context.dart';
 import 'bridge/displays_client.dart';
 import 'bridge/events_client.dart';
+import 'bridge/activation_client.dart';
 import 'bridge/flashlight_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
@@ -47,6 +49,7 @@ export 'bridge/user_verification_client.dart'
         DenialUserVerificationShown,
         DenialUserVerificationRejected,
         DenialUserVerificationClosed;
+import 'bridge/widgets_client.dart';
 import 'bridge/windows_client.dart';
 import 'denial_bridge_models.dart';
 import 'denial_wire.dart' as wire;
@@ -70,7 +73,8 @@ class DenialBridge {
     );
     _settingsDocument = BridgeSettingsDocumentClient(_context);
     _configuration = BridgeConfigurationClient(_context);
-    _windows = BridgeWindowsClient(_context);
+    _widgets = BridgeWidgetsClient(_context);
+    _windows = BridgeWindowsClient(_context, _widgets);
     _displays = BridgeDisplaysClient(_context);
     _input = BridgeInputClient(_context);
     _inputDeck = BridgeInputDeckClient(_context);
@@ -79,12 +83,14 @@ class DenialBridge {
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
     _flashlight = BridgeFlashlightClient(_context);
+    _activation = BridgeActivationClient(_context);
     _audio = BridgeAudioClient(_context);
     _session = BridgeSessionClient(_context);
     _userVerification = BridgeUserVerificationClient(_context);
     _events = BridgeEventsClient(
       _context,
       _windows,
+      _widgets,
       _displays,
       _settingsDocument,
       _configuration,
@@ -104,6 +110,7 @@ class DenialBridge {
       'denial/brightness_state': _brightness.handleBrightnessState,
       'denial/software_dimming_state': _brightness.handleSoftwareDimmingState,
       'denial/flashlight_state': _flashlight.handleFlashlightState,
+      BridgeActivationClient.stateChannel: _activation.handleState,
       denialUiDevelopmentStateChannel: _session.handleDevelopmentState,
       BridgeSessionClient.ambientDisplayChannel: _session.handleAmbientDisplay,
       BridgeSessionClient.displayPowerChannel: _session.handleDisplayPower,
@@ -115,6 +122,7 @@ class DenialBridge {
   late final BridgeContext _context;
   late final BridgeSettingsDocumentClient _settingsDocument;
   late final BridgeConfigurationClient _configuration;
+  late final BridgeWidgetsClient _widgets;
   late final BridgeWindowsClient _windows;
   late final BridgeDisplaysClient _displays;
   late final BridgeInputClient _input;
@@ -124,6 +132,7 @@ class DenialBridge {
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
   late final BridgeFlashlightClient _flashlight;
+  late final BridgeActivationClient _activation;
   late final BridgeAudioClient _audio;
   late final BridgeSessionClient _session;
   late final BridgeUserVerificationClient _userVerification;
@@ -137,6 +146,81 @@ class DenialBridge {
 
   /// Every native activation, including reactivating the already-focused app.
   Stream<int> get windowActivations => _windows.windowActivations;
+
+  List<DenialWidget> get currentWidgets => _widgets.currentWidgets;
+  Stream<List<DenialWidget>> get widgetSnapshots => _widgets.widgetSnapshots;
+  Stream<DenialWidgetEvent> get widgetEvents => _widgets.widgetEvents;
+
+  bool syncWidgetInstances({
+    required bool authoritative,
+    required List<DenialWidgetInstanceSpec> instances,
+  }) => _widgets.syncInstances(
+    authoritative: authoritative,
+    instances: instances,
+  );
+
+  bool createWidgetInstance(DenialWidgetInstanceSpec spec) =>
+      _widgets.createInstance(spec);
+
+  bool configureWidget({
+    required String instanceId,
+    required int width,
+    required int height,
+    int? monitorId,
+  }) => _widgets.configure(
+    instanceId: instanceId,
+    width: width,
+    height: height,
+    monitorId: monitorId,
+  );
+
+  bool updateWidgetSizes({
+    required String instanceId,
+    required List<DenialWidgetSize> sizes,
+  }) => _widgets.updateSizes(instanceId: instanceId, sizes: sizes);
+
+  bool setWidgetState({
+    required String instanceId,
+    required DenialWidgetState state,
+    int? monitorId,
+  }) => _widgets.setState(
+    instanceId: instanceId,
+    state: state,
+    monitorId: monitorId,
+  );
+
+  bool setWidgetAppearance({
+    required String instanceId,
+    required bool onLightBackground,
+  }) => _widgets.setAppearance(
+    instanceId: instanceId,
+    onLightBackground: onLightBackground,
+  );
+
+  bool reconfigureWidget(String instanceId) => _widgets.reconfigure(instanceId);
+
+  bool removeWidget(String instanceId) => _widgets.remove(instanceId);
+
+  bool requestWidgetPreview({
+    required String providerId,
+    required String widgetKind,
+    required int width,
+    required int height,
+    required int scale120,
+    required int serial,
+  }) => _widgets.requestPreview(
+    providerId: providerId,
+    widgetKind: widgetKind,
+    width: width,
+    height: height,
+    scale120: scale120,
+    serial: serial,
+  );
+
+  bool refreshWidgetCatalog({String? providerId}) =>
+      _widgets.refreshCatalog(providerId: providerId);
+
+  bool claimWidgetTouch(int widgetId) => _widgets.claimTouch(widgetId);
 
   Stream<DenialShellActionEvent> get shellActions => _events.shellActions;
 
@@ -200,6 +284,10 @@ class DenialBridge {
       _flashlight.setFlashlight(on: on, level: level);
 
   bool toggleFlashlight() => _flashlight.toggleFlashlight();
+
+  /// A one-shot XDG activation token for an app the user asks, from the
+  /// shell, to show itself; null when deniald hands none out.
+  Future<String?> requestActivationToken() => _activation.requestToken();
 
   Stream<DesktopNotificationEvent> get notificationEvents =>
       _events.notificationEvents;
@@ -847,10 +935,12 @@ class DenialBridge {
     _context.platform.dispose();
     _settingsDocument.dispose();
     _configuration.dispose();
+    _widgets.dispose();
     _windows.dispose();
     _displays.dispose();
     _brightness.dispose();
     _flashlight.dispose();
+    _activation.dispose();
     _audio.dispose();
     _session.dispose();
     _events.dispose();

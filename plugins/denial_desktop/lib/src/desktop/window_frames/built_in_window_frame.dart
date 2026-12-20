@@ -9,27 +9,25 @@ import 'window_frame.dart';
 /// Denial's own window frames, which the stacking layout draws when
 /// `layout.windowFrames` is on: a title bar with the application's icon and
 /// title, and minimize, maximize or restore, and close buttons.
+///
+/// The frame takes only its title bar. The desktop paints the border
+/// outside the window, around the title bar and the content, as it does
+/// around a window without a title bar.
 final class BuiltInWindowFrame implements ShellWindowFrame {
   const BuiltInWindowFrame();
 
-  /// The title bar, with the border above it.
+  /// The title bar.
   static const titleBarHeight = 40.0;
 
-  /// The border on the other three sides.
-  static const border = 1.0;
-
-  /// How far outside the border a press still resizes the window.
+  /// How far outside the window a press still resizes it.
   static const resizeReach = 12.0;
 
   @override
-  DenialWindowFrameMargins get margins => const DenialWindowFrameMargins(
-    left: border,
-    top: titleBarHeight,
-    right: border,
-    bottom: border,
-  );
+  DenialWindowFrameMargins get margins =>
+      const DenialWindowFrameMargins(top: titleBarHeight);
 
-  /// A maximized window keeps its title bar and loses its border.
+  /// A maximized window keeps its title bar; the desktop paints no border
+  /// around it.
   @override
   DenialWindowFrameMargins get maximizedMargins =>
       const DenialWindowFrameMargins(top: titleBarHeight);

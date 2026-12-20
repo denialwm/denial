@@ -122,6 +122,26 @@ impl DirectBypassTracker {
         Some(state.dirty_textures.keys().copied().collect())
     }
 
+    pub(super) fn diagnose_retained_decline(
+        &self,
+        output: OutputId,
+        metadata_revision: u64,
+    ) -> &'static str {
+        let Some(state) = self.outputs.get(&output) else {
+            return "tracker_no_output";
+        };
+        if state.shell_dirty {
+            return "tracker_shell_dirty";
+        }
+        if state.dirty_textures.is_empty() {
+            return "tracker_no_dirty_tex";
+        }
+        if state.retained_metadata_revision != Some(metadata_revision) {
+            return "tracker_meta_mismatch";
+        }
+        "tracker_ok"
+    }
+
     pub(super) fn note_flutter_dispatched(&mut self, output: OutputId, dirty_serial: u64) {
         let global_epoch = self.global_shell_epoch;
         let seq = self.seq;
@@ -450,7 +470,12 @@ impl Session<'_, '_> {
                 presented.id,
                 presented.timeline_target,
                 presented.observed_at,
+                presented.sequence,
+                !scheduler.output_is_vrr(presented.id),
             );
+            if let Some(budget) = presented.budget {
+                frame_scheduler.observe_presentation_budget(presented.id, budget);
+            }
         }
         if !drm.is_active() {
             return Ok(false);
@@ -527,6 +552,16 @@ impl Session<'_, '_> {
             else {
                 break;
             };
+            if ready.retained_replay {
+                if let Some(watch) =
+                    scheduler.publish_retained_replay(runtime, ready, metadata_revision)?
+                {
+                    install_ready_fence_watch(event_loop, watch)?;
+                }
+                *raster_frames = raster_frames.saturating_add(1);
+                published = true;
+                continue;
+            }
             let output = ready.output_id;
             let dirty_serial = ready.request.dirty_serial;
             if let Some(watch) = scheduler.publish_ready(runtime, ready, metadata_revision)? {
@@ -683,19 +718,47 @@ impl Session<'_, '_> {
                 {
                     match replay {
                         flutter_runtime::RetainedReplayResult::Ready(ready) => {
-                            if let Some(watch) = scheduler.publish_retained_replay(
-                                runtime,
-                                ready,
-                                Some(metadata_revision),
-                            )? {
-                                install_ready_fence_watch(event_loop, watch)?;
+                            if scheduler.ready_handoff_available(output) {
+                                if let Some(watch) = scheduler.publish_retained_replay(
+                                    runtime,
+                                    ready,
+                                    Some(metadata_revision),
+                                )? {
+                                    install_ready_fence_watch(event_loop, watch)?;
+                                }
+                                *raster_frames = raster_frames.saturating_add(1);
+                            } else {
+                                runtime.enqueue_retained_ready_frame(ready);
                             }
-                            *raster_frames = raster_frames.saturating_add(1);
                         }
                         flutter_runtime::RetainedReplayResult::Unchanged => {}
                     }
                     replayed.push((output, request.dirty_serial, dirty_textures));
                 } else {
+                    if super::render_audit_enabled() && global_bypass_allowed {
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        static SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
+                        let count = SKIP_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if count % 120 == 10 {
+                            let reason = if !can_try_bypass {
+                                "fp_strict_or_excl"
+                            } else if !scheduler.retained_replay_eligible(output, request.cursor) {
+                                "sched_ineligible"
+                            } else if let Some(dirty_textures) =
+                                bypass_tracker.retained_dirty_textures(output, metadata_revision)
+                            {
+                                runtime.diagnose_retained_replay_decline(output, &dirty_textures)
+                            } else {
+                                bypass_tracker.diagnose_retained_decline(output, metadata_revision)
+                            };
+                            info!(
+                                output = ?output,
+                                reason,
+                                skips = count,
+                                "render_audit: retained_replay_skip"
+                            );
+                        }
+                    }
                     flutter_requests.push(request);
                 }
             }

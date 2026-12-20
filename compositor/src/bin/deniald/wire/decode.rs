@@ -171,6 +171,20 @@ impl WireBridge {
                     .push_back(decode_pet_request(request)?);
                 Ok(None)
             }
+            fb::Payload::WidgetRequest => {
+                if envelope.request_id() != 0 {
+                    return Err(WireError::RequestId);
+                }
+                if self.pending_widget_commands.len() >= MAX_PENDING_WIDGET_COMMANDS {
+                    return Err(WireError::Count);
+                }
+                let request = envelope
+                    .payload_as_widget_request()
+                    .ok_or(WireError::Payload)?;
+                self.pending_widget_commands
+                    .push_back(decode_widget_request(request)?);
+                Ok(None)
+            }
             fb::Payload::NONE => Err(WireError::Payload),
             payload => Err(WireError::Direction(payload)),
         }
@@ -193,6 +207,7 @@ impl WireBridge {
                     sequence,
                     request_id,
                     &self.windows,
+                    &self.widgets,
                     &self.restored_window_ids,
                 )?;
                 self.window_deltas = request.window_deltas();
@@ -1665,6 +1680,199 @@ fn decode_pet_request(request: fb::PetRequest<'_>) -> Result<WindowCommand, Wire
                 velocity_x,
                 velocity_y,
             })
+        }
+        _ => Err(WireError::Enumeration),
+    }
+}
+
+fn validate_widget_token(value: Option<&str>, max_bytes: usize) -> Result<String, WireError> {
+    let value = value.ok_or(WireError::String)?;
+    if value.is_empty() || value.len() > max_bytes || value.contains('\0') {
+        return Err(WireError::String);
+    }
+    Ok(value.to_owned())
+}
+
+fn decode_widget_state(state: fb::WidgetState) -> Result<WidgetState, WireError> {
+    match state {
+        fb::WidgetState::Frozen => Ok(WidgetState::Frozen),
+        fb::WidgetState::Live => Ok(WidgetState::Live),
+        _ => Err(WireError::Enumeration),
+    }
+}
+
+fn decode_widget_sizes(
+    sizes: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::WidgetSize<'_>>>>,
+) -> Result<Vec<WidgetSize>, WireError> {
+    let Some(sizes) = sizes else {
+        return Ok(Vec::new());
+    };
+    if sizes.len() > MAX_WIDGET_SIZES {
+        return Err(WireError::Count);
+    }
+    let mut out = Vec::with_capacity(sizes.len());
+    for size in sizes.iter() {
+        let width = size.width();
+        let height = size.height();
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            return Err(WireError::Geometry);
+        }
+        out.push(WidgetSize { width, height });
+    }
+    Ok(out)
+}
+
+fn decode_widget_monitor_id(raw: i64) -> Result<Option<i64>, WireError> {
+    if raw == -1 {
+        Ok(None)
+    } else if raw >= 0 {
+        Ok(Some(raw))
+    } else {
+        Err(WireError::Identity)
+    }
+}
+
+fn decode_widget_instance_spec(
+    spec: fb::WidgetInstanceSpec<'_>,
+) -> Result<WidgetInstanceSpec, WireError> {
+    let instance_id = validate_widget_token(spec.instance_id(), MAX_WIDGET_ID_BYTES)?;
+    let provider_id = validate_widget_token(spec.provider_id(), MAX_WIDGET_ID_BYTES)?;
+    let kind = validate_widget_token(spec.kind(), MAX_WIDGET_KIND_BYTES)?;
+    let width = spec.width();
+    let height = spec.height();
+    if width > 16_384 || height > 16_384 {
+        return Err(WireError::Geometry);
+    }
+    let sizes = decode_widget_sizes(spec.sizes())?;
+    let state = decode_widget_state(spec.state())?;
+    let monitor_id = decode_widget_monitor_id(spec.monitor_id())?;
+    if spec.appearance_flags() & !WIDGET_APPEARANCE_ON_LIGHT_BACKGROUND != 0 {
+        return Err(WireError::Flags);
+    }
+    Ok(WidgetInstanceSpec {
+        instance_id,
+        provider_id,
+        kind,
+        width,
+        height,
+        sizes,
+        state,
+        appearance_flags: spec.appearance_flags(),
+        monitor_id,
+    })
+}
+
+fn decode_widget_request(request: fb::WidgetRequest<'_>) -> Result<WidgetCommand, WireError> {
+    match request.kind() {
+        fb::WidgetRequestKind::SyncInstances => {
+            let mut instances = Vec::new();
+            if let Some(list) = request.instances() {
+                if list.len() > MAX_WIDGETS {
+                    return Err(WireError::Count);
+                }
+                let mut seen = HashSet::with_capacity(list.len());
+                instances.reserve(list.len());
+                for item in list.iter() {
+                    let spec = decode_widget_instance_spec(item)?;
+                    if !seen.insert(spec.instance_id.clone()) {
+                        return Err(WireError::Identity);
+                    }
+                    instances.push(spec);
+                }
+            }
+            Ok(WidgetCommand::SyncInstances {
+                authoritative: request.authoritative(),
+                instances,
+            })
+        }
+        fb::WidgetRequestKind::CreateInstance => {
+            let spec = request.instance().ok_or(WireError::Payload)?;
+            Ok(WidgetCommand::CreateInstance {
+                instance: decode_widget_instance_spec(spec)?,
+            })
+        }
+        fb::WidgetRequestKind::Configure => {
+            let instance_id = validate_widget_token(request.instance_id(), MAX_WIDGET_ID_BYTES)?;
+            let width = request.width();
+            let height = request.height();
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                return Err(WireError::Geometry);
+            }
+            let monitor_id = decode_widget_monitor_id(request.monitor_id())?;
+            Ok(WidgetCommand::Configure {
+                instance_id,
+                width,
+                height,
+                monitor_id,
+            })
+        }
+        fb::WidgetRequestKind::UpdateSizes => {
+            let instance_id = validate_widget_token(request.instance_id(), MAX_WIDGET_ID_BYTES)?;
+            let sizes = decode_widget_sizes(request.sizes())?;
+            Ok(WidgetCommand::UpdateSizes { instance_id, sizes })
+        }
+        fb::WidgetRequestKind::SetState => {
+            let instance_id = validate_widget_token(request.instance_id(), MAX_WIDGET_ID_BYTES)?;
+            let state = decode_widget_state(request.state())?;
+            let monitor_id = decode_widget_monitor_id(request.monitor_id())?;
+            Ok(WidgetCommand::SetState {
+                instance_id,
+                state,
+                monitor_id,
+            })
+        }
+        fb::WidgetRequestKind::SetAppearance => {
+            let instance_id = validate_widget_token(request.instance_id(), MAX_WIDGET_ID_BYTES)?;
+            let flags = request.appearance_flags();
+            if flags & !WIDGET_APPEARANCE_ON_LIGHT_BACKGROUND != 0 {
+                return Err(WireError::Flags);
+            }
+            Ok(WidgetCommand::SetAppearance { instance_id, flags })
+        }
+        fb::WidgetRequestKind::Reconfigure => {
+            let instance_id = validate_widget_token(request.instance_id(), MAX_WIDGET_ID_BYTES)?;
+            Ok(WidgetCommand::Reconfigure { instance_id })
+        }
+        fb::WidgetRequestKind::Remove => {
+            let instance_id = validate_widget_token(request.instance_id(), MAX_WIDGET_ID_BYTES)?;
+            Ok(WidgetCommand::Remove { instance_id })
+        }
+        fb::WidgetRequestKind::RequestPreview => {
+            let provider_id = validate_widget_token(request.provider_id(), MAX_WIDGET_ID_BYTES)?;
+            let widget_kind = validate_widget_token(request.widget_kind(), MAX_WIDGET_KIND_BYTES)?;
+            let width = request.width();
+            let height = request.height();
+            let scale_120 = request.scale_120();
+            if width == 0 || height == 0 || width > 2048 || height > 2048 || scale_120 == 0 {
+                return Err(WireError::Geometry);
+            }
+            Ok(WidgetCommand::RequestPreview {
+                provider_id,
+                widget_kind,
+                width,
+                height,
+                scale_120,
+                serial: request.serial(),
+            })
+        }
+        fb::WidgetRequestKind::RefreshCatalog => {
+            let provider_id = match request.provider_id() {
+                Some(id) if !id.is_empty() => {
+                    if id.len() > MAX_WIDGET_ID_BYTES || id.contains('\0') {
+                        return Err(WireError::String);
+                    }
+                    Some(id.to_owned())
+                }
+                _ => None,
+            };
+            Ok(WidgetCommand::RefreshCatalog { provider_id })
+        }
+        fb::WidgetRequestKind::ClaimTouch => {
+            let widget_id = request.widget_id();
+            if widget_id == 0 {
+                return Err(WireError::Identity);
+            }
+            Ok(WidgetCommand::ClaimTouch { widget_id })
         }
         _ => Err(WireError::Enumeration),
     }

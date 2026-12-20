@@ -120,6 +120,7 @@ fn make_output(display: &DisplayHandle, id: u64, name: &str) -> WaylandOutput {
         capture_source: Rectangle::from_size((1920, 1080).into()),
         capture_size: Size::from((1920, 1080)),
         powered: true,
+        client_powered: true,
     }
 }
 

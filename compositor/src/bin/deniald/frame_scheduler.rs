@@ -28,15 +28,19 @@ use denial_core::topology::OutputId;
 use tracing::info;
 
 use super::kms_state::Scanout;
+use super::presentation_clock::PresentationBudget;
 
 const FRAME_SCHEDULER_AUDIT_INTERVAL: Duration = Duration::from_secs(1);
 const PHASE_LOCK_DEADBAND: Duration = Duration::from_micros(50);
 const PHASE_LOCK_MAX_ADJUSTMENT: Duration = Duration::from_micros(500);
 const PHASE_LOCK_GAIN_DIVISOR: i128 = 4;
-/// Reject measured hardware intervals outside +/-0.5% of the mode's nominal
-/// period (e.g., VRR frames or DPMS pauses) while tracking real crystal drift.
-const PERIOD_TRACK_MAX_DEV_PER_MILLE: u128 = 5;
+/// Reject measured hardware intervals outside +/-5% of the mode's nominal
+/// period (e.g., VRR halving or DPMS pauses) while tracking real crystal and
+/// panel-PLL offsets (such as DSI panels running at 123 Hz on a 120 Hz mode).
+const PERIOD_TRACK_MAX_DEV_PER_MILLE: u128 = 50;
 const PERIOD_TRACK_MAX_SPAN_PERIODS: u128 = 64;
+const PERIOD_TRACK_FAST_SAMPLES: u32 = 8;
+const PERIOD_TRACK_FAST_EMA_DENOM: i128 = 4;
 const PERIOD_TRACK_EMA_DENOM: i128 = 32;
 /// How long an output keeps clocking Dart after the shell last changed on it.
 const SHELL_MOTION_HOLD: Duration = Duration::from_millis(100);
@@ -47,6 +51,23 @@ const SHELL_HINT_HOLD: Duration = Duration::from_millis(250);
 /// clock early while another output is moving or hinted.
 const SHELL_STILL_DRAWS_TO_RETIRE: u8 = 2;
 const SHELL_CLOCK_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// Adaptive late-phase tick scheduling limits for fixed-refresh outputs.
+///
+/// Delays the render wakeup inside `[vblank_edge, next_vblank_edge]` so pointer,
+/// touch, and Wayland client commits are sampled closer to scanout while
+/// preserving full-period fallback headroom on GPU congestion or vblank misses.
+const LATE_PHASE_MAX_FRACTION_NUM: u32 = 45;
+const LATE_PHASE_MAX_FRACTION_DEN: u32 = 100;
+const LATE_PHASE_SAFETY_CAP: Duration = Duration::from_micros(1_500);
+const LATE_PHASE_GPU_HEADROOM_FLOOR: Duration = Duration::from_micros(2_000);
+const LATE_PHASE_GPU_HEADROOM_START: Duration = Duration::from_micros(2_500);
+const LATE_PHASE_RAMP_STEP: Duration = Duration::from_micros(150);
+const LATE_PHASE_ECN_CUT: Duration = Duration::from_micros(1_000);
+const LATE_PHASE_ECN_BUMP: Duration = Duration::from_micros(500);
+const LATE_PHASE_MISS_BUMP: Duration = Duration::from_micros(1_000);
+const LATE_PHASE_HEADROOM_DECAY: Duration = Duration::from_micros(50);
+const LATE_PHASE_CLEAN_STREAK_RAMP: u32 = 6;
+const LATE_PHASE_CLEAN_STREAK_DECAY: u32 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct FrameTick {
@@ -55,6 +76,10 @@ pub(super) struct FrameTick {
     /// Stable period derived from the configured output mode. Phase locking
     /// moves presentation targets but never changes this cadence identity.
     pub(super) nominal_interval: Duration,
+    /// Learned physical refresh period for this output, initialized to
+    /// `nominal_interval` and refined from consecutive fixed-refresh KMS
+    /// presentation edges.
+    pub(super) effective_interval: Duration,
     /// Phase-corrected duration from this render deadline to its target.
     pub(super) interval: Duration,
     pub(super) render_deadline: Instant,
@@ -723,14 +748,29 @@ impl FrameScheduler {
         }
     }
 
+    pub(super) fn observe_presentation_budget(
+        &mut self,
+        output: OutputId,
+        budget: PresentationBudget,
+    ) {
+        self.outputs.observe_presentation_budget(output, budget);
+    }
+
     pub(super) fn observe_presentation(
         &mut self,
         output: OutputId,
         presentation_target: Instant,
         presented_at: Instant,
+        sequence: Option<u64>,
+        track_period: bool,
     ) {
-        self.outputs
-            .observe_presentation(output, presentation_target, presented_at);
+        self.outputs.observe_presentation(
+            output,
+            presentation_target,
+            presented_at,
+            sequence,
+            track_period,
+        );
         if let Some(onset) = self.onset.as_mut()
             && presented_at >= onset.requested
         {
@@ -926,7 +966,7 @@ impl FrameScheduler {
         self.outputs
             .timelines
             .iter()
-            .any(|timeline| now >= timeline.next_tick)
+            .any(|timeline| now >= timeline.wakeup_at())
     }
 
     pub(super) fn next_tick(&self, output: OutputId) -> Option<Instant> {
@@ -1129,19 +1169,36 @@ impl OutputTimelines {
         output: OutputId,
         presentation_target: Instant,
         presented_at: Instant,
+        sequence: Option<u64>,
+        track_period: bool,
     ) {
         if let Some(timeline) = self
             .timelines
             .iter_mut()
             .find(|timeline| timeline.source.output == output)
         {
-            timeline.observe_presentation(presentation_target, presented_at);
+            timeline.observe_presentation(
+                presentation_target,
+                presented_at,
+                sequence,
+                track_period,
+            );
+        }
+    }
+
+    fn observe_presentation_budget(&mut self, output: OutputId, budget: PresentationBudget) {
+        if let Some(timeline) = self
+            .timelines
+            .iter_mut()
+            .find(|timeline| timeline.source.output == output)
+        {
+            timeline.observe_presentation_budget(budget);
         }
     }
 
     fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
         self.timelines.iter().fold(timeout, |timeout, timeline| {
-            timeout.min(timeline.next_tick.saturating_duration_since(now))
+            timeout.min(timeline.wakeup_at().saturating_duration_since(now))
         })
     }
 
@@ -1158,15 +1215,131 @@ struct TimelineSource {
     interval: Duration,
 }
 
+/// Closed-loop late-phase tick controller for one fixed-refresh output.
+///
+/// Tracks CPU work, GPU congestion (`!in_fences_ready` Early Congestion
+/// Notification), and vblank misses to shift `wakeup_at = next_tick + tick_delay`
+/// later in the refresh interval when headroom is plentiful, snapping back to
+/// zero immediately on misses and cutting promptly on GPU congestion.
+#[derive(Clone, Copy, Debug)]
+struct AdaptiveTickPhase {
+    tick_delay: Duration,
+    cpu_work_envelope: Duration,
+    gpu_work_envelope: Duration,
+    gpu_headroom: Duration,
+    clean_streak: u32,
+}
+
+impl AdaptiveTickPhase {
+    fn new(period: Duration) -> Self {
+        Self {
+            tick_delay: Duration::ZERO,
+            cpu_work_envelope: Duration::ZERO,
+            gpu_work_envelope: Duration::ZERO,
+            gpu_headroom: Self::initial_gpu_headroom(period),
+            clean_streak: 0,
+        }
+    }
+
+    fn initial_gpu_headroom(period: Duration) -> Duration {
+        ((period * 30) / 100).min(LATE_PHASE_GPU_HEADROOM_START)
+    }
+
+    fn floor_gpu_headroom(period: Duration) -> Duration {
+        ((period * 24) / 100).min(LATE_PHASE_GPU_HEADROOM_FLOOR)
+    }
+
+    fn max_gpu_headroom(period: Duration) -> Duration {
+        (period * 65) / 100
+    }
+
+    fn reset(&mut self, period: Duration) {
+        self.tick_delay = Duration::ZERO;
+        self.cpu_work_envelope = Duration::ZERO;
+        self.gpu_work_envelope = Duration::ZERO;
+        self.gpu_headroom = Self::initial_gpu_headroom(period);
+        self.clean_streak = 0;
+    }
+
+    fn decay_envelope(envelope: &mut Duration, sample: Duration) {
+        if sample >= *envelope {
+            *envelope = sample;
+        } else {
+            let excess = envelope.saturating_sub(sample);
+            *envelope = envelope.saturating_sub(excess / 16);
+        }
+    }
+
+    fn observe(&mut self, period: Duration, budget: PresentationBudget) {
+        if period.is_zero() {
+            return;
+        }
+        if !budget.on_time {
+            self.tick_delay = Duration::ZERO;
+            self.clean_streak = 0;
+            self.gpu_headroom = (self.gpu_headroom + LATE_PHASE_MISS_BUMP)
+                .min(Self::max_gpu_headroom(period));
+            Self::decay_envelope(&mut self.cpu_work_envelope, budget.cpu_work);
+            if let Some(gpu_work) = budget.gpu_work {
+                Self::decay_envelope(&mut self.gpu_work_envelope, gpu_work);
+            }
+            return;
+        }
+        if !budget.in_fences_ready {
+            self.clean_streak = 0;
+            self.tick_delay = self.tick_delay.saturating_sub(LATE_PHASE_ECN_CUT);
+            self.gpu_headroom = (self.gpu_headroom + LATE_PHASE_ECN_BUMP)
+                .min(Self::max_gpu_headroom(period));
+            Self::decay_envelope(&mut self.cpu_work_envelope, budget.cpu_work);
+            if let Some(gpu_work) = budget.gpu_work {
+                Self::decay_envelope(&mut self.gpu_work_envelope, gpu_work);
+            }
+            return;
+        }
+
+        Self::decay_envelope(&mut self.cpu_work_envelope, budget.cpu_work);
+        if let Some(gpu_work) = budget.gpu_work {
+            Self::decay_envelope(&mut self.gpu_work_envelope, gpu_work);
+        }
+        self.clean_streak = self.clean_streak.saturating_add(1);
+        if self.clean_streak >= LATE_PHASE_CLEAN_STREAK_DECAY {
+            let floor = Self::floor_gpu_headroom(period);
+            if self.gpu_headroom > floor {
+                self.gpu_headroom = self
+                    .gpu_headroom
+                    .saturating_sub(LATE_PHASE_HEADROOM_DECAY)
+                    .max(floor);
+            }
+        }
+
+        let safety = (period / 6).min(LATE_PHASE_SAFETY_CAP);
+        let work_need = match budget.gpu_work {
+            Some(_) => self.gpu_work_envelope.max(self.cpu_work_envelope),
+            None => self.cpu_work_envelope + self.gpu_headroom,
+        };
+        let total_budget = work_need + budget.submit_lead + safety;
+        let max_delay = (period * LATE_PHASE_MAX_FRACTION_NUM) / LATE_PHASE_MAX_FRACTION_DEN;
+        let desired = period.saturating_sub(total_budget).min(max_delay);
+
+        if desired < self.tick_delay {
+            self.tick_delay = desired;
+        } else if self.clean_streak >= LATE_PHASE_CLEAN_STREAK_RAMP {
+            self.tick_delay = (self.tick_delay + LATE_PHASE_RAMP_STEP).min(desired);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct OutputTimeline {
     source: TimelineSource,
     /// Learned physical refresh period, initialized to `source.interval` and
-    /// nudged within +/-0.5% by consecutive physical KMS timestamps so idle
-    /// sleeps stay phase-locked to panels whose true crystal differs slightly
-    /// from the rounded DRM mode rate (e.g. 90.025 Hz vs 90.000 Hz).
+    /// tracked within +/-5% from consecutive fixed-refresh KMS timestamps so
+    /// timelines stay phase-locked to panels whose true crystal or PLL differs
+    /// from the rounded DRM mode rate (e.g. 90.025 Hz vs 90 Hz, or 123.18 Hz
+    /// vs 120 Hz).
     effective_interval: Duration,
-    last_presented_at: Option<Instant>,
+    last_presented: Option<(Instant, Option<u64>)>,
+    period_samples: u32,
     /// Allow a large phase step on the first physical presentation after
     /// startup, mode change, or an idle sleep so phase locks within 1-2 frames
     /// instead of slewing over 20+ frames.
@@ -1174,6 +1347,7 @@ struct OutputTimeline {
     next_tick: Instant,
     next_sequence: u64,
     pending_phase_adjustment_nanos: i64,
+    phase: AdaptiveTickPhase,
 }
 
 impl OutputTimeline {
@@ -1181,46 +1355,96 @@ impl OutputTimeline {
         Self {
             source,
             effective_interval: source.interval,
-            last_presented_at: None,
+            last_presented: None,
+            period_samples: 0,
             snap_phase_on_next_presentation: true,
             next_tick: now,
             next_sequence: 1,
             pending_phase_adjustment_nanos: 0,
+            phase: AdaptiveTickPhase::new(source.interval),
         }
     }
 
-    fn update_effective_interval(&mut self, presented_at: Instant) {
-        let Some(previous) = self.last_presented_at.replace(presented_at) else {
+    fn wakeup_at(&self) -> Instant {
+        self.next_tick + self.phase.tick_delay
+    }
+
+    fn observe_presentation_budget(&mut self, budget: PresentationBudget) {
+        self.phase.observe(self.effective_interval, budget);
+    }
+
+    fn update_effective_interval(
+        &mut self,
+        presented_at: Instant,
+        sequence: Option<u64>,
+        track_period: bool,
+    ) {
+        if !track_period {
+            self.last_presented = None;
+            return;
+        }
+        let Some((previous_at, previous_sequence)) =
+            self.last_presented.replace((presented_at, sequence))
+        else {
             return;
         };
-        let Some(dt) = presented_at.checked_duration_since(previous) else {
+        let Some(dt) = presented_at.checked_duration_since(previous_at) else {
             return;
         };
         let current_ns = self.effective_interval.as_nanos().max(1);
         let nominal_ns = self.source.interval.as_nanos().max(1);
         let dt_ns = dt.as_nanos();
-        let periods = (dt_ns + current_ns / 2) / current_ns;
-        if periods == 0 || periods > PERIOD_TRACK_MAX_SPAN_PERIODS {
-            return;
-        }
-        // Require the timestamp delta to sit cleanly near an integer multiple
-        // of the current period so VRR pauses or glitches cannot corrupt it.
-        if dt_ns.abs_diff(periods * current_ns) > current_ns / 4 {
-            return;
-        }
+        let periods = match (previous_sequence, sequence) {
+            (Some(prev_seq), Some(seq)) => {
+                let seq_delta = u128::from((seq as u32).wrapping_sub(prev_seq as u32));
+                if seq_delta == 0 || seq_delta > PERIOD_TRACK_MAX_SPAN_PERIODS {
+                    return;
+                }
+                seq_delta
+            }
+            _ => {
+                let est = (dt_ns + current_ns / 2) / current_ns;
+                if est == 0 || est > PERIOD_TRACK_MAX_SPAN_PERIODS {
+                    return;
+                }
+                // Without hardware vblank sequence deltas, require the
+                // timestamp delta to sit cleanly near an integer multiple of
+                // the current period so pauses or glitches cannot corrupt it.
+                if dt_ns.abs_diff(est * current_ns) > current_ns / 4 {
+                    return;
+                }
+                est
+            }
+        };
         let measured_ns = (dt_ns + periods / 2) / periods;
         let max_dev = (nominal_ns * PERIOD_TRACK_MAX_DEV_PER_MILLE) / 1000;
         if measured_ns.abs_diff(nominal_ns) > max_dev {
             return;
         }
-        let weight = (periods as i128).min(8);
+        let denom = if self.period_samples < PERIOD_TRACK_FAST_SAMPLES {
+            PERIOD_TRACK_FAST_EMA_DENOM
+        } else {
+            PERIOD_TRACK_EMA_DENOM
+        };
+        let weight = (periods as i128).min(if denom == PERIOD_TRACK_FAST_EMA_DENOM {
+            denom
+        } else {
+            8
+        });
         let delta = measured_ns as i128 - current_ns as i128;
-        let step = (delta * weight) / PERIOD_TRACK_EMA_DENOM;
+        let step = (delta * weight) / denom;
         self.effective_interval = Duration::from_nanos((current_ns as i128 + step) as u64);
+        self.period_samples = self.period_samples.saturating_add(1);
     }
 
-    fn observe_presentation(&mut self, presentation_target: Instant, presented_at: Instant) {
-        self.update_effective_interval(presented_at);
+    fn observe_presentation(
+        &mut self,
+        presentation_target: Instant,
+        presented_at: Instant,
+        sequence: Option<u64>,
+        track_period: bool,
+    ) {
+        self.update_effective_interval(presented_at, sequence, track_period);
         let phase_error = nearest_phase_error(
             signed_instant_delta(presented_at, presentation_target),
             self.effective_interval,
@@ -1252,6 +1476,7 @@ impl OutputTimeline {
     /// Moves the next tick to the first edge at or after `now`, keeping the
     /// phase and counting the skipped edges in the sequence.
     fn skip_elapsed_edges(&mut self, now: Instant) {
+        self.phase.reset(self.effective_interval);
         if now <= self.next_tick {
             return;
         }
@@ -1269,17 +1494,19 @@ impl OutputTimeline {
     }
 
     fn take_tick(&mut self, now: Instant) -> Option<FrameTick> {
-        if now < self.next_tick {
+        let wakeup = self.wakeup_at();
+        if now < wakeup {
             return None;
         }
 
         let interval = self.effective_interval;
         let interval_nanos = interval.as_nanos().max(1);
-        let missed_periods =
-            now.saturating_duration_since(self.next_tick).as_nanos() / interval_nanos;
-        let render_deadline = advance_deadline(self.next_tick, interval, missed_periods);
+        let delay = self.phase.tick_delay;
+        let missed_periods = now.saturating_duration_since(wakeup).as_nanos() / interval_nanos;
+        let edge = advance_deadline(self.next_tick, interval, missed_periods);
+        let render_deadline = edge + delay;
         let sequence = self.next_sequence.wrapping_add(missed_periods as u64);
-        let nominal_next_tick = render_deadline + interval;
+        let nominal_next_tick = edge + interval;
         self.next_tick = shift_instant(
             nominal_next_tick,
             std::mem::take(&mut self.pending_phase_adjustment_nanos),
@@ -1290,6 +1517,7 @@ impl OutputTimeline {
             output: self.source.output,
             sequence,
             nominal_interval: self.source.interval,
+            effective_interval: interval,
             interval: presentation_target.saturating_duration_since(render_deadline),
             render_deadline,
             presentation_target,
@@ -1373,6 +1601,7 @@ mod tests {
             presentation_target: now + interval,
             interval,
             nominal_interval: interval,
+            effective_interval: interval,
         };
         let mut scheduler = FrameScheduler::new(&[], now);
         scheduler.configured_outputs.insert(output);
@@ -1732,7 +1961,7 @@ mod tests {
                 .unwrap();
             let tick = slow.take_tick(slow.next_tick).expect("slow tick");
             phys_edge += slow_physical;
-            slow.observe_presentation(tick.presentation_target, phys_edge);
+            slow.observe_presentation(tick.presentation_target, phys_edge, None, true);
         }
         let slow_before = scheduler
             .outputs
@@ -1741,7 +1970,7 @@ mod tests {
             .find(|t| t.source.output == SLOW)
             .unwrap();
         let saved_effective = slow_before.effective_interval;
-        let saved_last_presented = slow_before.last_presented_at;
+        let saved_last_presented = slow_before.last_presented;
         let saved_next_tick = slow_before.next_tick;
         let saved_sequence = slow_before.next_sequence;
         let saved_snap = slow_before.snap_phase_on_next_presentation;
@@ -1772,7 +2001,7 @@ mod tests {
             .find(|t| t.source.output == SLOW)
             .unwrap();
         assert_eq!(slow_after.effective_interval, saved_effective);
-        assert_eq!(slow_after.last_presented_at, saved_last_presented);
+        assert_eq!(slow_after.last_presented, saved_last_presented);
         assert_eq!(slow_after.next_tick, saved_next_tick);
         assert_eq!(slow_after.next_sequence, saved_sequence);
         assert_eq!(slow_after.snap_phase_on_next_presentation, saved_snap);
@@ -1930,7 +2159,7 @@ mod tests {
             let tick = timeline.take_tick(timeline.next_tick).expect("tick");
             assert_eq!(tick.nominal_interval, nominal);
             phys_edge += physical;
-            timeline.observe_presentation(tick.presentation_target, phys_edge);
+            timeline.observe_presentation(tick.presentation_target, phys_edge, None, true);
         }
 
         // After 2 seconds of active frames, effective_interval has locked
@@ -1977,13 +2206,18 @@ mod tests {
         // Simulate an initial 4.5 ms phase offset against the physical panel.
         let offset = Duration::from_micros(4_500);
         let t1 = timeline.take_tick(now).expect("tick 1");
-        timeline.observe_presentation(t1.presentation_target, t1.presentation_target - offset);
+        timeline.observe_presentation(
+            t1.presentation_target,
+            t1.presentation_target - offset,
+            None,
+            true,
+        );
 
         let t2 = timeline.take_tick(timeline.next_tick).expect("tick 2");
         assert!(t2.presentation_target > t1.presentation_target);
         assert!(t2.interval >= interval * 2 / 3);
         let phys2 = t1.presentation_target - offset + interval;
-        timeline.observe_presentation(t2.presentation_target, phys2);
+        timeline.observe_presentation(t2.presentation_target, phys2, None, true);
 
         let t3 = timeline.take_tick(timeline.next_tick).expect("tick 3");
         assert!(t3.presentation_target > t2.presentation_target);
@@ -2207,5 +2441,115 @@ mod tests {
             scheduler.dirty_outputs[&FAST].force_present_serial,
             newer_app_serial
         );
+    }
+
+    #[test]
+    fn tracks_panel_pll_offset_up_to_five_percent_using_vblank_sequence() {
+        let now = Instant::now();
+        // Nominal 120.000 Hz (8,333.333 us) vs actual 123.18 Hz (8,118.400 us,
+        // -2.58% offset), presenting every 2 vblanks initially.
+        let nominal = Duration::from_nanos(8_333_333);
+        let physical = Duration::from_nanos(8_118_400);
+        let mut timeline = OutputTimeline::new(
+            TimelineSource {
+                output: OutputId(9),
+                interval: nominal,
+            },
+            now,
+        );
+
+        let mut phys_edge = now;
+        let mut seq = 1000_u64;
+        for _ in 0..12 {
+            let tick = timeline.take_tick(timeline.next_tick).expect("tick");
+            assert_eq!(tick.nominal_interval, nominal);
+            phys_edge += physical * 2;
+            seq += 2;
+            timeline.observe_presentation(tick.presentation_target, phys_edge, Some(seq), true);
+        }
+
+        // Fast initial convergence brings effective_interval within 5 us of physical.
+        assert!(
+            timeline
+                .effective_interval
+                .as_nanos()
+                .abs_diff(physical.as_nanos())
+                < 5_000,
+            "expected effective_interval near {physical:?}, got {:?}",
+            timeline.effective_interval
+        );
+        let tick = timeline.take_tick(timeline.next_tick).expect("tick");
+        assert_eq!(tick.effective_interval, timeline.effective_interval);
+
+        // VRR presentations never alter effective_interval.
+        let before_vrr = timeline.effective_interval;
+        phys_edge += Duration::from_millis(12);
+        seq += 1;
+        timeline.observe_presentation(tick.presentation_target, phys_edge, Some(seq), false);
+        assert_eq!(timeline.effective_interval, before_vrr);
+    }
+
+    #[test]
+    fn adaptive_late_phase_ramps_backs_off_on_ecn_and_stays_monotonic_on_miss() {
+        let period = Duration::from_nanos(8_333_333);
+        let now = Instant::now();
+        let mut timeline = OutputTimeline::new(
+            TimelineSource {
+                output: OutputId(12),
+                interval: period,
+            },
+            now,
+        );
+        let clean = PresentationBudget {
+            cpu_work: Duration::from_micros(900),
+            gpu_work: None,
+            submit_lead: Duration::from_micros(1_100),
+            in_fences_ready: true,
+            on_time: true,
+        };
+        let mut prev_deadline = now;
+        let mut prev_target = now;
+        for i in 0..30 {
+            let wake = timeline.wakeup_at();
+            assert!(timeline.take_tick(wake - Duration::from_nanos(1)).is_none() || i == 0);
+            let tick = timeline.take_tick(wake).expect("due tick");
+            if i > 0 {
+                assert!(tick.render_deadline > prev_deadline);
+                assert_eq!(tick.presentation_target, prev_target + period);
+            }
+            prev_deadline = tick.render_deadline;
+            prev_target = tick.presentation_target;
+            timeline.observe_presentation_budget(clean);
+        }
+        // Delay ramped meaningfully into the refresh interval, cutting render-to-present time.
+        let ramped_delay = timeline.phase.tick_delay;
+        assert!(
+            ramped_delay >= Duration::from_millis(2) && ramped_delay <= Duration::from_millis(4),
+            "unexpected ramped delay {ramped_delay:?}"
+        );
+        let tick_late = timeline.take_tick(timeline.wakeup_at()).expect("late tick");
+        assert!(tick_late.interval < period - Duration::from_millis(2));
+        assert!(tick_late.render_deadline > prev_deadline);
+        prev_deadline = tick_late.render_deadline;
+
+        // Early Congestion Notification (!in_fences_ready) cuts delay promptly before a miss.
+        timeline.observe_presentation_budget(PresentationBudget {
+            in_fences_ready: false,
+            ..clean
+        });
+        assert!(timeline.phase.tick_delay < ramped_delay);
+
+        // An actual vblank miss snaps delay immediately to zero while keeping
+        // render_deadline strictly monotonic.
+        timeline.observe_presentation_budget(PresentationBudget {
+            on_time: false,
+            ..clean
+        });
+        assert_eq!(timeline.phase.tick_delay, Duration::ZERO);
+        let tick_recovered = timeline
+            .take_tick(timeline.wakeup_at())
+            .expect("recovered tick");
+        assert!(tick_recovered.render_deadline > prev_deadline);
+        assert_eq!(tick_recovered.interval, period);
     }
 }

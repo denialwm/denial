@@ -132,6 +132,7 @@ let
     "packages/denial_flutter_sdk/assets/fonts/README.md"
     "packages/denial_flutter_sdk/assets/fonts/roboto_flex/OFL.txt"
     "packages/denial_flutter_sdk/assets/wallpapers/ATTRIBUTION.md"
+    "compositor/text-prediction/data"
     "docs/man"
     "docs/PLUGIN_DEVELOPMENT.md"
     "packaging/arch/denial-portal.service"

@@ -194,6 +194,9 @@ mod rotation_hold;
 mod output_power;
 #[path = "wayland_frontend/pet.rs"]
 mod pet;
+#[path = "wayland_frontend/widget.rs"]
+mod widget;
+pub(super) use widget::apply_commands as apply_widget_commands;
 #[path = "wayland_frontend/phone_desk.rs"]
 mod phone_desk;
 #[path = "wayland_frontend/presentation.rs"]
@@ -225,6 +228,8 @@ mod touch_gestures;
 #[path = "wayland_frontend/window_layout.rs"]
 mod window_layout_adapter;
 pub(crate) use window_layout_adapter::LayoutDropTarget;
+#[path = "wayland_frontend/encrypted_home.rs"]
+mod encrypted_home;
 #[path = "wayland_frontend/session_apps.rs"]
 mod session_apps;
 #[path = "wayland_frontend/window_report.rs"]
@@ -232,6 +237,8 @@ mod window_report;
 pub(crate) use window_report::{SleepHoldReport, WindowsReport};
 #[path = "wayland_frontend/shortcuts_inhibit.rs"]
 mod shortcuts_inhibit;
+#[path = "wayland_frontend/shortcut_recording.rs"]
+mod shortcut_recording;
 #[path = "wayland_frontend/window_management.rs"]
 mod window_management;
 #[path = "wayland_frontend/surface_table.rs"]
@@ -558,6 +565,8 @@ pub(super) struct WaylandFrontend {
     scene_surface_windows_scratch: HashMap<u64, u64>,
     scene_layer_surface_roots: HashSet<u64>,
     scene_layer_surface_roots_scratch: HashSet<u64>,
+    scene_surface_widgets: HashSet<u64>,
+    scene_surface_widgets_scratch: HashSet<u64>,
     scene_elements_scratch: Vec<Window>,
     scene_previous_index_scratch: HashMap<u64, usize>,
     window_membership_scratch: Vec<Window>,
@@ -574,6 +583,7 @@ pub(super) struct WaylandFrontend {
     parked_wallpaper_frame_roots: ParkedWallpaperRoots,
     parked_wallpaper_shown_cache: std::cell::Cell<Option<((u64, u64, u64, u64), bool)>>,
     pending_input_method_frame_callbacks: HashSet<ObjectId>,
+    pending_widget_frame_callback_roots: HashSet<ObjectId>,
     local_windows: LocalFlutterWindows,
     next_buffer_revision: u64,
     surfaces_by_id: HashMap<u64, WlSurface>,
@@ -647,6 +657,9 @@ pub(super) struct WaylandFrontend {
     /// This bypasses Flutter hit testing while a Wayland client owns input.
     pending_cursor_position: Option<(f64, f64)>,
     flutter_touch_slots: HashSet<i32>,
+    /// Touch slots delivered to a shared widget surface while simultaneously
+    /// observed by Flutter's gesture arena (`slot -> widget_id`).
+    flutter_observed_touch_slots: HashMap<i32, u64>,
     client_touch_routes: HashMap<i32, ClientInputRoute>,
     /// Client contacts that started in a shell edge-swipe region and may
     /// still be claimed by Flutter.
@@ -661,6 +674,8 @@ pub(super) struct WaylandFrontend {
     cursor_entered_window: Option<u64>,
     /// The emulated-input connections, oldest first.
     eis_connections: Vec<input::eis::EisConnection>,
+    virtual_pointers: input::virtual_pointer::VirtualPointers,
+    virtual_keyboards: input::virtual_keyboard::VirtualKeyboards,
     flutter_repeat_generation: u64,
     flutter_repeat_token: Option<RegistrationToken>,
     retired_keyboard_keys: HashSet<u32>,
@@ -689,6 +704,7 @@ pub(super) struct WaylandFrontend {
     presentation: presentation::PresentationTracker,
     frame_timeline: frame_timeline::FrameTimelineManager,
     pets: pet::Pets,
+    widgets: widget::Widgets,
     ambient: ambient::AmbientSurfaces,
     mobile_shell: bool,
     /// The output under the last touch down or button press.
@@ -707,6 +723,7 @@ pub(super) struct WaylandFrontend {
     idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<RuntimeState>,
     output_power: OutputPowerManager,
     shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibit,
+    shortcut_recording: shortcut_recording::ShortcutRecording,
     input_timestamps: input_timestamps::InputTimestamps,
     gamma_control: gamma_control::GammaControlManager,
     color_management: color_management::ColorManagement,
@@ -761,6 +778,7 @@ struct WaylandOutput {
     capture_source: Rectangle<i32, Physical>,
     capture_size: Size<i32, Physical>,
     powered: bool,
+    client_powered: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

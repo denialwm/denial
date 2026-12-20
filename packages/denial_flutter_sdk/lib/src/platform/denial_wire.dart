@@ -18,6 +18,7 @@ import '../models/keyboard_configuration.dart';
 import '../models/shortcut_configuration.dart';
 import '../models/system_tray_item.dart' as tray_model;
 import '../models/denial_pet.dart';
+import '../models/denial_widget.dart';
 import '../models/denial_window.dart';
 import '../models/denial_window_event.dart';
 import '../models/denial_window_place.dart';
@@ -39,6 +40,11 @@ const int denialWireMaxTrayIconBytes = 512 * 1024;
 const int denialWireMaxLocalAppIdBytes = 256;
 const int denialWireMaxLocalWindowTitleBytes = 1024;
 const int denialWireMaxSettingsDocumentBytes = 256 * 1024;
+const int denialWireMaxWidgets = 256;
+const int denialWireMaxWidgetSizes = 16;
+const int denialWireMaxWidgetGestureRegions = 64;
+const int denialWireMaxWidgetIdBytes = 128;
+const int denialWireMaxWidgetKindBytes = 256;
 const double denialWireMaxSystemBarThickness = 512;
 
 /// How many reservations besides the system bar's the shell may make.
@@ -59,6 +65,8 @@ const int _inputLayoutMobilePresentation = 1 << 4;
 const int _inputWindowVisible = 1 << 0;
 const int _inputWindowHitTestDisabled = 1 << 1;
 const int _inputWindowGeometryLocked = 1 << 2;
+const int _inputWindowSharedTouch = 1 << 3;
+const int _widgetAppearanceOnLightBackground = 1 << 0;
 const int _keyboardCtrl = 1 << 0;
 const int _keyboardPressed = 1 << 1;
 const int _keyboardReleased = 1 << 2;
@@ -99,6 +107,7 @@ class DenialDecodedEnvelope {
 class DenialWireCodec {
   Map<int, DenialWindow>? _publishedWindows;
   List<DenialWindow>? _publishedWindowList;
+  List<DenialWidget> _publishedWidgets = const <DenialWidget>[];
   int _lastWindowSequence = 0;
   int _nextSequence = 1;
   int _lastPlacementSequence = 0;
@@ -176,11 +185,285 @@ class DenialWireCodec {
     );
   }
 
+  static bool _validWidgetToken(String value, int maxBytes) {
+    if (value.isEmpty || value.contains('\x00')) return false;
+    return fitsUtf8ByteLimit(value, maxBytes);
+  }
+
+  static generated.WidgetState _wireWidgetState(DenialWidgetState state) =>
+      switch (state) {
+        DenialWidgetState.frozen => generated.WidgetState.Frozen,
+        DenialWidgetState.live => generated.WidgetState.Live,
+      };
+
+  static generated.WidgetInstanceSpecObjectBuilder? _buildWidgetInstanceSpec(
+    DenialWidgetInstanceSpec spec,
+  ) {
+    if (!_validWidgetToken(spec.instanceId, denialWireMaxWidgetIdBytes) ||
+        !_validWidgetToken(spec.providerId, denialWireMaxWidgetIdBytes) ||
+        !_validWidgetToken(spec.kind, denialWireMaxWidgetKindBytes) ||
+        spec.width <= 0 ||
+        spec.height <= 0 ||
+        spec.width > 16384 ||
+        spec.height > 16384 ||
+        spec.sizes.length > denialWireMaxWidgetSizes) {
+      return null;
+    }
+    final sizes = <generated.WidgetSizeObjectBuilder>[];
+    for (final size in spec.sizes) {
+      if (size.width <= 0 ||
+          size.height <= 0 ||
+          size.width > 16384 ||
+          size.height > 16384) {
+        return null;
+      }
+      sizes.add(
+        generated.WidgetSizeObjectBuilder(
+          width: size.width,
+          height: size.height,
+        ),
+      );
+    }
+    return generated.WidgetInstanceSpecObjectBuilder(
+      instanceId: spec.instanceId,
+      providerId: spec.providerId,
+      kind: spec.kind,
+      width: spec.width,
+      height: spec.height,
+      sizes: sizes,
+      state: _wireWidgetState(spec.state),
+      appearanceFlags: spec.onLightBackground
+          ? _widgetAppearanceOnLightBackground
+          : 0,
+      monitorId: spec.monitorId ?? -1,
+    );
+  }
+
+  Uint8List? encodeSyncWidgetInstances({
+    required bool authoritative,
+    required List<DenialWidgetInstanceSpec> instances,
+  }) {
+    if (instances.length > denialWireMaxWidgets) {
+      return null;
+    }
+    final built = <generated.WidgetInstanceSpecObjectBuilder>[];
+    final seen = <String>{};
+    for (final spec in instances) {
+      if (!seen.add(spec.instanceId)) {
+        return null;
+      }
+      final item = _buildWidgetInstanceSpec(spec);
+      if (item == null) return null;
+      built.add(item);
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.SyncInstances,
+        authoritative: authoritative,
+        instances: built,
+      ),
+    );
+  }
+
+  Uint8List? encodeCreateWidgetInstance(DenialWidgetInstanceSpec spec) {
+    final built = _buildWidgetInstanceSpec(spec);
+    if (built == null) return null;
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.CreateInstance,
+        instance: built,
+      ),
+    );
+  }
+
+  Uint8List? encodeConfigureWidget({
+    required String instanceId,
+    required int width,
+    required int height,
+    int? monitorId,
+  }) {
+    if (!_validWidgetToken(instanceId, denialWireMaxWidgetIdBytes) ||
+        width <= 0 ||
+        height <= 0 ||
+        width > 16384 ||
+        height > 16384) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.Configure,
+        instanceId: instanceId,
+        width: width,
+        height: height,
+        monitorId: monitorId ?? -1,
+      ),
+    );
+  }
+
+  Uint8List? encodeUpdateWidgetSizes({
+    required String instanceId,
+    required List<DenialWidgetSize> sizes,
+  }) {
+    if (!_validWidgetToken(instanceId, denialWireMaxWidgetIdBytes) ||
+        sizes.length > denialWireMaxWidgetSizes) {
+      return null;
+    }
+    final built = <generated.WidgetSizeObjectBuilder>[];
+    for (final size in sizes) {
+      if (size.width <= 0 ||
+          size.height <= 0 ||
+          size.width > 16384 ||
+          size.height > 16384) {
+        return null;
+      }
+      built.add(
+        generated.WidgetSizeObjectBuilder(
+          width: size.width,
+          height: size.height,
+        ),
+      );
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.UpdateSizes,
+        instanceId: instanceId,
+        sizes: built,
+      ),
+    );
+  }
+
+  Uint8List? encodeSetWidgetState({
+    required String instanceId,
+    required DenialWidgetState state,
+    int? monitorId,
+  }) {
+    if (!_validWidgetToken(instanceId, denialWireMaxWidgetIdBytes)) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.SetState,
+        instanceId: instanceId,
+        state: _wireWidgetState(state),
+        monitorId: monitorId ?? -1,
+      ),
+    );
+  }
+
+  Uint8List? encodeSetWidgetAppearance({
+    required String instanceId,
+    required bool onLightBackground,
+  }) {
+    if (!_validWidgetToken(instanceId, denialWireMaxWidgetIdBytes)) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.SetAppearance,
+        instanceId: instanceId,
+        appearanceFlags: onLightBackground
+            ? _widgetAppearanceOnLightBackground
+            : 0,
+      ),
+    );
+  }
+
+  Uint8List? encodeReconfigureWidget(String instanceId) {
+    if (!_validWidgetToken(instanceId, denialWireMaxWidgetIdBytes)) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.Reconfigure,
+        instanceId: instanceId,
+      ),
+    );
+  }
+
+  Uint8List? encodeRemoveWidget(String instanceId) {
+    if (!_validWidgetToken(instanceId, denialWireMaxWidgetIdBytes)) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.Remove,
+        instanceId: instanceId,
+      ),
+    );
+  }
+
+  Uint8List? encodeRequestWidgetPreview({
+    required String providerId,
+    required String widgetKind,
+    required int width,
+    required int height,
+    required int scale120,
+    required int serial,
+  }) {
+    if (!_validWidgetToken(providerId, denialWireMaxWidgetIdBytes) ||
+        !_validWidgetToken(widgetKind, denialWireMaxWidgetKindBytes) ||
+        width <= 0 ||
+        height <= 0 ||
+        width > 2048 ||
+        height > 2048 ||
+        scale120 <= 0) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.RequestPreview,
+        providerId: providerId,
+        widgetKind: widgetKind,
+        width: width,
+        height: height,
+        scale120: scale120,
+        serial: serial,
+      ),
+    );
+  }
+
+  Uint8List? encodeRefreshWidgetCatalog({String? providerId}) {
+    if (providerId != null &&
+        !_validWidgetToken(providerId, denialWireMaxWidgetIdBytes)) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.RefreshCatalog,
+        providerId: providerId,
+      ),
+    );
+  }
+
+  Uint8List? encodeClaimWidgetTouch(int widgetId) {
+    if (widgetId <= 0) {
+      return null;
+    }
+    return _encodeEnvelope(
+      generated.PayloadTypeId.WidgetRequest,
+      generated.WidgetRequestObjectBuilder(
+        kind: generated.WidgetRequestKind.ClaimTouch,
+        widgetId: widgetId,
+      ),
+    );
+  }
+
   Uint8List? encodeInputLayout(InputLayoutSnapshot snapshot) {
     if (snapshot.shellRegions.length > denialWireMaxRegions ||
         snapshot.softwareKeyboardRegions.length > denialWireMaxRegions ||
         snapshot.edgeSwipeRegions.length > denialWireMaxRegions ||
-        snapshot.windows.length > denialWireMaxRegions ||
+        snapshot.windows.length + snapshot.sharedWidgetRegions.length >
+            denialWireMaxRegions ||
         snapshot.visibleSurfaceIds.length > denialWireMaxSurfaces ||
         snapshot.visibleSurfaceIds.any((surfaceId) => surfaceId <= 0)) {
       return null;
@@ -220,17 +503,24 @@ class DenialWireCodec {
       );
     }
 
-    final orderedWindows = _inputWindowsAreOrdered(snapshot.windows)
-        ? snapshot.windows
-        : (snapshot.windows.toList(growable: false)
-            ..sort(_compareInputWindows));
-    final windows = <generated.InputWindowRegionObjectBuilder>[];
-    for (final window in orderedWindows) {
+    final combinedEntries =
+        <
+          ({
+            int z,
+            int surfaceId,
+            generated.InputWindowRegionObjectBuilder builder,
+          })
+        >[];
+    final seenSurfaceIds = <int>{};
+    for (final window in snapshot.windows) {
       if (window.window.objectId <= 0 ||
           window.targetSurfaceId <= 0 ||
           window.window.windowId <= 0 ||
           !_validRect(window.rect) ||
           !_validRect(window.sourceRect)) {
+        return null;
+      }
+      if (!seenSurfaceIds.add(window.targetSurfaceId)) {
         return null;
       }
       var flags = 0;
@@ -245,8 +535,10 @@ class DenialWireCodec {
       if (window.geometryLocked) {
         flags |= _inputWindowGeometryLocked;
       }
-      windows.add(
-        generated.InputWindowRegionObjectBuilder(
+      combinedEntries.add((
+        z: window.z,
+        surfaceId: window.targetSurfaceId,
+        builder: generated.InputWindowRegionObjectBuilder(
           objectId: window.window.objectId,
           surfaceId: window.targetSurfaceId,
           windowId: window.window.windowId,
@@ -255,8 +547,46 @@ class DenialWireCodec {
           z: window.z,
           flags: flags,
         ),
-      );
+      ));
     }
+    for (final widget in snapshot.sharedWidgetRegions) {
+      if (widget.widgetId <= 0 ||
+          widget.surfaceId <= 0 ||
+          !_validRect(widget.rect) ||
+          !_validRect(widget.sourceRect)) {
+        return null;
+      }
+      if (!seenSurfaceIds.add(widget.surfaceId)) {
+        continue;
+      }
+      var flags = _inputWindowSharedTouch;
+      if (widget.visible) {
+        flags |= _inputWindowVisible;
+      }
+      if (!widget.hitTest) {
+        flags |= _inputWindowHitTestDisabled;
+      }
+      combinedEntries.add((
+        z: widget.z,
+        surfaceId: widget.surfaceId,
+        builder: generated.InputWindowRegionObjectBuilder(
+          objectId: widget.widgetId,
+          surfaceId: widget.surfaceId,
+          windowId: widget.widgetId,
+          rect: _rectBuilder(widget.rect),
+          sourceRect: _rectBuilder(widget.sourceRect),
+          z: widget.z,
+          flags: flags,
+        ),
+      ));
+    }
+    combinedEntries.sort((left, right) {
+      final z = right.z.compareTo(left.z);
+      return z != 0 ? z : right.surfaceId.compareTo(left.surfaceId);
+    });
+    final windows = <generated.InputWindowRegionObjectBuilder>[
+      for (final entry in combinedEntries) entry.builder,
+    ];
 
     var flags = 0;
     if (snapshot.keyboardCapture) {
@@ -1992,6 +2322,140 @@ class DenialWireCodec {
     _publishedWindows = {for (final window in merged) window.windowId: window};
     if (sequence > 0) _lastWindowSequence = sequence;
     return _publishedWindowList = List<DenialWindow>.unmodifiable(merged);
+  }
+
+  List<DenialWidget>? decodeWidgets(
+    generated.WindowSnapshot snapshot, {
+    int sequence = 0,
+  }) {
+    if (sequence > 0 && sequence < _lastWindowSequence) {
+      return _publishedWidgets;
+    }
+    if (!snapshot.widgetsIncluded) {
+      return _publishedWidgets;
+    }
+    final source = snapshot.widgets ?? const <generated.WidgetDescription>[];
+    if (source.length > denialWireMaxWidgets) {
+      rejectedStructuredMessages += 1;
+      return null;
+    }
+    final decoded = <DenialWidget>[];
+    final seenIds = <int>{};
+    for (final widget in source) {
+      final widgetId = widget.widgetId;
+      final instanceId = widget.instanceId ?? '';
+      final providerId = widget.providerId ?? '';
+      final kind = widget.kind ?? '';
+      if (widgetId <= 0 ||
+          !seenIds.add(widgetId) ||
+          instanceId.isEmpty ||
+          providerId.isEmpty ||
+          kind.isEmpty ||
+          instanceId.length > denialWireMaxStringLength ||
+          providerId.length > denialWireMaxStringLength ||
+          kind.length > denialWireMaxStringLength) {
+        rejectedStructuredMessages += 1;
+        return null;
+      }
+      final sourceLayers = widget.surfaces ?? const <generated.SurfaceLayer>[];
+      final layers = <DenialSurfaceLayer>[];
+      for (final sourceLayer in sourceLayers) {
+        final layer = _decodeSurfaceLayer(sourceLayer);
+        if (!_validSurfaceLayer(layer)) {
+          rejectedStructuredMessages += 1;
+          return null;
+        }
+        layers.add(layer);
+      }
+      final rawRegions =
+          widget.gestureRegions ?? const <generated.WidgetGestureRegion>[];
+      if (rawRegions.length > denialWireMaxWidgetGestureRegions) {
+        rejectedStructuredMessages += 1;
+        return null;
+      }
+      final gestureRegions = <DenialWidgetGestureRegion>[];
+      for (final region in rawRegions) {
+        final r = region.rect;
+        if (r == null) continue;
+        final rect = Rect.fromLTWH(r.x, r.y, r.width, r.height);
+        if (!_validRect(rect)) continue;
+        final axis = switch (region.axis) {
+          generated.WidgetAxis.Vertical => DenialWidgetAxis.vertical,
+          generated.WidgetAxis.Horizontal => DenialWidgetAxis.horizontal,
+        };
+        gestureRegions.add(DenialWidgetGestureRegion(axis: axis, rect: rect));
+      }
+      final status = switch (widget.status) {
+        generated.WidgetStatus.Loading => DenialWidgetStatus.loading,
+        generated.WidgetStatus.Ready => DenialWidgetStatus.ready,
+        generated.WidgetStatus.NeedsSetup => DenialWidgetStatus.needsSetup,
+        generated.WidgetStatus.Unavailable => DenialWidgetStatus.unavailable,
+        generated.WidgetStatus.Gone => DenialWidgetStatus.gone,
+      };
+      final snapshotPath = widget.snapshotPath;
+      decoded.add(
+        DenialWidget(
+          widgetId: widgetId,
+          instanceId: instanceId,
+          providerId: providerId,
+          kind: kind,
+          surfaceId: widget.surfaceId,
+          textureId: widget.textureId,
+          width: widget.width,
+          height: widget.height,
+          surfaceWidth: widget.surfaceWidth,
+          surfaceHeight: widget.surfaceHeight,
+          textureSourceX: widget.textureSourceX,
+          textureSourceY: widget.textureSourceY,
+          textureSourceWidth: widget.textureSourceWidth,
+          textureSourceHeight: widget.textureSourceHeight,
+          transform: widget.transform,
+          scale120: widget.scale120 > 0 ? widget.scale120 : 120,
+          surfaceLayers: List<DenialSurfaceLayer>.unmodifiable(layers),
+          status: status,
+          statusFlags: widget.statusFlags,
+          liveSurface: widget.liveSurface,
+          sourceConnected: widget.sourceConnected,
+          gestureRegions: List<DenialWidgetGestureRegion>.unmodifiable(
+            gestureRegions,
+          ),
+          snapshotPath: snapshotPath != null && snapshotPath.isNotEmpty
+              ? snapshotPath
+              : null,
+          snapshotGeneration: widget.snapshotGeneration,
+        ),
+      );
+    }
+    return _publishedWidgets = List<DenialWidget>.unmodifiable(decoded);
+  }
+
+  DenialWidgetEvent? decodeWidgetEvent(generated.WidgetEvent event) {
+    final providerId = event.providerId ?? '';
+    if (providerId.isEmpty || providerId.length > denialWireMaxWidgetIdBytes) {
+      rejectedStructuredMessages += 1;
+      return null;
+    }
+    return switch (event.kind) {
+      generated.WidgetEventKind.SourceConnected =>
+        DenialWidgetSourceConnectedEvent(providerId: providerId),
+      generated.WidgetEventKind.SourceDisconnected =>
+        DenialWidgetSourceDisconnectedEvent(providerId: providerId),
+      generated.WidgetEventKind.CatalogChanged =>
+        DenialWidgetCatalogChangedEvent(
+          providerId: providerId,
+          generation: event.generation,
+        ),
+      generated.WidgetEventKind.PreviewReady => DenialWidgetPreviewReadyEvent(
+        providerId: providerId,
+        serial: event.serial,
+        widgetKind: event.widgetKind ?? '',
+      ),
+      generated.WidgetEventKind.PreviewFailed => DenialWidgetPreviewFailedEvent(
+        providerId: providerId,
+        serial: event.serial,
+        widgetKind: event.widgetKind ?? '',
+      ),
+    };
   }
 
   DisplayLayout? decodeDisplayLayout(generated.DisplayLayout layout) {

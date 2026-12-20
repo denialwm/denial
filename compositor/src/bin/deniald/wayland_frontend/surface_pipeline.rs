@@ -620,6 +620,7 @@ impl WaylandFrontend {
                     .map(|output| output.id)
             })
             .or_else(|| self.layer_root_surface(surface).map(|(_, output)| output))
+            .or_else(|| self.widget_surface_output_id(surface))
     }
 
     pub(super) fn update_surface_fractional_scale(&self, surface: &WlSurface) {
@@ -635,6 +636,11 @@ impl WaylandFrontend {
                     .and_then(|(_, output_id)| {
                         self.outputs.iter().find(|output| output.id == output_id)
                     })
+                    .map(|output| output.output.current_scale().fractional_scale())
+            })
+            .or_else(|| {
+                self.widget_surface_output_id(surface)
+                    .and_then(|output_id| self.outputs.iter().find(|output| output.id == output_id))
                     .map(|output| output.output.current_scale().fractional_scale())
             })
             .or_else(|| {
@@ -1514,8 +1520,12 @@ impl WaylandFrontend {
                 self.scene_textures_scratch = textures;
                 return None;
             };
-            let expects_sample = self.scene_layer_surface_roots.contains(&window_id)
-                || self.window_expects_sample(window_id);
+            let expects_sample = if self.scene_surface_widgets.contains(&surface_id) {
+                self.surface_expects_sample(surface_id)
+            } else {
+                self.scene_layer_surface_roots.contains(&window_id)
+                    || self.window_expects_sample(window_id)
+            };
             let Some(mut frame) = self.external_texture_frame(surface_id, expects_sample) else {
                 self.scene_textures_scratch = textures;
                 return None;
@@ -1579,12 +1589,18 @@ impl WaylandFrontend {
                     .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
             )),
             EditorEndpoint::Wayland { surface, .. } => {
-                let root = self.owning_toplevel_surface(&surface)?;
-                let window = self.window_for_root_surface(&root)?;
-                let root_origin = saturating_point_sub(
-                    self.window_geometry_target(&window).loc,
-                    window.geometry().loc,
-                );
+                let (root, root_origin) = match self.owning_toplevel_surface(&surface) {
+                    Some(root) => {
+                        let window = self.window_for_root_surface(&root)?;
+                        let origin = saturating_point_sub(
+                            self.window_geometry_target(&window).loc,
+                            window.geometry().loc,
+                        );
+                        (root, origin)
+                    }
+                    // An editor in a layer surface, such as a launcher.
+                    None => self.layer_surface_origin(&surface)?,
+                };
                 let surface_offset = self.surface_tree_offset(&root, &surface)?;
                 saturating_point_add(root_origin, surface_offset)
             }
@@ -1593,6 +1609,24 @@ impl WaylandFrontend {
             saturating_point_add(origin, rectangle.loc),
             rectangle.size,
         ))
+    }
+
+    /// The layer surface holding `surface`, and where its top left sits on
+    /// the desktop, as the scene arranges it.
+    fn layer_surface_origin(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(WlSurface, Point<i32, Logical>)> {
+        let root = self.toplevel_candidate_surface(surface);
+        self.outputs.iter().find_map(|entry| {
+            let map = layer_map_for_output(&entry.output);
+            let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
+            let geometry = map.layer_geometry(layer)?;
+            Some((
+                layer.wl_surface().clone(),
+                saturating_point_add(entry.logical_geometry.loc, geometry.loc),
+            ))
+        })
     }
 
     pub(super) fn place_input_method_popup(
@@ -1632,7 +1666,14 @@ impl WaylandFrontend {
         &mut self,
         dirty_windows: Option<&HashSet<u64>>,
         previous_windows: &[WindowDescription],
-    ) -> Result<(Vec<WindowDescription>, Vec<ExternalTextureFrame>), Box<dyn Error>> {
+    ) -> Result<
+        (
+            Vec<WindowDescription>,
+            Vec<crate::wire::WidgetDescription>,
+            Vec<ExternalTextureFrame>,
+        ),
+        Box<dyn Error>,
+    > {
         let has_potentially_frozen = self.mobile_shell && self.has_potentially_frozen_windows();
         let use_previous_index = dirty_windows.is_some() || has_potentially_frozen;
         let mut previous_index = std::mem::take(&mut self.scene_previous_index_scratch);
@@ -1655,6 +1696,8 @@ impl WaylandFrontend {
         surface_windows.clear();
         let mut layer_surface_roots = std::mem::take(&mut self.scene_layer_surface_roots_scratch);
         layer_surface_roots.clear();
+        let mut widget_surfaces = std::mem::take(&mut self.scene_surface_widgets_scratch);
+        widget_surfaces.clear();
         let input_method_editor_rectangle = self.input_method_editor_rectangle_global();
         let input_method_popups = self.input_method.visible_popups();
         let mut window_count = 0;
@@ -2486,6 +2529,11 @@ impl WaylandFrontend {
             }
         }
         windows.truncate(window_count);
+        let widgets = self.build_scene_widgets(
+            &mut surface_windows,
+            &mut widget_surfaces,
+            &mut textures,
+        );
         self.scene_popups_scratch = popups;
         std::mem::swap(&mut self.scene_surface_windows, &mut surface_windows);
         self.scene_surface_windows_scratch = surface_windows;
@@ -2494,7 +2542,9 @@ impl WaylandFrontend {
             &mut layer_surface_roots,
         );
         self.scene_layer_surface_roots_scratch = layer_surface_roots;
-        Ok((windows, textures))
+        std::mem::swap(&mut self.scene_surface_widgets, &mut widget_surfaces);
+        self.scene_surface_widgets_scratch = widget_surfaces;
+        Ok((windows, widgets, textures))
     }
 
     pub fn recycle_flutter_scene(

@@ -16,6 +16,50 @@ pub(super) fn apply_touch_gesture_update(
     canceled_client_route || actions_pending
 }
 
+/// Claims active shared touch contacts targeting `target_widget_id` (or all
+/// observed widget contacts when `target_widget_id == 0`), transferring full
+/// ownership to Flutter, silently retiring their Smithay touch slots, and
+/// emitting per-instance `denial_widget_v1.cancel_touch` without client-wide
+/// `wl_touch.cancel`.
+pub(in super::super) fn claim_widget_touch(state: &mut RuntimeState, target_widget_id: u64) -> bool {
+    let (claimed, touch) = {
+        let frontend = state.frontend_mut();
+        let claimed: Vec<(i32, u64)> = frontend
+            .flutter_observed_touch_slots
+            .iter()
+            .filter(|(_, widget_id)| target_widget_id == 0 || **widget_id == target_widget_id)
+            .map(|(&slot, &widget_id)| (slot, widget_id))
+            .collect();
+        if claimed.is_empty() {
+            return false;
+        }
+        for &(slot, _) in &claimed {
+            frontend.flutter_observed_touch_slots.remove(&slot);
+            frontend.flutter_touch_slots.insert(slot);
+            frontend.client_touch_routes.remove(&slot);
+            frontend.edge_swipe_candidates.remove(&slot);
+        }
+        if frontend.client_touch_routes.is_empty() {
+            frontend.client_touch_frame_pending = false;
+        }
+        let touch = frontend.seat.get_touch().expect("seat has no touch");
+        (claimed, touch)
+    };
+    let touch_slots: Vec<smithay::backend::input::TouchSlot> = claimed
+        .iter()
+        .map(|&(slot, _)| Some(slot as u32).into())
+        .collect();
+    denial_core::touch_grab::retire_touch_slots(&touch, state, &touch_slots);
+    let mut cancelled_widgets = HashSet::new();
+    let frontend = state.frontend();
+    for (_, widget_id) in claimed {
+        if cancelled_widgets.insert(widget_id) {
+            frontend.widgets.send_cancel_touch(widget_id);
+        }
+    }
+    true
+}
+
 pub(in super::super) fn cancel_captured_touch_routes(
     state: &mut RuntimeState,
     slots: &[i32],
@@ -23,22 +67,65 @@ pub(in super::super) fn cancel_captured_touch_routes(
     if slots.is_empty() {
         return false;
     }
-    let (flutter_slots, cancel_client, touch) = {
+    let (flutter_slots, widget_slots, widget_ids, cancel_non_widget_client, touch) = {
         let frontend = state.frontend_mut();
-        let flutter_slots = slots
-            .iter()
-            .copied()
-            .filter(|slot| frontend.flutter_touch_slots.remove(slot))
-            .collect::<Vec<_>>();
-        let cancel_client = slots
-            .iter()
-            .any(|slot| frontend.client_touch_routes.contains_key(slot));
-        if cancel_client {
+        let mut flutter_slots = Vec::new();
+        let mut widget_slots = Vec::new();
+        let mut widget_ids = HashSet::new();
+        let mut cancel_non_widget_client = false;
+        for &slot in slots {
+            let removed_flutter = frontend.flutter_touch_slots.remove(&slot);
+            let removed_observed = frontend.flutter_observed_touch_slots.remove(&slot);
+            if removed_flutter || removed_observed.is_some() {
+                flutter_slots.push(slot);
+            }
+            if let Some(route) = frontend.client_touch_routes.get(&slot) {
+                if let Some(widget_id) = route.widget_id {
+                    widget_ids.insert(widget_id);
+                } else {
+                    cancel_non_widget_client = true;
+                }
+            }
+        }
+        if !cancel_non_widget_client && !widget_ids.is_empty() {
+            // denial_widget_v1.cancel_touch cancels every active contact on
+            // that widget instance, so retire all of its slots together.
+            widget_slots = frontend
+                .client_touch_routes
+                .iter()
+                .filter_map(|(&slot, route)| {
+                    route
+                        .widget_id
+                        .is_some_and(|id| widget_ids.contains(&id))
+                        .then_some(slot)
+                })
+                .collect();
+            for &slot in &widget_slots {
+                frontend.client_touch_routes.remove(&slot);
+                frontend.edge_swipe_candidates.remove(&slot);
+                if frontend.flutter_observed_touch_slots.remove(&slot).is_some() {
+                    frontend.flutter_touch_slots.insert(slot);
+                }
+            }
+        }
+        if cancel_non_widget_client {
+            for (observed_slot, _) in frontend.flutter_observed_touch_slots.drain() {
+                flutter_slots.push(observed_slot);
+            }
             frontend.client_touch_routes.clear();
             frontend.client_touch_frame_pending = false;
+        } else if frontend.client_touch_routes.is_empty() {
+            frontend.client_touch_frame_pending = false;
         }
-        let touch = cancel_client.then(|| frontend.seat.get_touch().expect("seat has no touch"));
-        (flutter_slots, cancel_client, touch)
+        let touch = (cancel_non_widget_client || !widget_slots.is_empty())
+            .then(|| frontend.seat.get_touch().expect("seat has no touch"));
+        (
+            flutter_slots,
+            widget_slots,
+            widget_ids,
+            cancel_non_widget_client,
+            touch,
+        )
     };
     state.flutter_input.cancel_touch_slots(&flutter_slots);
     if state
@@ -48,13 +135,27 @@ pub(in super::super) fn cancel_captured_touch_routes(
     {
         end_shell_touch_grab(state, InputTime::now());
     }
-    if let Some(touch) = touch {
-        touch.cancel(state);
-        if touch.is_grabbed() {
-            touch.unset_grab(state);
+    if cancel_non_widget_client {
+        if let Some(touch) = touch {
+            touch.cancel(state);
+            if touch.is_grabbed() {
+                touch.unset_grab(state);
+            }
+        }
+    } else if !widget_slots.is_empty() {
+        if let Some(touch) = touch {
+            let retire_slots: Vec<smithay::backend::input::TouchSlot> = widget_slots
+                .iter()
+                .map(|&slot| Some(slot as u32).into())
+                .collect();
+            denial_core::touch_grab::retire_touch_slots(&touch, state, &retire_slots);
+        }
+        let frontend = state.frontend();
+        for widget_id in widget_ids {
+            frontend.widgets.send_cancel_touch(widget_id);
         }
     }
-    cancel_client
+    cancel_non_widget_client || !widget_slots.is_empty()
 }
 
 /// Moves the window grab a contact drives to where the contact is now.
@@ -144,6 +245,13 @@ fn claim_edge_swipe(
             EdgeSwipeDecision::Claim => candidate,
         }
     };
+    // Shared widget touches are already streaming to Flutter from Down. Promote
+    // them with per-instance cancel_touch instead of replaying Down or sending
+    // client-wide wl_touch.cancel.
+    if let Some(&widget_id) = state.frontend().flutter_observed_touch_slots.get(&slot) {
+        claim_widget_touch(state, widget_id);
+        return true;
+    }
     // wl_touch.cancel retires every contact of the client, including any
     // other candidate.
     cancel_captured_touch_routes(state, &[slot]);
@@ -316,18 +424,68 @@ pub(super) fn process_flutter_input_event(
                     );
                     false
                 }
-                InputTarget::Client(route) => {
-                    // Over the lock screen the keyboard stays with the lock
-                    // screen: a touch does not activate the window.
-                    let scene_changed =
-                        !secure_locked && activate_client_route(state, &route, serial);
-                    state.frontend_mut().text_input.note_client_touch();
-                    let (focus, location) = route.touch_at(position);
+                InputTarget::Client(mut route) => {
                     let touch = state
                         .frontend()
                         .seat
                         .get_touch()
                         .expect("seat has no touch");
+                    // TouchSessionGrab delivers every subsequent contact to the
+                    // session's initial focus. Reconcile route ownership with
+                    // that focus so a second finger over widget B while finger
+                    // 1 is on window A (or widget A) is never observed or
+                    // cancelled as widget B.
+                    let active_session_focus = touch
+                        .with_grab(|_, grab| {
+                            grab.downcast_ref::<denial_core::touch_grab::TouchSessionGrab<RuntimeState>>()
+                                .and_then(|grab| grab.focus().cloned())
+                        })
+                        .flatten();
+                    let focus_matches_route = if let Some(session_focus) = active_session_focus {
+                        let session_widget_id = state
+                            .frontend()
+                            .widgets
+                            .widget_id_for_surface(&session_focus);
+                        let matches = match (route.widget_id, session_widget_id) {
+                            (Some(hit_id), Some(focus_id)) => hit_id == focus_id,
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !matches {
+                            if let Some(session_route) = state
+                                .frontend()
+                                .client_touch_routes
+                                .values()
+                                .find(|existing| existing.widget_id == session_widget_id)
+                                .cloned()
+                            {
+                                route = session_route;
+                            } else {
+                                route.widget_id = session_widget_id;
+                                route.surface = (*session_focus).clone();
+                                if session_widget_id.is_some() {
+                                    route.window = None;
+                                    route.layer_root = None;
+                                }
+                            }
+                        }
+                        matches
+                    } else {
+                        true
+                    };
+                    // Over the lock screen the keyboard stays with the lock
+                    // screen: a touch does not activate the window.
+                    let scene_changed =
+                        !secure_locked && activate_client_route(state, &route, serial);
+                    if let Some(widget_id) = route.widget_id {
+                        state.frontend_mut().widgets.note_input_serial(
+                            widget_id,
+                            serial,
+                            std::time::Instant::now(),
+                        );
+                    }
+                    state.frontend_mut().text_input.note_client_touch();
+                    let (focus, location) = route.touch_at(position);
                     touch.down(
                         state,
                         Some(focus),
@@ -338,19 +496,36 @@ pub(super) fn process_flutter_input_event(
                             time: touch_event.time(),
                         },
                     );
-                    let frontend = state.frontend_mut();
-                    frontend.client_touch_routes.insert(slot, route);
-                    frontend.client_touch_frame_pending = true;
-                    let candidate = frontend.input_layout.as_ref().and_then(|layout| {
-                        super::edge_swipe::EdgeSwipeCandidate::at(
-                            &layout.edge_swipe_regions,
-                            scene_position,
-                            position,
-                            touch_event.time().micros(),
-                        )
-                    });
-                    if let Some(candidate) = candidate {
-                        frontend.edge_swipe_candidates.insert(slot, candidate);
+                    let shared_widget_id =
+                        (focus_matches_route && !secure_locked && route.region.shared_touch())
+                            .then_some(route.widget_id)
+                            .flatten();
+                    let scale = {
+                        let frontend = state.frontend_mut();
+                        frontend.client_touch_routes.insert(slot, route);
+                        frontend.client_touch_frame_pending = true;
+                        let candidate = frontend.input_layout.as_ref().and_then(|layout| {
+                            super::edge_swipe::EdgeSwipeCandidate::at(
+                                &layout.edge_swipe_regions,
+                                scene_position,
+                                position,
+                                touch_event.time().micros(),
+                            )
+                        });
+                        if let Some(candidate) = candidate {
+                            frontend.edge_swipe_candidates.insert(slot, candidate);
+                        }
+                        if let Some(widget_id) = shared_widget_id {
+                            frontend.flutter_observed_touch_slots.insert(slot, widget_id);
+                        }
+                        frontend.atlas_scale
+                    };
+                    if shared_widget_id.is_some() {
+                        state.flutter_input.handle_touch_at(
+                            &event,
+                            scene_position.x * scale,
+                            scene_position.y * scale,
+                        );
                     }
                     if scene_changed {
                         state.scene_sync.mark_dirty();
@@ -412,8 +587,28 @@ pub(super) fn process_flutter_input_event(
                 );
                 return false;
             }
+            let observed_widget = state
+                .frontend()
+                .flutter_observed_touch_slots
+                .contains_key(&slot);
             if claim_edge_swipe(state, slot, position, touch_event.time().micros()) {
+                if observed_widget {
+                    let scale = state.frontend().atlas_scale;
+                    state.flutter_input.handle_touch_at(
+                        &event,
+                        scene_position.x * scale,
+                        scene_position.y * scale,
+                    );
+                }
                 return true;
+            }
+            if observed_widget {
+                let scale = state.frontend().atlas_scale;
+                state.flutter_input.handle_touch_at(
+                    &event,
+                    scene_position.x * scale,
+                    scene_position.y * scale,
+                );
             }
             let motion_target = {
                 let frontend = state.frontend();
@@ -481,6 +676,14 @@ pub(super) fn process_flutter_input_event(
             if flutter_target {
                 state.flutter_input.handle(&event);
                 return false;
+            }
+            if state
+                .frontend_mut()
+                .flutter_observed_touch_slots
+                .remove(&slot)
+                .is_some()
+            {
+                state.flutter_input.handle(&event);
             }
             let client_target = state
                 .frontend_mut()
@@ -555,24 +758,75 @@ pub(super) fn process_flutter_input_event(
             if flutter_target {
                 state.flutter_input.handle(&event);
                 false
-            } else if state
-                .frontend_mut()
-                .client_touch_routes
-                .remove(&slot)
-                .is_some()
-            {
-                let touch = state
-                    .frontend()
-                    .seat
-                    .get_touch()
-                    .expect("seat has no touch");
-                touch.cancel(state);
-                let frontend = state.frontend_mut();
-                frontend.client_touch_routes.clear();
-                frontend.client_touch_frame_pending = false;
-                true
             } else {
-                false
+                let observed = state
+                    .frontend_mut()
+                    .flutter_observed_touch_slots
+                    .remove(&slot)
+                    .is_some();
+                if observed {
+                    state.flutter_input.handle(&event);
+                }
+                let removed_route = state.frontend_mut().client_touch_routes.remove(&slot);
+                if let Some(route) = removed_route {
+                    let touch = state
+                        .frontend()
+                        .seat
+                        .get_touch()
+                        .expect("seat has no touch");
+                    if let Some(widget_id) = route.widget_id {
+                        let mut retire_slots = vec![touch_event.slot()];
+                        let extra_slots: Vec<i32> = state
+                            .frontend()
+                            .client_touch_routes
+                            .iter()
+                            .filter_map(|(&other_slot, other_route)| {
+                                (other_route.widget_id == Some(widget_id)).then_some(other_slot)
+                            })
+                            .collect();
+                        {
+                            let frontend = state.frontend_mut();
+                            for other_slot in extra_slots {
+                                frontend.client_touch_routes.remove(&other_slot);
+                                frontend.edge_swipe_candidates.remove(&other_slot);
+                                if frontend
+                                    .flutter_observed_touch_slots
+                                    .remove(&other_slot)
+                                    .is_some()
+                                {
+                                    frontend.flutter_touch_slots.insert(other_slot);
+                                }
+                                retire_slots.push(Some(other_slot as u32).into());
+                            }
+                        }
+                        denial_core::touch_grab::retire_touch_slots(
+                            &touch,
+                            state,
+                            &retire_slots,
+                        );
+                        let frontend = state.frontend_mut();
+                        if frontend.client_touch_routes.is_empty() {
+                            frontend.client_touch_frame_pending = false;
+                        }
+                        frontend.widgets.send_cancel_touch(widget_id);
+                    } else {
+                        touch.cancel(state);
+                        let orphaned_observed: Vec<i32> = {
+                            let frontend = state.frontend_mut();
+                            frontend.client_touch_routes.clear();
+                            frontend.client_touch_frame_pending = false;
+                            frontend
+                                .flutter_observed_touch_slots
+                                .drain()
+                                .map(|(observed_slot, _)| observed_slot)
+                                .collect()
+                        };
+                        state.flutter_input.cancel_touch_slots(&orphaned_observed);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
         }
         _ => false,
@@ -1740,11 +1994,30 @@ pub(in super::super) fn route_pointer_button(
     } else {
         pointer_grabbed
     };
+    let client_held_button = state
+        .frontend()
+        .client_pointer_buttons
+        .contains(&button_code);
     if button_state == ButtonState::Released {
         state
             .frontend_mut()
             .forget_client_pointer_button(button_code);
     }
+    // Secondary mouse clicks over a shared grid widget route to Flutter so
+    // desktop/tablet pointer users can enter the widget resize/configure frame.
+    let target = if !secure_locked
+        && !pointer_grabbed
+        && button_code == BTN_RIGHT
+        && !client_held_button
+        && matches!(
+            &target,
+            InputTarget::Client(route)
+                if route.widget_id.is_some() && route.region.shared_touch()
+        ) {
+        InputTarget::Flutter
+    } else {
+        target
+    };
     // SUPER is compositor-owned and deliberately never enters the
     // client-facing seat state. Use the native physical-key tracker
     // for compositor pointer chords instead of Smithay's modifiers.
@@ -1867,6 +2140,11 @@ pub(in super::super) fn route_pointer_button(
                 && let InputTarget::Client(route) = &target
             {
                 let frontend = state.frontend_mut();
+                if let Some(widget_id) = route.widget_id {
+                    frontend
+                        .widgets
+                        .note_input_serial(widget_id, serial, std::time::Instant::now());
+                }
                 frontend.remember_client_pointer_press(route, serial, button_code);
                 if !pointer_grabbed {
                     frontend.client_pointer_capture = Some(route.clone());

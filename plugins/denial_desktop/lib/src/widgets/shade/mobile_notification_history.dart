@@ -22,6 +22,7 @@ import '../mobile_ui_metrics.dart';
 import 'notification_shade_list.dart';
 import 'shade_backdrop_scene.dart';
 import 'shade_dismiss_gesture.dart';
+import 'shade_live_scope.dart';
 
 /// A separate scrollable notification stack for the notification page.
 /// Only a completed close rearms the staggered entrance, never a drag reversal.
@@ -62,11 +63,13 @@ class _MobileNotificationHistoryState
   bool _armed = true;
   bool _reducedMotion = false;
   bool _acknowledgeScheduled = false;
+  bool _scopeLive = true;
+  Widget? _frozen;
 
   @override
   void initState() {
     super.initState();
-    _entrance = AnimationController(
+    _entrance = MotionController(
       vsync: this,
       duration:
           Motion.notificationHistorySlide +
@@ -79,6 +82,7 @@ class _MobileNotificationHistoryState
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _scopeLive = ShadeLiveScope.of(context);
     _reducedMotion = MediaQuery.disableAnimationsOf(context);
     if (_reducedMotion) _entrance.value = 1;
     _observeProgress();
@@ -94,7 +98,8 @@ class _MobileNotificationHistoryState
     _observeProgress();
   }
 
-  bool get _isLive => widget.live ?? (widget.active || !widget.closed);
+  bool get _isLive =>
+      (widget.live ?? (widget.active || !widget.closed)) && _scopeLive;
 
   void _observeProgress() {
     if (widget.closed && widget.progress.value <= 0) _armed = true;
@@ -147,8 +152,9 @@ class _MobileNotificationHistoryState
 
   @override
   Widget build(BuildContext context) {
+    _scopeLive = ShadeLiveScope.of(context);
     if (!_isLive) {
-      return const SizedBox.shrink();
+      return _frozen ?? const SizedBox.shrink();
     }
     final state = ref.watch(desktopNotificationsProvider);
     final cachedGlass =
@@ -181,7 +187,7 @@ class _MobileNotificationHistoryState
     _scheduleAcknowledgement();
     // Clamping physics only installs a scroll drag recognizer when content
     // actually overflows. Otherwise the parent moves the shade with the finger.
-    return ShadeDismissGesture(
+    return _frozen = ShadeDismissGesture(
       progress: widget.progress,
       canDrag: () =>
           _scroll.hasClients &&
@@ -382,9 +388,7 @@ class _ColorOsNotificationReveal extends StatelessWidget {
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: reveal,
-      child: cachedGlass
-          ? NotificationReveal(reveal: reveal, child: child)
-          : child,
+      child: NotificationReveal(reveal: reveal, child: child),
       builder: (context, child) {
         final staggerIndex = index.clamp(
           0,
@@ -397,7 +401,7 @@ class _ColorOsNotificationReveal extends StatelessWidget {
         final baseSpacing = -30.0 * staggerIndex;
         final initialSpacing =
             baseSpacing - (1 - initialScale) * baseSpacing.abs();
-        final moved = Transform.translate(
+        return Transform.translate(
           offset: Offset(0, initialSpacing * (1 - value)),
           child: Transform.scale(
             scale: initialScale + (1 - initialScale) * value,
@@ -405,7 +409,6 @@ class _ColorOsNotificationReveal extends StatelessWidget {
             child: child,
           ),
         );
-        return cachedGlass ? moved : Opacity(opacity: value, child: moved);
       },
     );
   }
@@ -413,14 +416,14 @@ class _ColorOsNotificationReveal extends StatelessWidget {
 
 /// The playing media's card in the history: not dismissible, its controls
 /// work locked too; a tap opens the player when [onOpen] is set.
-class _HistoryMedia extends ConsumerWidget {
+class _HistoryMedia extends LiveGatedConsumerWidget {
   const _HistoryMedia({required this.showDetails, this.onOpen, super.key});
 
   final bool showDetails;
   final ValueChanged<Rect?>? onOpen;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final playback = ref.watch(mediaPlaybackProvider).value;
     if (playback == null || !playback.available) {
       return const SizedBox.shrink();
@@ -639,10 +642,10 @@ class _HistoryButton extends StatelessWidget {
   }
 }
 
-class ClearNotificationHistoryButton extends ConsumerWidget {
+class ClearNotificationHistoryButton extends LiveGatedConsumerWidget {
   const ClearNotificationHistoryButton({super.key});
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final canClear = ref.watch(
       desktopNotificationsProvider.select(
         (s) => s.history.any((record) => record.notification.clearable),

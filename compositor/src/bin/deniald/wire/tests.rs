@@ -2500,3 +2500,581 @@ fn text_prediction_takes_a_swipe_path() {
     );
     assert_eq!(bridge.take_text_prediction_request(), None);
 }
+
+fn widget_request_envelope(
+    args_fn: impl for<'a> FnOnce(
+        &mut FlatBufferBuilder<'a>,
+    ) -> flatbuffers::WIPOffset<fb::WidgetRequest<'a>>,
+    sequence: u64,
+) -> Vec<u8> {
+    let mut builder = FlatBufferBuilder::new();
+    let request = args_fn(&mut builder);
+    let envelope = fb::Envelope::create(
+        &mut builder,
+        &fb::EnvelopeArgs {
+            protocol_version: PROTOCOL_VERSION,
+            sequence,
+            request_id: 0,
+            payload_type: fb::Payload::WidgetRequest,
+            payload: Some(request.as_union_value()),
+        },
+    );
+    fb::finish_envelope_buffer(&mut builder, envelope);
+    builder.finished_data().to_vec()
+}
+
+#[test]
+fn widget_requests_decode_all_kinds_and_reject_invalid_payloads() {
+    let mut bridge = bridge();
+
+    let sync_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            let provider_id = builder.create_string("droidloom");
+            let kind = builder.create_string("com.example/.ClockWidget");
+            let size_a = fb::WidgetSize::create(
+                builder,
+                &fb::WidgetSizeArgs {
+                    width: 320,
+                    height: 160,
+                },
+            );
+            let size_b = fb::WidgetSize::create(
+                builder,
+                &fb::WidgetSizeArgs {
+                    width: 480,
+                    height: 200,
+                },
+            );
+            let sizes = builder.create_vector(&[size_a, size_b]);
+            let spec = fb::WidgetInstanceSpec::create(
+                builder,
+                &fb::WidgetInstanceSpecArgs {
+                    instance_id: Some(instance_id),
+                    provider_id: Some(provider_id),
+                    kind: Some(kind),
+                    width: 320,
+                    height: 160,
+                    sizes: Some(sizes),
+                    state: fb::WidgetState::Live,
+                    appearance_flags: WIDGET_APPEARANCE_ON_LIGHT_BACKGROUND,
+                    monitor_id: 2,
+                },
+            );
+            let specs = builder.create_vector(&[spec]);
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::SyncInstances,
+                    authoritative: true,
+                    instances: Some(specs),
+                    ..Default::default()
+                },
+            )
+        },
+        4,
+    );
+    bridge.handle(&sync_msg).unwrap();
+
+    let create_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440001");
+            let provider_id = builder.create_string("droidloom");
+            let kind = builder.create_string("com.example/.WeatherWidget");
+            let spec = fb::WidgetInstanceSpec::create(
+                builder,
+                &fb::WidgetInstanceSpecArgs {
+                    instance_id: Some(instance_id),
+                    provider_id: Some(provider_id),
+                    kind: Some(kind),
+                    width: 240,
+                    height: 120,
+                    sizes: None,
+                    state: fb::WidgetState::Frozen,
+                    appearance_flags: 0,
+                    monitor_id: -1,
+                },
+            );
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::CreateInstance,
+                    instance: Some(spec),
+                    ..Default::default()
+                },
+            )
+        },
+        5,
+    );
+    bridge.handle(&create_msg).unwrap();
+
+    let configure_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::Configure,
+                    instance_id: Some(instance_id),
+                    width: 400,
+                    height: 200,
+                    monitor_id: 3,
+                    ..Default::default()
+                },
+            )
+        },
+        6,
+    );
+    bridge.handle(&configure_msg).unwrap();
+
+    let sizes_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            let size = fb::WidgetSize::create(
+                builder,
+                &fb::WidgetSizeArgs {
+                    width: 400,
+                    height: 200,
+                },
+            );
+            let sizes = builder.create_vector(&[size]);
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::UpdateSizes,
+                    instance_id: Some(instance_id),
+                    sizes: Some(sizes),
+                    ..Default::default()
+                },
+            )
+        },
+        7,
+    );
+    bridge.handle(&sizes_msg).unwrap();
+
+    let state_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::SetState,
+                    instance_id: Some(instance_id),
+                    state: fb::WidgetState::Frozen,
+                    monitor_id: -1,
+                    ..Default::default()
+                },
+            )
+        },
+        8,
+    );
+    bridge.handle(&state_msg).unwrap();
+
+    let appearance_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::SetAppearance,
+                    instance_id: Some(instance_id),
+                    appearance_flags: WIDGET_APPEARANCE_ON_LIGHT_BACKGROUND,
+                    ..Default::default()
+                },
+            )
+        },
+        9,
+    );
+    bridge.handle(&appearance_msg).unwrap();
+
+    let reconfig_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::Reconfigure,
+                    instance_id: Some(instance_id),
+                    ..Default::default()
+                },
+            )
+        },
+        10,
+    );
+    bridge.handle(&reconfig_msg).unwrap();
+
+    let remove_msg = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440001");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::Remove,
+                    instance_id: Some(instance_id),
+                    ..Default::default()
+                },
+            )
+        },
+        11,
+    );
+    bridge.handle(&remove_msg).unwrap();
+
+    let preview_msg = widget_request_envelope(
+        |builder| {
+            let provider_id = builder.create_string("droidloom");
+            let kind = builder.create_string("com.example/.ClockWidget");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::RequestPreview,
+                    provider_id: Some(provider_id),
+                    widget_kind: Some(kind),
+                    width: 240,
+                    height: 120,
+                    scale_120: 240,
+                    serial: 77,
+                    ..Default::default()
+                },
+            )
+        },
+        12,
+    );
+    bridge.handle(&preview_msg).unwrap();
+
+    let refresh_msg = widget_request_envelope(
+        |builder| {
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::RefreshCatalog,
+                    ..Default::default()
+                },
+            )
+        },
+        13,
+    );
+    bridge.handle(&refresh_msg).unwrap();
+
+    let claim_msg = widget_request_envelope(
+        |builder| {
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::ClaimTouch,
+                    widget_id: 99,
+                    ..Default::default()
+                },
+            )
+        },
+        14,
+    );
+    bridge.handle(&claim_msg).unwrap();
+
+    let commands: Vec<WidgetCommand> = bridge.drain_widget_commands().collect();
+    assert_eq!(commands.len(), 11);
+    assert!(matches!(
+        &commands[0],
+        WidgetCommand::SyncInstances {
+            authoritative: true,
+            instances,
+        } if instances.len() == 1
+            && instances[0].monitor_id == Some(2)
+            && instances[0].sizes.len() == 2
+            && instances[0].state == WidgetState::Live
+    ));
+    assert!(matches!(
+        &commands[1],
+        WidgetCommand::CreateInstance { instance }
+            if instance.provider_id == "droidloom"
+                && instance.monitor_id.is_none()
+                && instance.state == WidgetState::Frozen
+    ));
+    assert_eq!(
+        commands[2],
+        WidgetCommand::Configure {
+            instance_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            width: 400,
+            height: 200,
+            monitor_id: Some(3),
+        }
+    );
+    assert_eq!(
+        commands[3],
+        WidgetCommand::UpdateSizes {
+            instance_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            sizes: vec![WidgetSize {
+                width: 400,
+                height: 200,
+            }],
+        }
+    );
+    assert_eq!(
+        commands[4],
+        WidgetCommand::SetState {
+            instance_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            state: WidgetState::Frozen,
+            monitor_id: None,
+        }
+    );
+    assert_eq!(
+        commands[5],
+        WidgetCommand::SetAppearance {
+            instance_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            flags: WIDGET_APPEARANCE_ON_LIGHT_BACKGROUND,
+        }
+    );
+    assert_eq!(
+        commands[6],
+        WidgetCommand::Reconfigure {
+            instance_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        }
+    );
+    assert_eq!(
+        commands[7],
+        WidgetCommand::Remove {
+            instance_id: "550e8400-e29b-41d4-a716-446655440001".into(),
+        }
+    );
+    assert_eq!(
+        commands[8],
+        WidgetCommand::RequestPreview {
+            provider_id: "droidloom".into(),
+            widget_kind: "com.example/.ClockWidget".into(),
+            width: 240,
+            height: 120,
+            scale_120: 240,
+            serial: 77,
+        }
+    );
+    assert_eq!(
+        commands[9],
+        WidgetCommand::RefreshCatalog { provider_id: None }
+    );
+    assert_eq!(commands[10], WidgetCommand::ClaimTouch { widget_id: 99 });
+
+    // Reject zero dimensions, unknown appearance bits, and zero scale_120.
+    let bad_configure = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::Configure,
+                    instance_id: Some(instance_id),
+                    width: 0,
+                    height: 200,
+                    ..Default::default()
+                },
+            )
+        },
+        15,
+    );
+    assert!(bridge.handle(&bad_configure).is_err());
+
+    let bad_appearance = widget_request_envelope(
+        |builder| {
+            let instance_id = builder.create_string("550e8400-e29b-41d4-a716-446655440000");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::SetAppearance,
+                    instance_id: Some(instance_id),
+                    appearance_flags: 1 << 4,
+                    ..Default::default()
+                },
+            )
+        },
+        16,
+    );
+    assert!(matches!(
+        bridge.handle(&bad_appearance),
+        Err(WireError::Flags)
+    ));
+
+    let bad_preview = widget_request_envelope(
+        |builder| {
+            let provider_id = builder.create_string("droidloom");
+            let kind = builder.create_string("com.example/.ClockWidget");
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::RequestPreview,
+                    provider_id: Some(provider_id),
+                    widget_kind: Some(kind),
+                    width: 200,
+                    height: 100,
+                    scale_120: 0,
+                    serial: 1,
+                    ..Default::default()
+                },
+            )
+        },
+        17,
+    );
+    assert!(bridge.handle(&bad_preview).is_err());
+
+    let bad_claim = widget_request_envelope(
+        |builder| {
+            fb::WidgetRequest::create(
+                builder,
+                &fb::WidgetRequestArgs {
+                    kind: fb::WidgetRequestKind::ClaimTouch,
+                    widget_id: 0,
+                    ..Default::default()
+                },
+            )
+        },
+        18,
+    );
+    assert!(matches!(bridge.handle(&bad_claim), Err(WireError::Identity)));
+}
+
+#[test]
+fn widget_events_snapshot_deltas_and_shared_touch_flag_round_trip() {
+    let mut bridge = bridge();
+    let sample_widget = WidgetDescription {
+        widget_id: 501,
+        instance_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        provider_id: "droidloom".into(),
+        kind: "com.example/.ClockWidget".into(),
+        surface_id: 502,
+        texture_id: 502,
+        width: 320,
+        height: 160,
+        surface_width: 320.0,
+        surface_height: 160.0,
+        texture_source_x: 0.0,
+        texture_source_y: 0.0,
+        texture_source_width: 320.0,
+        texture_source_height: 160.0,
+        transform: 0,
+        scale_120: 240,
+        surfaces: Vec::new(),
+        status: WidgetStatus::Ready,
+        status_flags: WIDGET_STATUS_RECONFIGURABLE,
+        live_surface: true,
+        source_connected: true,
+        gesture_regions: vec![WidgetGestureRegion {
+            axis: WidgetAxis::Vertical,
+            rect: InputRect {
+                x: 0.0,
+                y: 24.0,
+                width: 320.0,
+                height: 136.0,
+            },
+        }],
+        snapshot_path: Some("/tmp/snap.png".into()),
+        snapshot_generation: 3,
+    };
+
+    // Initial publication includes widgets.
+    let empty_restored = BTreeSet::new();
+    let first = bridge
+        .update_windows_and_widgets(1, vec![], vec![sample_widget.clone()], &empty_restored)
+        .unwrap()
+        .0
+        .unwrap()
+        .to_vec();
+    let first_env = fb::root_as_envelope(&first).unwrap();
+    let first_snap = first_env.payload_as_window_snapshot().unwrap();
+    assert!(first_snap.widgets_included());
+    let encoded_widgets = first_snap.widgets().unwrap();
+    assert_eq!(encoded_widgets.len(), 1);
+    let encoded = encoded_widgets.get(0);
+    assert_eq!(encoded.widget_id(), 501);
+    assert_eq!(encoded.status(), fb::WidgetStatus::Ready);
+    assert_eq!(encoded.status_flags(), WIDGET_STATUS_RECONFIGURABLE);
+    assert_eq!(encoded.snapshot_generation(), 3);
+    assert_eq!(encoded.gesture_regions().unwrap().len(), 1);
+    assert_eq!(bridge.widget_descriptions().len(), 1);
+
+    // Updating only windows skips re-encoding unchanged widgets when deltas are enabled.
+    bridge.window_deltas = true;
+    let window_only = bridge
+        .update_windows_and_widgets(
+            2,
+            vec![scene_window(10)],
+            vec![sample_widget.clone()],
+            &empty_restored,
+        )
+        .unwrap()
+        .0
+        .unwrap()
+        .to_vec();
+    let window_only_env = fb::root_as_envelope(&window_only).unwrap();
+    let window_only_snap = window_only_env.payload_as_window_snapshot().unwrap();
+    assert!(!window_only_snap.widgets_included());
+    assert!(window_only_snap.widgets().is_none());
+
+    // ListWindows always returns the full snapshot including widgets.
+    let list_msg = {
+        let mut builder = FlatBufferBuilder::new();
+        let req = fb::WindowRequest::create(
+            &mut builder,
+            &fb::WindowRequestArgs {
+                kind: fb::WindowRequestKind::ListWindows,
+                ..Default::default()
+            },
+        );
+        let env = fb::Envelope::create(
+            &mut builder,
+            &fb::EnvelopeArgs {
+                protocol_version: PROTOCOL_VERSION,
+                sequence: 4,
+                request_id: 99,
+                payload_type: fb::Payload::WindowRequest,
+                payload: Some(req.as_union_value()),
+            },
+        );
+        fb::finish_envelope_buffer(&mut builder, env);
+        builder.finished_data().to_vec()
+    };
+    let reply = bridge.handle(&list_msg).unwrap().unwrap();
+    let reply_env = fb::root_as_envelope(&reply).unwrap();
+    let reply_snap = reply_env
+        .payload_as_window_response()
+        .unwrap()
+        .windows()
+        .unwrap();
+    assert!(reply_snap.widgets_included());
+    assert_eq!(reply_snap.widgets().unwrap().len(), 1);
+
+    // All WidgetEvent variants encode cleanly.
+    for event in [
+        WidgetEvent::CatalogChanged {
+            provider_id: "droidloom".into(),
+            generation: 5,
+        },
+        WidgetEvent::PreviewReady {
+            provider_id: "droidloom".into(),
+            serial: 77,
+            widget_kind: "com.example/.ClockWidget".into(),
+        },
+        WidgetEvent::PreviewFailed {
+            provider_id: "droidloom".into(),
+            serial: 78,
+            widget_kind: "com.example/.ClockWidget".into(),
+        },
+        WidgetEvent::SourceConnected {
+            provider_id: "droidloom".into(),
+        },
+        WidgetEvent::SourceDisconnected {
+            provider_id: "droidloom".into(),
+        },
+    ] {
+        let bytes = bridge.encode_widget_event(&event).unwrap().to_vec();
+        let env = fb::root_as_envelope(&bytes).unwrap();
+        let payload = env.payload_as_widget_event().unwrap();
+        assert_eq!(payload.provider_id().unwrap(), "droidloom");
+    }
+
+    // INPUT_WINDOW_SHARED_TOUCH flag (bit 3) survives InputLayout decode.
+    let frame = fb::WireRect::new(16.0, 48.0, 320.0, 160.0);
+    let source = fb::WireRect::new(0.0, 0.0, 320.0, 160.0);
+    let win = fb::InputWindowRegion::new(502, 502, 501, &frame, &source, 0, INPUT_WINDOW_SHARED_TOUCH);
+    let layout_msg = input_layout_with_visible(&[], &[win], &[502], 0);
+    bridge.handle(&layout_msg).unwrap();
+    let decoded_layout = bridge.take_input_layout_update().unwrap();
+    assert_eq!(decoded_layout.windows.len(), 1);
+    assert!(decoded_layout.windows[0].shared_touch());
+}

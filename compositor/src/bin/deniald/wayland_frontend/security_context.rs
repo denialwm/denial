@@ -48,6 +48,16 @@ pub(super) fn is_unsandboxed_client(client: &Client) -> bool {
         .is_none_or(|state| state.security_context.is_none())
 }
 
+/// A program on Denial's session socket that is not sandboxed. Connections
+/// accepted there carry this state; compositor-owned clients such as
+/// Xwayland use separate client data, and sandboxed clients carry a security
+/// context.
+pub(super) fn is_public_session_client(client: &Client) -> bool {
+    client
+        .get_data::<DenialClientState>()
+        .is_some_and(|state| state.security_context.is_none())
+}
+
 pub(super) struct SecurityContextManager {
     _global: GlobalId,
     active_listeners: Arc<AtomicUsize>,

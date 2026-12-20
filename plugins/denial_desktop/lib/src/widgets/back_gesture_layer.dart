@@ -1,3 +1,4 @@
+import 'package:denial_desktop/src/state/osk_split.dart';
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 import 'package:denial_desktop/src/state/reference_shell_state.dart';
@@ -9,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/input.dart' show InputEdge;
 import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
 import 'package:denial_flutter_sdk/system_services.dart';
+import 'package:denial_flutter_sdk/motion.dart';
 
 /// Android's edge Back gesture.
 ///
@@ -41,15 +43,15 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
   final _indicatorOffset = ValueNotifier(Offset.zero);
 
   /// Animates the indicator away after release.
-  late final AnimationController _release = AnimationController(
+  late final AnimationController _release = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 200),
+    duration: Motion.scaled(const Duration(milliseconds: 200)),
   )..addListener(_syncRelease);
 
   /// Blends the indicator between its idle and armed colours.
-  late final AnimationController _arm = AnimationController(
+  late final AnimationController _arm = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 90),
+    duration: Motion.scaled(const Duration(milliseconds: 90)),
   )..addListener(() => _indicator.armed = _arm.value);
 
   InputEdge? _edge;
@@ -79,6 +81,7 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
         ),
       ),
     );
+    final split = ref.watch(oskSplitProvider);
     final size = MediaQuery.sizeOf(context);
     final strips = ReferenceShellMetrics.backGestureRects(
       size,
@@ -87,6 +90,7 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
                 ReferenceShellMetrics.edgePanelHeight(
                   size,
                   shortcuts: shell.shortcuts,
+                  split: split,
                 )
           : null,
     );

@@ -689,17 +689,114 @@ class _VolumeShadowPainter extends CustomPainter {
       capsule,
       Radius.circular(capsule.shortestSide / 2),
     );
-    canvas.drawShadow(
-      Path()..addRRect(shape),
-      colors.shadow,
-      6 + 6 * motion.grabbed,
-      false,
+    final elevation = 6 + 6 * motion.grabbed;
+    // Analytical blurred RRect draws directly via Stagecraft Shape::rrect_blur
+    // without triggering an Impeller fallback slice for canvas.drawShadow.
+    canvas.drawRRect(
+      shape.shift(Offset(0, elevation * 0.35)),
+      Paint()
+        ..color = colors.shadow.withValues(alpha: colors.shadow.a * 0.55)
+        ..maskFilter = MaskFilter.blur(BlurStyle.normal, elevation * 0.55),
     );
   }
 
   @override
   bool shouldRepaint(_VolumeShadowPainter oldDelegate) =>
       oldDelegate.rest != rest || oldDelegate.colors != colors;
+}
+
+/// Closed filled outline of a circular arc with round end caps, matching a
+/// stroked [Canvas.drawArc] while remaining eligible for Stagecraft direct draw.
+Path _filledRoundedArcPath(
+  Offset center,
+  double radius,
+  double startAngle,
+  double sweepAngle,
+  double strokeWidth,
+) {
+  final half = strokeWidth * 0.5;
+  final outerR = radius + half;
+  final innerR = (radius - half).clamp(0.0, radius);
+  final endAngle = startAngle + sweepAngle;
+  final arcSteps = (sweepAngle.abs() * 10).ceil().clamp(6, 20);
+  const capSteps = 6;
+  final path = Path();
+
+  for (var i = 0; i <= arcSteps; i += 1) {
+    final a = startAngle + sweepAngle * (i / arcSteps);
+    final x = center.dx + outerR * math.cos(a);
+    final y = center.dy + outerR * math.sin(a);
+    if (i == 0) {
+      path.moveTo(x, y);
+    } else {
+      path.lineTo(x, y);
+    }
+  }
+
+  final endCenter = Offset(
+    center.dx + radius * math.cos(endAngle),
+    center.dy + radius * math.sin(endAngle),
+  );
+  final endSign = sweepAngle >= 0 ? 1.0 : -1.0;
+  for (var i = 1; i <= capSteps; i += 1) {
+    final a = endAngle + endSign * math.pi * (i / capSteps);
+    path.lineTo(
+      endCenter.dx + half * math.cos(a),
+      endCenter.dy + half * math.sin(a),
+    );
+  }
+
+  for (var i = 1; i <= arcSteps; i += 1) {
+    final a = endAngle - sweepAngle * (i / arcSteps);
+    path.lineTo(
+      center.dx + innerR * math.cos(a),
+      center.dy + innerR * math.sin(a),
+    );
+  }
+
+  final startCenter = Offset(
+    center.dx + radius * math.cos(startAngle),
+    center.dy + radius * math.sin(startAngle),
+  );
+  for (var i = 1; i < capSteps; i += 1) {
+    final a = startAngle + math.pi + endSign * math.pi * (i / capSteps);
+    path.lineTo(
+      startCenter.dx + half * math.cos(a),
+      startCenter.dy + half * math.sin(a),
+    );
+  }
+
+  path.close();
+  return path;
+}
+
+/// Closed filled capsule for a round-capped line segment.
+Path _filledRoundedSegmentPath(Offset from, Offset to, double strokeWidth) {
+  final half = strokeWidth * 0.5;
+  final delta = to - from;
+  final length = delta.distance;
+  if (length <= 1e-4) {
+    return Path()..addOval(Rect.fromCircle(center: from, radius: half));
+  }
+  final baseAngle = math.atan2(delta.dy, delta.dx);
+  const capSteps = 6;
+  final path = Path();
+  for (var i = 0; i <= capSteps; i += 1) {
+    final a = baseAngle - math.pi / 2 + math.pi * (i / capSteps);
+    final x = to.dx + half * math.cos(a);
+    final y = to.dy + half * math.sin(a);
+    if (i == 0) {
+      path.moveTo(x, y);
+    } else {
+      path.lineTo(x, y);
+    }
+  }
+  for (var i = 0; i <= capSteps; i += 1) {
+    final a = baseAngle + math.pi / 2 + math.pi * (i / capSteps);
+    path.lineTo(from.dx + half * math.cos(a), from.dy + half * math.sin(a));
+  }
+  path.close();
+  return path;
 }
 
 class _VolumeCapsulePainter extends CustomPainter {
@@ -713,8 +810,7 @@ class _VolumeCapsulePainter extends CustomPainter {
   final _VolumeColors colors;
   final TextDirection textDirection;
 
-  /// Laid-out numbers by value and base ink; fades modulate opacity at paint
-  /// time so they do not thrash this cache.
+  /// Laid-out numbers by value and quantized ink color.
   static final Map<(int, int), TextPainter> _labels = {};
 
   @override
@@ -773,6 +869,9 @@ class _VolumeCapsulePainter extends CustomPainter {
     final iconCentre = Offset(size.width / 2, size.height - size.width / 2);
     final percent = (level * 100).round();
     final labelCentre = Offset(size.width / 2, size.width / 2 + 2);
+    final quantizedContents = contents >= 1
+        ? 1.0
+        : (contents * 64).round() / 64.0;
     for (final onFill in [false, true]) {
       canvas.save();
       if (onFill) {
@@ -790,18 +889,12 @@ class _VolumeCapsulePainter extends CustomPainter {
           ? baseInk
           : baseInk.withValues(alpha: baseInk.a * contents);
       _paintSpeaker(canvas, iconCentre, size.width * 0.42, ink, level, mute);
-      final label = _label(percent, baseInk);
+      final labelInk = quantizedContents >= 1
+          ? baseInk
+          : baseInk.withValues(alpha: baseInk.a * quantizedContents);
+      final label = _label(percent, labelInk);
       final labelOffset = labelCentre - Offset(label.width, label.height) / 2;
-      if (contents >= 1) {
-        label.paint(canvas, labelOffset);
-      } else {
-        canvas.saveLayer(
-          (labelOffset & label.size).inflate(2),
-          Paint()..color = Color.fromRGBO(0, 0, 0, contents),
-        );
-        label.paint(canvas, labelOffset);
-        canvas.restore();
-      }
+      label.paint(canvas, labelOffset);
       canvas.restore();
     }
   }
@@ -810,7 +903,7 @@ class _VolumeCapsulePainter extends CustomPainter {
     final key = (percent, ink.toARGB32());
     final cached = _labels[key];
     if (cached != null) return cached;
-    if (_labels.length >= 64) {
+    if (_labels.length >= 128) {
       for (final label in _labels.values) {
         label.dispose();
       }
@@ -859,10 +952,7 @@ class _VolumeCapsulePainter extends CustomPainter {
         ..style = PaintingStyle.fill
         ..strokeJoin = StrokeJoin.round,
     );
-    final wave = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.9
-      ..strokeCap = StrokeCap.round;
+    final wavePaint = Paint()..style = PaintingStyle.fill;
     const thresholds = [0.01, 0.34, 0.67];
     for (var index = 0; index < 3; index += 1) {
       final t = ((level - thresholds[index]) / 0.12 + 0.5).clamp(0.0, 1.0);
@@ -870,24 +960,27 @@ class _VolumeCapsulePainter extends CustomPainter {
       if (shown <= 0.01) continue;
       final r = 3.6 + index * 3.4;
       final sweep = (0.5 + 0.5 * shown) * 1.7;
-      wave.color = ink.withValues(alpha: ink.a * shown);
-      canvas.drawArc(
-        Rect.fromCircle(center: const Offset(12.5, 12), radius: r),
-        -sweep / 2,
-        sweep,
-        false,
-        wave,
+      wavePaint.color = ink.withValues(alpha: ink.a * shown);
+      canvas.drawPath(
+        _filledRoundedArcPath(
+          const Offset(12.5, 12),
+          r,
+          -sweep / 2,
+          sweep,
+          1.9,
+        ),
+        wavePaint,
       );
     }
     if (mute > 0.01) {
-      final strike = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2
-        ..strokeCap = StrokeCap.round
-        ..color = ink;
       const from = Offset(4, 4);
       const to = Offset(20, 20);
-      canvas.drawLine(from, Offset.lerp(from, to, mute)!, strike);
+      canvas.drawPath(
+        _filledRoundedSegmentPath(from, Offset.lerp(from, to, mute)!, 2),
+        Paint()
+          ..style = PaintingStyle.fill
+          ..color = ink,
+      );
     }
     canvas.restore();
   }

@@ -89,6 +89,7 @@ pub(super) fn start_sensors(
         orientation_source,
         |state, orientation: Orientation| {
             orientation.update_pending(&mut state.pending_orientation);
+            state.wake_orientation.note(orientation);
         },
     )?;
     insert_sensor_source(event_loop, light_source, |state, light| {

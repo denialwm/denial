@@ -17,7 +17,7 @@ use super::flutter_runtime::{
 };
 use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
-use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator};
+use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator, is_amdgpu};
 use super::{
     DPMS_WAKE_TOPOLOGY_GRACE, PresentedOutput, RuntimeState, cpu_scheduling, render_audit_enabled,
 };
@@ -77,6 +77,86 @@ fn switch_submit_lead(nominal_interval: Duration) -> Duration {
     nominal_interval / 2
 }
 
+/// Minimum overshoot past one refresh period before treating a GPU-ready
+/// fixed-refresh commit as having missed the panel's hardware latch window.
+const ADAPTIVE_LATCH_MISS_MARGIN: Duration = Duration::from_micros(250);
+/// Maximum shortfall below the configured submit lead for a miss to count as a
+/// driver latch-window miss rather than a phase-snap or scheduler-jitter delay.
+const ADAPTIVE_LATCH_LEAD_TOLERANCE: Duration = Duration::from_micros(300);
+/// Safety cushion added beyond the missed submit lead when widening a
+/// fixed-refresh output's KMS submit lead.
+const ADAPTIVE_LATCH_STEP_MARGIN: Duration = Duration::from_micros(750);
+/// Miss score increment per latch-window miss and threshold to widen. Two
+/// consecutive misses widen immediately; rare single hiccups decay back to
+/// zero on two clean hits.
+const ADAPTIVE_LATCH_MISS_WEIGHT: u8 = 2;
+const ADAPTIVE_LATCH_WIDEN_THRESHOLD: u8 = 4;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct AdaptiveSubmitLead {
+    extra: Duration,
+    miss_score: u8,
+    max_missed_lead: Duration,
+}
+
+impl AdaptiveSubmitLead {
+    fn reset(&mut self) {
+        self.extra = Duration::ZERO;
+        self.miss_score = 0;
+        self.max_missed_lead = Duration::ZERO;
+    }
+
+    fn effective(&self, blanking: Duration, period: Duration) -> Duration {
+        kms_submit_lead(blanking, period)
+            .saturating_add(self.extra)
+            .min(period / 2)
+    }
+
+    fn observe(
+        &mut self,
+        submit_to_pres: Duration,
+        period: Duration,
+        base_lead: Duration,
+        used_lead: Duration,
+    ) -> Option<Duration> {
+        let max_lead = period / 2;
+        if submit_to_pres <= period {
+            self.miss_score = self.miss_score.saturating_sub(1);
+            if self.miss_score == 0 {
+                self.max_missed_lead = Duration::ZERO;
+            }
+            return None;
+        }
+        let missed_lead = submit_to_pres - period;
+        if missed_lead <= ADAPTIVE_LATCH_MISS_MARGIN || missed_lead > max_lead {
+            return None;
+        }
+        // Ignore misses where the commit entered KMS noticeably later than its
+        // planned lead (e.g. phase snap or host scheduling jitter).
+        if missed_lead.saturating_add(ADAPTIVE_LATCH_LEAD_TOLERANCE) < used_lead {
+            return None;
+        }
+        self.max_missed_lead = self.max_missed_lead.max(missed_lead).max(used_lead);
+        self.miss_score = self.miss_score.saturating_add(ADAPTIVE_LATCH_MISS_WEIGHT);
+        if self.miss_score < ADAPTIVE_LATCH_WIDEN_THRESHOLD {
+            return None;
+        }
+        let target_lead = self
+            .max_missed_lead
+            .saturating_add(ADAPTIVE_LATCH_STEP_MARGIN)
+            .min(max_lead);
+        let new_extra = target_lead.saturating_sub(base_lead);
+        self.miss_score = 0;
+        self.max_missed_lead = Duration::ZERO;
+        if new_extra > self.extra {
+            self.extra = new_extra;
+            Some(base_lead.saturating_add(self.extra).min(max_lead))
+        } else {
+            None
+        }
+    }
+}
+
 /// Advances an already-elapsed fixed-refresh submission target to the next
 /// physical vblank edge after `last_presented_edge`.
 ///
@@ -84,25 +164,28 @@ fn switch_submit_lead(nominal_interval: Duration) -> Duration {
 /// `DENIAL_RENDER_AHEAD=1`), submitting immediately after `last_presented_edge`
 /// (`+0.1..0.5 ms`) hits driver/workqueue contention on panels such as
 /// `mediatek-drm` and cascades into repeated 2-vblank misses and pool stalls.
-/// Holding the commit until `next_edge - submit_lead` keeps every flip in the
-/// driver's clean pre-vblank latch window without adding extra vblanks.
+/// Anchoring elapsed targets directly to `last_presented_edge + k * step`
+/// (using the learned physical period rather than a single phase-kicked tick
+/// span) keeps every flip in the driver's clean pre-vblank latch window
+/// without compounding phase drift or adding extra vblanks.
 fn next_achievable_submit_target(
     presentation_target: Instant,
     last_presented_edge: Option<Instant>,
-    interval: Duration,
+    effective_interval: Duration,
+    now: Instant,
 ) -> Instant {
     let Some(last_edge) = last_presented_edge else {
         return presentation_target;
     };
-    let step = interval.max(Duration::from_millis(1));
+    let step = effective_interval.max(Duration::from_millis(1));
     let earliest_next_edge = last_edge + step / 2;
     if presentation_target >= earliest_next_edge {
         return presentation_target;
     }
-    let behind = earliest_next_edge.duration_since(presentation_target);
-    let periods = (behind.as_nanos() / step.as_nanos()) + 1;
-    let step_ns = step.as_nanos().saturating_mul(periods);
-    presentation_target + Duration::from_nanos(u64::try_from(step_ns).unwrap_or(u64::MAX))
+    let elapsed_periods = now.saturating_duration_since(last_edge).as_nanos() / step.as_nanos();
+    let next_periods = elapsed_periods + 1;
+    let step_ns = step.as_nanos().saturating_mul(next_periods);
+    last_edge + Duration::from_nanos(u64::try_from(step_ns).unwrap_or(u64::MAX))
 }
 
 fn next_ready_fence_token() -> u64 {
@@ -124,7 +207,17 @@ struct OutputFrame {
     owns_output_slot: bool,
     capture_revision: u64,
     request: OutputFrameRequest,
+    published_at: Instant,
+    fence_signaled_at: Option<Instant>,
     submitted_at: Instant,
+    /// True when every `IN_FENCE_FD` on the commit had already signaled before
+    /// the atomic ioctl entered KMS (or the commit carried none).
+    in_fences_ready: bool,
+    /// Submit lead requested from Volition for this commit (zero for DPMS wake
+    /// modesets).
+    used_submit_lead: Duration,
+    /// True when this commit carried a seamless `MODE_ID` refresh switch.
+    switched_mode: bool,
     feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
     /// A direct frame: the cover on the primary plane, the output buffer's
     /// region above it on an overlay plane.
@@ -155,6 +248,7 @@ impl DirectHold {
     fn commit(&self) -> DirectCommit<'_> {
         let fixed = |value: f32| (f64::from(value) * 65536.0).round() as u64;
         let [l, t, r, b] = self.direct.buffer.source;
+        let [x0, y0, x1, y1] = self.direct.buffer.target;
         DirectCommit {
             client: self
                 .framebuffer
@@ -162,11 +256,22 @@ impl DirectHold {
                 .expect("a direct frame's framebuffer is made before its commit")
                 .handle(),
             source: [fixed(l), fixed(t), fixed(r - l), fixed(b - t)],
+            crtc: [
+                i64::from(x0) as u64,
+                i64::from(y0) as u64,
+                (x1 - x0) as u64,
+                (y1 - y0) as u64,
+            ],
             colour: &self.colour,
-            overlay: self.direct.overlay.filter(|_| !self.direct.kept),
+            overlays: if self.direct.kept {
+                [None; 2]
+            } else {
+                self.direct.overlay_rects()
+            },
             transparent: self.direct.transparent,
-            height: self.direct.buffer.target[3] as u32,
+            height: self.direct.output_height,
             kept: self.direct.kept,
+            underlay_baked: self.direct.underlay_baked,
             key: self.direct.key,
             acquire: self
                 .direct
@@ -183,16 +288,19 @@ struct DirectCommit<'a> {
     client: smithay::reexports::drm::control::framebuffer::Handle,
     /// SRC_X, SRC_Y, SRC_W, SRC_H in 16.16.
     source: [u64; 4],
+    /// CRTC_X, CRTC_Y, CRTC_W, CRTC_H in display pixels.
+    crtc: [u64; 4],
     colour: &'a [(smithay::reexports::drm::control::property::Handle, u64)],
-    /// The region to draw on the overlay (Stagecraft's target pixels);
-    /// None when nothing lies above or the overlay keeps its buffer.
-    overlay: Option<[i32; 4]>,
+    /// The overlay band regions to display (Stagecraft's target pixels);
+    /// empty when nothing lies above or the overlay keeps its buffer.
+    overlays: [Option<[i32; 4]>; 2],
     /// The overlay was drawn into the output buffer's transparent overlay
     /// buffer, not into the output buffer.
     transparent: bool,
     /// The output's height, which turns target rows into memory rows.
     height: u32,
     kept: bool,
+    underlay_baked: bool,
     key: Option<u64>,
     /// The client's buffer latched before its producer finished it: the
     /// flip waits for this fence.
@@ -243,10 +351,45 @@ fn ready_successor_replaceable(
     Some(replaceable)
 }
 
+/// Whether a `Scheduled` (not yet submitted to KMS) frame is carrying an
+/// already-elapsed catch-up generation that can be safely superseded in-place
+/// by a strictly newer, GPU-ready `ready` frame targeting the same or later
+/// display edge.
+#[allow(clippy::too_many_arguments)]
+fn scheduled_supersedable(
+    vrr: bool,
+    waking: bool,
+    strict_fingerprint_epoch: bool,
+    scheduled: &ScheduledFrame,
+    ready: &OutputFrame,
+) -> bool {
+    if vrr
+        || waking
+        || scheduled.frame.switched_mode
+        || scheduled.frame.direct.is_some()
+        || ready.direct.is_some()
+        || scheduled.frame.index == ready.index
+        || scheduled.frame.request.hardware_cursor() != ready.request.hardware_cursor()
+        || (strict_fingerprint_epoch
+            && scheduled.frame.request.fingerprint_epoch != ready.request.fingerprint_epoch)
+    {
+        return false;
+    }
+    let tolerance = ELAPSED_READY_TARGET_TOLERANCE.min(scheduled.frame.request.tick.interval / 4);
+    let scheduled_target = scheduled.frame.request.tick.presentation_target;
+    let ready_target = ready.request.tick.presentation_target;
+    scheduled
+        .submit_target
+        .saturating_duration_since(scheduled_target)
+        > tolerance
+        && ready_target.saturating_duration_since(scheduled_target) > tolerance
+}
+
 #[derive(Debug)]
 struct ScheduledFrame {
     commit: CommitId,
     scheduled_at: Instant,
+    submit_target: Instant,
     frame: OutputFrame,
 }
 
@@ -293,6 +436,15 @@ impl OutputPipelineFrames {
         self.ready.is_none()
     }
 
+    fn ready_is_non_strip_direct(&self) -> bool {
+        self.ready.as_ref().is_some_and(|frame| {
+            frame
+                .direct
+                .as_ref()
+                .is_some_and(|hold| hold.direct.strip.is_none())
+        })
+    }
+
     fn install_ready(&mut self, frame: OutputFrame) -> Result<(), &'static str> {
         if self.ready.is_some() {
             return Err("an output successor is already ready");
@@ -305,7 +457,10 @@ impl OutputPipelineFrames {
         &mut self,
         commit: CommitId,
         queued_at: Option<Instant>,
+        submit_target: Instant,
         render_fence: Option<Arc<OwnedFd>>,
+        used_submit_lead: Duration,
+        switched_mode: bool,
     ) -> Result<(), &'static str> {
         if self.in_flight.is_some() {
             return Err("an output generation is already in Volition or KMS");
@@ -318,13 +473,40 @@ impl OutputPipelineFrames {
             delivery.queued_at = queued_at;
         }
         frame.render_fence = render_fence;
+        frame.used_submit_lead = used_submit_lead;
+        frame.switched_mode = switched_mode;
         let scheduled_at = queued_at.unwrap_or_else(Instant::now);
         self.in_flight = Some(InFlightFrame::Scheduled(ScheduledFrame {
             commit,
             scheduled_at,
+            submit_target,
             frame,
         }));
         Ok(())
+    }
+
+    fn supersede_scheduled_with_ready(
+        &mut self,
+        commit: CommitId,
+        queued_at: Option<Instant>,
+    ) -> Result<OutputFrame, &'static str> {
+        let Some(InFlightFrame::Scheduled(scheduled)) = self.in_flight.as_mut() else {
+            return Err("no scheduled output generation to supersede");
+        };
+        let mut replacement = self
+            .ready
+            .take()
+            .ok_or("an output successor is not ready")?;
+        if let Some(delivery) = replacement.delivery.as_mut() {
+            delivery.queued_at = queued_at;
+        }
+        replacement.render_fence = None;
+        replacement.used_submit_lead = scheduled.frame.used_submit_lead;
+        replacement.switched_mode = scheduled.frame.switched_mode;
+        scheduled.commit = commit;
+        scheduled.scheduled_at = queued_at.unwrap_or_else(Instant::now);
+        let replaced = std::mem::replace(&mut scheduled.frame, replacement);
+        Ok(replaced)
     }
 
     fn scheduled_commit(&self) -> Option<CommitId> {
@@ -338,11 +520,13 @@ impl OutputPipelineFrames {
         &mut self,
         commit: CommitId,
         submitted_at: Instant,
+        in_fences_ready: bool,
     ) -> Result<usize, &'static str> {
         let in_flight = self.in_flight.take();
         match in_flight {
             Some(InFlightFrame::Scheduled(mut scheduled)) if scheduled.commit == commit => {
                 scheduled.frame.submitted_at = submitted_at;
+                scheduled.frame.in_fences_ready = in_fences_ready;
                 if let Some(delivery) = scheduled.frame.delivery.as_mut() {
                     delivery.submitted_at = Some(submitted_at);
                 }
@@ -505,6 +689,22 @@ impl ReadyFenceSlot {
     }
 }
 
+/// A panel the sensor turns, woken for the user, waits to light the way the
+/// device is held now (`WakeOrientation`). A fingerprint or ambient wake
+/// lights only part of it and does not wait.
+fn waits_for_orientation(
+    pipeline: &OutputPipeline,
+    scanouts: &[Scanout],
+    events: &RuntimeState,
+) -> bool {
+    pipeline.wake_frame_pending
+        && crate::output_topology::orientation_sensor_output(
+            &scanouts[pipeline.scanout_index].output.name,
+        )
+        && !events.fingerprint.exclusive_for(pipeline.output_id)
+        && !events.ambient_display.refreshing(pipeline.output_id)
+}
+
 fn discard_ready_frame(
     runtime: &FlutterRuntime,
     output: OutputId,
@@ -641,6 +841,10 @@ fn plane_commit(scanout: &Scanout, size: PixelSize) -> Result<PlaneCommit, Box<d
             source_y: properties.source_y,
             source_width: properties.source_width,
             source_height: properties.source_height,
+            crtc_x: properties.crtc_x,
+            crtc_y: properties.crtc_y,
+            crtc_width: properties.crtc_width,
+            crtc_height: properties.crtc_height,
             rotation: scanout.rotation_property(OutputTransform::Normal)?,
             in_fence_fd: properties.in_fence_fd,
         },
@@ -671,7 +875,8 @@ struct OutputPipeline {
     /// What the overlay plane shows (`Direct::key`), when a frame may keep
     /// it; `scanning` is its output buffer once that frame is on screen.
     overlay_key: Option<u64>,
-    /// Whether this output's claimed overlay plane supports `IN_FENCE_FD`.
+    /// Whether this output's claimed overlay planes support `IN_FENCE_FD`
+    /// (`Scanout::overlays_take_in_fence`).
     overlay_takes_in_fence: bool,
     /// Where the frame on screen shows the cursor.
     scanning_cursor: FrameCursor,
@@ -682,6 +887,10 @@ struct OutputPipeline {
     request: PlaneCommit,
     /// The blanking limit KMS last reported for this output's CRTC.
     blanking: Duration,
+    /// Per-output adaptive extra submit lead learned from consecutive
+    /// GPU-ready latch misses on fixed-refresh drivers whose latch window
+    /// closes earlier than `1 ms + blanking`.
+    latch_lead: AdaptiveSubmitLead,
     /// The last physical presentation edge observed from KMS for this output.
     last_presented_edge: Option<Instant>,
     /// Variable refresh: the panel waits for each frame, so there is no
@@ -701,6 +910,7 @@ struct OutputPipeline {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DirectOverlayContract {
     overlay: Option<[i32; 4]>,
+    overlay_extra: Option<[i32; 4]>,
     transparent: bool,
     key: Option<u64>,
     kept: bool,
@@ -710,6 +920,7 @@ impl DirectOverlayContract {
     fn from_direct(direct: &denial_stagecraft::plane_candidates::Direct) -> Self {
         Self {
             overlay: direct.overlay,
+            overlay_extra: direct.overlay_extra,
             transparent: direct.transparent,
             key: direct.key,
             kept: direct.kept,
@@ -766,6 +977,7 @@ fn pipeline_direct_bypass_eligible(inputs: DirectBypassPipelineInputs) -> bool {
             return false;
         };
         if in_flight.overlay != scanning.overlay
+            || in_flight.overlay_extra != scanning.overlay_extra
             || in_flight.transparent != scanning.transparent
             || in_flight.key != scanning.key
         {
@@ -811,11 +1023,24 @@ impl OutputPipeline {
         cursor: FrameCursor,
         has_pending_refresh: bool,
     ) -> Option<(&DirectBypassBaseline, &denial_stagecraft::plane_candidates::Direct)> {
-        let overlay_on = scanouts
-            .get(self.scanout_index)?
-            .overlay
-            .get()
-            .is_some_and(|overlay| overlay.on.get());
+        let scanout = scanouts.get(self.scanout_index)?;
+        let expected_bands = self
+            .scanning_direct
+            .as_ref()
+            .map_or(0, |hold| hold.direct.overlay_count());
+        let overlay_on = if expected_bands == 0 {
+            scanout
+                .overlays
+                .iter()
+                .any(|o| o.get().is_some_and(|ov| ov.on.get()))
+        } else {
+            (0..scanout.overlays.len()).all(|slot| {
+                let on = scanout.overlays[slot]
+                    .get()
+                    .is_some_and(|ov| ov.on.get());
+                on == (slot < expected_bands)
+            })
+        };
         let eligible = pipeline_direct_bypass_eligible(DirectBypassPipelineInputs {
             planes_on: denial_core::environment::planes() == denial_core::environment::Planes::On,
             planes_disabled: self.planes.is_disabled(),
@@ -1719,6 +1944,25 @@ pub(super) struct OutputScheduler {
     last_cursor_sync: Option<CursorSyncSignature>,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pipeline_retained_replay_eligible(
+    powering_off: bool,
+    render_available: bool,
+    render_ahead: bool,
+    vrr: bool,
+    scanning_direct: bool,
+    in_flight_direct: bool,
+    ready_direct: bool,
+    cursor_matches: bool,
+) -> bool {
+    !powering_off
+        && (render_available || (render_ahead && !vrr))
+        && !scanning_direct
+        && !in_flight_direct
+        && !ready_direct
+        && cursor_matches
+}
+
 impl OutputScheduler {
     fn cursor_sync_signature(
         &self,
@@ -1889,7 +2133,9 @@ impl OutputScheduler {
                     continue;
                 };
                 let commit = hold.commit();
-                let request = pipeline.request.with_primary(commit.source, commit.colour);
+                let request = pipeline
+                    .request
+                    .with_primary(commit.source, commit.crtc, commit.colour);
                 request.refresh(scanout.surface.device_fd().as_fd(), client_fb.handle(), None)
             } else {
                 let Some(framebuffer) = swapchains.framebuffer(pipeline.output_id, pipeline.scanning)
@@ -2022,6 +2268,14 @@ impl OutputScheduler {
                 let pool = swapchains
                     .for_output(scanout.output.id)
                     .ok_or("output scheduler has no native framebuffer pool")?;
+                // Enabling or disabling a hardware overlay plane on amdgpu
+                // forces a global modeset lock and full DC update across all
+                // CRTCs, stalling animations. Keep amdgpu outputs single-plane
+                // (bare primary direct scanout or composed frames).
+                plane_candidates::allow_overlay(
+                    pool.render_view_id.get(),
+                    !is_amdgpu(scanout.surface.device_fd()),
+                );
                 Ok(OutputPipeline {
                     cursor: HardwareCursor::discover(scanout),
                     planes: PlaneProbe::new(scanout),
@@ -2032,10 +2286,7 @@ impl OutputScheduler {
                     direct_bypass: None,
                     latched: None,
                     overlay_key: None,
-                    overlay_takes_in_fence: scanout
-                        .overlay
-                        .get()
-                        .is_some_and(|overlay| overlay.plane.takes_in_fence()),
+                    overlay_takes_in_fence: scanout.overlays_take_in_fence(),
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
@@ -2044,6 +2295,7 @@ impl OutputScheduler {
                     request: plane_commit(scanout, pool.size)?,
                     blanking: crate::presentation_clock::mode_timing(&scanout.shown_mode())
                         .blanking_limit,
+                    latch_lead: AdaptiveSubmitLead::default(),
                     last_presented_edge: None,
                     vrr: scanout.output.vrr_enabled,
                     vrr_hold: vrr_hold(scanout),
@@ -2333,6 +2585,7 @@ impl OutputScheduler {
             request,
             feedback,
             direct,
+            retained_replay: _,
         } = output;
         if let Some(audit) = self.audit.as_mut() {
             let audit_index = fence_pool_index * self.audit_stride + index;
@@ -2368,7 +2621,12 @@ impl OutputScheduler {
                     owns_output_slot: true,
                     capture_revision,
                     request,
+                    published_at: rendered_at.unwrap_or_else(Instant::now),
+                    fence_signaled_at: slot.signaled.then(Instant::now),
                     submitted_at: Instant::now(),
+                    in_fences_ready: false,
+                    used_submit_lead: Duration::ZERO,
+                    switched_mode: false,
                     feedback,
                     direct: direct.map(|direct| DirectHold {
                         direct,
@@ -2431,8 +2689,9 @@ impl OutputScheduler {
     }
 
     /// Returns true when `output`'s pipeline is currently scanning out a
-    /// composed frame with a free Ready slot, unchanged cursor placement mode,
-    /// and no pending wake modeset or refresh switch.
+    /// composed frame with a render slot available (immediately or via
+    /// fixed-refresh `DENIAL_RENDER_AHEAD` lookahead), unchanged cursor
+    /// placement mode, and no pending wake modeset or refresh switch.
     pub(super) fn retained_replay_eligible(&self, output: OutputId, cursor: FrameCursor) -> bool {
         if self
             .pipelines
@@ -2452,14 +2711,24 @@ impl OutputScheduler {
             .iter()
             .find(|pipeline| pipeline.output_id == output)
             .is_some_and(|pipeline| {
-                !pipeline.powering_off
-                    && pipeline.frames.render_available()
-                    && pipeline.scanning_direct.is_none()
-                    && pipeline
-                        .frames
-                        .in_flight_since()
-                        .is_none_or(|(frame, _)| frame.direct.is_none())
-                    && pipeline.scanning_cursor == cursor
+                pipeline_retained_replay_eligible(
+                    pipeline.powering_off,
+                    pipeline.frames.render_available(),
+                    self.render_ahead,
+                    pipeline.vrr,
+                    pipeline
+                        .scanning_direct
+                        .as_ref()
+                        .is_some_and(|hold| hold.direct.strip.is_none()),
+                    pipeline.frames.in_flight_since().is_some_and(|(frame, _)| {
+                        frame
+                            .direct
+                            .as_ref()
+                            .is_some_and(|hold| hold.direct.strip.is_none())
+                    }),
+                    pipeline.frames.ready_is_non_strip_direct(),
+                    pipeline.scanning_cursor == cursor,
+                )
             })
     }
 
@@ -2580,7 +2849,12 @@ impl OutputScheduler {
                 owns_output_slot: false,
                 capture_revision: 0,
                 request,
+                published_at: Instant::now(),
+                fence_signaled_at: Some(Instant::now()),
                 submitted_at: Instant::now(),
+                in_fences_ready: false,
+                used_submit_lead: Duration::ZERO,
+                switched_mode: false,
                 feedback,
                 direct: Some(DirectHold {
                     direct,
@@ -2672,6 +2946,15 @@ impl OutputScheduler {
             if let Some(slot) = self.ready_fences[pool_index].slots.get_mut(signal.index) {
                 let signaled = slot.mark_signaled(signal.token);
                 if signaled {
+                    let signaled_at = Instant::now();
+                    for pipeline in &mut self.pipelines {
+                        if pipeline.output_id == signal.output
+                            && let Some(ready) = pipeline.frames.ready.as_mut()
+                            && ready.index == signal.index
+                        {
+                            ready.fence_signaled_at = Some(signaled_at);
+                        }
+                    }
                     let discard_users = slot.discard_users_on_signal;
                     slot.discard_users_on_signal = 0;
                     for _ in 0..discard_users {
@@ -2701,6 +2984,7 @@ impl OutputScheduler {
                 volition::Event::Submitted {
                     commit,
                     submitted_at,
+                    in_fences_ready,
                     ..
                 } => {
                     let pipeline_index = self
@@ -2711,7 +2995,7 @@ impl OutputScheduler {
                     let output_id = self.pipelines[pipeline_index].output_id;
                     let frame_index = self.pipelines[pipeline_index]
                         .frames
-                        .acknowledge_submission(commit, submitted_at)?;
+                        .acknowledge_submission(commit, submitted_at, in_fences_ready)?;
                     if let Some(frame) = self.pipelines[pipeline_index].frames.submitted() {
                         events.fingerprint.submitted(
                             output_id,
@@ -2752,6 +3036,7 @@ impl OutputScheduler {
                     let direct = if let Some(hold) = &scheduled.frame.direct {
                         warn!(%failure, "planes: the display refused a direct frame");
                         p.direct_bypass = None;
+                        p.planes.forget_accepted(&hold.direct.buffer);
                         denial_stagecraft::plane_candidates::refuse(
                             &hold.direct.buffer,
                             "a direct flip was refused",
@@ -2864,10 +3149,137 @@ impl OutputScheduler {
                     .any(|pipeline| pipeline.wake_modeset.is_some() || pipeline.wake_frame_pending),
         );
         for (pipeline_index, pipeline) in pipelines.iter_mut().enumerate() {
-            if pipeline.powering_off
-                || pipeline.frames.in_flight.is_some()
-                || pipeline.frames.ready.is_none()
-            {
+            if pipeline.powering_off || pipeline.frames.ready.is_none() {
+                continue;
+            }
+            if let Some(InFlightFrame::Scheduled(scheduled)) = pipeline.frames.in_flight.as_ref() {
+                let ready = pipeline
+                    .frames
+                    .ready
+                    .as_ref()
+                    .expect("checked ready output frame");
+                let waking = pipeline.wake_modeset.is_some() || pipeline.wake_frame_pending;
+                let strict_fp = events.fingerprint.strict_epoch_for(pipeline.output_id);
+                if scheduled_supersedable(pipeline.vrr, waking, strict_fp, scheduled, ready) {
+                    let old_commit = scheduled.commit;
+                    let new_frame_index = ready.index;
+                    let owns_output_slot = ready.owns_output_slot;
+                    let fence_pool_index = ready_fences
+                        .iter()
+                        .position(|pool| pool.output_id == pipeline.output_id)
+                        .ok_or("output pipeline lost its render-fence pool")?;
+                    let mut gpu_ready = !owns_output_slot;
+                    if owns_output_slot {
+                        let ready_fence = ready_fences[fence_pool_index]
+                            .slots
+                            .get_mut(new_frame_index)
+                            .ok_or("ready frame exceeds its output fence pool")?;
+                        if !ready_fence.signaled
+                            && ready_fence
+                                .fence
+                                .as_ref()
+                                .is_some_and(|f| volition::sync_fence_signaled(f.as_fd()))
+                        {
+                            ready_fence.signaled = true;
+                            if let Some(audit) = audit.as_mut() {
+                                audit.record_fence_signal(
+                                    fence_pool_index * audit_stride + new_frame_index,
+                                    ready_fence.token,
+                                );
+                            }
+                        }
+                        if ready_fence.signaled {
+                            gpu_ready = true;
+                        } else if !ready_fence.watched
+                            && let Some(fence) = ready_fence.fence.as_ref()
+                        {
+                            let cloned = fence.as_fd().try_clone_to_owned()?;
+                            ready_fence.watched = true;
+                            pending_fence_watches.push(ReadyFenceWatch {
+                                fence: cloned,
+                                signal: ReadyFenceSignal {
+                                    output: pipeline.output_id,
+                                    index: new_frame_index,
+                                    token: ready_fence.token,
+                                },
+                            });
+                        }
+                    }
+                    if gpu_ready {
+                        let new_commit = CommitId {
+                            stream: pipeline_index,
+                            frame: new_frame_index,
+                        };
+                        let framebuffer = swapchains
+                            .framebuffer(pipeline.output_id, new_frame_index)
+                            .ok_or("ready frame exceeds its native output pool")?;
+                        if presentation.replace_queued_framebuffer(
+                            old_commit,
+                            new_commit,
+                            framebuffer,
+                        ) {
+                            let queued_at = ready.delivery.is_some().then(Instant::now);
+                            let mut old_frame = pipeline
+                                .frames
+                                .supersede_scheduled_with_ready(new_commit, queued_at)?;
+                            if owns_output_slot {
+                                let ready_fence = ready_fences[fence_pool_index]
+                                    .slots
+                                    .get_mut(new_frame_index)
+                                    .ok_or("ready frame exceeds its output fence pool")?;
+                                ready_fence.release_user()?;
+                            }
+                            if let Some(trace) = delivery_trace.as_mut() {
+                                trace.finish(
+                                    old_frame.delivery.take(),
+                                    DeliveryOutcome::ElapsedSuccessor,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                            }
+                            if let Some(audit) = audit.as_mut() {
+                                audit.stale_ready_drops =
+                                    audit.stale_ready_drops.saturating_add(1);
+                            }
+                            let old_index = old_frame.index;
+                            let old_owns_slot = old_frame.owns_output_slot;
+                            let old_fence = old_frame.render_fence.take();
+                            drop(old_frame);
+                            if let Some(fence) = old_fence {
+                                if volition::sync_fence_signaled(fence.as_fd()) {
+                                    if old_owns_slot {
+                                        runtime.release_output(pipeline.output_id, old_index)?;
+                                    }
+                                } else {
+                                    let owned = match Arc::try_unwrap(fence) {
+                                        Ok(fd) => fd,
+                                        Err(arc) => arc.as_fd().try_clone_to_owned()?,
+                                    };
+                                    let slot = ready_fences[fence_pool_index]
+                                        .slots
+                                        .get_mut(old_index)
+                                        .ok_or("superseded commit exceeds its render-fence pool")?;
+                                    let token = next_ready_fence_token();
+                                    slot.claim_pending_discard(token)?;
+                                    pending_fence_watches.push(ReadyFenceWatch {
+                                        fence: owned,
+                                        signal: ReadyFenceSignal {
+                                            output: pipeline.output_id,
+                                            index: old_index,
+                                            token,
+                                        },
+                                    });
+                                }
+                            } else if old_owns_slot {
+                                runtime.release_output(pipeline.output_id, old_index)?;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if pipeline.frames.in_flight.is_some() {
                 continue;
             }
             if let Some(hold) = pipeline
@@ -2880,16 +3292,25 @@ impl OutputScheduler {
                 let scanout = &scanouts[pipeline.scanout_index];
                 // A rebuilt or woken output's probe has not tried the overlay
                 // yet when a frame drawn for the old one arrives.
-                let probed = hold.direct.overlay.is_none() || scanout.overlay.get().is_some();
+                let probed = (0..hold.direct.overlay_count())
+                    .all(|slot| scanout.overlays[slot].get().is_some());
                 let imported = if probed {
                     pipeline
                         .planes
                         .primary_colour(scanout, &hold.direct.buffer)
                         .and_then(|colour| {
-                            pipeline
-                                .planes
-                                .framebuffer(scanout, &hold.direct.buffer.dmabuf)
-                                .map(|framebuffer| (framebuffer, colour))
+                            let fb = if hold.direct.underlay.is_some() {
+                                swapchains
+                                    .underlay_framebuffer(pipeline.output_id)
+                                    .ok_or_else(|| {
+                                        "missing hardware underlay framebuffer".to_owned()
+                                    })
+                            } else {
+                                pipeline
+                                    .planes
+                                    .framebuffer(scanout, &hold.direct.buffer.dmabuf)
+                            };
+                            fb.map(|framebuffer| (framebuffer, colour))
                         })
                 } else {
                     Err("no overlay plane was tried".to_owned())
@@ -2911,6 +3332,7 @@ impl OutputScheduler {
                             .position(|pool| pool.output_id == pipeline.output_id)
                             .ok_or("output pipeline lost its render-fence pool")?;
                         if probed {
+                            pipeline.planes.forget_accepted(&hold.direct.buffer);
                             plane_candidates::refuse(
                                 &hold.direct.buffer,
                                 "a direct frame could not be shown",
@@ -2959,12 +3381,23 @@ impl OutputScheduler {
             // A frame keeping the overlay needs that overlay on screen, as
             // the last commit left it; else its output buffer, never drawn,
             // shows nothing and the next frame draws the overlay again.
-            let overlay_on = scanouts[pipeline.scanout_index]
-                .overlay
-                .get()
-                .is_some_and(|overlay| overlay.on.get());
+            let scanout_ref = &scanouts[pipeline.scanout_index];
+            let overlay_slots_on = [
+                scanout_ref.overlays[0]
+                    .get()
+                    .is_some_and(|overlay| overlay.on.get()),
+                scanout_ref.overlays[1]
+                    .get()
+                    .is_some_and(|overlay| overlay.on.get()),
+            ];
+            let overlay_on = overlay_slots_on[0] || overlay_slots_on[1];
             let overlay_gone = frame.direct.as_ref().is_some_and(|hold| {
-                hold.direct.kept && !(overlay_on && pipeline.overlay_key == hold.direct.key)
+                if !hold.direct.kept {
+                    return false;
+                }
+                let expected = hold.direct.overlay_count();
+                let slots_match = (0..2).all(|slot| overlay_slots_on[slot] == (slot < expected));
+                !(slots_match && pipeline.overlay_key == hold.direct.key)
             });
             if overlay_gone {
                 debug!(
@@ -3010,6 +3443,13 @@ impl OutputScheduler {
                 )?;
                 continue;
             }
+            // A panel waiting to wake the way the device is held keeps its
+            // frame ready meanwhile.
+            if events.wake_orientation.holds(Instant::now())
+                && waits_for_orientation(pipeline, scanouts, events)
+            {
+                continue;
+            }
             if let Some(scanout) = scanouts.get(pipeline.scanout_index)
                 && let Some(pool_size) = swapchains
                     .for_output(pipeline.output_id)
@@ -3024,25 +3464,47 @@ impl OutputScheduler {
                 };
                 let output_id = pipeline.output_id;
                 let scanning = pipeline.scanning;
-                pipeline.planes.check(scanout, view, pool_size, shown, || {
-                    let registered = {
-                        let overlays = swapchains.ensure_overlays(
-                            output_id,
-                            scanout_allocator,
-                            &scanout.output.name,
-                        )?;
-                        runtime.register_output_overlays(output_id, view, &overlays)
-                    };
-                    registered
-                        .then(|| swapchains.overlay_framebuffer(output_id, scanning))
-                        .flatten()
-                });
-                if !pipeline.overlay_takes_in_fence {
-                    pipeline.overlay_takes_in_fence = scanout
-                        .overlay
-                        .get()
-                        .is_some_and(|overlay| overlay.plane.takes_in_fence());
-                }
+                let underlay_fb = swapchains.underlay_framebuffer(output_id);
+                let swapchains_cell = std::cell::RefCell::new(&mut *swapchains);
+                let allocator_cell = std::cell::RefCell::new(&mut *scanout_allocator);
+                pipeline.planes.check(
+                    scanout,
+                    view,
+                    pool_size,
+                    shown,
+                    underlay_fb,
+                    || {
+                        let mut swapchains = swapchains_cell.borrow_mut();
+                        let mut scanout_allocator = allocator_cell.borrow_mut();
+                        let registered = {
+                            let overlays = swapchains.ensure_overlays(
+                                output_id,
+                                &mut scanout_allocator,
+                                &scanout.output.name,
+                            )?;
+                            runtime.register_output_overlays(output_id, view, &overlays)
+                        };
+                        registered
+                            .then(|| swapchains.overlay_framebuffer(output_id, scanning))
+                            .flatten()
+                    },
+                    || {
+                        let mut swapchains = swapchains_cell.borrow_mut();
+                        let mut scanout_allocator = allocator_cell.borrow_mut();
+                        let registered = {
+                            let underlay = swapchains.ensure_underlay(
+                                output_id,
+                                &mut scanout_allocator,
+                                &scanout.output.name,
+                            )?;
+                            runtime.register_output_underlay(view, underlay)
+                        };
+                        registered
+                            .then(|| swapchains.underlay_framebuffer(output_id))
+                            .flatten()
+                    },
+                );
+                pipeline.overlay_takes_in_fence = scanout.overlays_take_in_fence();
             }
             let scanout = &scanouts[pipeline.scanout_index];
             let owns_output_slot = frame.owns_output_slot;
@@ -3056,13 +3518,18 @@ impl OutputScheduler {
                 && pipeline.request.takes_in_fence();
             let can_pass_overlay_in_fence = owns_output_slot
                 && frame.direct.as_ref().is_some_and(|hold| {
-                    !hold.direct.kept
-                        && hold.direct.overlay.is_some()
+                    let count = hold.direct.overlay_count();
+                    let underlay_ok =
+                        !hold.direct.underlay_baked || pipeline.request.takes_in_fence();
+                    underlay_ok
+                        && !hold.direct.kept
+                        && count > 0
                         && pipeline.wake_modeset.is_none()
-                        && scanout
-                            .overlay
-                            .get()
-                            .is_some_and(|overlay| overlay.plane.takes_in_fence())
+                        && (0..count).all(|slot| {
+                            scanout.overlays[slot]
+                                .get()
+                                .is_some_and(|overlay| overlay.plane.takes_in_fence())
+                        })
                 });
             if owns_output_slot
                 && !ready_fence.signaled
@@ -3167,12 +3634,20 @@ impl OutputScheduler {
                 }
 
                 let submitted_at = Instant::now();
-                pipeline.frames.schedule_ready(commit, queued_at, None)?;
+                pipeline.frames.schedule_ready(
+                    commit,
+                    queued_at,
+                    presentation_target,
+                    None,
+                    Duration::ZERO,
+                    false,
+                )?;
                 let submitted_frame = pipeline
                     .frames
-                    .acknowledge_submission(commit, submitted_at)?;
+                    .acknowledge_submission(commit, submitted_at, true)?;
                 debug_assert_eq!(submitted_frame, frame_index);
                 pipeline.wake_modeset = None;
+                pipeline.latch_lead.reset();
                 // Smithay's commit set the user's mode.
                 if let Some(mode) = refresh
                     .iter_mut()
@@ -3210,12 +3685,17 @@ impl OutputScheduler {
                 .map(|timing| timing.blanking_limit)
                 .unwrap_or(pipeline.blanking);
             pipeline.blanking = blanking;
-            let submit_lead = kms_submit_lead(blanking, frame.request.tick.nominal_interval);
+            let period = frame.request.tick.effective_interval;
+            let submit_lead = pipeline.latch_lead.effective(blanking, period);
             let queued_at = frame.delivery.is_some().then(Instant::now);
             let hardware = frame.request.hardware_cursor();
             let direct = frame.direct.as_ref().map(DirectHold::commit);
             let base = match &direct {
-                Some(direct) => pipeline.request.with_primary(direct.source, direct.colour),
+                Some(direct) => {
+                    pipeline
+                        .request
+                        .with_primary(direct.source, direct.crtc, direct.colour)
+                }
                 None => pipeline.request.clone(),
             };
             let mut request = pipeline
@@ -3247,34 +3727,42 @@ impl OutputScheduler {
                 };
                 composed_render_fence = Some(Arc::new(owned));
             }
-            let overlay = match &direct {
-                Some(DirectCommit {
-                    overlay: Some(rect),
-                    transparent,
-                    height,
-                    ..
-                }) => {
-                    let shown = transparent
-                        .then(|| swapchains.overlay_framebuffer(pipeline.output_id, frame_index))
-                        .flatten()
-                        .unwrap_or(framebuffer);
-                    let overlay_in_fence = can_pass_overlay_in_fence
-                        .then(|| composed_render_fence.clone())
-                        .flatten();
-                    plane_probe::overlay_commit(
-                        scanout,
-                        Some((shown, plane_probe::memory_rect(*rect, *height))),
-                        overlay_in_fence,
-                    )
+            let mut overlay_on_next = [None; 2];
+            for slot in 0..2 {
+                let commit_slot = match &direct {
+                    Some(DirectCommit {
+                        overlays,
+                        transparent,
+                        height,
+                        kept: false,
+                        ..
+                    }) if overlays[slot].is_some() => {
+                        let rect = overlays[slot].expect("checked");
+                        let shown = transparent
+                            .then(|| swapchains.overlay_framebuffer(pipeline.output_id, frame_index))
+                            .flatten()
+                            .unwrap_or(framebuffer);
+                        let overlay_in_fence = can_pass_overlay_in_fence
+                            .then(|| composed_render_fence.clone())
+                            .flatten();
+                        plane_probe::overlay_commit(
+                            scanout,
+                            slot,
+                            Some((shown, plane_probe::memory_rect(rect, *height))),
+                            overlay_in_fence,
+                        )
+                    }
+                    // The overlay keeps the buffer it shows.
+                    _ if kept => None,
+                    _ if overlay_slots_on[slot] => {
+                        plane_probe::overlay_commit(scanout, slot, None, None)
+                    }
+                    _ => None,
+                };
+                if let Some(ov) = commit_slot {
+                    overlay_on_next[slot] = Some(ov.values[0] != 0);
+                    request = Some(request.as_ref().unwrap_or(&base).with_cursor(ov));
                 }
-                // The overlay keeps the buffer it shows.
-                _ if kept => None,
-                _ if overlay_on => plane_probe::overlay_commit(scanout, None, None),
-                _ => None,
-            };
-            let overlay_on_next = overlay.as_ref().map(|overlay| overlay.values[0] != 0);
-            if let Some(overlay) = overlay {
-                request = Some(request.as_ref().unwrap_or(&base).with_cursor(overlay));
             }
             if direct.is_some() {
                 // A refusal turns planes off instead of failing Denial.
@@ -3291,7 +3779,7 @@ impl OutputScheduler {
             let switching = switched.is_some();
             let submit_lead = if switching {
                 request = switched;
-                switch_submit_lead(frame.request.tick.nominal_interval)
+                switch_submit_lead(period)
             } else {
                 submit_lead
             };
@@ -3302,7 +3790,9 @@ impl OutputScheduler {
                 if base.takes_in_fence() {
                     request = Some(request.unwrap_or_else(|| base.clone()).with_in_fence(fence));
                 }
-            } else if can_pass_composed_in_fence
+            } else if (can_pass_composed_in_fence
+                || (can_pass_overlay_in_fence
+                    && direct.as_ref().is_some_and(|direct| direct.underlay_baked)))
                 && let Some(fence) = composed_render_fence.as_ref()
             {
                 request = Some(
@@ -3317,7 +3807,8 @@ impl OutputScheduler {
                 next_achievable_submit_target(
                     presentation_target,
                     pipeline.last_presented_edge,
-                    frame.request.tick.interval,
+                    period,
+                    Instant::now(),
                 )
             };
             let submission = presentation.submit_for_target_with_lead(
@@ -3346,15 +3837,28 @@ impl OutputScheduler {
                 if switching && let Some(switch) = switch {
                     switch.queued();
                 }
-                if let (Some(plane), Some(on)) = (scanout.overlay.get(), overlay_on_next) {
-                    plane.on.set(on);
-                    pipeline.overlay_key = key.filter(|_| on);
+                let mut any_overlay_updated = false;
+                let mut any_overlay_on = false;
+                for (slot, next_on) in overlay_on_next.into_iter().enumerate() {
+                    if let (Some(plane), Some(on)) = (scanout.overlays[slot].get(), next_on) {
+                        plane.on.set(on);
+                        any_overlay_updated = true;
+                        any_overlay_on |= on;
+                    }
+                }
+                if any_overlay_updated {
+                    pipeline.overlay_key = key.filter(|_| any_overlay_on);
                 } else if !kept {
                     pipeline.overlay_key = None;
                 }
-                pipeline
-                    .frames
-                    .schedule_ready(commit, queued_at, composed_render_fence)?;
+                pipeline.frames.schedule_ready(
+                    commit,
+                    queued_at,
+                    submit_target,
+                    composed_render_fence,
+                    submit_lead,
+                    switching,
+                )?;
                 if owns_output_slot {
                     ready_fence.release_user()?;
                     if ready_fence.users == 0 {
@@ -3393,7 +3897,14 @@ impl OutputScheduler {
                     && p.latched.is_some()
                     && p.scanning_direct.is_some()
             })
-            .map(|p| kms_submit_lead(p.blanking, tick.nominal_interval))
+            .map(|p| p.latch_lead.effective(p.blanking, tick.effective_interval))
+    }
+
+    pub(super) fn output_is_vrr(&self, output: OutputId) -> bool {
+        self.pipelines
+            .iter()
+            .find(|pipeline| pipeline.output_id == output)
+            .is_some_and(|pipeline| pipeline.vrr)
     }
 
     /// The per-output pipeline is the sole authority for successor production.
@@ -3571,6 +4082,39 @@ impl OutputScheduler {
                         .map(|timing| timing.blanking_limit)
                 })
                 .unwrap_or(pipeline.blanking);
+            if switched_blanking.is_some() {
+                pipeline.latch_lead.reset();
+            } else if !pipeline.vrr
+                && !presented.switched_mode
+                && completion.presented_at.is_some()
+                && presented.in_fences_ready
+                && presented.used_submit_lead > Duration::ZERO
+            {
+                let period = presented
+                    .request
+                    .tick
+                    .effective_interval
+                    .max(Duration::from_millis(1));
+                let submit_to_pres = completion
+                    .observed_at
+                    .saturating_duration_since(presented.submitted_at);
+                let base_lead = kms_submit_lead(pipeline.blanking, period);
+                if let Some(new_lead) = pipeline.latch_lead.observe(
+                    submit_to_pres,
+                    period,
+                    base_lead,
+                    presented.used_submit_lead,
+                ) {
+                    info!(
+                        output = scanouts[pipeline.scanout_index].output.name,
+                        submit_lead_us = new_lead.as_micros(),
+                        base_lead_us = base_lead.as_micros(),
+                        submit_to_pres_us = submit_to_pres.as_micros(),
+                        period_us = period.as_micros(),
+                        "output scheduler widened KMS submit lead after GPU-ready latch misses"
+                    );
+                }
+            }
             pipeline.last_presented_edge = Some(completion.observed_at);
             match pipeline.frames.ready.as_ref().and_then(|ready| {
                 ready_successor_replaceable(self.render_ahead, ready, completion.observed_at, || {
@@ -3621,6 +4165,29 @@ impl OutputScheduler {
             events
                 .fingerprint
                 .presented(pipeline.output_id, presented.request.fingerprint_epoch);
+            let budget = (presented.used_submit_lead > Duration::ZERO && !pipeline.vrr).then(|| {
+                let period = presented.request.tick.effective_interval;
+                let deadline = presented.request.tick.render_deadline;
+                let cpu_work = presented.published_at.saturating_duration_since(deadline);
+                let gpu_work = (!pipeline.request.takes_in_fence())
+                    .then(|| {
+                        presented
+                            .fence_signaled_at
+                            .map(|t| t.saturating_duration_since(deadline))
+                    })
+                    .flatten();
+                let on_time = completion
+                    .observed_at
+                    .saturating_duration_since(presented.request.tick.presentation_target)
+                    <= period / 4;
+                crate::presentation_clock::PresentationBudget {
+                    cpu_work,
+                    gpu_work,
+                    submit_lead: presented.used_submit_lead,
+                    in_fences_ready: presented.in_fences_ready,
+                    on_time,
+                }
+            });
             let presentation = PresentedOutput {
                 id: scanouts[pipeline.scanout_index].output.id,
                 logical_sequence: presented.request.tick.sequence,
@@ -3629,6 +4196,7 @@ impl OutputScheduler {
                 edge: completion.edge,
                 sequence: completion.sequence,
                 timeline_target: presented.request.tick.presentation_target,
+                budget,
             };
             if let Some(audit) = self.audit.as_mut() {
                 let buffer_index = self
@@ -3849,6 +4417,57 @@ impl OutputScheduler {
             .is_some_and(|pipeline| pipeline.wake_modeset.is_some())
     }
 
+    /// The output is on and has shown a frame since it woke.
+    pub(super) fn shows_frames(&self, output: OutputId) -> bool {
+        self.pipelines
+            .iter()
+            .any(|pipeline| pipeline.output_id == output && !pipeline.wake_frame_pending)
+    }
+
+    /// Drops the wake frames the orientation holds, drawn the old way up,
+    /// and names their outputs.
+    pub(super) fn discard_wake_frames(
+        &mut self,
+        runtime: &FlutterRuntime,
+        scanouts: &[Scanout],
+        events: &RuntimeState,
+    ) -> Result<Vec<OutputId>, Box<dyn Error>> {
+        let mut discarded = Vec::new();
+        for pipeline in &mut self.pipelines {
+            if !waits_for_orientation(pipeline, scanouts, events)
+                || pipeline.frames.in_flight.is_some()
+            {
+                continue;
+            }
+            let Some(held) = pipeline.frames.take_ready() else {
+                continue;
+            };
+            let fences = self
+                .ready_fences
+                .iter_mut()
+                .find(|pool| pool.output_id == pipeline.output_id)
+                .ok_or("waking output lost its render-fence pool")?;
+            if let Some(trace) = self.delivery_trace.as_mut() {
+                trace.finish(
+                    held.delivery,
+                    DeliveryOutcome::InvalidWakeOrFingerprint,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            discard_ready_frame(
+                runtime,
+                pipeline.output_id,
+                &mut fences.slots,
+                held,
+                &mut self.pending_fence_watches,
+            )?;
+            discarded.push(pipeline.output_id);
+        }
+        Ok(discarded)
+    }
+
     pub(super) fn ready_for_unlock(&self, output: OutputId) -> bool {
         self.pipelines.iter().any(|pipeline| {
             pipeline.output_id == output && !pipeline.powering_off && !pipeline.wake_frame_pending
@@ -3971,6 +4590,10 @@ impl OutputScheduler {
         if pool.current != framebuffer_index {
             return Err("DPMS wake pool disagrees with scheduler scanout".into());
         }
+        plane_candidates::allow_overlay(
+            pool.render_view_id.get(),
+            !is_amdgpu(output.surface.device_fd()),
+        );
         self.pipelines.push(OutputPipeline {
             cursor: HardwareCursor::discover(output),
             planes: PlaneProbe::new(output),
@@ -3981,10 +4604,7 @@ impl OutputScheduler {
             direct_bypass: None,
             latched: None,
             overlay_key: None,
-            overlay_takes_in_fence: output
-                .overlay
-                .get()
-                .is_some_and(|overlay| overlay.plane.takes_in_fence()),
+            overlay_takes_in_fence: output.overlays_take_in_fence(),
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,
@@ -3992,6 +4612,7 @@ impl OutputScheduler {
             wake_frame_pending: true,
             request: plane_commit(output, pool.size)?,
             blanking: crate::presentation_clock::mode_timing(&output.shown_mode()).blanking_limit,
+            latch_lead: AdaptiveSubmitLead::default(),
             last_presented_edge: None,
             vrr: output.output.vrr_enabled,
             vrr_hold: vrr_hold(output),
@@ -4075,6 +4696,7 @@ mod feedback_audit_tests {
             output: OutputId(1),
             sequence: 1,
             nominal_interval: Duration::from_millis(4),
+            effective_interval: Duration::from_millis(4),
             interval: Duration::from_millis(4),
             render_deadline,
             presentation_target,
@@ -4205,6 +4827,7 @@ mod submit_lead_tests {
                     output: OutputId(1),
                     sequence: 2,
                     nominal_interval: interval,
+                    effective_interval: interval,
                     interval,
                     render_deadline: deadline,
                     presentation_target: deadline + interval,
@@ -4215,7 +4838,12 @@ mod submit_lead_tests {
                 cursor: FrameCursor::Absent,
                 must_present: true,
             },
+            published_at: deadline,
+            fence_signaled_at: Some(deadline),
             submitted_at: deadline,
+            in_fences_ready: false,
+            used_submit_lead: Duration::ZERO,
+            switched_mode: false,
             feedback: Vec::new(),
             direct: None,
             render_fence: None,
@@ -4293,14 +4921,92 @@ mod submit_lead_tests {
         let t0 = Instant::now();
         let t1 = t0 + period;
         let t2 = t1 + period;
+        let t3 = t2 + period;
+        let now = t1 + Duration::from_micros(200);
         // On-time future target is untouched.
-        assert_eq!(next_achievable_submit_target(t2, Some(t1), period), t2);
+        assert_eq!(next_achievable_submit_target(t2, Some(t1), period, now), t2);
         // One-frame-behind target advances to the next edge after last_edge.
-        assert_eq!(next_achievable_submit_target(t1, Some(t1), period), t2);
-        // Two-frames-behind target also lands cleanly on the next future edge.
-        assert_eq!(next_achievable_submit_target(t0, Some(t1), period), t2);
+        assert_eq!(next_achievable_submit_target(t1, Some(t1), period, now), t2);
+        // Two-frames-behind target also anchors cleanly to last_edge + period
+        // (even if presentation_target had prior phase-kick skew).
+        assert_eq!(
+            next_achievable_submit_target(t0 - Duration::from_micros(450), Some(t1), period, now),
+            t2
+        );
+        // If now has already passed last_edge + period, jump to the next future edge.
+        assert_eq!(
+            next_achievable_submit_target(
+                t1,
+                Some(t1),
+                period,
+                t2 + Duration::from_micros(300),
+            ),
+            t3
+        );
         // Without a prior edge, target is untouched.
-        assert_eq!(next_achievable_submit_target(t0, None, period), t0);
+        assert_eq!(next_achievable_submit_target(t0, None, period, now), t0);
+    }
+
+    #[test]
+    fn adaptive_submit_lead_widens_only_after_repeated_gpu_ready_latch_misses() {
+        let period = Duration::from_nanos(8_118_400);
+        let blanking = Duration::from_micros(109);
+        let base_lead = kms_submit_lead(blanking, period);
+        assert_eq!(base_lead, Duration::from_micros(1_109));
+
+        let mut lead = AdaptiveSubmitLead::default();
+        assert_eq!(lead.effective(blanking, period), base_lead);
+
+        // Single transient miss followed by clean hits leaves base lead intact.
+        assert_eq!(
+            lead.observe(period + base_lead, period, base_lead, base_lead),
+            None
+        );
+        assert_eq!(
+            lead.observe(Duration::from_micros(1_100), period, base_lead, base_lead),
+            None
+        );
+        assert_eq!(
+            lead.observe(Duration::from_micros(1_100), period, base_lead, base_lead),
+            None
+        );
+        assert_eq!(lead.extra, Duration::ZERO);
+
+        // Late-arriving commits (phase snap / host stall) do not widen lead.
+        for _ in 0..4 {
+            assert_eq!(
+                lead.observe(
+                    period + Duration::from_micros(400),
+                    period,
+                    base_lead,
+                    base_lead,
+                ),
+                None
+            );
+        }
+        assert_eq!(lead.extra, Duration::ZERO);
+
+        // Two consecutive GPU-ready latch misses widen lead past a 1.5 ms driver cutoff.
+        assert_eq!(
+            lead.observe(period + base_lead, period, base_lead, base_lead),
+            None
+        );
+        let widened = lead
+            .observe(period + base_lead, period, base_lead, base_lead)
+            .expect("second consecutive latch miss must widen lead");
+        assert_eq!(widened, base_lead + ADAPTIVE_LATCH_STEP_MARGIN);
+        assert_eq!(lead.effective(blanking, period), widened);
+        assert!(widened > Duration::from_micros(1_500));
+
+        // Further misses widen again, capped at half the physical period.
+        for _ in 0..10 {
+            let current = lead.effective(blanking, period);
+            let _ = lead.observe(period + current, period, base_lead, current);
+        }
+        assert_eq!(lead.effective(blanking, period), period / 2);
+
+        lead.reset();
+        assert_eq!(lead.effective(blanking, period), base_lead);
     }
 
     #[test]
@@ -4312,7 +5018,14 @@ mod submit_lead_tests {
             .install_ready(sample_frame(t0, interval))
             .expect("install ready");
         frames
-            .schedule_ready(CommitId { stream: 0, frame: 0 }, Some(t0), None)
+            .schedule_ready(
+                CommitId { stream: 0, frame: 0 },
+                Some(t0),
+                t0 + interval,
+                None,
+                Duration::from_millis(1),
+                false,
+            )
             .expect("schedule ready");
 
         let (frame, since) = frames
@@ -4350,6 +5063,7 @@ mod submit_lead_tests {
             instance: 1,
             commit,
             submitted_at: Instant::now(),
+            in_fences_ready: true,
         });
         event_loop
             .dispatch(Duration::ZERO, &mut wakes)
@@ -4371,6 +5085,7 @@ mod submit_lead_tests {
             instance: 1,
             commit,
             submitted_at: Instant::now(),
+            in_fences_ready: true,
         });
         event_loop
             .dispatch(Duration::ZERO, &mut wakes)
@@ -4435,6 +5150,7 @@ mod direct_bypass_tests {
             has_baseline: true,
             scanning_direct: Some(DirectOverlayContract {
                 overlay: None,
+                overlay_extra: None,
                 transparent: false,
                 key: None,
                 kept: false,
@@ -4462,6 +5178,7 @@ mod direct_bypass_tests {
         // Direct scanout with static transparent overlay on screen -> eligible.
         let static_overlay = DirectOverlayContract {
             overlay: Some([0, 0, 128, 64]),
+            overlay_extra: None,
             transparent: true,
             key: Some(0xABCD),
             kept: true,
@@ -4621,6 +5338,7 @@ mod direct_bypass_tests {
                         output: OutputId(1),
                         sequence: 7,
                         nominal_interval: interval,
+                        effective_interval: interval,
                         interval,
                         render_deadline: now,
                         presentation_target: now + interval,
@@ -4631,15 +5349,29 @@ mod direct_bypass_tests {
                     cursor: FrameCursor::Absent,
                     must_present: true,
                 },
+                published_at: now,
+                fence_signaled_at: Some(now),
                 submitted_at: now,
+                in_fences_ready: false,
+                used_submit_lead: Duration::ZERO,
+                switched_mode: false,
                 feedback: Vec::new(),
                 direct: None,
                 render_fence: None,
             })
             .expect("install bypassed ready frame");
         let commit = CommitId { stream: 0, frame: 0 };
-        frames.schedule_ready(commit, Some(now), None).unwrap();
-        frames.acknowledge_submission(commit, now).unwrap();
+        frames
+            .schedule_ready(
+                commit,
+                Some(now),
+                now + Duration::from_millis(8),
+                None,
+                Duration::from_millis(1),
+                false,
+            )
+            .unwrap();
+        frames.acknowledge_submission(commit, now, true).unwrap();
         let CompletionRetirement::Retired(retired) = frames.retire_completion() else {
             panic!("bypassed frame must retire cleanly");
         };
@@ -4656,6 +5388,32 @@ mod direct_bypass_tests {
         audit.record_retained_replay();
         assert_eq!(audit.retained_replay_frames, 2);
         assert_eq!(audit.direct_bypass_frames, 0);
+    }
+
+    #[test]
+    fn retained_replay_eligibility_supports_fixed_refresh_render_ahead() {
+        // Occupied Ready slot blocks replay when render_ahead is off or on VRR.
+        assert!(!pipeline_retained_replay_eligible(
+            false, false, false, false, false, false, false, true
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            false, false, true, true, false, false, false, true
+        ));
+        // Fixed-refresh render_ahead allows lookahead replay while composed Ready is occupied.
+        assert!(pipeline_retained_replay_eligible(
+            false, false, true, false, false, false, false, true
+        ));
+        // A direct frame already waiting in Ready still blocks retained replay.
+        assert!(!pipeline_retained_replay_eligible(
+            false, false, true, false, false, false, true, true
+        ));
+        // Cursor placement change or power-off blocks replay.
+        assert!(!pipeline_retained_replay_eligible(
+            false, true, true, false, false, false, false, false
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            true, true, true, false, false, false, false, true
+        ));
     }
 }
 
@@ -4695,5 +5453,89 @@ mod switch_submit_lead_tests {
         assert!(lead > Duration::from_micros(2_020));
         assert!(lead > kms_submit_lead(Duration::from_micros(630), period));
         assert!(lead < period);
+    }
+
+    #[test]
+    fn late_scheduled_frame_is_superseded_by_fresh_successor_but_on_time_frame_is_kept() {
+        let period = Duration::from_nanos(8_333_333);
+        let t0 = Instant::now();
+        let make_frame = |index: usize, target: Instant| OutputFrame {
+            delivery: None,
+            index,
+            owns_output_slot: true,
+            capture_revision: (index as u64) + 1,
+            request: OutputFrameRequest {
+                tick: FrameTick {
+                    output: OutputId(1),
+                    sequence: index as u64,
+                    nominal_interval: period,
+                    effective_interval: period,
+                    interval: period,
+                    render_deadline: target - period,
+                    presentation_target: target,
+                },
+                cursor: FrameCursor::default(),
+                dirty_serial: 0,
+                must_present: false,
+                fingerprint_epoch: 1,
+                lock_frame_token: 0,
+            },
+            published_at: t0,
+            fence_signaled_at: Some(t0),
+            submitted_at: t0,
+            in_fences_ready: false,
+            used_submit_lead: Duration::from_millis(1),
+            switched_mode: false,
+            feedback: Vec::new(),
+            direct: None,
+            render_fence: None,
+        };
+
+        // On-time scheduled frame (submit_target == presentation_target) must not be superseded.
+        let on_time = ScheduledFrame {
+            commit: CommitId { stream: 0, frame: 0 },
+            scheduled_at: t0,
+            submit_target: t0 + period,
+            frame: make_frame(0, t0 + period),
+        };
+        let next = make_frame(1, t0 + period * 2);
+        assert!(!scheduled_supersedable(false, false, false, &on_time, &next));
+
+        // Phase-locked late frame (targeted V1, pushed to V2) IS superseded by V2 successor.
+        let late = ScheduledFrame {
+            commit: CommitId { stream: 0, frame: 0 },
+            scheduled_at: t0,
+            submit_target: t0 + period * 2,
+            frame: make_frame(0, t0 + period),
+        };
+        assert!(scheduled_supersedable(false, false, false, &late, &next));
+        // VRR, wake modeset, or mode switch refuse superseding.
+        assert!(!scheduled_supersedable(true, false, false, &late, &next));
+        assert!(!scheduled_supersedable(false, true, false, &late, &next));
+        let mut switching = late;
+        switching.frame.switched_mode = true;
+        assert!(!scheduled_supersedable(false, false, false, &switching, &next));
+
+        // Pipeline state swap moves ready into Scheduled while returning the stale frame.
+        let mut frames = OutputPipelineFrames::default();
+        frames.install_ready(make_frame(0, t0 + period)).unwrap();
+        frames
+            .schedule_ready(
+                CommitId { stream: 0, frame: 0 },
+                Some(t0),
+                t0 + period * 2,
+                None,
+                Duration::from_millis(1),
+                false,
+            )
+            .unwrap();
+        frames.install_ready(make_frame(1, t0 + period * 2)).unwrap();
+        let replaced = frames
+            .supersede_scheduled_with_ready(CommitId { stream: 0, frame: 1 }, Some(t0))
+            .unwrap();
+        assert_eq!(replaced.index, 0);
+        assert!(frames.ready.is_none());
+        assert_eq!(frames.scheduled_commit(), Some(CommitId { stream: 0, frame: 1 }));
+        assert_eq!(frames.in_flight.as_ref().unwrap().frame().index, 1);
     }
 }

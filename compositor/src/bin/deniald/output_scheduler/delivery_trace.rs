@@ -233,6 +233,7 @@ mod tests {
                     output,
                     sequence: 42,
                     nominal_interval: Duration::from_nanos(8_333_333),
+                    effective_interval: Duration::from_nanos(8_333_333),
                     interval: Duration::from_nanos(8_333_333),
                     render_deadline: now,
                     presentation_target: now + Duration::from_nanos(8_333_333),
@@ -338,7 +339,12 @@ mod tests {
                 owns_output_slot: true,
                 capture_revision: 1,
                 request: record.request,
+                published_at: now,
+                fence_signaled_at: Some(now),
                 submitted_at: now,
+                in_fences_ready: false,
+                used_submit_lead: Duration::ZERO,
+                switched_mode: false,
                 feedback: Vec::new(),
                 direct: None,
                 render_fence: None,
@@ -348,13 +354,24 @@ mod tests {
             stream: 0,
             frame: 1,
         };
-        frames.schedule_ready(commit, Some(now), None).unwrap();
+        frames
+            .schedule_ready(
+                commit,
+                Some(now),
+                now + Duration::from_millis(8),
+                None,
+                Duration::from_millis(1),
+                false,
+            )
+            .unwrap();
         assert!(matches!(
             frames.retire_completion(),
             CompletionRetirement::Deferred
         ));
         let submitted = Instant::now();
-        frames.acknowledge_submission(commit, submitted).unwrap();
+        frames
+            .acknowledge_submission(commit, submitted, true)
+            .unwrap();
         let CompletionRetirement::Retired(retired) = frames.retire_completion() else {
             panic!("accepted frame must retire")
         };

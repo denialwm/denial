@@ -4,6 +4,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:denial_flutter_sdk/motion.dart';
 
 /// Black over every output, with a spinner in the middle of each, while the
 /// session ends: deniald gives the apps a few seconds to quit before it exits.
@@ -18,9 +19,9 @@ class SessionEndingScreen extends ConsumerStatefulWidget {
 
 class _SessionEndingScreenState extends ConsumerState<SessionEndingScreen>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _fade = AnimationController(
+  late final AnimationController _fade = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 180),
+    duration: Motion.scaled(const Duration(milliseconds: 180)),
   );
   StreamSubscription<void>? _endings;
   bool _ending = false;

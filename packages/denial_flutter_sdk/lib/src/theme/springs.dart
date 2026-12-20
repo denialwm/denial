@@ -16,8 +16,9 @@ abstract final class ShellSprings {
   /// An app growing out of its icon. The little bounce carries the card
   /// past the screen's edges, where no one sees it, and lets it arrive
   /// sooner than a critically damped spring would.
-  static const motor.Motion appOpen = motor.CupertinoMotion(
-    duration: Duration(milliseconds: 400),
+  /// It starts from a tap, so it follows the user's animation speed.
+  static motor.Motion get appOpen => motor.CupertinoMotion(
+    duration: Motion.scaled(const Duration(milliseconds: 400)),
     bounce: 0.06,
   );
 
@@ -71,8 +72,8 @@ abstract final class ShellSprings {
 
   /// Content changing in place, such as a placeholder giving way to the
   /// app's first frame.
-  static const motor.Motion contentFade = motor.CupertinoMotion(
-    duration: Duration(milliseconds: 180),
+  static motor.Motion get contentFade => motor.CupertinoMotion(
+    duration: Motion.scaled(const Duration(milliseconds: 180)),
   );
 }
 

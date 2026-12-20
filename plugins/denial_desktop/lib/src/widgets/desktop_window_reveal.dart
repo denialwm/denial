@@ -147,7 +147,7 @@ class _DesktopWindowRevealState extends State<DesktopWindowReveal>
   void initState() {
     super.initState();
     _origin = widget.origin ?? _randomOrigin();
-    _controller = AnimationController(
+    _controller = MotionController(
       vsync: this,
       duration: Motion.desktopWindowReveal,
       animationBehavior: AnimationBehavior.preserve,

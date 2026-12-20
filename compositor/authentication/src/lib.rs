@@ -11,6 +11,8 @@ mod fingerprint;
 pub mod fingerprint_settings;
 #[path = "authentication/gatekeeper.rs"]
 mod gatekeeper;
+#[path = "authentication/home_key.rs"]
+pub mod home_key;
 #[path = "authentication/lock_capability.rs"]
 mod lock_capability;
 #[path = "authentication/pin.rs"]
@@ -30,7 +32,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 pub const CHANNEL: &CStr = c"denial/authentication";
 pub const STATE_CHANNEL: &CStr = c"denial/authentication_state";
@@ -1590,12 +1592,26 @@ fn run_authentication_worker(
         };
         let cancellation_shared = Arc::clone(shared);
         let cancelled = move || authentication_cancelled(&cancellation_shared, work.generation);
-        let result = match pin.as_ref().filter(|_| !work.password_only) {
-            Some(pin) => pin::authenticate(pin, pin_store, backend, &mut conversation, &cancelled),
-            None if !work.password_only && credential_free(shared, pin_store) => {
-                BackendResult::Success
+        let mut wait = None;
+        let result = if home_key::locked() {
+            // The home and its PIN record unlock with the PIN alone.
+            if work.password_only {
+                BackendResult::Error
+            } else {
+                let (result, throttled) = unlock_home(backend, &mut conversation, &cancelled);
+                wait = throttled;
+                result
             }
-            None => backend.authenticate(username, &mut conversation, &cancelled),
+        } else {
+            match pin.as_ref().filter(|_| !work.password_only) {
+                Some(pin) => {
+                    pin::authenticate(pin, pin_store, backend, &mut conversation, &cancelled)
+                }
+                None if !work.password_only && credential_free(shared, pin_store) => {
+                    BackendResult::Success
+                }
+                None => backend.authenticate(username, &mut conversation, &cancelled),
+            }
         };
 
         {
@@ -1614,6 +1630,8 @@ fn run_authentication_worker(
             let first_typed = success && !state.typed_since_start;
             if success {
                 state.typed_since_start = true;
+                // The record in the home is readable from now on.
+                state.credential_refresh = true;
             }
             let message = if success {
                 shared.locked.store(false, Ordering::Release);
@@ -1626,7 +1644,8 @@ fn run_authentication_worker(
                 "Authentication cancelled".into()
             } else {
                 state.failure_count = state.failure_count.saturating_add(1);
-                state.cooldown_until = Some(Instant::now() + cooldown_for(state.failure_count));
+                let cooldown = cooldown_for(state.failure_count).max(wait.unwrap_or_default());
+                state.cooldown_until = Some(Instant::now() + cooldown);
                 if result == BackendResult::Failure {
                     "Authentication failed. Try again.".into()
                 } else {
@@ -1654,10 +1673,50 @@ fn run_authentication_worker(
 }
 
 /// No password, fingerprint or PIN record: the lock screen opens with a
-/// swipe. An unreadable PIN record is not an absent one.
+/// swipe. An unreadable PIN record is not an absent one, and a locked home
+/// hides the record it holds.
 fn credential_free(shared: &SharedAuthentication, store: Option<&pin::PinStore>) -> bool {
-    lock_unpoisoned(&shared.state).account_credential == lock_capability::Capability::Unavailable
+    !home_key::locked()
+        && lock_unpoisoned(&shared.state).account_credential
+            == lock_capability::Capability::Unavailable
         && store.is_none_or(|store| matches!(store.load(), Ok(None)))
+}
+
+/// The first unlock after boot: the PIN unlocks the encrypted home, then
+/// PAM's account policy runs as it does for every PIN. Also the wait the
+/// encryption service imposes after wrong PINs.
+fn unlock_home(
+    backend: &dyn AuthenticationBackend,
+    conversation: &mut dyn FnMut(PromptStyle, &str) -> Option<SecureString>,
+    cancelled: &dyn Fn() -> bool,
+) -> (BackendResult, Option<Duration>) {
+    let Some(mut response) = conversation(PromptStyle::Pin, "PIN") else {
+        return (BackendResult::Cancelled, None);
+    };
+    let unlocked = home_key::unlock(response.as_bytes());
+    response.clear();
+    let result = match unlocked {
+        Ok(()) if cancelled() => BackendResult::Cancelled,
+        Ok(()) => match backend.validate_account() {
+            Ok(()) => BackendResult::Success,
+            Err(error) => {
+                warn!(%error, "the PIN unlocked the home but PAM account policy refused the unlock");
+                BackendResult::Error
+            }
+        },
+        Err(home_key::Failure::Rejected) => BackendResult::Failure,
+        Err(home_key::Failure::Throttled(ms)) => {
+            return (
+                BackendResult::Failure,
+                Some(Duration::from_millis(u64::from(ms))),
+            );
+        }
+        Err(error) => {
+            warn!(%error, "could not unlock the encrypted home");
+            BackendResult::Error
+        }
+    };
+    (result, None)
 }
 
 /// The length of the session user's lock PIN, 0 without one, for a sheet
@@ -1673,14 +1732,20 @@ fn load_pin(
     shared: &SharedAuthentication,
     store: Option<&pin::PinStore>,
 ) -> Option<pin::PinRecord> {
-    let record = store.and_then(|store| match store.load() {
-        Ok(record) => record,
-        Err(error) => {
-            warn!(%error, "ignored the lock PIN record; the password still unlocks");
-            None
-        }
-    });
-    let pin_length = record.as_ref().map_or(0, pin::PinRecord::length);
+    // The encryption service knows the length while the home is locked.
+    let locked_length =
+        home_key::locked().then(|| home_key::status().map_or(0, |status| status.pin_length));
+    let record = store
+        .filter(|_| locked_length.is_none())
+        .and_then(|store| match store.load() {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(%error, "ignored the lock PIN record; the password still unlocks");
+                None
+            }
+        });
+    let pin_length =
+        locked_length.unwrap_or_else(|| record.as_ref().map_or(0, pin::PinRecord::length));
     let mut state = lock_unpoisoned(&shared.state);
     // Synchronize replays the current value, so only changes are pushed.
     if state.pin_length != pin_length {

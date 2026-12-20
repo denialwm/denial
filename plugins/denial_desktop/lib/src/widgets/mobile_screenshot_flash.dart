@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/platform.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
+import 'package:denial_flutter_sdk/motion.dart';
 
 /// A white flash and a haptic pulse when deniald has captured a screenshot
 /// (Power plus Volume Down). The pixels are taken before the flash draws.
@@ -21,9 +22,9 @@ class _MobileScreenshotFlashState extends ConsumerState<MobileScreenshotFlash>
     with SingleTickerProviderStateMixin {
   static const _duration = Duration(milliseconds: 320);
 
-  late final AnimationController _controller = AnimationController(
+  late final AnimationController _controller = MotionController(
     vsync: this,
-    duration: _duration,
+    duration: Motion.scaled(_duration),
   );
 
   /// Up fast, down slower, like a shutter.

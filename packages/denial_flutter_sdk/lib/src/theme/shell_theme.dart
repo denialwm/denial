@@ -110,6 +110,7 @@ class ShellThemeData {
     this.backdropBlurOpacityThreshold = 0.2,
     this.glass = const ShellGlassConfiguration(),
     this.focusedWindowBorderEnabled = true,
+    this.focusedWindowBorderWidth = 1,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
     this.liquidAnimations = true,
@@ -138,6 +139,10 @@ class ShellThemeData {
   final double backdropBlurOpacityThreshold;
   final ShellGlassConfiguration glass;
   final bool focusedWindowBorderEnabled;
+
+  /// How wide the focused window's border is, in logical pixels, while
+  /// [focusedWindowBorderEnabled] colours it. Other windows keep a hairline.
+  final double focusedWindowBorderWidth;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
 
@@ -278,6 +283,7 @@ class ShellThemeData {
     double? backdropBlurOpacityThreshold,
     ShellGlassConfiguration? glass,
     bool? focusedWindowBorderEnabled,
+    double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
     bool? liquidAnimations,
@@ -298,6 +304,8 @@ class ShellThemeData {
       glass: glass ?? this.glass,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
+      focusedWindowBorderWidth:
+          focusedWindowBorderWidth ?? this.focusedWindowBorderWidth,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
       unfocusedWindowOpacity:
           unfocusedWindowOpacity ?? this.unfocusedWindowOpacity,
@@ -370,6 +378,10 @@ class ShellThemeData {
       focusedWindowBorderEnabled: t < 0.5
           ? first.focusedWindowBorderEnabled
           : second.focusedWindowBorderEnabled,
+      focusedWindowBorderWidth: blend(
+        first.focusedWindowBorderWidth,
+        second.focusedWindowBorderWidth,
+      ),
       focusedWindowOpacity: blend(
         first.focusedWindowOpacity,
         second.focusedWindowOpacity,
@@ -399,6 +411,7 @@ class ShellThemeData {
         other.backdropBlurOpacityThreshold == backdropBlurOpacityThreshold &&
         other.glass == glass &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
+        other.focusedWindowBorderWidth == focusedWindowBorderWidth &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
         other.liquidAnimations == liquidAnimations;
@@ -418,6 +431,7 @@ class ShellThemeData {
     backdropBlurOpacityThreshold,
     glass,
     focusedWindowBorderEnabled,
+    focusedWindowBorderWidth,
     focusedWindowOpacity,
     unfocusedWindowOpacity,
     liquidAnimations,

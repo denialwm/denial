@@ -1164,6 +1164,8 @@ Exec=notes-bin --new
       expect(app.categories, ['Utility', 'Office']);
       expect(app.keywords, ['write;memo', 'draft note']);
       expect(app.startupWmClass, 'NotesMain');
+      // A [Desktop Action] group that `Actions` does not list is no action.
+      expect(app.actions, isEmpty);
 
       // Direct desktopEntry in a subdirectory (vendor-notes) resolves via the
       // same [Desktop Entry] parser and ignores Icon= in other sections.
@@ -1202,6 +1204,68 @@ Icon=bad
       expect(single!.name, 'Single');
       expect(single.iconPath, icon.path);
     });
+
+    test(
+      'actions are the [Desktop Action] groups Actions lists, in its order',
+      () async {
+        final env = _TestEnv.create(extraEnv: {'LANG': 'fr_FR.UTF-8'});
+        final icon = env.writeIcon(
+          p.join(
+            'home',
+            '.local',
+            'share',
+            'icons',
+            'hicolor',
+            'scalable',
+            'apps',
+            'private-window.png',
+          ),
+        );
+        env.writeDesktop(env.dataHome, 'browser.desktop', r'''
+[Desktop Entry]
+Type=Application
+Name=Browser
+Exec=browser %u
+Icon=browser
+Actions=private-window;new-window;missing;no-exec;new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[fr]=Nouvelle\sfenêtre
+Exec=browser --new-window %u
+
+[Desktop Action no-exec]
+Name=Nothing to run
+
+[Desktop Action private-window]
+Name = New Private Window
+Exec = browser --private-window %u
+Icon=private-window
+
+[Desktop Action private-window]
+Name=Shadowed
+
+[Desktop Action unlisted]
+Name=Unlisted
+Exec=browser --unlisted
+''');
+
+        final app = (await env.repository.loadApplications()).single;
+        expect(app.actions.map((action) => action.id), [
+          'private-window',
+          'new-window',
+        ]);
+        final private = app.actions.first;
+        expect(private.name, 'New Private Window');
+        expect(private.exec, 'browser --private-window %u');
+        expect(private.icon, 'private-window');
+        expect(private.iconPath, icon.path);
+        final window = app.actions.last;
+        expect(window.name, 'Nouvelle fenêtre');
+        expect(window.icon, isNull);
+        expect(window.iconPath, isNull);
+      },
+    );
 
     test('const DesktopAppsRepository remains isolate-sendable', () async {
       final env = _TestEnv.create();

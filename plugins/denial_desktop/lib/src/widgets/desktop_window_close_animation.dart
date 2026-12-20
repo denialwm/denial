@@ -45,7 +45,7 @@ class _DesktopWindowCloseAnimationState
   void initState() {
     super.initState();
     _particles = _buildParticles(widget.seed);
-    _controller = AnimationController(
+    _controller = MotionController(
       vsync: this,
       duration: _durationFor(widget.effect),
       animationBehavior: AnimationBehavior.preserve,

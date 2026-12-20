@@ -49,6 +49,7 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
   late final AnimationController _sampleBlend;
   late final CurvedAnimation _entranceCurve;
   late final CurvedAnimation _blendCurve;
+  late final Listenable _paintAnimation;
   late final RecentsStatsSession _session;
   AppLifecycleListener? _lifecycleListener;
 
@@ -60,15 +61,15 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
   @override
   void initState() {
     super.initState();
-    _entrance = AnimationController(
+    _entrance = MotionController(
       vsync: this,
-      duration: _entranceDuration,
-      reverseDuration: _exitDuration,
+      duration: Motion.scaled(_entranceDuration),
+      reverseDuration: Motion.scaled(_exitDuration),
       value: 0,
     )..addStatusListener(_onEntranceStatus);
-    _sampleBlend = AnimationController(
+    _sampleBlend = MotionController(
       vsync: this,
-      duration: _sampleBlendDuration,
+      duration: Motion.scaled(_sampleBlendDuration),
       value: 1,
     );
     _entranceCurve = CurvedAnimation(
@@ -80,6 +81,7 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
       parent: _sampleBlend,
       curve: Curves.easeOutCubic,
     );
+    _paintAnimation = Listenable.merge([_entranceCurve, _blendCurve]);
     _session =
         widget.sessionBuilder?.call(_onStats) ??
         RecentsStatsSession(onStats: _onStats);
@@ -199,37 +201,34 @@ class _RecentsStatsPanelState extends State<RecentsStatsPanel>
     return IgnorePointer(
       child: RepaintBoundary(
         child: AnimatedBuilder(
-          animation: _entranceCurve,
-          builder: (context, child) {
+          animation: _paintAnimation,
+          builder: (context, _) {
             final t = _entranceCurve.value.clamp(0.0, 1.0);
+            if (t <= 0.0) return const SizedBox.shrink();
             final dy = (1.0 - t) * 6.0;
-            return Opacity(
-              opacity: t,
-              child: Transform.translate(offset: Offset(0, dy), child: child),
-            );
-          },
-          child: Center(
-            child: SizedBox(
-              width: contentWidth,
-              child: AnimatedBuilder(
-                animation: _blendCurve,
-                builder: (context, _) {
-                  final blend = _blendCurve.value;
-                  return compactRow
+            final blend = _blendCurve.value;
+            return Transform.translate(
+              offset: Offset(0, dy),
+              child: Center(
+                child: SizedBox(
+                  width: contentWidth,
+                  child: compactRow
                       ? _CompactStatsRow(
                           previous: _previousStats,
                           current: _currentStats,
                           blend: blend,
+                          opacity: t,
                         )
                       : _MinimalStatsGrid(
                           previous: _previousStats,
                           current: _currentStats,
                           blend: blend,
-                        );
-                },
+                          opacity: t,
+                        ),
+                ),
               ),
-            ),
-          ),
+            );
+          },
         ),
       ),
     );
@@ -241,11 +240,13 @@ class _MinimalStatsGrid extends StatelessWidget {
     required this.previous,
     required this.current,
     required this.blend,
+    required this.opacity,
   });
 
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
+  final double opacity;
 
   @override
   Widget build(BuildContext context) {
@@ -260,6 +261,7 @@ class _MinimalStatsGrid extends StatelessWidget {
                 previous: previous,
                 current: current,
                 blend: blend,
+                opacity: opacity,
               ),
             ),
             const SizedBox(width: 24),
@@ -268,6 +270,7 @@ class _MinimalStatsGrid extends StatelessWidget {
                 previous: previous,
                 current: current,
                 blend: blend,
+                opacity: opacity,
               ),
             ),
           ],
@@ -281,6 +284,7 @@ class _MinimalStatsGrid extends StatelessWidget {
                 previous: previous,
                 current: current,
                 blend: blend,
+                opacity: opacity,
               ),
             ),
             const SizedBox(width: 24),
@@ -289,6 +293,7 @@ class _MinimalStatsGrid extends StatelessWidget {
                 previous: previous,
                 current: current,
                 blend: blend,
+                opacity: opacity,
               ),
             ),
           ],
@@ -303,11 +308,13 @@ class _CompactStatsRow extends StatelessWidget {
     required this.previous,
     required this.current,
     required this.blend,
+    required this.opacity,
   });
 
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
+  final double opacity;
 
   @override
   Widget build(BuildContext context) {
@@ -319,6 +326,7 @@ class _CompactStatsRow extends StatelessWidget {
             previous: previous,
             current: current,
             blend: blend,
+            opacity: opacity,
             compact: true,
           ),
         ),
@@ -328,6 +336,7 @@ class _CompactStatsRow extends StatelessWidget {
             previous: previous,
             current: current,
             blend: blend,
+            opacity: opacity,
             compact: true,
           ),
         ),
@@ -337,6 +346,7 @@ class _CompactStatsRow extends StatelessWidget {
             previous: previous,
             current: current,
             blend: blend,
+            opacity: opacity,
             compact: true,
           ),
         ),
@@ -346,6 +356,7 @@ class _CompactStatsRow extends StatelessWidget {
             previous: previous,
             current: current,
             blend: blend,
+            opacity: opacity,
             compact: true,
           ),
         ),
@@ -359,12 +370,14 @@ class _CpuStat extends StatelessWidget {
     required this.previous,
     required this.current,
     required this.blend,
+    required this.opacity,
     this.compact = false,
   });
 
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
+  final double opacity;
   final bool compact;
 
   @override
@@ -388,11 +401,13 @@ class _CpuStat extends StatelessWidget {
       children: <Widget>[
         _StatHeader(
           label: 'CPU',
+          opacity: opacity,
           trailing: Text(
             reading,
             maxLines: 1,
             style: _metricStyle(
               colors,
+              opacity: opacity,
               color: usage != null
                   ? _loadTextColor(colors, usage)
                   : colors.textSecondary,
@@ -406,10 +421,10 @@ class _CpuStat extends StatelessWidget {
             painter: _CpuCoreBarsPainter(
               cores: cores,
               coreSlots: slots,
-              accent: theme.accent,
-              warning: colors.performanceWarning,
-              hot: colors.performanceBad,
-              track: _trackColor(colors),
+              accent: _fade(theme.accent, opacity),
+              warning: _fade(colors.performanceWarning, opacity),
+              hot: _fade(colors.performanceBad, opacity),
+              track: _fade(_trackColor(colors), opacity),
             ),
           ),
         ),
@@ -423,12 +438,14 @@ class _GpuStat extends StatelessWidget {
     required this.previous,
     required this.current,
     required this.blend,
+    required this.opacity,
     this.compact = false,
   });
 
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
+  final double opacity;
   final bool compact;
 
   @override
@@ -455,11 +472,16 @@ class _GpuStat extends StatelessWidget {
       children: <Widget>[
         _StatHeader(
           label: 'GPU',
+          opacity: opacity,
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               if (freqText != null)
-                Text(freqText, maxLines: 1, style: _subMetricStyle(colors)),
+                Text(
+                  freqText,
+                  maxLines: 1,
+                  style: _subMetricStyle(colors, opacity: opacity),
+                ),
               if (freqText != null && usageText != null)
                 const SizedBox(width: 6),
               Text(
@@ -467,6 +489,7 @@ class _GpuStat extends StatelessWidget {
                 maxLines: 1,
                 style: _metricStyle(
                   colors,
+                  opacity: opacity,
                   color: usage != null
                       ? _loadTextColor(colors, usage)
                       : colors.textSecondary,
@@ -486,22 +509,25 @@ class _GpuStat extends StatelessWidget {
               children: <Widget>[
                 _GrowingLine(
                   fraction: animatedUsage ?? animatedFreq ?? 0.0,
-                  color: animatedUsage != null
-                      ? _loadBarColor(
-                          theme.accent,
-                          colors,
-                          animatedUsage.clamp(0.0, 1.0),
-                        )
-                      : freqColor,
-                  track: _trackColor(colors),
+                  color: _fade(
+                    animatedUsage != null
+                        ? _loadBarColor(
+                            theme.accent,
+                            colors,
+                            animatedUsage.clamp(0.0, 1.0),
+                          )
+                        : freqColor,
+                    opacity,
+                  ),
+                  track: _fade(_trackColor(colors), opacity),
                   height: 3.5,
                 ),
                 if (animatedUsage != null && animatedFreq != null) ...<Widget>[
                   const SizedBox(height: 4),
                   _GrowingLine(
                     fraction: animatedFreq,
-                    color: freqColor.withValues(alpha: 0.85),
-                    track: _trackColor(colors),
+                    color: _fade(freqColor.withValues(alpha: 0.85), opacity),
+                    track: _fade(_trackColor(colors), opacity),
                     height: 2.2,
                   ),
                 ],
@@ -519,12 +545,14 @@ class _RamStat extends StatelessWidget {
     required this.previous,
     required this.current,
     required this.blend,
+    required this.opacity,
     this.compact = false,
   });
 
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
+  final double opacity;
   final bool compact;
 
   @override
@@ -551,11 +579,16 @@ class _RamStat extends StatelessWidget {
       children: <Widget>[
         _StatHeader(
           label: 'RAM',
+          opacity: opacity,
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               if (amountText != null)
-                Text(amountText, maxLines: 1, style: _subMetricStyle(colors)),
+                Text(
+                  amountText,
+                  maxLines: 1,
+                  style: _subMetricStyle(colors, opacity: opacity),
+                ),
               if (!compact && amountText != null && pctText != null)
                 const SizedBox(width: 6),
               if (!compact || amountText == null)
@@ -564,6 +597,7 @@ class _RamStat extends StatelessWidget {
                   maxLines: 1,
                   style: _metricStyle(
                     colors,
+                    opacity: opacity,
                     color: fraction != null
                         ? _ramTextColor(colors, fraction)
                         : colors.textSecondary,
@@ -575,8 +609,8 @@ class _RamStat extends StatelessWidget {
         const SizedBox(height: 6),
         _GrowingLine(
           fraction: animatedFraction,
-          color: barColor,
-          track: _trackColor(colors),
+          color: _fade(barColor, opacity),
+          track: _fade(_trackColor(colors), opacity),
           height: 3.5,
         ),
       ],
@@ -589,6 +623,7 @@ class _TempStat extends StatelessWidget {
     required this.previous,
     required this.current,
     required this.blend,
+    required this.opacity,
     this.compact = false,
   });
 
@@ -598,6 +633,7 @@ class _TempStat extends StatelessWidget {
   final RecentsSystemStats previous;
   final RecentsSystemStats current;
   final double blend;
+  final double opacity;
   final bool compact;
 
   static double _norm(double tempC) =>
@@ -659,11 +695,16 @@ class _TempStat extends StatelessWidget {
       children: <Widget>[
         _StatHeader(
           label: 'TEMP',
+          opacity: opacity,
           trailing: sensors.isEmpty
               ? Text(
                   '--',
                   maxLines: 1,
-                  style: _metricStyle(colors, color: colors.textSecondary),
+                  style: _metricStyle(
+                    colors,
+                    opacity: opacity,
+                    color: colors.textSecondary,
+                  ),
                 )
               : Row(
                   mainAxisSize: MainAxisSize.min,
@@ -675,6 +716,7 @@ class _TempStat extends StatelessWidget {
                         maxLines: 1,
                         style: _metricStyle(
                           colors,
+                          opacity: opacity,
                           fontSize: 10.0,
                           color: _tempTextColor(colors, sensors[i].tempC),
                         ),
@@ -687,8 +729,8 @@ class _TempStat extends StatelessWidget {
         if (sensors.isEmpty)
           _GrowingLine(
             fraction: 0.0,
-            color: theme.accent,
-            track: _trackColor(colors),
+            color: _fade(theme.accent, opacity),
+            track: _fade(_trackColor(colors), opacity),
             height: 3.5,
           )
         else
@@ -699,8 +741,8 @@ class _TempStat extends StatelessWidget {
                 Expanded(
                   child: _GrowingLine(
                     fraction: sensors[i].fraction,
-                    color: sensors[i].color,
-                    track: _trackColor(colors),
+                    color: _fade(sensors[i].color, opacity),
+                    track: _fade(_trackColor(colors), opacity),
                     height: 3.5,
                   ),
                 ),
@@ -727,10 +769,15 @@ final class _ThermalBarData {
 }
 
 class _StatHeader extends StatelessWidget {
-  const _StatHeader({required this.label, required this.trailing});
+  const _StatHeader({
+    required this.label,
+    required this.trailing,
+    required this.opacity,
+  });
 
   final String label;
   final Widget trailing;
+  final double opacity;
 
   @override
   Widget build(BuildContext context) {
@@ -744,13 +791,13 @@ class _StatHeader extends StatelessWidget {
             label,
             maxLines: 1,
             style: TextStyle(
-              color: colors.textSecondary,
+              color: _fade(colors.textSecondary, opacity),
               fontSize: 10,
               fontWeight: FontWeight.w600,
               letterSpacing: 0.7,
               height: 1,
               decoration: TextDecoration.none,
-              shadows: _subtleTextShadows(colors),
+              shadows: _subtleTextShadows(colors, opacity: opacity),
             ),
           ),
           const SizedBox(width: 6),
@@ -939,16 +986,25 @@ bool _doubleListEquals(List<double> a, List<double> b) {
   return true;
 }
 
+Color _fade(Color color, double opacity) =>
+    opacity >= 1.0 ? color : color.withValues(alpha: color.a * opacity);
+
 Color _trackColor(ShellColorScheme colors) =>
     colors.brightness == Brightness.dark
     ? const Color(0x2AFFFFFF)
     : const Color(0x26000000);
 
-List<Shadow> _subtleTextShadows(ShellColorScheme colors) => <Shadow>[
+List<Shadow> _subtleTextShadows(
+  ShellColorScheme colors, {
+  double opacity = 1.0,
+}) => <Shadow>[
   Shadow(
-    color: colors.brightness == Brightness.dark
-        ? const Color(0x55000000)
-        : const Color(0x24000000),
+    color: _fade(
+      colors.brightness == Brightness.dark
+          ? const Color(0x55000000)
+          : const Color(0x24000000),
+      opacity,
+    ),
     blurRadius: 4,
   ),
 ];
@@ -957,27 +1013,28 @@ TextStyle _metricStyle(
   ShellColorScheme colors, {
   Color? color,
   double fontSize = 10.5,
+  double opacity = 1.0,
 }) {
   return TextStyle(
-    color: color ?? colors.textPrimary,
+    color: _fade(color ?? colors.textPrimary, opacity),
     fontSize: fontSize,
     fontWeight: FontWeight.w600,
     height: 1,
     decoration: TextDecoration.none,
     fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
-    shadows: _subtleTextShadows(colors),
+    shadows: _subtleTextShadows(colors, opacity: opacity),
   );
 }
 
-TextStyle _subMetricStyle(ShellColorScheme colors) {
+TextStyle _subMetricStyle(ShellColorScheme colors, {double opacity = 1.0}) {
   return TextStyle(
-    color: colors.textSecondary,
+    color: _fade(colors.textSecondary, opacity),
     fontSize: 9.5,
     fontWeight: FontWeight.w500,
     height: 1,
     decoration: TextDecoration.none,
     fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
-    shadows: _subtleTextShadows(colors),
+    shadows: _subtleTextShadows(colors, opacity: opacity),
   );
 }
 

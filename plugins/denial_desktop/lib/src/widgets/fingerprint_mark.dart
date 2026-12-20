@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
+import 'package:denial_flutter_sdk/motion.dart';
 
 const double _markOuterRadius = 46.25;
 const double _markStroke = 8.0;
@@ -36,22 +37,22 @@ class FingerprintMark extends ConsumerStatefulWidget {
 
 class _FingerprintMarkState extends ConsumerState<FingerprintMark>
     with TickerProviderStateMixin {
-  late final AnimationController _present = AnimationController(
+  late final AnimationController _present = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 180),
+    duration: Motion.scaled(const Duration(milliseconds: 180)),
   );
 
   /// 1 white, 0 red: it turns red at once and back to white gently.
-  late final AnimationController _ready = AnimationController(
+  late final AnimationController _ready = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 260),
-    reverseDuration: const Duration(milliseconds: 90),
+    duration: Motion.scaled(const Duration(milliseconds: 260)),
+    reverseDuration: Motion.scaled(const Duration(milliseconds: 90)),
   );
 
-  late final AnimationController _scanning = AnimationController(
+  late final AnimationController _scanning = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 180),
-    reverseDuration: const Duration(milliseconds: 220),
+    duration: Motion.scaled(const Duration(milliseconds: 180)),
+    reverseDuration: Motion.scaled(const Duration(milliseconds: 220)),
   );
 
   late final Listenable _repaint = Listenable.merge([

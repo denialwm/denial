@@ -1,7 +1,8 @@
 # Installed by @LAUNCHER@
 #
 # Denial owns its application appearance preference, asks for access
-# permissions in its own dialog, serves remote-desktop input over EIS and holds
+# permissions, which app opens a link or file and which files an app opens or
+# saves in its own dialogs, serves remote-desktop input over EIS and holds
 # the screen on for apps that inhibit idling. GTK
 # remains the fallback for Settings keys and general portals that Denial does
 # not implement. The wlroots backend consumes zwlr-screencopy-v1 frames for
@@ -10,6 +11,8 @@
 default=gtk
 org.freedesktop.impl.portal.Settings=denial;gtk
 org.freedesktop.impl.portal.Access=denial;gtk
+org.freedesktop.impl.portal.AppChooser=denial;gtk
+org.freedesktop.impl.portal.FileChooser=denial;gtk
 org.freedesktop.impl.portal.RemoteDesktop=denial
 org.freedesktop.impl.portal.Inhibit=denial
 org.freedesktop.impl.portal.ScreenCast=wlr

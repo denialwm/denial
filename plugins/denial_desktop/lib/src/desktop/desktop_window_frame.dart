@@ -10,6 +10,7 @@ import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/settings.dart';
+import 'package:denial_flutter_sdk/shell_color_scheme.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/window_frames.dart' show ShellWindowFrame;
 import 'package:material_ui/material_ui.dart';
@@ -33,6 +34,7 @@ import 'desktop_window_frame_painter.dart';
 import 'desktop_workspace.dart';
 import 'retained_animated_positioned.dart';
 import 'window_frames/built_in_window_frame.dart';
+import 'window_frames/frame_colors.dart';
 import 'window_backdrop_blur_policy.dart';
 import '../state/phone_desk.dart';
 
@@ -72,6 +74,7 @@ class ClosingDesktopWindow {
     required this.id,
     required this.window,
     required this.frame,
+    required this.framed,
     required this.frameMargins,
     required this.maximized,
     required this.effect,
@@ -82,8 +85,10 @@ class ClosingDesktopWindow {
   final DenialWindow window;
   final Rect frame;
 
-  /// What the frame the window closes in takes around its content; zero
-  /// closes it without one.
+  /// Whether the window closes in a frame.
+  final bool framed;
+
+  /// What the frame the window closes in takes around its content.
   final EdgeInsets frameMargins;
   final bool maximized;
   final DesktopWindowCloseEffect effect;
@@ -93,12 +98,13 @@ class ClosingDesktopWindow {
 /// The corners of a window on the screen: its outline, which its shadow and
 /// frame follow, and its content's.
 ///
-/// The desktop's plain border and Denial's built-in frame take the window
+/// The desktop's own frame and Denial's built-in frame take the window
 /// rounding setting, the same radius on the screen whatever the shell's
-/// scale. With the built-in frame the content's corners are rounded inside
-/// its border, and the frame fills behind the upper ones with its title
-/// bar's colour. A maximized window with the built-in frame, and another
-/// plugin's frame, are square.
+/// scale; the border outside the window is rounded about the same centres.
+/// With the built-in frame the content's corners are the frame's, and the
+/// frame fills behind the upper ones with its title bar's colour. A
+/// maximized window with the built-in frame, and another plugin's frame, are
+/// square.
 ({double outline, BorderRadius content}) desktopWindowCorners({
   required bool drawsServerFrame,
   required ShellWindowFrame? frame,
@@ -124,6 +130,54 @@ class ClosingDesktopWindow {
   return (outline: outline, content: BorderRadius.circular(inner));
 }
 
+/// The border the desktop draws outside a window: how wide, in what colour,
+/// and whether the window's plane draws it ([plane]) or a painter around the
+/// frame does.
+///
+/// The desktop's own frame has its plane draw the border outside the
+/// content, which is the whole window. Denial's built-in frame gets it
+/// painted around the title bar and the content, except maximized, where it
+/// is square against the screen's edges. Another plugin's frame draws its
+/// own.
+({double width, Color color, bool plane}) desktopWindowFrameBorder({
+  required bool drawsServerFrame,
+  required ShellWindowFrame? frame,
+  required bool maximized,
+  required bool pinned,
+  required bool active,
+  required ShellThemeData theme,
+  required ShellColorScheme colors,
+  required double devicePixelRatio,
+}) {
+  const none = (width: 0.0, color: Color(0x00000000), plane: false);
+  if (!drawsServerFrame) {
+    return none;
+  }
+  final plane = frame == null;
+  if (!plane && (frame is! BuiltInWindowFrame || maximized)) {
+    return none;
+  }
+  final color = desktopWindowBorderColor(
+    pinned: pinned,
+    active: active,
+    theme: theme,
+    inactiveColor: plane
+        ? colors.hairlineWindow
+        : WindowFrameColors.of(theme.brightness, active: active).border,
+  );
+  return (
+    width: desktopWindowBorderWidth(
+      active: active,
+      theme: theme,
+      devicePixelRatio: devicePixelRatio,
+    ),
+    // Laid over the frame's surface so a translucent colour still draws a
+    // solid border.
+    color: Color.alphaBlend(color, colors.windowFrameSurface),
+    plane: plane,
+  );
+}
+
 class DesktopClosingWindowFrame extends ConsumerWidget {
   const DesktopClosingWindowFrame({
     super.key,
@@ -136,28 +190,49 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final drawsServerFrame = closing.frameMargins != EdgeInsets.zero;
+    final drawsServerFrame = closing.framed;
     final pluginFrame = drawsServerFrame
         ? ref.watch(desktopWindowFrameProvider)
         : null;
+    final theme = ShellTheme.of(context);
     final corners = desktopWindowCorners(
       drawsServerFrame: drawsServerFrame,
       frame: pluginFrame,
       maximized: closing.maximized,
-      windowRadius: ShellTheme.of(context).windowRadius,
+      windowRadius: theme.windowRadius,
       margins: closing.frameMargins,
     );
     final radius = corners.outline;
-    final frameColor = context.shellColors.windowFrameSurface;
+    final devicePixelRatio =
+        ref
+            .watch(
+              deskDisplayLayoutProvider.select(
+                (layout) => desktopOutputPixelGridForMonitor(
+                  layout,
+                  closing.window.monitorId,
+                ),
+              ),
+            )
+            ?.scale ??
+        MediaQuery.devicePixelRatioOf(context);
+    // A closing window is never the focused one: it keeps a hairline.
+    final border = desktopWindowFrameBorder(
+      drawsServerFrame: drawsServerFrame,
+      frame: pluginFrame,
+      maximized: closing.maximized,
+      pinned: closing.window.pinned,
+      active: false,
+      theme: theme,
+      colors: context.shellColors,
+      devicePixelRatio: devicePixelRatio,
+    );
     final Widget content = _DesktopWindowContent(
       window: closing.window,
       smooth: false,
       active: false,
       borderRadius: corners.content,
-      frameWidth: drawsServerFrame && pluginFrame == null
-          ? DesktopMetrics.frameBorderOn(closing.window.monitorId)
-          : 0,
-      frameColor: frameColor,
+      borderWidth: border.plane ? border.width : 0,
+      borderColor: border.color,
     );
     Widget result = DesktopWindowCloseAnimation(
       effect: closing.effect,
@@ -192,6 +267,19 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
               margins: closing.frameMargins,
               scale: DesktopMetrics.shellScaleOf(closing.window.monitorId),
               child: content,
+            ),
+          if (!border.plane && border.width > 0.0)
+            IgnorePointer(
+              child: CustomPaint(
+                painter: DesktopWindowBorderPainter(
+                  windowId: closing.window.objectId,
+                  devicePixelRatio: devicePixelRatio,
+                  radius: radius,
+                  width: border.width,
+                  frameColor: context.shellColors.windowFrameSurface,
+                  borderColor: border.color,
+                ),
+              ),
             ),
         ],
       ),
@@ -376,8 +464,10 @@ class DesktopWindowFrame extends ConsumerWidget {
     final minimizeEffectDuration = desktopWidgetEntering
         ? Duration.zero
         : duration;
-    final drawnMargins = placement.drawnFrameMargins(transformed: transformed);
-    final drawsServerFrame = drawnMargins != EdgeInsets.zero;
+    final drawnMargins = placement.frameMargins;
+    final drawsServerFrame = placement.drawsServerFrame(
+      transformed: transformed,
+    );
     // A plugin's frame replaces the desktop's border and rounded corners; the
     // shadow stays the desktop's.
     final pluginFrame = drawsServerFrame
@@ -392,6 +482,16 @@ class DesktopWindowFrame extends ConsumerWidget {
       margins: drawnMargins,
     );
     final windowRadius = corners.outline;
+    final border = desktopWindowFrameBorder(
+      drawsServerFrame: drawsServerFrame,
+      frame: pluginFrame,
+      maximized: placement.maximized,
+      pinned: window.pinned,
+      active: active,
+      theme: theme,
+      colors: context.shellColors,
+      devicePixelRatio: devicePixelRatio,
+    );
     final windowOpacity = active
         ? theme.focusedWindowOpacity
         : theme.unfocusedWindowOpacity;
@@ -538,22 +638,8 @@ class DesktopWindowFrame extends ConsumerWidget {
                                 smooth: transformed || resizing,
                                 active: active && !minimized,
                                 borderRadius: corners.content,
-                                frameWidth:
-                                    drawsServerFrame && pluginFrame == null
-                                    ? DesktopMetrics.frameBorderOn(
-                                        placement.monitorId,
-                                      )
-                                    : 0,
-                                frameColor: Color.alphaBlend(
-                                  desktopWindowBorderColor(
-                                    pinned: window.pinned,
-                                    active: active,
-                                    theme: theme,
-                                    inactiveColor:
-                                        context.shellColors.hairlineWindow,
-                                  ),
-                                  context.shellColors.windowFrameSurface,
-                                ),
+                                borderWidth: border.plane ? border.width : 0,
+                                borderColor: border.color,
                                 localLayoutSize: window.isLocalFlutter
                                     ? placement.contentRect.size
                                     : null,
@@ -564,20 +650,14 @@ class DesktopWindowFrame extends ConsumerWidget {
                                 return client;
                               }
                               return DesktopWindowFrameLayers(
-                                drawFrame: false,
                                 windowId: window.objectId,
                                 devicePixelRatio: devicePixelRatio,
                                 frameMargins: placement.frameMargins,
                                 radius: windowRadius,
                                 frameColor:
                                     context.shellColors.windowFrameSurface,
-                                borderColor: desktopWindowBorderColor(
-                                  pinned: window.pinned,
-                                  active: active,
-                                  theme: theme,
-                                  inactiveColor:
-                                      context.shellColors.hairlineWindow,
-                                ),
+                                borderColor: border.color,
+                                borderWidth: border.plane ? 0 : border.width,
                                 child: pluginFrame == null
                                     ? client
                                     : DesktopPluginWindowFrame(
@@ -750,7 +830,7 @@ class _DesktopWorkspaceWindowTransitionState
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, value: 1)
+    _controller = MotionController(vsync: this, value: 1)
       ..addListener(_syncTranslation);
     _updateTransition();
   }
@@ -1177,8 +1257,8 @@ class _DesktopWindowContent extends ConsumerWidget {
     required this.smooth,
     required this.active,
     required this.borderRadius,
-    this.frameWidth = 0,
-    this.frameColor = const Color(0x00000000),
+    this.borderWidth = 0,
+    this.borderColor = const Color(0x00000000),
     this.localLayoutSize,
     this.presentationScale,
     this.pixelGridOrigin = Offset.zero,
@@ -1188,16 +1268,40 @@ class _DesktopWindowContent extends ConsumerWidget {
   final bool allowDirectLayers;
   final bool smooth;
   final bool active;
+
+  /// The content's corners, which are the window's.
   final BorderRadius borderRadius;
-  final double frameWidth;
-  final Color frameColor;
+
+  /// The desktop's own border, drawn by the window's plane in a band outside
+  /// the content, from [desktopWindowBorderWidth]; none at zero.
+  final double borderWidth;
+  final Color borderColor;
   final Size? localLayoutSize;
   final double? presentationScale;
   final Offset pixelGridOrigin;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) =>
-      DesktopVisibilityFade(child: _buildSurface(context, ref));
+  Widget build(BuildContext context, WidgetRef ref) {
+    // The plane is laid out the border's width larger on every side, so its
+    // content is the whole window and the border only reaches outward: the
+    // window keeps its size whatever the border's width, and a new width
+    // lays out and paints this plane alone. Without a border the same tree
+    // stays, so a window that gains or loses one keeps its surface.
+    final outset = math.max(0.0, borderWidth);
+    return Stack(
+      fit: StackFit.expand,
+      clipBehavior: Clip.none,
+      children: [
+        Positioned(
+          left: -outset,
+          top: -outset,
+          right: -outset,
+          bottom: -outset,
+          child: DesktopVisibilityFade(child: _buildSurface(context, ref)),
+        ),
+      ],
+    );
+  }
 
   Widget _buildSurface(BuildContext context, WidgetRef ref) {
     final theme = ShellTheme.of(context);
@@ -1221,19 +1325,20 @@ class _DesktopWindowContent extends ConsumerWidget {
     final backdrop = available
         ? theme.backdropFilterConfigAt(
             1,
-            borderRadius: BorderRadius.circular(
-              math.max(0, borderRadius.topLeft.x - frameWidth),
-            ),
+            borderRadius: BorderRadius.circular(borderRadius.topLeft.x),
             useWindowAlphaThreshold: true,
             singleWindowSurface:
                 false, // The primitive selects its input plan explicitly.
           )
         : null;
+    final radius = borderWidth > 0
+        ? desktopWindowBorderRadius(borderRadius.topLeft.x, borderWidth)
+        : borderRadius.topLeft.x;
     if (window.isLocalFlutter) {
       return WindowPlane.child(
-        radius: borderRadius.topLeft.x,
-        frameWidth: frameWidth,
-        frameColor: frameColor,
+        radius: radius,
+        frameWidth: borderWidth,
+        frameColor: borderColor,
         backdrop: backdrop,
         child: _buildContent(context),
       );
@@ -1245,9 +1350,9 @@ class _DesktopWindowContent extends ConsumerWidget {
       presentationScale:
           presentationScale ?? MediaQuery.devicePixelRatioOf(context),
       pixelGridOrigin: pixelGridOrigin,
-      radius: borderRadius.topLeft.x,
-      frameWidth: frameWidth,
-      frameColor: frameColor,
+      radius: radius,
+      frameWidth: borderWidth,
+      frameColor: borderColor,
       backdrop: backdrop,
     );
   }

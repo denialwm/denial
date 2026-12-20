@@ -30,10 +30,14 @@ import 'first_user_account.dart';
 /// shows this over everything instead of its lock screen and home, and asks
 /// for the language, time zone, Wi-Fi, the person's name, username and
 /// password, a lock PIN on the lock screen's keypad, and the device's name.
-/// Finishing makes the account; with a PIN and a fingerprint reader it then
-/// offers a fingerprint. The
-/// session then starts again as that person. The PIN and the fingerprint may
-/// be skipped. Nothing shows without the session's [firstUserHelperProvider].
+/// Finishing makes the account and encrypts its folders. On a device without
+/// TrustZone it first warns that only the PIN would keep the key and asks
+/// whether to go on; where encrypting fails it asks whether to try again or
+/// go on without encryption. With a PIN it then
+/// offers a recovery key, and with a fingerprint reader a fingerprint. The
+/// session then starts again as that person. The PIN, the recovery key and
+/// the fingerprint may be skipped. Nothing shows without the session's
+/// [firstUserHelperProvider].
 class FirstUserSetupLayer extends ConsumerWidget {
   const FirstUserSetupLayer({super.key});
 
@@ -65,6 +69,8 @@ enum _Step {
   password,
   pin,
   device,
+  encryption,
+  recovery,
   fingerprint,
 }
 
@@ -112,6 +118,36 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
 
   /// The session is starting again as the account.
   var _starting = false;
+
+  /// The lock PIN the account was made with, kept until its folders are
+  /// encrypted, the recovery key offered and the fingerprint session opened;
+  /// empty without one.
+  var _accountPin = '';
+
+  /// The account was made but its PIN was not set: the folders are sealed
+  /// without one.
+  var _pinNotSet = false;
+
+  /// The fingerprint is offered once the folders are done: the account has a
+  /// PIN and the device a reader, as it was when the account was made.
+  var _fingerprintOffered = false;
+
+  /// What stopped the folders' encryption, for the encryption step's
+  /// question; null once they are encrypted or the person goes on.
+  EncryptionResult? _encryptionFailure;
+
+  /// The encryption step has shown, and stays among the steps counted.
+  var _encryptionAsked = false;
+
+  /// The person agreed that the PIN alone keeps the key on a device without
+  /// TrustZone.
+  var _pinAloneAccepted = false;
+
+  /// The recovery key step shows: the folders are encrypted under a PIN.
+  var _recoveryOffered = false;
+
+  /// The recovery key made at its step, shown until the person goes on.
+  String? _recoveryKey;
 
   /// The fingerprint step's session, opened by the PIN set a step before,
   /// which stays here to open it again when it expires.
@@ -210,9 +246,30 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
     _Step.person => _name.text.trim().isNotEmpty && _username.text.isNotEmpty,
     _Step.password => _password.text.isNotEmpty,
     _Step.device => _deviceName.text.trim().isNotEmpty && !_busy,
-    _Step.timeZone || _Step.fingerprint => !_busy,
+    _Step.timeZone ||
+    _Step.fingerprint ||
+    _Step.encryption ||
+    _Step.recovery => !_busy,
     _ => true,
   };
+
+  /// The steps this setup shows, in order: the encryption question only once
+  /// encrypting failed, the recovery key only where the folders are
+  /// encrypted under a PIN (before that is known, while a PIN may be
+  /// chosen), the fingerprint only with [fingerprint].
+  List<_Step> _route(bool fingerprint) => [
+    for (final step in _Step.values)
+      if (switch (step) {
+        _Step.encryption => _encryptionAsked,
+        _Step.recovery =>
+          _accountMade
+              ? _recoveryOffered
+              : _step.index <= _Step.pin.index || _pinChosen.isNotEmpty,
+        _Step.fingerprint => fingerprint,
+        _ => true,
+      })
+        step,
+  ];
 
   void _back() {
     if (_step.index == 0 || _busy || _accountMade) return;
@@ -303,6 +360,16 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
       case _Step.device:
         unawaited(_accountMade ? _start() : _finish());
         return;
+      case _Step.encryption:
+        unawaited(
+          _encryptionFailure?.outcome == EncryptionOutcome.noTrustZone
+              ? _encryptWithPinAlone()
+              : _encrypt(),
+        );
+        return;
+      case _Step.recovery:
+        unawaited(_recoveryKey == null ? _makeRecoveryKey() : _goOn());
+        return;
       case _Step.fingerprint:
         unawaited(_start());
         return;
@@ -353,39 +420,29 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
     );
     if (!mounted) return;
     switch (result.outcome) {
-      case FirstUserOutcome.madeWithoutPin:
-        // The account stands; the person finishes knowing the PIN is not set.
+      case FirstUserOutcome.made || FirstUserOutcome.madeWithoutPin:
+        // The account stands; its folders are encrypted next, sealed with
+        // the PIN it has.
+        final pinSet = result.outcome == FirstUserOutcome.made;
+        _accountMade = true;
+        _pinNotSet = !pinSet;
+        _accountPin = pinSet ? pin : '';
+        _fingerprintOffered =
+            pinSet &&
+            pin.isNotEmpty &&
+            ref.read(fingerprintDeviceProvider).value == true;
         _password.clear();
         _passwordAgain.clear();
         _pinChosen = '';
-        setState(() {
-          _accountMade = true;
-          _busy = false;
-          _error = l10n.setupPinNotSet;
-        });
-      case FirstUserOutcome.made ||
-          // Setup stopped after making it: start as it now.
-          FirstUserOutcome.exists:
+        await _encrypt();
+      case FirstUserOutcome.exists:
+        // Setup stopped after making it: start as it now. Its folders stay
+        // as that run left them, which Settings says.
         _accountMade = true;
         _password.clear();
         _passwordAgain.clear();
         _pinChosen = '';
-        final reader = ref.read(fingerprintDeviceProvider).value == true;
-        if (result.outcome == FirstUserOutcome.made &&
-            pin.isNotEmpty &&
-            reader) {
-          _fingerprintPin = pin;
-          ref.read(hapticsServiceProvider).prewarm();
-          _fingerprints = firstUserFingerprints(widget.helper)
-            ..addListener(_fingerprintChanged)
-            ..authenticate(pin);
-          setState(() {
-            _busy = false;
-            _show(_Step.fingerprint);
-          });
-        } else {
-          await _start();
-        }
+        await _start();
       case FirstUserOutcome.notAllowed:
         setState(() {
           _busy = false;
@@ -396,6 +453,102 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
           _busy = false;
           _error = l10n.setupFailed(result.message);
         });
+    }
+  }
+
+  /// Encrypts the account's folders. Where that fails, the encryption step
+  /// asks whether to try again or go on without encryption.
+  Future<void> _encrypt() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final result = await encryptFirstUser(
+      widget.helper,
+      _accountPin,
+      withoutTrustZone: _pinAloneAccepted,
+    );
+    if (!mounted) return;
+    switch (result.outcome) {
+      case EncryptionOutcome.encrypted when _accountPin.isNotEmpty:
+        setState(() {
+          _busy = false;
+          _encryptionFailure = null;
+          _recoveryOffered = true;
+          _show(_Step.recovery);
+        });
+      case EncryptionOutcome.encrypted || EncryptionOutcome.unavailable:
+        _encryptionFailure = null;
+        await _goOn();
+      case EncryptionOutcome.trustZone ||
+          EncryptionOutcome.noTrustZone ||
+          EncryptionOutcome.failed:
+        final l10n = context.l10n;
+        setState(() {
+          _busy = false;
+          _encryptionFailure = result;
+          _encryptionAsked = true;
+          // Without TrustZone it is a question, not a failure.
+          _error = _pinNotSet
+              ? l10n.setupPinNotSet
+              : result.message.isEmpty ||
+                    result.outcome == EncryptionOutcome.noTrustZone
+              ? null
+              : l10n.setupEncryptionReason(result.message);
+          _show(_Step.encryption);
+        });
+    }
+  }
+
+  /// The person agreed that the PIN alone keeps the key: encrypt with it.
+  Future<void> _encryptWithPinAlone() {
+    _pinAloneAccepted = true;
+    return _encrypt();
+  }
+
+  /// Makes the recovery key, which its step then shows.
+  Future<void> _makeRecoveryKey() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    final made = await makeRecoveryKey(widget.helper);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _recoveryKey = made.key;
+      if (made.key == null) {
+        _error = context.l10n.setupRecoveryFailed(made.message);
+      }
+    });
+  }
+
+  /// After the folders and their recovery key: the fingerprint where it is
+  /// offered, else the session starts. The PIN stays until the fingerprint
+  /// takes it: a step the session did not start from may encrypt again.
+  Future<void> _goOn() async {
+    final pin = _accountPin;
+    if (_fingerprintOffered && pin.isNotEmpty) {
+      _fingerprintPin = pin;
+      ref.read(hapticsServiceProvider).prewarm();
+      _fingerprints = firstUserFingerprints(widget.helper)
+        ..addListener(_fingerprintChanged)
+        ..authenticate(pin);
+      setState(() {
+        _busy = false;
+        _error = null;
+        _accountPin = '';
+        _recoveryKey = null;
+        _show(_Step.fingerprint);
+      });
+    } else if (_pinNotSet && _step == _Step.device) {
+      // The person finishes knowing the PIN is not set.
+      setState(() {
+        _busy = false;
+        _error = context.l10n.setupPinNotSet;
+      });
+    } else {
+      await _start();
     }
   }
 
@@ -451,11 +604,11 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
     // Kept alive until the account is made, which asks it whether to offer
     // a fingerprint.
     final reader = _accountMade
-        ? _fingerprints != null
+        ? _fingerprintOffered
         : ref.watch(fingerprintDeviceProvider).value == true;
     const margin = EdgeInsets.fromLTRB(20, 12, 20, 20);
     final animate = !MediaQuery.disableAnimationsOf(context);
-    final steps = _Step.values.length - (reader ? 0 : 1);
+    final route = _route(reader);
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -481,8 +634,8 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 _Header(
-                                  current: _step.index,
-                                  count: steps,
+                                  current: route.indexOf(_step),
+                                  count: route.length,
                                   backLabel: context.l10n.setupBack,
                                   showBack: _step.index > 0 && !_accountMade,
                                   onBack: _busy ? null : _back,
@@ -587,6 +740,30 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
         l10n.setupDeviceBody,
         Icons.smartphone_rounded,
       ),
+      _Step.encryption => switch (_encryptionFailure?.outcome) {
+        EncryptionOutcome.noTrustZone => (
+          l10n.setupEncryptionNoTrustZoneTitle,
+          l10n.setupEncryptionNoTrustZone,
+          Icons.warning_amber_rounded,
+        ),
+        EncryptionOutcome.trustZone => (
+          l10n.setupEncryptionTitle,
+          l10n.setupEncryptionTrustZone,
+          Icons.lock_open_rounded,
+        ),
+        _ => (
+          l10n.setupEncryptionTitle,
+          l10n.setupEncryptionFailed,
+          Icons.lock_open_rounded,
+        ),
+      },
+      _Step.recovery => (
+        l10n.setupRecoveryTitle,
+        _recoveryKey == null
+            ? l10n.setupRecoveryBody
+            : l10n.setupRecoveryWriteDown,
+        Icons.key_rounded,
+      ),
       _Step.fingerprint => (
         l10n.setupFingerprintTitle,
         l10n.setupFingerprintBody,
@@ -640,8 +817,41 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
   }
 
   Widget _buttons(BuildContext context) {
-    if (_step == _Step.fingerprint) return _fingerprintButtons(context);
     final l10n = context.l10n;
+    switch (_step) {
+      case _Step.fingerprint:
+        return _fingerprintButtons(context);
+      case _Step.encryption
+          when _encryptionFailure?.outcome == EncryptionOutcome.noTrustZone:
+        return _twoButtons(
+          l10n.setupEncryptionSkip,
+          _goOn,
+          l10n.setupEncryptionContinue,
+          _encryptWithPinAlone,
+        );
+      case _Step.encryption:
+        return _twoButtons(
+          l10n.setupEncryptionSkip,
+          _goOn,
+          l10n.setupEncryptionRetry,
+          _encrypt,
+        );
+      case _Step.recovery when _recoveryKey == null:
+        return _twoButtons(
+          l10n.setupRecoverySkip,
+          _goOn,
+          l10n.setupRecoveryCreate,
+          _makeRecoveryKey,
+        );
+      case _Step.recovery:
+        return _SetupButton(
+          label: l10n.setupRecoveryDone,
+          primary: true,
+          busy: _busy,
+          onPressed: _busy ? null : _goOn,
+        );
+      default:
+    }
     final connected = ref.watch(
       networkConnectivityProvider.select(
         (state) => state.snapshot.connectedNetwork != null,
@@ -791,9 +1001,44 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
             ),
           ],
         );
+      case _Step.encryption:
+        return const SizedBox.shrink();
+      case _Step.recovery:
+        return switch (_recoveryKey) {
+          final key? => _RecoveryKey(key),
+          null => const SizedBox.shrink(),
+        };
       case _Step.fingerprint:
         return _fingerprintContent(context);
     }
+  }
+
+  /// A way on and the step's own action beside it, busy while it runs.
+  Widget _twoButtons(
+    String skip,
+    Future<void> Function() onSkip,
+    String action,
+    Future<void> Function() onAction,
+  ) {
+    return Row(
+      children: [
+        Expanded(
+          child: _SetupButton(
+            label: skip,
+            onPressed: _busy ? null : () => unawaited(onSkip()),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: _SetupButton(
+            label: action,
+            primary: true,
+            busy: _busy,
+            onPressed: _busy ? null : () => unawaited(onAction()),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _fingerprintContent(BuildContext context) {
@@ -1253,6 +1498,54 @@ class _Notice extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// The recovery key's eight groups of six digits, two to a line, on an
+/// island; never selectable, so no copy of it stays on the device.
+class _RecoveryKey extends StatelessWidget {
+  const _RecoveryKey(this.digits);
+
+  final String digits;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.shellColors;
+    final groups = digits.split('-');
+    final style = ShellText.base.copyWith(
+      color: colors.textPrimary,
+      fontSize: 24,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 2,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return Align(
+      alignment: Alignment.topCenter,
+      child: _Island(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var line = 0; line < groups.length; line += 2)
+                Padding(
+                  padding: EdgeInsets.only(top: line == 0 ? 0 : 10),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(groups[line], style: style),
+                      if (line + 1 < groups.length) ...[
+                        const SizedBox(width: 24),
+                        Text(groups[line + 1], style: style),
+                      ],
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }

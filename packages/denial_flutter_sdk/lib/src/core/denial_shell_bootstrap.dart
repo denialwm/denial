@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:typed_data' show ByteData;
 import 'dart:ui' as ui;
 
@@ -11,6 +12,7 @@ import '../config/startup_environment.dart';
 import '../desktop/desktop_window_render_telemetry.dart';
 import '../launcher/runtime_paths.dart';
 import '../local_apps/local_flutter_application.dart';
+import 'encrypted_home.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
 
@@ -226,24 +228,88 @@ Future<void> runDenialShell({
   final wallpaperStore = WallpaperStore(
     RuntimePaths(environment: environment.values),
   );
-  final initialWallpaper =
-      await wallpaperStore.read() ?? WallpaperAssignment.initial();
+  final home = _HomeContent();
+  Future<void> readHome() async {
+    home.wallpaper =
+        await wallpaperStore.read() ?? WallpaperAssignment.initial();
+    home.applications =
+        localApplications?.call(environment) ??
+        const <LocalFlutterApplication>[];
+  }
+
+  // The shell has no WidgetsApp, which is what normally brings these: word
+  // moves and deletes, select all, copy and paste in every field. deniald
+  // types a key into the focused field only when no shortcut took it.
+  final root = DefaultTextEditingShortcuts(child: shell);
+  // A locked encrypted home shows only the shell's unlock view; the shell
+  // starts once the PIN has unlocked the home it reads.
+  final unlockView = EncryptedHome.lockedView;
+  if (unlockView == null) {
+    await readHome();
+  }
+  // One scope for the whole process, the unlock view's and then the shell's:
+  // providers such as authentication own process-wide platform channels, and
+  // a second scope's providers would lose theirs when the first one goes.
   runApp(
     ProviderScope(
       overrides: [
         startupEnvironmentProvider.overrideWithValue(environment),
         wallpaperStoreProvider.overrideWithValue(wallpaperStore),
-        initialWallpaperAssignmentProvider.overrideWithValue(initialWallpaper),
-        localFlutterApplicationsProvider.overrideWithValue(
-          localApplications?.call(environment) ??
-              const <LocalFlutterApplication>[],
+        initialWallpaperAssignmentProvider.overrideWith(
+          (ref) => home.wallpaper,
+        ),
+        localFlutterApplicationsProvider.overrideWith(
+          (ref) => home.applications,
         ),
       ],
-      // The shell has no WidgetsApp, which is what normally brings these:
-      // word moves and deletes, select all, copy and paste in every field.
-      // deniald types a key into the focused field only when no shortcut
-      // took it.
-      child: DefaultTextEditingShortcuts(child: shell),
+      child: unlockView == null
+          ? root
+          : _EncryptedHomeGate(
+              unlockView: unlockView,
+              readHome: readHome,
+              shell: root,
+            ),
     ),
   );
+}
+
+/// What the shell reads from the home before its first frame. Its providers
+/// are read only once the shell is built, after [readHome] filled this.
+final class _HomeContent {
+  WallpaperAssignment? wallpaper;
+  List<LocalFlutterApplication> applications =
+      const <LocalFlutterApplication>[];
+}
+
+/// Shows the unlock view until the PIN unlocked the home, then reads the
+/// home and shows the shell in the same scope.
+class _EncryptedHomeGate extends StatefulWidget {
+  const _EncryptedHomeGate({
+    required this.unlockView,
+    required this.readHome,
+    required this.shell,
+  });
+
+  final EncryptedHomeUnlockView unlockView;
+  final Future<void> Function() readHome;
+  final Widget shell;
+
+  @override
+  State<_EncryptedHomeGate> createState() => _EncryptedHomeGateState();
+}
+
+class _EncryptedHomeGateState extends State<_EncryptedHomeGate> {
+  bool _unlocked = false;
+  bool _reading = false;
+
+  Future<void> _unlock() async {
+    if (_reading) return;
+    _reading = true;
+    await widget.readHome();
+    if (mounted) setState(() => _unlocked = true);
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _unlocked ? widget.shell : widget.unlockView(() => unawaited(_unlock()));
 }

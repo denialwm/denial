@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:denial_flutter_sdk/applications.dart'
+    show homeWidgetRegionsProvider;
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/lifecycle.dart';
 import 'package:denial_flutter_sdk/models.dart';
@@ -16,6 +18,7 @@ import 'app_deck.dart';
 import 'reference_shell_state.dart';
 import 'input_deck.dart';
 import 'left_app.dart';
+import 'osk_split.dart';
 import 'over_lock_window.dart';
 import 'phone_desk.dart';
 import 'phone_desk_input.dart';
@@ -1875,7 +1878,9 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       topInset: topInset,
       appsMoving: _deck.presenting.value,
       resizeApps: ref.read(shellSettingsProvider).osk.resizeApps,
+      splitKeyboard: ref.read(oskSplitProvider),
       overLockWindow: ref.read(overLockWindowProvider),
+      homeWidgetRegions: ref.read(homeWidgetRegionsProvider),
       sceneOrigin: split?.phoneRect.topLeft ?? Offset.zero,
       composer: split == null ? null : ref.read(phoneDeskInputComposerProvider),
     );

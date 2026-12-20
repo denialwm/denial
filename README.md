@@ -186,6 +186,7 @@ Authorship is more than typing source code.
 [Screenshots and screen sharing](docs/SCREEN_CAPTURE.md)
 
 [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) ·
+[How Denial is run](https://manual.denialwm.org/docs/how-denial-is-run/) ·
 [Security](SECURITY.md) · [Trademarks](TRADEMARKS.md)
 
 ## License

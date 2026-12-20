@@ -630,6 +630,8 @@ fn material_step(
         made: 0,
         frozen: None,
         shared_with_leader: None,
+        chain_from: None,
+        direct_source: None,
         visible: Vec::new(),
         window,
     })
@@ -2159,7 +2161,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, &mut uploads, &sampled, &mut copy, true)
+        .client_image(&mut state, 0, &mut uploads, &sampled, &mut copy, true)
         .expect("not declined");
     assert!(
         matches!(&resolved, super::Resolved::Copied(image) if Arc::ptr_eq(image, &composer.placeholder))
@@ -2171,7 +2173,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, &mut uploads, &sampled, &mut unreadable, true)
+        .client_image(&mut state, 0, &mut uploads, &sampled, &mut unreadable, true)
         .expect("not declined");
     assert!(matches!(resolved, super::Resolved::Unreadable));
 }
@@ -2519,7 +2521,7 @@ fn an_opaque_window_paints_every_pixel_it_covers() {
         )
         .expect("window draw");
         let surface = record::window_surface(&Matrix3::IDENTITY, &placement);
-        let [Some([left, top, right, bottom]), None] = draw.opaque(surface, (W, H)) else {
+        let [Some([left, top, right, bottom]), None] = draw.opaque(surface, None, (W, H)) else {
             panic!("no cover at scale {scale}");
         };
         let (mut draws, mut steps) = scene(&rig, 1, false);
@@ -4003,7 +4005,7 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
                     engine_token: None,
                     below: m.below,
                     below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
-                    dim_scale: meta.map(|f| f.dim_scale).unwrap_or(1.0),
+                    dim: meta.map(|f| f.dim).unwrap_or_default(),
                     glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
                     made: m.made,
                     stale: false,
@@ -4790,6 +4792,7 @@ fn op_golden_differential_and_timing() {
                     0,
                     None,
                     None,
+                    None,
                     &[],
                     None,
                 )
@@ -5025,6 +5028,7 @@ fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
         ("sx2_bottom_right_edge", [120.0, 56.0, W as f32, H as f32], 4.5f32, 1u32),
         ("sx4_full_edges", [0.0, 0.0, W as f32, H as f32], 10.0f32, 2u32),
         ("sx8_asymmetric_top", [16.0, 4.0, 240.0, 64.0], 24.0f32, 3u32),
+        ("sx16_heavy_blur", [0.0, 0.0, W as f32, H as f32], 32.0f32, 4u32),
     ];
     for (label, rect, sigma, expected_halvings) in cases {
         let draw = blur_material(&rig, rect, sigma);
@@ -5039,9 +5043,10 @@ fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
         );
 
         let compute_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("compute frost"));
-        assert!(
-            compute_frost.scratch.is_none(),
-            "{label}: compute frost must not allocate scratch"
+        assert_eq!(
+            compute_frost.scratch.is_some(),
+            super::material::uses_staged_compute(&draw.plan),
+            "{label}: compute frost scratch allocation mismatch"
         );
         let (draws_c, steps_c) = steps_with(&rig, &draw, &compute_frost, true);
         submit_and_wait(&rig, &mut frame, &draws_c, &[draw.glass], &steps_c);
@@ -5137,7 +5142,7 @@ fn superset_frost_reuses_under_outside_tracked_damage_and_invalidates_on_overlap
                     engine_token: None,
                     below: m.below,
                     below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
-                    dim_scale: meta.map(|f| f.dim_scale).unwrap_or(1.0),
+                    dim: meta.map(|f| f.dim).unwrap_or_default(),
                     glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
                     made: m.made,
                     stale: false,
@@ -5666,6 +5671,7 @@ fn bindless_tex_quads_batch_many_textures_bit_exact() {
                 0,
                 None,
                 None,
+                None,
                 &[],
                 None,
             )
@@ -5925,6 +5931,7 @@ fn async_upload_queue_shm_and_look_lut_correctness() {
                         looks,
                         WHOLE,
                         0,
+                        None,
                         None,
                         None,
                         &[],
@@ -6417,6 +6424,7 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
             0,
             None,
             None,
+            None,
             &jobs,
             None,
         )
@@ -6450,4 +6458,2271 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
     assert_eq!(at(70, 100)[..3], [255, 0, 0]);
     assert_eq!(at(180, 120)[..3], [0, 0, 255]);
     assert_eq!(at(180, 20)[..3], [0, 255, 255]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan render node"]
+fn transparent_overlay_cover_strip_draws_only_the_strip_and_preserves_transparent_body() {
+    let mut rig = rig(1, false);
+    // Client buffer: distinctive color at texel (5, 5) for the backing strip,
+    // different color everywhere else in the app body.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if x == 5 && y == 5 {
+            [40, 180, 220, 255]
+        } else {
+            [200, 30, 30, 255]
+        }
+    });
+    let client = Arc::clone(&rig.slices[0].1);
+
+    // Scene rows run top-down (0 = top of screen, H = bottom), matching mobile:
+    // top 32 rows are backing strip, remaining 96 rows are the inset client body.
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let ndc_from_scene = record::ndc_from_target(W, H).then(&output_from_scene);
+    let presentation = denial_flutter_engine::ExternalTexturePresentation {
+        struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
+        width: W as f64,
+        height: H as f64,
+        source: [0.0, 0.0, W as f64, H as f64],
+        destination: [0.0, 32.0, W as f64, (H - 32) as f64],
+        background: [0.0, 0.0, W as f64, 32.0],
+        background_argb: 0xff000000,
+    };
+    let bounds = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let placement = record::Placement::new(bounds, (W, H), Some(&presentation)).expect("placement");
+    let local = EntryLocal {
+        scene_from_local: Matrix3::IDENTITY,
+        opacity: 1.0,
+        clips: 0..0,
+        sampling: Sampling::Nearest,
+        freeze: false,
+    };
+    let cover_draw =
+        record::texture(&local, ClipSpan::default(), &ndc_from_scene, &placement, (W, H))
+            .expect("cover draw");
+    let strip_rect = cover_draw
+        .covered([0.0, 0.0, W as f32, 32.0], (W, H))
+        .expect("strip target rect");
+    // In Stagecraft bottom-up target coords, top 32 display rows are y = H-32..H.
+    assert_eq!(strip_rect, [0, (H - 32) as i32, W as i32, H as i32]);
+
+    // Status bar icon inside the strip (scene y = 8..24) and a small toast
+    // below the strip (scene y = 48..64, x = 80..176).
+    let status_icon = record::Shape::rect([16.0, 8.0, 48.0, 24.0], [1.0, 1.0, 1.0, 1.0], false);
+    let toast = record::Shape::rect([80.0, 48.0, 176.0, 64.0], [0.0, 1.0, 0.0, 1.0], false);
+    let shapes = vec![status_icon, toast];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let draws = vec![cover_draw];
+    let steps = vec![
+        Step::Draws(Batch {
+            image: client,
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            first: 0,
+            count: 1,
+            content: 1,
+            damage_tracked: false,
+            layers: None,
+        }),
+        Step::Shapes { first: 0, count: 2 },
+    ];
+    // Transparent overlay covers rows 0..80 (target y = H-80..H): both the
+    // backing strip (0..32) and the toast (48..64), overlapping the client body
+    // region (32..80) which MUST remain alpha=0 outside the toast.
+    let overlay_area = [0, (H - 80) as i32, W as i32, H as i32];
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let done = frame
+        .submit_with_shapes(
+            1,
+            &rig.target,
+            &draws,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &shapes,
+            &[],
+            &[],
+            &[],
+            direct_ndc,
+            &[],
+            &steps,
+            &[],
+            &[],
+            overlay_area,
+            1,
+            Some((0, strip_rect)),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("submit cover_strip");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000), "cover_strip submit timeout");
+    }
+    frame.wait_idle();
+    let pixels = read_target(&rig);
+    let at = |x: u32, y: u32| pixels[(y * W + x) as usize];
+    // Memory row y=16 (inside top backing strip, away from icon): strip color, opaque.
+    assert_eq!(at(128, 16), [40, 180, 220, 255], "backing strip fill");
+    // Memory row y=16, x=24 (status bar icon over backing strip): opaque white.
+    assert_eq!(at(24, 16), [255, 255, 255, 255], "status icon over strip");
+    // Memory row y=40 (inside overlay_area, below strip, outside toast): MUST be transparent!
+    assert_eq!(
+        at(128, 40),
+        [0, 0, 0, 0],
+        "client body region must stay transparent in overlay"
+    );
+    // Memory row y=56, x=128 (toast over client body): opaque green.
+    assert_eq!(at(128, 56), [0, 255, 0, 255], "toast over client body");
+    // Memory row y=56, x=24 (beside toast, inside overlay_area): transparent!
+    assert_eq!(at(24, 56), [0, 0, 0, 0], "beside toast must stay transparent");
+}
+
+/// Multi-rect cross decomposition (`flat_interior_rects_with_edges`) splits
+/// rounded cards and bottom-rounded sheets into a center flat band plus caps,
+/// leaving only the hollow beveled rim and corner arcs for `Program::Glass`,
+/// producing bit-identical pixels to unsplit `Program::Glass`.
+#[test]
+#[ignore = "needs a GPU"]
+fn hollow_bevel_multi_rect_glass_matches_unsplit_glass() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 7 + y * 3) % 256) as u8,
+            ((y * 5 + 80) % 256) as u8,
+            ((x * 2 + y * 9) % 256) as u8,
+            255,
+        ]
+    });
+    // Rounded-rect card with corner radius > bevel so all 3 cross rects fire.
+    let mut card = record::tests::glass_material([8.0, 4.0, 248.0, 124.0], [[24.0; 2]; 4]);
+    if let Some(glass) = card.glass.as_mut() {
+        glass.thickness = 4.0;
+        glass.bevel_width_scale = 1.5;
+    }
+    let card_draw = record::material(
+        &card,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported card")
+    .expect("visible card");
+    let card_rects: Vec<_> = card_draw
+        .glass
+        .flat_interior_rects_with_edges(&[], &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        card_rects.len(),
+        3,
+        "rounded card must emit 3 disjoint flat interior rects (center + 2 caps), got {card_rects:?}"
+    );
+    assert_glass_matches_unsplit(&rig, &card, &[], None, 0, "3-rect hollow bevel card");
+
+    // Bottom-only rounded sheet (sharp top corners): emits 2 disjoint rects.
+    let mut sheet = record::tests::glass_material(
+        [0.0, 0.0, W as f32, H as f32],
+        [[0.0, 0.0], [0.0, 0.0], [28.0, 28.0], [28.0, 28.0]],
+    );
+    if let Some(glass) = sheet.glass.as_mut() {
+        glass.thickness = 4.0;
+        glass.bevel_width_scale = 1.5;
+    }
+    let sheet_draw = record::material(
+        &sheet,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported sheet")
+    .expect("visible sheet");
+    let sheet_rects: Vec<_> = sheet_draw
+        .glass
+        .flat_interior_rects_with_edges(&[], &[])
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(
+        sheet_rects.len(),
+        2,
+        "bottom-rounded sheet must emit 2 disjoint flat interior rects, got {sheet_rects:?}"
+    );
+    assert_glass_matches_unsplit(&rig, &sheet, &[], None, 0, "2-rect bottom-rounded sheet");
+}
+
+/// An opaque rounded `Shape` card culls and splits both an underlying rounded
+/// background `Shape` and a clipped `TexQuad` in `cull_after_frosts`, matching
+/// unculled rendering bit-for-bit on real hardware.
+#[test]
+#[ignore = "needs a GPU"]
+fn rounded_opaque_shape_splits_rounded_background_and_clipped_texquad_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 5 + y) % 256) as u8,
+            ((x + y * 7) % 256) as u8,
+            ((x * 3 + y * 2) % 256) as u8,
+            255,
+        ]
+    });
+    let clip = record::ClipRecord::rect([4.0, 4.0, (W - 4) as f32, (H - 4) as f32]);
+    let bg_rrect = record::Shape::rrect(
+        [0.0, 0.0, W as f32, H as f32],
+        [[12.0; 2]; 4],
+        [0.2, 0.4, 0.7, 1.0],
+        0.0,
+        true,
+    );
+    let bg_tex = record::TexQuad::image(
+        [0.0, 0.0, W as f32, H as f32],
+        [0.0, 0.0, 1.0, 1.0],
+        (W, H),
+        1.0,
+        false,
+    )
+    .with_clips(ClipSpan { first: 0, count: 1 });
+    let fg_card = record::Shape::rrect(
+        [24.0, 12.0, 232.0, 116.0],
+        [[16.0; 2]; 4],
+        [0.85, 0.25, 0.35, 1.0],
+        0.0,
+        true,
+    );
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, -2.0 / H as f32, 1.0, 0.0],
+    ];
+    let make_staged = || {
+        let mut staged = empty_staged(1);
+        staged.clips.push(clip);
+        staged.shapes.push(bg_rrect);
+        staged.shapes.push(fg_card);
+        staged.tex_quads.push(bg_tex);
+        staged.direct_ndc = direct_ndc;
+        staged.output_from_scene = Matrix3::IDENTITY;
+        staged.steps = vec![
+            Step::Shapes { first: 0, count: 1 },
+            Step::TexQuads {
+                image: Arc::clone(&rig.slices[0].1),
+                nearest: true,
+                first: 0,
+                count: 1,
+                content: 1,
+            },
+            Step::Shapes { first: 1, count: 1 },
+        ];
+        staged
+    };
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let run = |staged: &super::Staged, frame: &mut Frame, serial: u64| {
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &rig.target,
+                &staged.draws,
+                &staged.glasses,
+                &staged.flat_overlays,
+                None,
+                &staged.clips,
+                &staged.edges,
+                &staged.shapes,
+                &staged.grad_stops,
+                &staged.tex_quads,
+                &staged.grades,
+                staged.direct_ndc,
+                &staged.merges,
+                &staged.steps,
+                &staged.uploads,
+                &staged.look_uploads,
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        read_target(&rig)
+    };
+    let unculled = make_staged();
+    let ref_pixels = run(&unculled, &mut frame, 1);
+
+    let mut culled = make_staged();
+    super::cull_after_frosts(&mut culled, rig.target.size);
+    assert!(
+        culled.split_draws >= 2,
+        "rounded opaque card must split both underlying rounded Shape and clipped TexQuad, got {}",
+        culled.split_draws
+    );
+    let opt_pixels = run(&culled, &mut frame, 2);
+    assert_eq!(
+        opt_pixels, ref_pixels,
+        "rounded opaque shape occlusion culling must match unculled render bit-for-bit"
+    );
+}
+
+/// A fresh chained opaque glass (`chain_from.is_some()`) does not read the
+/// target, so `cull_after_frosts` clips the underlying parent glass beneath it
+/// while keeping `parent_step` remapped and matching unculled output bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn chained_fresh_opaque_glass_clips_underlying_parent_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 3 + y * 2) % 256) as u8,
+            ((y * 4 + 30) % 256) as u8,
+            ((x * 5 + 90) % 256) as u8,
+            255,
+        ]
+    });
+    let mut parent_mat = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    parent_mat.glass = None;
+    parent_mat.sigma = [10.0, 10.0];
+    let parent_draw = record::material(
+        &parent_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("parent mat")
+    .expect("parent visible");
+    let parent_frost = Arc::new(Frost::new(&rig.gpu, parent_draw.plan).expect("parent frost"));
+
+    let mut child_mat = record::tests::glass_material([8.0, 4.0, 248.0, 96.0], [[0.0; 2]; 4]);
+    child_mat.sigma = [14.0, 14.0];
+    if let Some(g) = child_mat.glass.as_mut() {
+        g.thickness = 2.0;
+        g.bevel_width_scale = 1.0;
+    }
+    let child_draw = record::material(
+        &child_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("child mat")
+    .expect("child visible");
+    let child_frost = Arc::new(Frost::new(&rig.gpu, child_draw.plan).expect("child frost"));
+
+    let make_staged = || {
+        let mut staged = empty_staged(1);
+        let (draws, mut steps) = steps_with(&rig, &parent_draw, &parent_frost, true);
+        staged.draws = draws;
+        staged.glasses.push(parent_draw.glass);
+        staged.outputs.push(parent_draw.output);
+        staged.glasses.push(child_draw.glass);
+        staged.outputs.push(child_draw.output);
+        steps.push(Step::Material(MaterialStep {
+            record: 1,
+            plan: child_draw.plan,
+            frost: Some(Arc::clone(&child_frost)),
+            fresh: true,
+            below: 0,
+            made: 0,
+            window: None,
+            frozen: None,
+            shared_with_leader: None,
+            chain_from: None,
+            direct_source: None,
+            visible: Vec::new(),
+        }));
+        staged.steps = steps;
+        staged
+    };
+
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let mut ref_staged = make_staged();
+    super::plan_chained_frosts(&mut ref_staged, rig.target.size);
+    assert!(
+        matches!(ref_staged.steps.last(), Some(Step::Material(m)) if m.chain_from.is_some()),
+        "child must chain from parent"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &ref_staged.draws,
+        &ref_staged.glasses,
+        &ref_staged.steps,
+    );
+    let ref_pixels = read_target(&rig);
+
+    let mut opt_staged = make_staged();
+    super::plan_chained_frosts(&mut opt_staged, rig.target.size);
+    super::cull_after_frosts(&mut opt_staged, rig.target.size);
+    let parent_step = opt_staged
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            Step::Material(m) if m.record == 0 => Some(m),
+            _ => None,
+        })
+        .expect("parent step retained for chained child");
+    assert!(
+        !parent_step.visible.is_empty(),
+        "chained fresh opaque child must clip underlying parent material's visible rects"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &opt_staged.draws,
+        &opt_staged.glasses,
+        &opt_staged.steps,
+    );
+    let opt_pixels = read_target(&rig);
+    assert_eq!(
+        opt_pixels, ref_pixels,
+        "chained fresh opaque glass clipping underlying parent must match unculled render bit-for-bit"
+    );
+}
+
+/// Direct-from-client compute frost (`plan_direct_source_frosts`) samples an
+/// inset direct-scanout client's DMA-BUF (including its backing strip fill)
+/// directly into a frosted HUD on a transparent overlay (`backdrop = None`,
+/// `from = 1`), matching the target-rendered backdrop reference within 1 LSB.
+#[test]
+#[ignore = "needs a GPU"]
+fn direct_from_client_compute_frost_matches_backdrop_pass_over_inset_direct_scanout() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let mut client_buf = allocate_sized(&gbm, W, H - 32);
+    client_buf
+        .map_mut(0, 0, W, H - 32, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer_mut();
+            for y in 0..(H - 32) {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    let px = if x == 5 && y == 5 {
+                        // Texel sampled for the inset backing strip.
+                        [40, 180, 220, 255]
+                    } else {
+                        [
+                            ((x * 3 + y * 5) % 256) as u8,
+                            ((y * 4 + 50) % 256) as u8,
+                            ((x * 2 + 120) % 256) as u8,
+                            255,
+                        ]
+                    };
+                    bytes[at..at + 4].copy_from_slice(&px);
+                }
+            }
+        })
+        .expect("map client");
+    let client = gpu
+        .import(&client_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("client import");
+    let overlay_buf = allocate(&gbm);
+    let overlay = gpu
+        .import(&overlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("overlay import");
+    let backdrop_buf = allocate(&gbm);
+    let backdrop = gpu
+        .import(&backdrop_buf.export().unwrap(), Usage::Target, None)
+        .expect("backdrop import");
+    let no_look = gpu
+        .look_image(1, &[0.0, 0.0, 0.0, 1.0])
+        .expect("no_look");
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map buffer")
+    };
+
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let ndc_from_scene = record::ndc_from_target(W, H).then(&output_from_scene);
+    let local_rect = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let window_style = denial_flutter_engine::scene::WindowStyle {
+        bounds: local_rect,
+        content_bounds: local_rect,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let presentation = denial_flutter_engine::ExternalTexturePresentation {
+        struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
+        width: W as f64,
+        height: H as f64,
+        source: [0.0, 0.0, W as f64, (H - 32) as f64],
+        destination: [0.0, 32.0, W as f64, (H - 32) as f64],
+        background: [0.0, 0.0, W as f64, 32.0],
+        background_argb: 0xff000000,
+    };
+    let placement =
+        record::Placement::new(local_rect, (W, H - 32), Some(&presentation)).expect("placement");
+    let local = EntryLocal {
+        scene_from_local: Matrix3::IDENTITY,
+        opacity: 1.0,
+        clips: 0..0,
+        sampling: Sampling::Linear,
+        freeze: false,
+    };
+    let cover_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &ndc_from_scene,
+        &window_style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, (W, H - 32))),
+    )
+    .expect("cover draw")
+    .with_opaque_client(true);
+
+    // Test both direct fused compute (sigma=8 -> h2) and staged compute
+    // (sigma=30 -> h4), with a HUD overlapping both the top backing strip and
+    // the client body below it.
+    for (sigma, label) in [(8.0f32, "fused_h2"), (30.0f32, "staged_h4")] {
+        let mut hud_mat =
+            record::tests::glass_material([16.0, 8.0, 240.0, 96.0], [[16.0; 2]; 4]);
+        hud_mat.sigma = [sigma, sigma];
+        let hud_draw = record::material(
+            &hud_mat,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("hud mat")
+        .expect("hud visible");
+        let frost_ref = Arc::new(Frost::new(&gpu, hud_draw.plan).expect("frost ref"));
+        let frost_dir = Arc::new(Frost::new(&gpu, hud_draw.plan).expect("frost dir"));
+
+        let make_staged = |frost: Arc<Frost>| {
+            let mut staged = empty_staged(1);
+            staged.output_from_scene = output_from_scene;
+            staged.draws.push(cover_draw);
+            staged.glasses.push(hud_draw.glass);
+            staged.outputs.push(hud_draw.output);
+            staged.steps = vec![
+                Step::Draws(Batch {
+                    image: Arc::clone(&client),
+                    look: Arc::clone(&no_look),
+                    nearest: false,
+                    first: 0,
+                    count: 1,
+                    content: 1,
+                    damage_tracked: false,
+                    layers: None,
+                }),
+                Step::Material(MaterialStep {
+                    record: 0,
+                    plan: hud_draw.plan,
+                    frost: Some(frost),
+                    fresh: true,
+                    below: 0,
+                    made: 0,
+                    window: None,
+                    frozen: None,
+                    shared_with_leader: None,
+                    chain_from: None,
+                    direct_source: None,
+                    visible: Vec::new(),
+                }),
+            ];
+            staged
+        };
+
+        let mut frame = Frame::new(&gpu).expect("frame");
+        let ref_staged = make_staged(frost_ref);
+        let done = frame
+            .submit_with_shapes(
+                1,
+                &overlay,
+                &ref_staged.draws,
+                &ref_staged.glasses,
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                [[0.0; 4]; 2],
+                &[],
+                &ref_staged.steps,
+                &[],
+                &[],
+                WHOLE,
+                1,
+                None,
+                Some((&backdrop, hud_draw.plan.region)),
+                None,
+                &[],
+                None,
+            )
+            .expect("submit ref");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        let ref_pixels = read_buf(&overlay_buf);
+
+        let mut dir_staged = make_staged(frost_dir);
+        super::plan_direct_source_frosts(&mut dir_staged, (W, H));
+        let has_strip_src = matches!(
+            &dir_staged.steps[1],
+            Step::Material(m) if m.direct_source.as_ref().is_some_and(|s| s.strip.is_some())
+        );
+        assert!(
+            has_strip_src,
+            "{label}: plan_direct_source_frosts must attach strip-aware DirectFrostSource"
+        );
+        // Submit with backdrop = None: zero full-screen client copy!
+        let done = frame
+            .submit_with_shapes(
+                2,
+                &overlay,
+                &dir_staged.draws,
+                &dir_staged.glasses,
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                [[0.0; 4]; 2],
+                &[],
+                &dir_staged.steps,
+                &[],
+                &[],
+                WHOLE,
+                1,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit direct_source");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        let dir_pixels = read_buf(&overlay_buf);
+
+        let mut max_diff = 0u8;
+        for (a, b) in ref_pixels.iter().zip(dir_pixels.iter()) {
+            for c in 0..4 {
+                max_diff = max_diff.max(a[c].abs_diff(b[c]));
+            }
+        }
+        assert!(
+            max_diff <= 2,
+            "{label}: direct-from-client compute frost over inset scanout diverged by max_diff={max_diff}"
+        );
+    }
+}
+
+/// On a composed frame (such as the full-screen shade over a live app),
+/// `plan_direct_source_frosts` + `cull_after_frosts` samples directly from the
+/// client buffer and completely culls the covered client window draw, matching
+/// the unculled target-frost render within 1 LSB.
+#[test]
+#[ignore = "needs a GPU"]
+fn direct_from_client_compute_frost_culls_covered_client_on_composed_shade() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 5 + y) % 256) as u8,
+            ((y * 3 + 40) % 256) as u8,
+            ((x * 2 + y * 4) % 256) as u8,
+            255,
+        ]
+    });
+    let ndc_from_scene = record::ndc_from_target(W, H);
+    let full = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: full,
+        content_bounds: full,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let placement = record::Placement::new(full, (W, H), None).expect("placement");
+    let local = EntryLocal {
+        scene_from_local: Matrix3::IDENTITY,
+        opacity: 1.0,
+        clips: 0..0,
+        sampling: Sampling::Linear,
+        freeze: false,
+    };
+    let win_draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &ndc_from_scene,
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, (W, H))),
+    )
+    .expect("win draw")
+    .with_opaque_client(true);
+
+    let mut shade_mat =
+        record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    shade_mat.glass = None;
+    shade_mat.sigma = [14.0, 14.0];
+    let shade_draw = record::material(
+        &shade_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        (W, H),
+    )
+    .expect("shade mat")
+    .expect("shade visible");
+    let frost_ref = Arc::new(Frost::new(&rig.gpu, shade_draw.plan).expect("frost ref"));
+    let frost_opt = Arc::new(Frost::new(&rig.gpu, shade_draw.plan).expect("frost opt"));
+
+    let make_staged = |frost: Arc<Frost>| {
+        let mut staged = empty_staged(1);
+        staged.draws.push(win_draw);
+        staged.glasses.push(shade_draw.glass);
+        staged.outputs.push(shade_draw.output);
+        staged.steps = vec![
+            Step::Draws(Batch {
+                image: Arc::clone(&rig.slices[0].1),
+                look: Arc::clone(&rig.no_look),
+                nearest: false,
+                first: 0,
+                count: 1,
+                content: 1,
+                damage_tracked: false,
+                layers: None,
+            }),
+            Step::Material(MaterialStep {
+                record: 0,
+                plan: shade_draw.plan,
+                frost: Some(frost),
+                fresh: true,
+                below: 0,
+                made: 0,
+                window: None,
+                frozen: None,
+                shared_with_leader: None,
+                chain_from: None,
+                direct_source: None,
+                visible: Vec::new(),
+            }),
+        ];
+        staged
+    };
+
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let ref_staged = make_staged(frost_ref);
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &ref_staged.draws,
+        &ref_staged.glasses,
+        &ref_staged.steps,
+    );
+    let ref_pixels = read_target(&rig);
+
+    let mut opt_staged = make_staged(frost_opt);
+    super::plan_direct_source_frosts(&mut opt_staged, (W, H));
+    super::cull_after_frosts(&mut opt_staged, (W, H));
+    assert!(
+        opt_staged.draws[0].hidden(),
+        "covered client draw must be completely culled once shade frosts directly from client"
+    );
+    assert_eq!(
+        opt_staged.steps.len(),
+        1,
+        "only the shade material step should remain"
+    );
+    submit_and_wait(
+        &rig,
+        &mut frame,
+        &opt_staged.draws,
+        &opt_staged.glasses,
+        &opt_staged.steps,
+    );
+    let opt_pixels = read_target(&rig);
+    let mut max_diff = 0u8;
+    for (a, b) in ref_pixels.iter().zip(opt_pixels.iter()) {
+        for c in 0..4 {
+            max_diff = max_diff.max(a[c].abs_diff(b[c]));
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "direct-from-client composed shade diverged by max_diff={max_diff}"
+    );
+}
+
+/// Multi-band transparent overlays (`submit_with_shapes_and_bands`) render two
+/// disjoint bands (top status bar + bottom home pill) in one submission while
+/// leaving the untouched middle pixels intact, and subsequent band-0-only
+/// updates preserve the already-cached bottom band without redrawing it.
+#[test]
+#[ignore = "needs a GPU"]
+fn multi_band_transparent_overlay_draws_disjoint_bands_and_preserves_cached_band() {
+    let mut rig = rig(1, false);
+    // Sentinel color in the target buffer so we verify untouched middle pixels
+    // are never cleared or written by the two disjoint band passes.
+    fill_with(&mut rig.target_buffer, |_, _| [11, 22, 33, 44]);
+
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    // Scene coords top-down (0 = top, H = bottom), matching mobile.
+    let top_icon = record::Shape::rect([16.0, 8.0, 48.0, 24.0], [1.0, 1.0, 1.0, 1.0], false);
+    let bottom_pill = record::Shape::rect([96.0, 112.0, 160.0, 120.0], [0.2, 0.8, 0.4, 1.0], false);
+    let shapes = vec![top_icon, bottom_pill];
+    let steps = vec![Step::Shapes { first: 0, count: 2 }];
+
+    // Bottom-up target bands: top 32 rows = [0, H-32, W, H]; bottom 32 rows = [64, 0, 192, 32].
+    let band0 = [0, (H - 32) as i32, W as i32, H as i32];
+    let band1 = [64, 0, 192, 32];
+
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let done = frame
+        .submit_with_shapes_and_bands(
+            1,
+            &rig.target,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &shapes,
+            &[],
+            &[],
+            &[],
+            direct_ndc,
+            &[],
+            &steps,
+            &[],
+            &[],
+            band0,
+            Some(band1),
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("submit two bands");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let px = read_target(&rig);
+    let at = |x: u32, y: u32| px[(y * W + x) as usize];
+    // Band 0 cleared + icon painted.
+    assert_eq!(at(24, 16), [255, 255, 255, 255], "top status icon");
+    assert_eq!(at(128, 16), [0, 0, 0, 0], "band0 background transparent");
+    // Untouched middle preserves sentinel (never cleared!).
+    assert_eq!(at(128, 64), [11, 22, 33, 44], "middle untouched");
+    // Band 1 cleared + home pill painted, outside band1 left untouched.
+    assert_eq!(at(128, 116), [51, 204, 102, 255], "bottom home pill");
+    assert_eq!(at(72, 116), [0, 0, 0, 0], "band1 background transparent");
+    assert_eq!(at(16, 116), [11, 22, 33, 44], "outside band1 untouched");
+
+    // Frame 2: only band 0 updates (new red top icon); band 1 is skipped
+    // (`extra_area = None`) and MUST keep its cached bottom pill intact.
+    let updated_top = record::Shape::rect([16.0, 8.0, 48.0, 24.0], [1.0, 0.0, 0.0, 1.0], false);
+    let shapes2 = vec![updated_top];
+    let steps2 = vec![Step::Shapes { first: 0, count: 1 }];
+    let done = frame
+        .submit_with_shapes_and_bands(
+            2,
+            &rig.target,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &shapes2,
+            &[],
+            &[],
+            &[],
+            direct_ndc,
+            &[],
+            &steps2,
+            &[],
+            &[],
+            band0,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("submit band0 only");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let px2 = read_target(&rig);
+    let at2 = |x: u32, y: u32| px2[(y * W + x) as usize];
+    assert_eq!(at2(24, 16), [255, 0, 0, 255], "band0 updated to red");
+    assert_eq!(
+        at2(128, 116),
+        [51, 204, 102, 255],
+        "cached band1 preserved without redraw"
+    );
+}
+
+/// Hardware static underlay plane: baking `steps[0..split_step]` (full-screen
+/// wallpaper TexQuad + scrim Shape) into a dedicated primary underlay buffer
+/// once (`bake = true`) and drawing `steps[split_step..]` (including a live
+/// frosted glass card sampling `underlay` via `DirectFrostSource` with
+/// `backdrop = None`, a semi-transparent badge, and a moving icon) into a
+/// transparent overlay buffer composites identically to normal single-target
+/// rendering, and Frame 2 (`bake = false`) reuses the baked underlay with
+/// zero underlay GPU work.
+#[test]
+#[ignore = "needs a GPU"]
+fn hardware_underlay_plane_bakes_once_and_composites_identically_with_direct_source_glass() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("gpu");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let whole = [0, 0, W as i32, H as i32];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+
+    // Richly patterned wallpaper texture so any UV/Y-flip or bake bug shows immediately.
+    let mut wp_buf = allocate(&gbm);
+    fill_with(&mut wp_buf, |x, y| {
+        let r = ((x * 255) / (W - 1)) as u8;
+        let g = ((y * 255) / (H - 1)) as u8;
+        let b = ((((x / 8) ^ (y / 8)) & 1) * 180 + 40) as u8;
+        [r, g, b, 255]
+    });
+    let wp_img = gpu
+        .import(&wp_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("import wallpaper");
+
+    let ref_buf = allocate(&gbm);
+    let ref_target = gpu
+        .import(&ref_buf.export().unwrap(), Usage::Target, None)
+        .expect("import ref target");
+    // Dedicated primary-plane underlay target + transparent ARGB overlay target.
+    let mut underlay_buf = allocate(&gbm);
+    let underlay_img = gpu
+        .import(&underlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import underlay target");
+    assert!(
+        underlay_img.copyable,
+        "underlay must be sampleable for direct_source frost"
+    );
+    let mut overlay_buf = allocate(&gbm);
+    let overlay_img = gpu
+        .import(&overlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import overlay target");
+    fill_with(&mut underlay_buf, |_, _| [0, 0, 0, 255]);
+    fill_with(&mut overlay_buf, |_, _| [0, 0, 0, 0]);
+
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map buffer")
+    };
+
+    let build_scene = |glass_x: f32, icon_x: f32| -> super::Staged {
+        let mut staged = empty_staged(1);
+        staged.output_from_scene = output_from_scene;
+        staged.direct_ndc = direct_ndc;
+        // Step 0: full-screen wallpaper TexQuad (scene coords 0..W, 0..H).
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xAA01,
+        });
+        // Step 1: translucent full-screen wallpaper scrim (part of underlay).
+        staged.shapes.push(record::Shape::rect(
+            [0.0, 0.0, W as f32, H as f32],
+            [0.05, 0.05, 0.1, 0.25],
+            false,
+        ));
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+
+        // Step 2 (first foreground step above split_step = 2): live frosted glass card.
+        let mut mat_desc = record::tests::glass_material(
+            [glass_x, 20.0, glass_x + 96.0, 84.0],
+            [[12.0; 2]; 4],
+        );
+        mat_desc.sigma = [10.0, 10.0];
+        let mut mat = record::material(
+            &mat_desc,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("material")
+        .expect("visible material");
+        let frost = Arc::new(Frost::new(&gpu, mat.plan).expect("frost"));
+        mat.glass.place_frost(&mat.plan, frost.last_storage());
+        staged.push_material(mat, None, None, None, None);
+        if let Some(Step::Material(m)) = staged.steps.last_mut() {
+            m.frost = Some(frost);
+            m.fresh = true;
+        }
+
+        // Step 3: semi-transparent badge + opaque moving icon above the glass.
+        staged.shapes.push(record::Shape::rect(
+            [icon_x, 92.0, icon_x + 44.0, 118.0],
+            [0.9, 0.25, 0.15, 0.5],
+            false,
+        ));
+        staged.shapes.push(record::Shape::rect(
+            [icon_x + 56.0, 92.0, icon_x + 88.0, 118.0],
+            [0.15, 0.85, 0.35, 1.0],
+            false,
+        ));
+        staged.steps.push(Step::Shapes { first: 1, count: 2 });
+        staged
+    };
+
+    let composite_over = |ul: &[[u8; 4]], ov: &[[u8; 4]]| -> Vec<[u8; 4]> {
+        ul.iter()
+            .zip(ov)
+            .map(|(u, o)| {
+                let a = f32::from(o[3]) / 255.0;
+                let inv = 1.0 - a;
+                let mix = |oc: u8, uc: u8| -> u8 {
+                    (f32::from(oc) + f32::from(uc) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                [mix(o[0], u[0]), mix(o[1], u[1]), mix(o[2], u[2]), 255]
+            })
+            .collect()
+    };
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+
+    // --- Frame 1: bake underlay (split_step = 2) + draw overlay with direct_source frost ---
+    let mut ref1 = build_scene(24.0, 20.0);
+    ref1.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            1,
+            &ref_target,
+            &ref1.draws,
+            &ref1.glasses,
+            &ref1.flat_overlays,
+            Some(&ref1.flat_covers),
+            &ref1.clips,
+            &ref1.edges,
+            &ref1.shapes,
+            &ref1.grad_stops,
+            &ref1.tex_quads,
+            &ref1.grades,
+            ref1.direct_ndc,
+            &ref1.merges,
+            &ref1.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref1 submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref1_px = read_buf(&ref_buf);
+
+    let mut ul1 = build_scene(24.0, 20.0);
+    ul1.ensure_flat_covers((W, H));
+    super::plan_direct_source_frosts_from(&mut ul1, (W, H), Some((2, &underlay_img)));
+    let Step::Material(m1) = &ul1.steps[2] else {
+        panic!("expected material at step 2");
+    };
+    assert!(
+        m1.direct_source.is_some(),
+        "live glass directly over underlay must sample underlay via DirectFrostSource"
+    );
+    let done = frame
+        .submit_with_shapes_and_bands(
+            2,
+            &overlay_img,
+            &ul1.draws,
+            &ul1.glasses,
+            &ul1.flat_overlays,
+            Some(&ul1.flat_covers),
+            &ul1.clips,
+            &ul1.edges,
+            &ul1.shapes,
+            &ul1.grad_stops,
+            &ul1.tex_quads,
+            &ul1.grades,
+            ul1.direct_ndc,
+            &ul1.merges,
+            &ul1.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: true,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("underlay bake submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul1_px = read_buf(&underlay_buf);
+    let ov1_px = read_buf(&overlay_buf);
+    // Verify transparent background pixels in overlay stayed alpha=0.
+    assert_eq!(ov1_px[(4 * W + 4) as usize], [0, 0, 0, 0]);
+    let comp1 = composite_over(&ul1_px, &ov1_px);
+    let max_diff1 = ref1_px
+        .iter()
+        .zip(&comp1)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff1 <= 1,
+        "Frame 1 (bake=true) underlay + direct_source glass overlay must match composed reference (max_diff={max_diff1})"
+    );
+
+    // --- Frame 2: reuse already-baked underlay (bake = false), move glass & icons ---
+    let mut ref2 = build_scene(116.0, 108.0);
+    ref2.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            3,
+            &ref_target,
+            &ref2.draws,
+            &ref2.glasses,
+            &ref2.flat_overlays,
+            Some(&ref2.flat_covers),
+            &ref2.clips,
+            &ref2.edges,
+            &ref2.shapes,
+            &ref2.grad_stops,
+            &ref2.tex_quads,
+            &ref2.grades,
+            ref2.direct_ndc,
+            &ref2.merges,
+            &ref2.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref2 submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref2_px = read_buf(&ref_buf);
+
+    let mut ul2 = build_scene(116.0, 108.0);
+    ul2.ensure_flat_covers((W, H));
+    super::plan_direct_source_frosts_from(&mut ul2, (W, H), Some((2, &underlay_img)));
+    let Step::Material(m2) = &ul2.steps[2] else {
+        panic!("expected material at step 2");
+    };
+    assert!(m2.direct_source.is_some());
+    let done = frame
+        .submit_with_shapes_and_bands(
+            4,
+            &overlay_img,
+            &ul2.draws,
+            &ul2.glasses,
+            &ul2.flat_overlays,
+            Some(&ul2.flat_covers),
+            &ul2.clips,
+            &ul2.edges,
+            &ul2.shapes,
+            &ul2.grad_stops,
+            &ul2.tex_quads,
+            &ul2.grades,
+            ul2.direct_ndc,
+            &ul2.merges,
+            &ul2.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: false,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("underlay reuse submit");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul2_px = read_buf(&underlay_buf);
+    let ov2_px = read_buf(&overlay_buf);
+    assert_eq!(ul1_px, ul2_px, "bake=false must leave underlay buffer untouched");
+    let comp2 = composite_over(&ul2_px, &ov2_px);
+    let max_diff2 = ref2_px
+        .iter()
+        .zip(&comp2)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff2 <= 1,
+        "Frame 2 (bake=false) underlay reuse + moved direct_source glass must match composed reference (max_diff={max_diff2})"
+    );
+}
+
+/// Hardware static underlay plane with a full-screen frosted material inside
+/// the underlay prefix (`mat_prefix`, e.g. an open app drawer or shade):
+/// baking `[wallpaper, full-screen glass]` into `underlay_img` once and
+/// scrolling foreground icons via partial-damage updates on `overlay_img`
+/// composites identically to single-target rendering.
+#[test]
+#[ignore = "needs a GPU"]
+fn hardware_underlay_plane_bakes_fullscreen_material_and_updates_overlay_with_partial_damage() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("gpu");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let whole = [0, 0, W as i32, H as i32];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+
+    let mut wp_buf = allocate(&gbm);
+    fill_with(&mut wp_buf, |x, y| {
+        [((x * 3) % 256) as u8, ((y * 5) % 256) as u8, (((x + y) * 2) % 256) as u8, 255]
+    });
+    let wp_img = gpu
+        .import(&wp_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("import wallpaper");
+    let ref_buf = allocate(&gbm);
+    let ref_target = gpu
+        .import(&ref_buf.export().unwrap(), Usage::Target, None)
+        .expect("import ref target");
+    let mut underlay_buf = allocate(&gbm);
+    let underlay_img = gpu
+        .import(&underlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import underlay");
+    let mut overlay_buf = allocate(&gbm);
+    let overlay_img = gpu
+        .import(&overlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import overlay");
+    fill_with(&mut underlay_buf, |_, _| [0, 0, 0, 255]);
+    fill_with(&mut overlay_buf, |_, _| [0, 0, 0, 0]);
+
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map buffer")
+    };
+
+    let build_scene = |moving_y: f32| -> super::Staged {
+        let mut staged = empty_staged(1);
+        staged.output_from_scene = output_from_scene;
+        staged.direct_ndc = direct_ndc;
+        // Step 0: full-screen wallpaper.
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xBB01,
+        });
+        // Step 1: full-screen frosted drawer sheet (also inside underlay prefix `0..2`).
+        let mut mat_desc = record::tests::glass_material(
+            [0.0, 0.0, W as f32, H as f32],
+            [[0.0; 2]; 4],
+        );
+        mat_desc.sigma = [12.0, 12.0];
+        let mut mat = record::material(
+            &mat_desc,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("material")
+        .expect("visible material");
+        let frost = Arc::new(Frost::new(&gpu, mat.plan).expect("frost"));
+        mat.glass.place_frost(&mat.plan, frost.last_storage());
+        staged.push_material(mat, None, None, None, None);
+        if let Some(Step::Material(m)) = staged.steps.last_mut() {
+            m.frost = Some(frost);
+            m.fresh = true;
+        }
+        // Step 2: static top-left icon + moving right-side scrolled icon on overlay.
+        staged.shapes.push(record::Shape::rect(
+            [12.0, 12.0, 56.0, 44.0],
+            [0.2, 0.6, 0.9, 1.0],
+            false,
+        ));
+        staged.shapes.push(record::Shape::rect(
+            [140.0, moving_y, 220.0, moving_y + 24.0],
+            [0.95, 0.4, 0.1, 0.75],
+            false,
+        ));
+        staged.steps.push(Step::Shapes { first: 0, count: 2 });
+        staged
+    };
+
+    let composite_over = |ul: &[[u8; 4]], ov: &[[u8; 4]]| -> Vec<[u8; 4]> {
+        ul.iter()
+            .zip(ov)
+            .map(|(u, o)| {
+                let a = f32::from(o[3]) / 255.0;
+                let inv = 1.0 - a;
+                let mix = |oc: u8, uc: u8| -> u8 {
+                    (f32::from(oc) + f32::from(uc) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                [mix(o[0], u[0]), mix(o[1], u[1]), mix(o[2], u[2]), 255]
+            })
+            .collect()
+    };
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+
+    // Frame 1: bake `[wallpaper, full-screen frosted glass]` into underlay_img, draw overlay whole.
+    let mut ul1 = build_scene(20.0);
+    ul1.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            1,
+            &overlay_img,
+            &ul1.draws,
+            &ul1.glasses,
+            &ul1.flat_overlays,
+            Some(&ul1.flat_covers),
+            &ul1.clips,
+            &ul1.edges,
+            &ul1.shapes,
+            &ul1.grad_stops,
+            &ul1.tex_quads,
+            &ul1.grades,
+            ul1.direct_ndc,
+            &ul1.merges,
+            &ul1.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: true,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("bake mat_prefix");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul1_px = read_buf(&underlay_buf);
+
+    // Frame 2: icon scrolls from scene y=20..44 to y=60..84; partial damage
+    // covers only x=136..224 (bottom-up target y=H-88..H-16). Left static icon
+    // is outside partial damage and must survive intact!
+    let mut ref2 = build_scene(60.0);
+    ref2.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            2,
+            &ref_target,
+            &ref2.draws,
+            &ref2.glasses,
+            &ref2.flat_overlays,
+            Some(&ref2.flat_covers),
+            &ref2.clips,
+            &ref2.edges,
+            &ref2.shapes,
+            &ref2.grad_stops,
+            &ref2.tex_quads,
+            &ref2.grades,
+            ref2.direct_ndc,
+            &ref2.merges,
+            &ref2.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref2");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref2_px = read_buf(&ref_buf);
+
+    let mut ul2 = build_scene(60.0);
+    ul2.ensure_flat_covers((W, H));
+    // Notice Step 1's material is below `split_step = 2` and `bake = false`:
+    // clear its frost to prove `submit_with_shapes_and_bands` skips steps `< 2`
+    // completely without touching or requiring their materials.
+    if let Step::Material(m) = &mut ul2.steps[1] {
+        m.frost = None;
+        m.fresh = false;
+    }
+    let partial_area = [136, (H - 88) as i32, 224, (H - 16) as i32];
+    let done = frame
+        .submit_with_shapes_and_bands(
+            3,
+            &overlay_img,
+            &ul2.draws,
+            &ul2.glasses,
+            &ul2.flat_overlays,
+            Some(&ul2.flat_covers),
+            &ul2.clips,
+            &ul2.edges,
+            &ul2.shapes,
+            &ul2.grad_stops,
+            &ul2.tex_quads,
+            &ul2.grades,
+            ul2.direct_ndc,
+            &ul2.merges,
+            &ul2.steps,
+            &[],
+            &[],
+            partial_area,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 2,
+                bake: false,
+            }),
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("partial overlay over mat_prefix underlay");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ul2_px = read_buf(&underlay_buf);
+    let ov2_px = read_buf(&overlay_buf);
+    assert_eq!(ul1_px, ul2_px, "bake=false must leave mat_prefix underlay untouched");
+    // Old icon position cleared back to transparent, static left icon preserved!
+    assert_eq!(ov2_px[(28 * W + 160) as usize], [0, 0, 0, 0]);
+    assert_eq!(ov2_px[(24 * W + 30) as usize][3], 255);
+    let comp2 = composite_over(&ul2_px, &ov2_px);
+    let max_diff = ref2_px
+        .iter()
+        .zip(&comp2)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "mat_prefix underlay + partial-damage overlay must match composed reference (max_diff={max_diff})"
+    );
+}
+
+/// Regression test for QS shade glass glitches over a hardware underlay plane:
+/// 1. When a target-sampling frost (such as a full-screen frosted shade
+///    backdrop above a wallpaper underlay) triggers a `backdrop` pass ending at
+///    `backdrop_last`, chained frosts at `idx >= backdrop_last` (QS tiles and
+///    action buttons) must still be dispatched before drawing into the overlay.
+/// 2. When a full-screen frosted shade sits inside the underlay (`split_step`)
+///    and a shape overlaps one foreground tile (triggering `backdrop` copied
+///    from the baked underlay), both that tile and later `DirectFrostSource`
+///    tiles at `idx >= backdrop_last` must match single-pass composition on
+///    both `bake = true` and `bake = false` frames.
+#[test]
+#[ignore = "needs a GPU"]
+fn hardware_underlay_backdrop_runs_trailing_chained_and_direct_source_frosts() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("gpu");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let whole = [0, 0, W as i32, H as i32];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+
+    let mut wp_buf = allocate(&gbm);
+    fill_with(&mut wp_buf, |x, y| {
+        let stripe = ((x / 16) + (y / 16)) % 2 == 0;
+        [
+            if stripe { 220 } else { 35 },
+            ((x * 200) / W) as u8,
+            ((y * 220) / H) as u8,
+            255,
+        ]
+    });
+    let wp_img = gpu
+        .import(&wp_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("import wallpaper");
+
+    let ref_buf = allocate(&gbm);
+    let ref_target = gpu
+        .import(&ref_buf.export().unwrap(), Usage::Target, None)
+        .expect("import ref target");
+    let mut underlay_buf = allocate(&gbm);
+    let underlay_img = gpu
+        .import(&underlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import underlay target");
+    let mut backdrop_buf = allocate(&gbm);
+    let backdrop_img = gpu
+        .import(&backdrop_buf.export().unwrap(), Usage::Target, None)
+        .expect("import backdrop target");
+    let mut overlay_buf = allocate(&gbm);
+    let overlay_img = gpu
+        .import(&overlay_buf.export().unwrap(), Usage::Target, None)
+        .expect("import overlay target");
+    fill_with(&mut underlay_buf, |_, _| [0, 0, 0, 255]);
+    fill_with(&mut backdrop_buf, |_, _| [255, 0, 255, 255]);
+    fill_with(&mut overlay_buf, |_, _| [0, 0, 0, 0]);
+
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H as usize {
+                for x in 0..W as usize {
+                    let o = y * stride + x * 4;
+                    out.push([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+                }
+            }
+            out
+        })
+        .expect("map")
+    };
+    let composite_over = |ul: &[[u8; 4]], ov: &[[u8; 4]]| -> Vec<[u8; 4]> {
+        ul.iter()
+            .zip(ov)
+            .map(|(u, o)| {
+                let a = f32::from(o[3]) / 255.0;
+                let inv = 1.0 - a;
+                let mix = |oc: u8, uc: u8| -> u8 {
+                    (f32::from(oc) + f32::from(uc) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                [mix(o[0], u[0]), mix(o[1], u[1]), mix(o[2], u[2]), 255]
+            })
+            .collect()
+    };
+
+    let make_glass_step = |staged: &mut super::Staged,
+                           rect: [f32; 4],
+                           sigma: f32,
+                           radii: [[f32; 2]; 4],
+                           tint: u32,
+                           tint_strength: f32| {
+        let mut mat_desc = record::tests::glass_material(rect, radii);
+        mat_desc.sigma = [sigma, sigma];
+        if radii == [[0.0; 2]; 4] {
+            mat_desc.glass = None;
+        } else if let Some(g) = mat_desc.glass.as_mut() {
+            g.tint = tint;
+            g.tint_strength = tint_strength;
+        }
+        let mut mat = record::material(
+            &mat_desc,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("material")
+        .expect("visible material");
+        let frost = Arc::new(Frost::new(&gpu, mat.plan).expect("frost"));
+        mat.glass.place_frost(&mat.plan, frost.last_storage());
+        staged.push_material(mat, None, None, None, None);
+        if let Some(Step::Material(m)) = staged.steps.last_mut() {
+            m.frost = Some(frost);
+            m.fresh = true;
+        }
+    };
+
+    // Scene A:
+    //   step 0: wallpaper TexQuad (underlay split = 1)
+    //   step 1: full-screen frosted shade backdrop (target-sampling frost -> triggers `backdrop`, `backdrop_last = 2`)
+    //   step 2: QS tile 1 (chained off step 1, idx 2 >= backdrop_last!)
+    //   step 3: bottom action button (chained off step 1, idx 3 >= backdrop_last!)
+    let build_scene_a = || {
+        let mut staged = empty_staged(1);
+        staged.direct_ndc = direct_ndc;
+        staged.output_from_scene = output_from_scene;
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xCC01,
+        });
+        make_glass_step(
+            &mut staged,
+            [0.0, 0.0, W as f32, H as f32],
+            12.0,
+            [[0.0; 2]; 4],
+            0x5810_1824,
+            0.35,
+        );
+        make_glass_step(
+            &mut staged,
+            [24.0, 20.0, 112.0, 92.0],
+            12.0,
+            [[12.0, 12.0]; 4],
+            0x6624_2838,
+            0.4,
+        );
+        make_glass_step(
+            &mut staged,
+            [160.0, 44.0, 224.0, 108.0],
+            12.0,
+            [[32.0, 32.0]; 4],
+            0x7230_2428,
+            0.45,
+        );
+        staged
+    };
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+    let mut ref_a = build_scene_a();
+    ref_a.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            1,
+            &ref_target,
+            &ref_a.draws,
+            &ref_a.glasses,
+            &ref_a.flat_overlays,
+            Some(&ref_a.flat_covers),
+            &ref_a.clips,
+            &ref_a.edges,
+            &ref_a.shapes,
+            &ref_a.grad_stops,
+            &ref_a.tex_quads,
+            &ref_a.grades,
+            ref_a.direct_ndc,
+            &ref_a.merges,
+            &ref_a.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref A");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref_a_px = read_buf(&ref_buf);
+
+    let mut ul_a = build_scene_a();
+    crate::plan_direct_source_frosts_from(&mut ul_a, (W, H), Some((1, &underlay_img)));
+    crate::plan_chained_frosts_from(&mut ul_a, (W, H), 1);
+    assert!(
+        matches!(&ul_a.steps[1], Step::Material(m) if m.direct_source.is_some()),
+        "shade backdrop directly over underlay must use direct_source unless blocked"
+    );
+    // Force step 1 to target-sampling (as happens when home-screen icons sit
+    // between wallpaper underlay and the full-screen shade backdrop), keeping
+    // steps 2 and 3 chained off step 1 (`idx >= backdrop_last`).
+    if let Step::Material(m) = &mut ul_a.steps[1] {
+        m.direct_source = None;
+    }
+    assert!(
+        matches!(&ul_a.steps[2], Step::Material(m) if m.chain_from.is_some()),
+        "QS tile must chain off shade backdrop"
+    );
+    assert!(
+        matches!(&ul_a.steps[3], Step::Material(m) if m.chain_from.is_some()),
+        "bottom button must chain off shade backdrop"
+    );
+    ul_a.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            2,
+            &overlay_img,
+            &ul_a.draws,
+            &ul_a.glasses,
+            &ul_a.flat_overlays,
+            Some(&ul_a.flat_covers),
+            &ul_a.clips,
+            &ul_a.edges,
+            &ul_a.shapes,
+            &ul_a.grad_stops,
+            &ul_a.tex_quads,
+            &ul_a.grades,
+            ul_a.direct_ndc,
+            &ul_a.merges,
+            &ul_a.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            Some(crate::device::UnderlayPass {
+                image: &underlay_img,
+                split_step: 1,
+                bake: true,
+            }),
+            Some((&backdrop_img, whole)),
+            None,
+            &[],
+            None,
+        )
+        .expect("underlay A with backdrop + trailing chained frosts");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let comp_a = composite_over(&read_buf(&underlay_buf), &read_buf(&overlay_buf));
+    let max_diff_a = ref_a_px
+        .iter()
+        .zip(&comp_a)
+        .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff_a <= 3,
+        "trailing chained QS tiles and buttons after backdrop_last must match composed reference (max_diff={max_diff_a})"
+    );
+
+    // Scene B:
+    //   step 0: wallpaper TexQuad
+    //   step 1: full-screen frosted shade backdrop (underlay split = 2!)
+    //   step 2: shape overlapping QS tile 1 (forces tile 1 to sample `backdrop` copied from underlay!)
+    //   step 3: QS tile 1 (target-sampling via `backdrop`, `backdrop_last = 4`)
+    //   step 4: QS tile 2 / bottom button (`DirectFrostSource` on `underlay_img`, idx 4 >= backdrop_last!)
+    let build_scene_b = || {
+        let mut staged = empty_staged(1);
+        staged.direct_ndc = direct_ndc;
+        staged.output_from_scene = output_from_scene;
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xCC02,
+        });
+        make_glass_step(
+            &mut staged,
+            [0.0, 0.0, W as f32, H as f32],
+            12.0,
+            [[0.0; 2]; 4],
+            0x5810_1824,
+            0.35,
+        );
+        // Translucent accent shape sitting above split=2 and overlapping tile 1.
+        staged.shapes.push(record::Shape::rect(
+            [16.0, 12.0, 120.0, 48.0],
+            [0.85, 0.3, 0.1, 0.5],
+            false,
+        ));
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+        make_glass_step(
+            &mut staged,
+            [24.0, 24.0, 112.0, 96.0],
+            8.0,
+            [[12.0, 12.0]; 4],
+            0x6624_2838,
+            0.4,
+        );
+        make_glass_step(
+            &mut staged,
+            [160.0, 44.0, 224.0, 108.0],
+            8.0,
+            [[32.0, 32.0]; 4],
+            0x7230_2428,
+            0.45,
+        );
+        staged
+    };
+
+    let mut ref_b = build_scene_b();
+    ref_b.ensure_flat_covers((W, H));
+    let done = frame
+        .submit_with_shapes_and_bands(
+            3,
+            &ref_target,
+            &ref_b.draws,
+            &ref_b.glasses,
+            &ref_b.flat_overlays,
+            Some(&ref_b.flat_covers),
+            &ref_b.clips,
+            &ref_b.edges,
+            &ref_b.shapes,
+            &ref_b.grad_stops,
+            &ref_b.tex_quads,
+            &ref_b.grades,
+            ref_b.direct_ndc,
+            &ref_b.merges,
+            &ref_b.steps,
+            &[],
+            &[],
+            whole,
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("ref B");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    let ref_b_px = read_buf(&ref_buf);
+
+    for (pass_idx, bake) in [(4u64, true), (5u64, false)] {
+        let mut ul_b = build_scene_b();
+        crate::plan_direct_source_frosts_from(&mut ul_b, (W, H), Some((2, &underlay_img)));
+        assert!(
+            matches!(&ul_b.steps[3], Step::Material(m) if m.direct_source.is_none()),
+            "tile 1 overlapped by shape must use backdrop"
+        );
+        assert!(
+            matches!(&ul_b.steps[4], Step::Material(m) if m.direct_source.is_some()),
+            "tile 2 unblocked above underlay must use direct_source at idx >= backdrop_last"
+        );
+        let tile1_reads = match &ul_b.steps[3] {
+            Step::Material(m) => m.plan.region,
+            _ => unreachable!(),
+        };
+        if !bake && let Step::Material(m) = &mut ul_b.steps[1] {
+            // Confirm `bake = false` never touches steps below `split_step` even
+            // when `backdrop` runs (via underlay copy).
+            m.frost = None;
+            m.fresh = false;
+        }
+        ul_b.ensure_flat_covers((W, H));
+        let done = frame
+            .submit_with_shapes_and_bands(
+                pass_idx,
+                &overlay_img,
+                &ul_b.draws,
+                &ul_b.glasses,
+                &ul_b.flat_overlays,
+                Some(&ul_b.flat_covers),
+                &ul_b.clips,
+                &ul_b.edges,
+                &ul_b.shapes,
+                &ul_b.grad_stops,
+                &ul_b.tex_quads,
+                &ul_b.grades,
+                ul_b.direct_ndc,
+                &ul_b.merges,
+                &ul_b.steps,
+                &[],
+                &[],
+                whole,
+                None,
+                0,
+                None,
+                Some(crate::device::UnderlayPass {
+                    image: &underlay_img,
+                    split_step: 2,
+                    bake,
+                }),
+                Some((&backdrop_img, tile1_reads)),
+                None,
+                &[],
+                None,
+            )
+            .expect("underlay B with backdrop copy + trailing direct_source");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        let comp_b = composite_over(&read_buf(&underlay_buf), &read_buf(&overlay_buf));
+        let max_diff_b = ref_b_px
+            .iter()
+            .zip(&comp_b)
+            .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff_b <= 1,
+            "mat_prefix underlay + backdrop copy + trailing direct_source must match reference (bake={bake}, max_diff={max_diff_b})"
+        );
+    }
+}
+
+/// Regression test for the Quick Settings tiles' glass while the shade's water
+/// reveal runs: the tiles' `BackdropGroup` leader is the pager's zero-draw
+/// anchor, whose fresh group frost chains off the full-screen shade frost
+/// below. The cull after frosts used to drop that anchor step because its
+/// frost does not read the target, so the frost was never made while the
+/// tiles drew it (and the cache kept it as made) until the underlay bake made
+/// the anchor read the target again. The anchor must stay, and the tiles must
+/// match a frame where the anchor's frost reads the target.
+#[test]
+#[ignore = "needs a GPU"]
+fn chained_group_anchor_survives_the_cull() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("gpu");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let whole = [0, 0, W as i32, H as i32];
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+
+    let mut wp_buf = allocate(&gbm);
+    fill_with(&mut wp_buf, |x, y| {
+        let stripe = ((x / 16) + (y / 16)) % 2 == 0;
+        [
+            if stripe { 220 } else { 35 },
+            ((x * 200) / W) as u8,
+            ((y * 220) / H) as u8,
+            255,
+        ]
+    });
+    let wp_img = gpu
+        .import(&wp_buf.export().unwrap(), Usage::Sampled, None)
+        .expect("import wallpaper");
+    let ref_buf = allocate(&gbm);
+    let ref_target = gpu
+        .import(&ref_buf.export().unwrap(), Usage::Target, None)
+        .expect("import ref target");
+    let out_buf = allocate(&gbm);
+    let out_target = gpu
+        .import(&out_buf.export().unwrap(), Usage::Target, None)
+        .expect("import target");
+    let read_buf = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H as usize {
+                for x in 0..W as usize {
+                    let o = y * stride + x * 4;
+                    out.push([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+                }
+            }
+            out
+        })
+        .expect("map")
+    };
+
+    const GROUP: i64 = 77;
+    let push_glass = |staged: &mut super::Staged,
+                      rect: [f32; 4],
+                      radii: [[f32; 2]; 4],
+                      group: Option<i64>,
+                      anchor: bool| {
+        let mut desc = record::tests::glass_material(rect, radii);
+        desc.sigma = [12.0, 12.0];
+        if radii == [[0.0; 2]; 4] {
+            desc.glass = None;
+        } else if let Some(g) = desc.glass.as_mut() {
+            g.tint = 0x6624_2838;
+            g.tint_strength = 0.4;
+        }
+        let mut draw = record::material(
+            &desc,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("material")
+        .expect("visible material");
+        if anchor {
+            draw.glass.set_anchor();
+        }
+        staged.push_material(draw, None, group, None, None);
+    };
+    // step 0: wallpaper
+    // step 1: full-screen shade frost (r0)
+    // step 2: the pager's zero-draw anchor, leader of the tiles' group (r1)
+    // steps 3, 4: two tiles sharing the anchor's frost (r2, r3)
+    let build = || {
+        let mut staged = empty_staged(1);
+        staged.direct_ndc = direct_ndc;
+        staged.output_from_scene = output_from_scene;
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&wp_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0xCC02,
+        });
+        push_glass(&mut staged, [0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4], None, false);
+        push_glass(&mut staged, [16.0, 12.0, 240.0, 116.0], [[0.0; 2]; 4], Some(GROUP), true);
+        push_glass(&mut staged, [24.0, 20.0, 112.0, 92.0], [[12.0, 12.0]; 4], Some(GROUP), false);
+        push_glass(&mut staged, [144.0, 28.0, 232.0, 108.0], [[24.0, 24.0]; 4], Some(GROUP), false);
+        let state = super::State::default();
+        super::SceneComposer::resolve_frosts(&state, &gpu, &mut staged, (W, H), 0, &[])
+            .expect("resolve frosts");
+        staged
+    };
+    let anchor_step = |staged: &super::Staged| -> Option<usize> {
+        staged.steps.iter().position(
+            |step| matches!(step, Step::Material(m) if staged.glasses[m.record as usize].is_anchor()),
+        )
+    };
+    let submit = |frame: &mut Frame, seq: u64, target: &Arc<Image>, staged: &super::Staged| {
+        let done = frame
+            .submit_with_shapes_and_bands(
+                seq,
+                target,
+                &staged.draws,
+                &staged.glasses,
+                &staged.flat_overlays,
+                Some(&staged.flat_covers),
+                &staged.clips,
+                &staged.edges,
+                &staged.shapes,
+                &staged.grad_stops,
+                &staged.tex_quads,
+                &staged.grades,
+                staged.direct_ndc,
+                &staged.merges,
+                &staged.steps,
+                &[],
+                &[],
+                whole,
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+    };
+
+    let mut frame = Frame::new(&gpu).expect("frame");
+    // Reference: the anchor's frost reads the target.
+    let mut reference = build();
+    let anchor = anchor_step(&reference).expect("anchor step");
+    assert!(
+        matches!(&reference.steps[anchor], Step::Material(m) if m.fresh && m.frost.is_some()),
+        "the anchor leads the group and makes its frost"
+    );
+    for step in &reference.steps[anchor + 1..] {
+        assert!(
+            matches!(step, Step::Material(m) if m.shared_with_leader.is_some() && !m.fresh),
+            "the tiles share the anchor's frost"
+        );
+    }
+    reference.ensure_flat_covers((W, H));
+    submit(&mut frame, 1, &ref_target, &reference);
+    let ref_px = read_buf(&ref_buf);
+
+    // The frame as the composer plans it: the anchor chains off the shade.
+    let mut staged = build();
+    crate::plan_direct_source_frosts_from(&mut staged, (W, H), None);
+    crate::plan_chained_frosts_from(&mut staged, (W, H), 0);
+    let anchor = anchor_step(&staged).expect("anchor step");
+    assert!(
+        matches!(&staged.steps[anchor], Step::Material(m) if m.chain_from.is_some()),
+        "the anchor's frost chains off the shade's"
+    );
+    super::cull_after_frosts(&mut staged, (W, H));
+    assert!(
+        anchor_step(&staged).is_some(),
+        "the cull keeps a fresh chained anchor: the tiles draw its frost"
+    );
+    staged.ensure_flat_covers((W, H));
+    submit(&mut frame, 2, &out_target, &staged);
+    let out_px = read_buf(&out_buf);
+
+    // Compare inside the tiles, where their glass samples the group frost.
+    let mut max_diff = 0u8;
+    for rect in [[24, 20, 112, 92], [144, 28, 232, 108]] {
+        for y in rect[1] + 4..rect[3] - 4 {
+            for x in rect[0] + 4..rect[2] - 4 {
+                let i = (y * W as i32 + x) as usize;
+                for c in 0..3 {
+                    max_diff = max_diff.max(ref_px[i][c].abs_diff(out_px[i][c]));
+                }
+            }
+        }
+    }
+    assert!(
+        max_diff <= 3,
+        "tiles sharing a chained anchor's frost must match the reference (max_diff={max_diff})"
+    );
 }

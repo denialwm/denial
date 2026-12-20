@@ -1,13 +1,14 @@
 import '../../local_apps/local_flutter_application.dart';
 import 'desktop_app.dart';
 
-enum HomeGridItemType { clock, app, folder }
+enum HomeGridItemType { clock, app, folder, widget }
 
 /// Home keeps one layout for each orientation, so arranging one never
 /// rearranges the other.
 enum HomeOrientation { portrait, landscape }
 
-/// One saved grid slot. A folder lists its applications in [children].
+/// One saved grid slot. A folder lists its applications in [children]. A
+/// widget carries its shared [instanceId], [providerId], and [widgetKind].
 class HomeLayoutSlot {
   const HomeLayoutSlot({
     required this.id,
@@ -15,6 +16,9 @@ class HomeLayoutSlot {
     this.rowSpan,
     this.name,
     this.children,
+    this.instanceId,
+    this.providerId,
+    this.widgetKind,
   });
 
   /// The saved form of [item].
@@ -30,6 +34,14 @@ class HomeLayoutSlot {
       name: item.folderName,
       children: [for (final app in item.folderApps) app.id],
     ),
+    HomeGridItemType.widget => HomeLayoutSlot(
+      id: item.id,
+      colSpan: item.colSpan,
+      rowSpan: item.rowSpan,
+      instanceId: item.widgetInstanceId,
+      providerId: item.widgetProviderId,
+      widgetKind: item.widgetKind,
+    ),
   };
 
   final String id;
@@ -37,6 +49,9 @@ class HomeLayoutSlot {
   final int? rowSpan;
   final String? name;
   final List<String>? children;
+  final String? instanceId;
+  final String? providerId;
+  final String? widgetKind;
 }
 
 class HomeGridItem {
@@ -49,6 +64,13 @@ class HomeGridItem {
     this.localApp,
     this.folderName,
     this.folderApps = const <HomeGridItem>[],
+    this.widgetInstanceId,
+    this.widgetProviderId,
+    this.widgetKind,
+    this.widgetMinColSpan = 1,
+    this.widgetMaxColSpan = largestColSpan,
+    this.widgetMinRowSpan = 1,
+    this.widgetMaxRowSpan = largestRowSpan,
   });
 
   factory HomeGridItem.clock({
@@ -101,8 +123,39 @@ class HomeGridItem {
     );
   }
 
+  factory HomeGridItem.widget({
+    required String instanceId,
+    required String providerId,
+    required String kind,
+    int colSpan = 2,
+    int rowSpan = 1,
+    int minColSpan = 1,
+    int maxColSpan = largestColSpan,
+    int minRowSpan = 1,
+    int maxRowSpan = largestRowSpan,
+  }) {
+    final safeMinCol = minColSpan.clamp(1, largestColSpan).toInt();
+    final safeMaxCol = maxColSpan.clamp(safeMinCol, largestColSpan).toInt();
+    final safeMinRow = minRowSpan.clamp(1, largestRowSpan).toInt();
+    final safeMaxRow = maxRowSpan.clamp(safeMinRow, largestRowSpan).toInt();
+    return HomeGridItem._(
+      type: HomeGridItemType.widget,
+      id: '$widgetIdPrefix$instanceId',
+      colSpan: colSpan.clamp(safeMinCol, safeMaxCol).toInt(),
+      rowSpan: rowSpan.clamp(safeMinRow, safeMaxRow).toInt(),
+      widgetInstanceId: instanceId,
+      widgetProviderId: providerId,
+      widgetKind: kind,
+      widgetMinColSpan: safeMinCol,
+      widgetMaxColSpan: safeMaxCol,
+      widgetMinRowSpan: safeMinRow,
+      widgetMaxRowSpan: safeMaxRow,
+    );
+  }
+
   static const String clockId = 'widget:clock';
   static const String folderIdPrefix = 'folder:';
+  static const String widgetIdPrefix = 'extwidget:';
 
   static const int defaultClockColSpan = 2;
   static const int defaultClockRowSpan = 1;
@@ -112,8 +165,8 @@ class HomeGridItem {
   static const int clockMaxRowSpan = 3;
 
   /// The largest span of any item. Cell lookups search no further back.
-  static const int largestColSpan = clockMaxColSpan;
-  static const int largestRowSpan = clockMaxRowSpan;
+  static const int largestColSpan = 14;
+  static const int largestRowSpan = 16;
 
   final HomeGridItemType type;
   final String id;
@@ -123,28 +176,86 @@ class HomeGridItem {
   final LocalFlutterApplication? localApp;
   final String? folderName;
   final List<HomeGridItem> folderApps;
+  final String? widgetInstanceId;
+  final String? widgetProviderId;
+  final String? widgetKind;
+  final int widgetMinColSpan;
+  final int widgetMaxColSpan;
+  final int widgetMinRowSpan;
+  final int widgetMaxRowSpan;
 
   bool get isApp => type == HomeGridItemType.app;
   bool get isFolder => type == HomeGridItemType.folder;
-  bool get resizable => type == HomeGridItemType.clock;
+  bool get isWidget => type == HomeGridItemType.widget;
+  bool get resizable =>
+      type == HomeGridItemType.clock || type == HomeGridItemType.widget;
 
   /// The applications this item launches: itself, or a folder's contents.
   Iterable<HomeGridItem> get apps => switch (type) {
     HomeGridItemType.app => <HomeGridItem>[this],
     HomeGridItemType.folder => folderApps,
-    HomeGridItemType.clock => const <HomeGridItem>[],
+    HomeGridItemType.clock || HomeGridItemType.widget => const <HomeGridItem>[],
   };
 
-  int get minColSpan => resizable ? clockMinColSpan : 1;
-  int get maxColSpan => resizable ? clockMaxColSpan : 1;
-  int get minRowSpan => resizable ? clockMinRowSpan : 1;
-  int get maxRowSpan => resizable ? clockMaxRowSpan : 1;
+  int get minColSpan => switch (type) {
+    HomeGridItemType.clock => clockMinColSpan,
+    HomeGridItemType.widget => widgetMinColSpan,
+    HomeGridItemType.app || HomeGridItemType.folder => 1,
+  };
+  int get maxColSpan => switch (type) {
+    HomeGridItemType.clock => clockMaxColSpan,
+    HomeGridItemType.widget => widgetMaxColSpan,
+    HomeGridItemType.app || HomeGridItemType.folder => 1,
+  };
+  int get minRowSpan => switch (type) {
+    HomeGridItemType.clock => clockMinRowSpan,
+    HomeGridItemType.widget => widgetMinRowSpan,
+    HomeGridItemType.app || HomeGridItemType.folder => 1,
+  };
+  int get maxRowSpan => switch (type) {
+    HomeGridItemType.clock => clockMaxRowSpan,
+    HomeGridItemType.widget => widgetMaxRowSpan,
+    HomeGridItemType.app || HomeGridItemType.folder => 1,
+  };
 
   HomeGridItem resize({required int colSpan, required int rowSpan}) {
     if (!resizable) {
       return this;
     }
+    if (type == HomeGridItemType.widget) {
+      return HomeGridItem.widget(
+        instanceId: widgetInstanceId!,
+        providerId: widgetProviderId!,
+        kind: widgetKind!,
+        colSpan: colSpan,
+        rowSpan: rowSpan,
+        minColSpan: widgetMinColSpan,
+        maxColSpan: widgetMaxColSpan,
+        minRowSpan: widgetMinRowSpan,
+        maxRowSpan: widgetMaxRowSpan,
+      );
+    }
     return HomeGridItem.clock(colSpan: colSpan, rowSpan: rowSpan);
+  }
+
+  HomeGridItem withWidgetSpanBounds({
+    required int minColSpan,
+    required int maxColSpan,
+    required int minRowSpan,
+    required int maxRowSpan,
+  }) {
+    assert(isWidget);
+    return HomeGridItem.widget(
+      instanceId: widgetInstanceId!,
+      providerId: widgetProviderId!,
+      kind: widgetKind!,
+      colSpan: colSpan,
+      rowSpan: rowSpan,
+      minColSpan: minColSpan,
+      maxColSpan: maxColSpan,
+      minRowSpan: minRowSpan,
+      maxRowSpan: maxRowSpan,
+    );
   }
 
   HomeGridItem withFolder({String? name, List<HomeGridItem>? apps}) {

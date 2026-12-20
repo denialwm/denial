@@ -4,6 +4,7 @@ export 'src/input/input_layout.dart'
         InputEdge,
         InputEdgeSwipeRegion,
         InputLayoutSnapshot,
+        InputWidgetRegion,
         InputWindowRegion;
 export 'src/input/shell_interaction_registry.dart'
     show
@@ -23,3 +24,4 @@ export 'src/input/shell_outside_press.dart'
         ShellClientPointerPresses,
         ShellOutsidePressScope,
         shellClientPointerPressesProvider;
+export 'src/input/shell_text_field_keyboard.dart' show ShellTextFieldKeyboard;

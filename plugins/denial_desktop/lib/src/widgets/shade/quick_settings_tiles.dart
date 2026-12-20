@@ -962,7 +962,7 @@ class _TilePour extends ChangeNotifier {
 
   _PourPhase _phaseNow() {
     final level = this.level;
-    return _PourPhase(dry: level < 1, wet: level > 0 || surface.abs() > 0.5);
+    return _PourPhase(dry: level < 1, wet: level > 0);
   }
 
   /// The liquid moved: drops the kept surface and tells the clippers, the
@@ -1079,6 +1079,8 @@ class _TilePour extends ChangeNotifier {
         ? 1 / 120
         : ((elapsed - _last).inMicroseconds / 1e6).clamp(0.0, 1 / 30);
     _last = elapsed;
+    final prevLevel = level;
+    final prevPhase = phase.value;
     _time += dt;
     _level.step(dt);
     _slack.step(dt);
@@ -1088,14 +1090,23 @@ class _TilePour extends ChangeNotifier {
       (_level.velocity - _slack.velocity) * _height * 0.6,
     );
     _surface.step(dt);
-    _moved();
-    if (_level.resting(0.0005) &&
-        _slack.resting(0.0005) &&
-        _surface.resting(0.05)) {
+    final nextLevel = level;
+    final visibleSurface = nextLevel > 0 && nextLevel < 1;
+    final levelResting = _level.resting(0.002) && _slack.resting(0.002);
+    if (levelResting && (!visibleSurface || _surface.resting(0.05))) {
       _level.settle();
       _slack.settle();
       _surface.settle();
       _ticker.stop();
+      if (visibleSurface || level != prevLevel || _phaseNow() != prevPhase) {
+        _moved();
+      }
+      return;
+    }
+    // A full or empty tile shows no surface wave (calm == 0), so skip
+    // repaints while consecutive frames stay clamped to the same end.
+    final nowPhase = _phaseNow();
+    if (visibleSurface || nextLevel != prevLevel || nowPhase != prevPhase) {
       _moved();
     }
   }
@@ -1152,15 +1163,19 @@ class _TileSurfacePainter extends CustomPainter {
       Radius.circular(math.min(radius, size.shortestSide / 2)),
     );
     final level = pour.level;
-    if (level < 1) canvas.drawRRect(shape, Paint()..color = colors.off);
-    if (level > 0 || pour.surface.abs() > 0.5) {
-      canvas.save();
-      canvas.clipRRect(shape);
-      canvas.drawPath(
-        pour.region(size, liquid: true),
-        Paint()..color = colors.on,
-      );
-      canvas.restore();
+    if (level >= 1) {
+      canvas.drawRRect(shape, Paint()..color = colors.on);
+    } else {
+      canvas.drawRRect(shape, Paint()..color = colors.off);
+      if (level > 0) {
+        canvas.save();
+        canvas.clipRRect(shape);
+        canvas.drawPath(
+          pour.region(size, liquid: true),
+          Paint()..color = colors.on,
+        );
+        canvas.restore();
+      }
     }
     final border = Color.lerp(
       colors.offBorder ?? colors.off.withValues(alpha: 0),
@@ -1286,9 +1301,9 @@ class _ShadeActionsState extends State<ShadeActions>
   static const Duration _transitionDuration = Duration(milliseconds: 340);
   static const double _exitScale = 0.72;
 
-  late final AnimationController _controller = AnimationController(
+  late final AnimationController _controller = MotionController(
     vsync: this,
-    duration: _transitionDuration,
+    duration: Motion.scaled(_transitionDuration),
     value: widget.editing ? 1.0 : 0.0,
   );
 
@@ -1330,18 +1345,24 @@ class _ShadeActionsState extends State<ShadeActions>
     required double raw,
     required bool entering,
     required bool interactive,
-    required Widget child,
+    required String label,
+    required IconData icon,
+    bool primary = false,
+    required VoidCallback? onPressed,
   }) {
     if (raw <= 0.0) {
       return const SizedBox.square(dimension: 36);
     }
     final (opacity, scale) = _shape(raw, entering: entering);
-    Widget built = child;
+    Widget built = _RoundButton(
+      label: label,
+      icon: icon,
+      primary: primary,
+      opacity: opacity.clamp(0.0, 1.0),
+      onPressed: onPressed,
+    );
     if (scale != 1.0) {
       built = Transform.scale(scale: scale, child: built);
-    }
-    if (opacity < 1.0) {
-      built = Opacity(opacity: opacity.clamp(0.0, 1.0), child: built);
     }
     if (!interactive) {
       built = IgnorePointer(child: ExcludeSemantics(child: built));
@@ -1352,28 +1373,6 @@ class _ShadeActionsState extends State<ShadeActions>
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final settingsButton = _RoundButton(
-      label: l10n.settingsShortcutActionOpenSettings,
-      icon: Icons.settings_rounded,
-      onPressed: widget.onOpenSettings,
-    );
-    final editButton = _RoundButton(
-      label: l10n.settingsShortcutInputCategoryEditing,
-      icon: Icons.edit_rounded,
-      onPressed: widget.onEdit,
-    );
-    final powerButton = _RoundButton(
-      label: l10n.desktopOpenPowerControls,
-      icon: Icons.power_settings_new_rounded,
-      onPressed: widget.onOpenPower,
-    );
-    final saveButton = _RoundButton(
-      label: l10n.lockEditorDone,
-      icon: Icons.check_rounded,
-      primary: true,
-      onPressed: widget.onSave,
-    );
-
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) {
@@ -1406,21 +1405,27 @@ class _ShadeActionsState extends State<ShadeActions>
                     raw: settingsRaw,
                     entering: !toEdit,
                     interactive: normalInteractive,
-                    child: settingsButton,
+                    label: l10n.settingsShortcutActionOpenSettings,
+                    icon: Icons.settings_rounded,
+                    onPressed: widget.onOpenSettings,
                   ),
                   const SizedBox(width: 12),
                   _animatedButton(
                     raw: editRaw,
                     entering: !toEdit,
                     interactive: normalInteractive,
-                    child: editButton,
+                    label: l10n.settingsShortcutInputCategoryEditing,
+                    icon: Icons.edit_rounded,
+                    onPressed: widget.onEdit,
                   ),
                   const SizedBox(width: 12),
                   _animatedButton(
                     raw: powerRaw,
                     entering: !toEdit,
                     interactive: normalInteractive,
-                    child: powerButton,
+                    label: l10n.desktopOpenPowerControls,
+                    icon: Icons.power_settings_new_rounded,
+                    onPressed: widget.onOpenPower,
                   ),
                 ],
               ),
@@ -1429,7 +1434,10 @@ class _ShadeActionsState extends State<ShadeActions>
                   raw: saveRaw,
                   entering: toEdit,
                   interactive: saveInteractive,
-                  child: saveButton,
+                  label: l10n.lockEditorDone,
+                  icon: Icons.check_rounded,
+                  primary: true,
+                  onPressed: widget.onSave,
                 ),
             ],
           ),
@@ -1444,12 +1452,14 @@ class _RoundButton extends StatefulWidget {
     required this.label,
     required this.icon,
     this.primary = false,
+    this.opacity = 1.0,
     this.onPressed,
   });
 
   final String label;
   final IconData icon;
   final bool primary;
+  final double opacity;
   final VoidCallback? onPressed;
 
   @override
@@ -1465,27 +1475,34 @@ class _RoundButtonState extends State<_RoundButton> {
     final theme = ShellTheme.of(context);
     final accent = theme.accentPalette;
     final radius = theme.borderRadius(18);
+    final alpha = widget.opacity.clamp(0.0, 1.0);
+    Color fade(Color c) => alpha >= 1.0 ? c : c.withValues(alpha: c.a * alpha);
+    final fillColor = widget.primary
+        ? accent.primary
+        : theme.cardColor(context.shellColors.chip);
+    final borderColor = _focused
+        ? accent.primary
+        : widget.primary ||
+              theme.transparencyMode == ShellTransparencyMode.glass
+        ? null
+        : context.shellColors.hairlineSoft;
+    final iconColor = widget.primary
+        ? accent.onPrimary
+        : context.shellColors.panelText;
     final surface = DecoratedBox(
       decoration: BoxDecoration(
-        color: widget.primary
-            ? accent.primary
-            : theme.cardColor(context.shellColors.chip),
+        color: fade(fillColor),
         borderRadius: radius,
-        border: _focused
-            ? Border.all(color: accent.primary)
-            : widget.primary ||
-                  theme.transparencyMode == ShellTransparencyMode.glass
+        border: borderColor == null
             ? null
-            : Border.all(color: context.shellColors.hairlineSoft),
+            : Border.all(color: fade(borderColor)),
       ),
       child: SizedBox(
         width: 36,
         height: 36,
         child: Icon(
           widget.icon,
-          color: widget.primary
-              ? accent.onPrimary
-              : context.shellColors.panelText,
+          color: fade(iconColor),
           size: 20 * ShadeReferenceGeometry.inverseScaleOf(context),
         ),
       ),

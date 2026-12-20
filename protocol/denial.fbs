@@ -352,6 +352,8 @@ struct WireSize {
 //   bit 0: visible
 //   bit 1: hit-test disabled
 //   bit 2: compositor geometry is locked
+//   bit 3: shared touch with shell (delivers to client while Flutter observes;
+//          shell claims with WidgetRequest.ClaimTouch -> denial_widget_v1.cancel_touch)
 // Receivers ignore unknown input flag bits. A newer sender must not leave an
 // older compositor stuck on its previous input snapshot.
 struct InputWindowRegion {
@@ -563,6 +565,11 @@ table WindowSnapshot {
   // (absent IDs are removed). A full snapshot establishes/replaces the base.
   delta:bool;
   window_order:[ulong];
+  // Appended for wire compatibility. When widgets_included is true, widgets
+  // carries the complete list of tracked grid widgets (denial-widget-v1).
+  // When false on a window-only delta, receivers keep their previous widgets.
+  widgets:[WidgetDescription];
+  widgets_included:bool;
 }
 
 table DisplayOutput {
@@ -1097,6 +1104,148 @@ table PetRequest {
   velocity_y:double;
 }
 
+// Grid widgets embedded in the shell (denial-widget-v1).
+enum WidgetAxis : ubyte {
+  Vertical = 1,
+  Horizontal = 2
+}
+
+enum WidgetStatus : ubyte {
+  Loading = 0,
+  Ready = 1,
+  NeedsSetup = 2,
+  Unavailable = 3,
+  Gone = 4
+}
+
+enum WidgetState : ubyte {
+  Frozen = 0,
+  Live = 1
+}
+
+table WidgetGestureRegion {
+  axis:WidgetAxis = Vertical;
+  rect:WireRect;
+}
+
+table WidgetSize {
+  width:uint;
+  height:uint;
+}
+
+// Live compositor state for one placed grid widget instance.
+table WidgetDescription {
+  // Compositor-assigned stable numeric id used for input routing and scene sync.
+  widget_id:ulong;
+  // Stable shell/protocol UUID string matching denial-widget-v1 instance_id.
+  instance_id:string;
+  provider_id:string;
+  kind:string;
+  // Live attached wl_surface stable id (0 when detached/unmapped).
+  surface_id:ulong;
+  // Active texture id to paint: live surface texture or compositor retained snapshot texture (0 if none).
+  texture_id:ulong;
+  width:uint;
+  height:uint;
+  surface_width:double;
+  surface_height:double;
+  texture_source_x:double;
+  texture_source_y:double;
+  texture_source_width:double;
+  texture_source_height:double;
+  transform:uint;
+  scale_120:uint = 120;
+  surfaces:[SurfaceLayer];
+  status:WidgetStatus = Loading;
+  // Bit 0: time_sensitive, bit 1: reconfigurable.
+  status_flags:uint;
+  // True when texture_id comes from an attached live wl_surface.
+  live_surface:bool;
+  // True when the backing provider source is connected.
+  source_connected:bool;
+  // Committed gesture regions in surface-local logical coordinates.
+  gesture_regions:[WidgetGestureRegion];
+  // Path to the 0600 PNG snapshot on disk when available and not time_sensitive.
+  snapshot_path:string;
+  // Monotonic counter bumped whenever the on-disk snapshot is replaced.
+  snapshot_generation:ulong;
+}
+
+table WidgetInstanceSpec {
+  instance_id:string;
+  provider_id:string;
+  kind:string;
+  width:uint;
+  height:uint;
+  sizes:[WidgetSize];
+  state:WidgetState = Frozen;
+  appearance_flags:uint;
+  // Target output monitor_id (-1 uses the primary/ticker output).
+  monitor_id:long = -1;
+}
+
+enum WidgetRequestKind : ubyte {
+  SyncInstances = 0,
+  CreateInstance = 1,
+  Configure = 2,
+  UpdateSizes = 3,
+  SetState = 4,
+  SetAppearance = 5,
+  Reconfigure = 6,
+  Remove = 7,
+  RequestPreview = 8,
+  RefreshCatalog = 9,
+  ClaimTouch = 10
+}
+
+table WidgetRequest {
+  kind:WidgetRequestKind = SyncInstances;
+  // SyncInstances: whether the shell loaded its saved layout authoritatively.
+  authoritative:bool;
+  // SyncInstances: complete list of saved placed widget instances.
+  instances:[WidgetInstanceSpec];
+  // CreateInstance: newly added instance spec.
+  instance:WidgetInstanceSpec;
+  // Configure, UpdateSizes, SetState, SetAppearance, Reconfigure, Remove.
+  instance_id:string;
+  // RequestPreview, RefreshCatalog (empty means all providers for RefreshCatalog).
+  provider_id:string;
+  // RequestPreview: widget kind within provider_id.
+  widget_kind:string;
+  // Configure (logical px) and RequestPreview (physical px).
+  width:uint;
+  height:uint;
+  // RequestPreview: target output scale in 1/120th units and request serial.
+  scale_120:uint;
+  serial:uint;
+  // UpdateSizes: all known orientation sizes in logical px.
+  sizes:[WidgetSize];
+  // SetState: Frozen or Live.
+  state:WidgetState = Frozen;
+  // SetAppearance: appearance_flag bitmask (bit 0 = on_light_background).
+  appearance_flags:uint;
+  // ClaimTouch: compositor widget_id (0 claims all active shared widget touches).
+  widget_id:ulong;
+  // Configure / SetState: optional target monitor_id (-1 keeps current/primary).
+  monitor_id:long = -1;
+}
+
+enum WidgetEventKind : ubyte {
+  SourceConnected = 0,
+  SourceDisconnected = 1,
+  CatalogChanged = 2,
+  PreviewReady = 3,
+  PreviewFailed = 4
+}
+
+table WidgetEvent {
+  kind:WidgetEventKind = CatalogChanged;
+  provider_id:string;
+  generation:uint;
+  serial:uint;
+  widget_kind:string;
+}
+
 union Payload {
   InputLayout,
   WindowSnapshot,
@@ -1123,7 +1272,9 @@ union Payload {
   TextPredictionRequest,
   TextPrediction,
   PluginSettingsPages,
-  PluginWindowRules
+  PluginWindowRules,
+  WidgetRequest,
+  WidgetEvent
 }
 
 table Envelope {

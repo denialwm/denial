@@ -91,7 +91,15 @@ default_user_output_config() {
   printf '%s/denial/outputs.conf\n' "${config_home%/}"
 }
 
+# An encrypted home the PIN has not unlocked yet takes no files: the display
+# state of this login stays in the runtime directory.
+readonly ENCRYPTED_HOME_LOCKED=/run/phonewave-encryption/locked
+
 default_user_output_state() {
+  if [[ -e "$ENCRYPTED_HOME_LOCKED" && "${XDG_RUNTIME_DIR:-}" == /* ]]; then
+    printf '%s/denial/outputs.conf\n' "${XDG_RUNTIME_DIR%/}"
+    return
+  fi
   local state_home="${XDG_STATE_HOME:-}"
   if [[ -z "$state_home" ]]; then
     [[ -n "${HOME:-}" ]] \
@@ -149,11 +157,71 @@ sync_declarative_output_state() {
   ) || die "could not synchronize declarative output configuration into writable state: $target"
 }
 
+# Drop-ins add to the system configuration without editing it: the readable
+# *.conf files of its .d directory, in C collation order. A drop-in replaces
+# what the files before it say about each output it names, and the primary,
+# system_bar and maximize_padding it sets; an output's lines are those
+# deniald assigns to it (mode, scale, transform, scrolling_axis, disabled,
+# vrr and its position). A device's panel mode comes this way, beside the
+# package's file. The packaged file itself stays byte for byte as it is: the
+# state follows its bytes, so an edit, even to a comment, would replace every
+# user's display state.
+system_output_dropins() {
+  local file
+
+  [[ -d "$SYSTEM_OUTPUT_CONFIG.d" ]] || return 0
+  while IFS= read -r -d '' file; do
+    [[ -f "$file" && -r "$file" ]] && printf '%s\0' "$file"
+  done < <(find -L "$SYSTEM_OUTPUT_CONFIG.d" -mindepth 1 -maxdepth 1 \
+    -name '*.conf' -print0 | LC_ALL=C sort -z)
+}
+
+merge_output_configs() {
+  awk '
+    function trim(text) {
+      gsub(/^[ \t]+|[ \t]+$/, "", text)
+      return text
+    }
+    function owner_of(raw,    line, key, value, split_at) {
+      line = raw
+      sub(/#.*/, "", line)
+      split_at = index(line, "=")
+      if (!split_at) return ""
+      key = trim(substr(line, 1, split_at - 1))
+      value = substr(line, split_at + 1)
+      if (key == "primary" || key == "system_bar" || key == "maximize_padding")
+        return "setting " key
+      if (key == "disabled" || key == "vrr") return "output " trim(value)
+      if (key == "mode" || key == "scale" || key == "transform" || key == "scrolling_axis") {
+        sub(/,.*/, "", value)
+        return "output " trim(value)
+      }
+      return "output " key
+    }
+    FNR == 1 { file++ }
+    {
+      lines[file, FNR] = $0
+      count[file] = FNR
+      owner = owner_of($0)
+      if (owner != "") last[owner] = file
+    }
+    END {
+      for (f = 1; f <= file; f++)
+        for (n = 1; n <= count[f]; n++) {
+          owner = owner_of(lines[f, n])
+          if (owner == "" || last[owner] == f) print lines[f, n]
+        }
+    }
+  ' "$@"
+}
+
 resolve_output_config() {
   local configured="${DENIAL_OUTPUT_CONFIG:-}"
   local source
   local state
   local user_config
+  local merged
+  local -a dropins=()
 
   user_config="$(default_user_output_config)"
   if [[ -n "$configured" ]]; then
@@ -172,7 +240,20 @@ resolve_output_config() {
   fi
 
   state="$(default_user_output_state)"
-  sync_declarative_output_state "$source" "$state"
+  [[ "$source" != "$SYSTEM_OUTPUT_CONFIG" ]] \
+    || mapfile -d '' -t dropins < <(system_output_dropins)
+  if [[ ${#dropins[@]} -eq 0 ]]; then
+    sync_declarative_output_state "$source" "$state"
+  else
+    [[ -f "$source" && -r "$source" ]] \
+      || die "declarative output configuration is not a readable regular file: $source"
+    merged="$(mktemp -p "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}" denial-outputs.XXXXXX)" \
+      || die 'could not create the merged output configuration'
+    merge_output_configs "$source" "${dropins[@]}" > "$merged" \
+      || { rm -f -- "$merged"; die "could not merge the drop-ins of $source"; }
+    sync_declarative_output_state "$merged" "$state"
+    rm -f -- "$merged"
+  fi
   printf '%s\n' "$state"
 }
 
@@ -541,6 +622,21 @@ if [[ -z "${JOURNAL_STREAM:-}" && -S /run/systemd/journal/stdout ]] \
   && command -v systemd-cat >/dev/null 2>&1; then
   journal_cat=(systemd-cat --identifier=deniald)
 fi
+
+# A boot animation still on screen, such as a Phonewave phone's, keeps the
+# FIFO /run/boot-animation, locked while it shows: anything written there
+# asks it to play its end, and Denial takes the screen once it has, or
+# after two seconds at most. Without one there is nothing to wait for.
+end_boot_animation() {
+  local animation=/run/boot-animation
+  [[ -p "$animation" ]] && command -v flock >/dev/null 2>&1 || return 0
+  {
+    flock -n 9 && return 0
+    printf 'end\n' >&9
+    flock -w 2 9
+  } 9<>"$animation" 2>/dev/null || true
+}
+end_boot_animation
 
 while true; do
   "${journal_cat[@]}" "$DENIALD" "${denial_args[@]}" "$@" <&0 &

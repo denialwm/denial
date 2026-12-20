@@ -517,6 +517,9 @@ impl FlutterGlHandler {
         let direct = staged.direct().cloned();
         if let Some(undrawn) = &direct
             && (undrawn.overlay.is_none() || undrawn.kept)
+            && undrawn
+                .underlay
+                .is_none_or(|(_, key)| composer.underlay_ready(staged.view_id(), key))
         {
             // Nothing lies above the client, or the overlay on screen shows
             // it already: nothing to draw.
@@ -580,7 +583,7 @@ impl FlutterGlHandler {
         );
         let result = match outcome {
             Ok(SubmitOutcome::Unchanged) => {
-                if direct.is_none() {
+                if direct.as_ref().is_none_or(|d| d.strip.is_some()) {
                     lock(&self.retained_color_states).insert(view_id, color_state);
                 } else {
                     lock(&self.retained_color_states).remove(&view_id);
@@ -588,7 +591,7 @@ impl FlutterGlHandler {
                 Ok(ComposerSubmit::Unchanged)
             }
             Ok(SubmitOutcome::Submitted(submitted)) => {
-                if direct.is_none() {
+                if direct.as_ref().is_none_or(|d| d.strip.is_some()) {
                     lock(&self.retained_color_states).insert(view_id, color_state);
                 } else {
                     lock(&self.retained_color_states).remove(&view_id);
@@ -600,7 +603,8 @@ impl FlutterGlHandler {
                     self.composer_gles_owe(completion);
                 }
                 self.composer_sampled_by_frame(&staged);
-                Ok(ComposerSubmit::Submitted(submitted, direct))
+                let final_direct = staged.direct().cloned();
+                Ok(ComposerSubmit::Submitted(submitted, final_direct))
             }
             Err(error) => {
                 lock(&self.retained_color_states).remove(&view_id);
@@ -934,6 +938,41 @@ impl FlutterGlHandler {
         composer.has_retained_for_textures(view_id, dirty_textures)
     }
 
+    pub(in crate::flutter_runtime) fn diagnose_can_replay_retained(
+        &self,
+        output: OutputId,
+        view_id: i64,
+        dirty_textures: &[i64],
+    ) -> &'static str {
+        let Some(composer) = &self.scene_composer else {
+            return "no_composer";
+        };
+        let mut saw_target = false;
+        for target in self
+            .target_info
+            .iter()
+            .filter(|target| target.output_id == output && target.render_view_id.get() == view_id)
+        {
+            saw_target = true;
+            if target.needs_blit || target.has_transfer {
+                return "blit_or_transfer";
+            }
+        }
+        if !saw_target {
+            return "no_target";
+        }
+        let color_ok = {
+            let states = lock(&self.retained_color_states);
+            states
+                .get(&view_id)
+                .is_some_and(RetainedColorState::unchanged)
+        };
+        if !color_ok {
+            return "color_state";
+        }
+        composer.retained_debug_status(view_id, dirty_textures)
+    }
+
     /// Pure-Vulkan, zero-GLES client resolution used by `ReplayResolver` on
     /// the compositor event loop thread.
     fn composer_client_for_replay(
@@ -958,7 +997,7 @@ impl FlutterGlHandler {
             Some((source, presentation, grade))
         });
         let Some((source, presentation, grade)) = slot.clone() else {
-            return Err("replay client missing");
+            return Ok(Client::Missing);
         };
         let owned_native = matches!(
             &source,
@@ -1023,6 +1062,7 @@ impl FlutterGlHandler {
                 frame_damage,
                 buffer_damage,
                 shows_cursor,
+                direct,
             }) => {
                 if shows_cursor {
                     self.record_cursor_submit();
@@ -1097,7 +1137,7 @@ impl FlutterGlHandler {
                         fence: submitted.completion,
                         rendered_at,
                         feedback,
-                        direct: None,
+                        direct,
                     },
                 ) else {
                     error!(

@@ -102,8 +102,8 @@ impl ShellFrame {
 }
 
 /// The frames the shell declared with `ConfigureWindowFrame`. Until it does,
-/// they are those of Denial's own desktop: one pixel around a window, kept
-/// around a maximized one only where a layout places it.
+/// they are those of Denial's own desktop: none, as it paints its border
+/// outside a window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ShellFrames {
     pub(super) normal: ShellFrame,
@@ -113,7 +113,7 @@ pub(super) struct ShellFrames {
 impl Default for ShellFrames {
     fn default() -> Self {
         Self {
-            normal: ShellFrame::uniform(1),
+            normal: ShellFrame::NONE,
             maximized: None,
         }
     }
@@ -3211,7 +3211,10 @@ mod tests {
     #[test]
     fn managed_layout_maximize_reserves_the_shell_frame() {
         let frame = rect(8, 40, 1904, 1032);
-        let frames = ShellFrames::default();
+        let frames = ShellFrames {
+            normal: ShellFrame::uniform(1),
+            maximized: None,
+        };
         let content = |shell_draws_frame, managed_layout| {
             shell_content_geometry(
                 frame,
@@ -3279,10 +3282,11 @@ mod tests {
         assert_eq!(titleless.normal, ShellFrame::uniform(1));
         assert_eq!(titleless.maximized, Some(ShellFrame::NONE));
         // A frame without a title bar keeps all it has.
-        assert_eq!(
-            ShellFrames::default().without_title_bar(),
-            ShellFrames::default()
-        );
+        let plain = ShellFrames {
+            normal: ShellFrame::uniform(1),
+            maximized: None,
+        };
+        assert_eq!(plain.without_title_bar(), plain);
     }
 
     #[test]

@@ -4,7 +4,6 @@ import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/rendering.dart';
-import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -45,12 +44,9 @@ class _DashboardMixerState extends ConsumerState<DashboardMixer> {
 
   @override
   Widget build(BuildContext context) {
-    final scale = ref.watch(
-      shellSettingsProvider.select((s) => s.animations.durationScale),
-    );
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
-        : Duration(milliseconds: (250 * scale).round());
+        : Motion.scaled(const Duration(milliseconds: 250));
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

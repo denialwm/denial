@@ -9,14 +9,14 @@ use std::collections::HashSet;
 use smithay::backend::input::{InputTime, TouchSlot};
 use smithay::input::SeatHandler;
 use smithay::input::touch::{
-    DownEvent, GrabStartData, MotionEvent, OrientationEvent, ShapeEvent, TouchGrab,
+    DownEvent, GrabStartData, MotionEvent, OrientationEvent, ShapeEvent, TouchGrab, TouchHandle,
     TouchInnerHandle, UpEvent,
 };
 use smithay::utils::{Logical, Point};
 
 /// A recipient retained at Down, which must survive surface destruction.
 pub trait TouchCancellation: SeatHandler {
-    type Recipient: Send + 'static;
+    type Recipient: Clone + Send + 'static;
 
     fn touch_recipient(&self, focus: &Self::TouchFocus) -> Option<Self::Recipient>;
     fn cancel_touch_recipient(&mut self, recipient: &Self::Recipient);
@@ -37,6 +37,155 @@ impl<D: TouchCancellation> TouchSessionGrab<D> {
     pub fn focus(&self) -> Option<&D::TouchFocus> {
         self.focus.as_ref().map(|(focus, _)| focus)
     }
+}
+
+/// Helper grab that forwards only `down(None)` and `frame` directly into
+/// Smithay's inner touch state so retired slots lose their focus silently
+/// without emitting `wl_touch.up` or client-wide `wl_touch.cancel`.
+struct SilentRetireGrab<D: SeatHandler> {
+    start: GrabStartData<D>,
+}
+
+impl<D: SeatHandler + 'static> TouchGrab<D> for SilentRetireGrab<D> {
+    fn down(
+        &mut self,
+        data: &mut D,
+        handle: &mut TouchInnerHandle<'_, D>,
+        focus: Option<(D::TouchFocus, Point<f64, Logical>)>,
+        event: &DownEvent,
+    ) {
+        debug_assert!(focus.is_none());
+        handle.down(data, None, event);
+    }
+    fn up(&mut self, _data: &mut D, _handle: &mut TouchInnerHandle<'_, D>, _event: &UpEvent) {}
+    fn motion(
+        &mut self,
+        _data: &mut D,
+        _handle: &mut TouchInnerHandle<'_, D>,
+        _focus: Option<(D::TouchFocus, Point<f64, Logical>)>,
+        _event: &MotionEvent,
+    ) {
+    }
+    fn frame(&mut self, data: &mut D, handle: &mut TouchInnerHandle<'_, D>) {
+        handle.frame(data);
+    }
+    fn cancel(&mut self, _data: &mut D, _handle: &mut TouchInnerHandle<'_, D>) {}
+    fn shape(&mut self, _data: &mut D, _handle: &mut TouchInnerHandle<'_, D>, _event: &ShapeEvent) {
+    }
+    fn orientation(
+        &mut self,
+        _data: &mut D,
+        _handle: &mut TouchInnerHandle<'_, D>,
+        _event: &OrientationEvent,
+    ) {
+    }
+    fn start_data(&self) -> &GrabStartData<D> {
+        &self.start
+    }
+    fn unset(&mut self, _data: &mut D) {}
+}
+
+/// Silently retires `slots` (or all tracked slots when `slots` is empty) from
+/// the active `TouchSessionGrab` and clears their focus in Smithay's inner
+/// touch map.
+///
+/// Emits no `wl_touch` events (never `wl_touch.up` and never client-wide
+/// `wl_touch.cancel`). Used after per-instance cancellation such as
+/// `denial_widget_v1.cancel_touch` so other surfaces on the same Wayland
+/// client connection remain unaffected. Returns whether any tracked slot was
+/// retired.
+pub fn retire_touch_slots<D: TouchCancellation + 'static>(
+    touch: &TouchHandle<D>,
+    data: &mut D,
+    slots: &[TouchSlot],
+) -> bool {
+    let snapshot = touch.with_grab(|serial, grab| {
+        let grab = grab.downcast_ref::<TouchSessionGrab<D>>()?;
+        let retired: Vec<TouchSlot> = if slots.is_empty() {
+            grab.seen.iter().copied().collect()
+        } else {
+            slots
+                .iter()
+                .copied()
+                .filter(|slot| grab.seen.contains(slot))
+                .collect()
+        };
+        if retired.is_empty() {
+            return None;
+        }
+        let mut remaining_active = grab.active.clone();
+        let mut remaining_seen = grab.seen.clone();
+        for slot in &retired {
+            remaining_active.remove(slot);
+            remaining_seen.remove(slot);
+        }
+        let clear_slots: Vec<TouchSlot> = if remaining_active.is_empty() {
+            grab.seen.iter().copied().collect()
+        } else {
+            retired
+        };
+        Some((
+            serial,
+            grab.start.clone(),
+            grab.focus.clone(),
+            grab.recipient.clone(),
+            clear_slots,
+            remaining_active,
+            remaining_seen,
+        ))
+    });
+    let Some(Some((
+        serial,
+        start,
+        focus,
+        recipient,
+        clear_slots,
+        remaining_active,
+        remaining_seen,
+    ))) = snapshot
+    else {
+        return false;
+    };
+
+    let clear_location = start.location;
+    touch.set_grab(
+        data,
+        SilentRetireGrab {
+            start: start.clone(),
+        },
+        serial,
+    );
+    for slot in clear_slots {
+        touch.down(
+            data,
+            None,
+            &DownEvent {
+                slot,
+                location: clear_location,
+                serial: 0.into(),
+                time: InputTime::from_micros(0),
+            },
+        );
+    }
+    if remaining_active.is_empty() {
+        // Every seen slot now has `focus: None` and `frame_pending: None`, so
+        // this flushes Smithay's internal frame marker with zero wire events.
+        touch.frame(data);
+        touch.unset_grab(data);
+    } else {
+        touch.set_grab(
+            data,
+            TouchSessionGrab {
+                start,
+                focus,
+                recipient,
+                active: remaining_active,
+                seen: remaining_seen,
+            },
+            serial,
+        );
+    }
+    true
 }
 
 impl<D: TouchCancellation + 'static> TouchGrab<D> for DefaultTouchGrab {
@@ -446,6 +595,60 @@ mod tests {
                 (1, "frame", -1)
             ]
         );
+        next_tap(&mut data, &touch, &target);
+    }
+
+    #[test]
+    fn retire_touch_slots_silently_clears_without_up_or_cancel() {
+        let (mut data, touch, target) = setup();
+        down(&mut data, &touch, &target, 0);
+        touch.frame(&mut data);
+        let before_retire = data.events.len();
+        assert!(retire_touch_slots(
+            &touch,
+            &mut data,
+            &[Some(0u32).into()]
+        ));
+        // Zero wire events may be emitted when retiring slots silently.
+        assert_eq!(data.events.len(), before_retire);
+        assert!(!touch.is_grabbed());
+
+        // Subsequent physical motion/up/cancel on the retired slot must not
+        // reach the client.
+        up(&mut data, &touch, 0);
+        touch.frame(&mut data);
+        touch.cancel(&mut data);
+        assert_eq!(data.events.len(), before_retire);
+
+        // Fresh contacts work normally afterwards.
+        next_tap(&mut data, &touch, &target);
+    }
+
+    #[test]
+    fn retire_touch_slots_partial_keeps_remaining_slot_active() {
+        let (mut data, touch, target) = setup();
+        down(&mut data, &touch, &target, 0);
+        down(&mut data, &touch, &target, 1);
+        touch.frame(&mut data);
+        let before_retire = data.events.len();
+
+        assert!(retire_touch_slots(
+            &touch,
+            &mut data,
+            &[Some(0u32).into()]
+        ));
+        assert_eq!(data.events.len(), before_retire);
+        assert!(touch.is_grabbed());
+
+        // Slot 0 is silently ignored; slot 1 still delivers up and frame.
+        up(&mut data, &touch, 0);
+        up(&mut data, &touch, 1);
+        touch.frame(&mut data);
+        assert_eq!(
+            &data.events[before_retire..],
+            &[(1, "up", 1), (1, "frame", -1)]
+        );
+        assert!(!touch.is_grabbed());
         next_tap(&mut data, &touch, &target);
     }
 }

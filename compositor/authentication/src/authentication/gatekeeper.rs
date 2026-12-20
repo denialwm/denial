@@ -287,14 +287,11 @@ pub(super) fn enroll(
         handle,
     })
 }
-/// Sets the PIN with the account password, which the software provider
-/// checks itself as root: for a forgotten PIN, or one turned back on. A
-/// hardware provider has no such way; its PIN changes only with itself.
+/// Sets the PIN with the account password, which the active provider
+/// (hardware or software) checks as root through PAM: for a forgotten PIN,
+/// or one turned back on.
 pub(super) fn reset(account_password: &[u8], desired: &[u8]) -> Result<Credential, Failure> {
-    if hardware() || !listening(SOFTWARE_SOCKET) {
-        return Err(Failure::Unavailable);
-    }
-    let (sid, handle) = call_at(SOFTWARE_SOCKET, 4, None, 0, account_password, desired)?;
+    let (sid, handle) = call(4, None, 0, account_password, desired)?;
     Ok(Credential {
         uid: UID,
         sid,

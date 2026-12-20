@@ -9763,6 +9763,102 @@ abstract class AppLocalizations {
   /// **'The account was not made: {reason}'**
   String setupFailed(String reason);
 
+  /// First-boot setup: title of the step shown when encrypting the new account's home and Android data failed.
+  ///
+  /// In en, this message translates to:
+  /// **'Your data is not encrypted'**
+  String get setupEncryptionTitle;
+
+  /// First-boot setup: the device's TrustZone did not take the encryption key; asks whether to go on without encryption.
+  ///
+  /// In en, this message translates to:
+  /// **'This device’s TrustZone, the part of its chip that keeps the encryption key, does not seem to work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.'**
+  String get setupEncryptionTrustZone;
+
+  /// First-boot setup: encrypting the account's data failed for another reason; asks whether to go on without encryption.
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypting your data did not work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.'**
+  String get setupEncryptionFailed;
+
+  /// First-boot setup: title of the warning shown when the device has no TrustZone, or no driver for it, to keep the encryption key.
+  ///
+  /// In en, this message translates to:
+  /// **'No secure encryption'**
+  String get setupEncryptionNoTrustZoneTitle;
+
+  /// First-boot setup: the device has no TrustZone to keep the encryption key; asks whether to encrypt with the PIN alone.
+  ///
+  /// In en, this message translates to:
+  /// **'This device does not have the hardware, or the driver for it, to encrypt your data securely. It can be encrypted with your PIN alone, which someone who has the device and time could break. Continue?'**
+  String get setupEncryptionNoTrustZone;
+
+  /// First-boot setup: button that encrypts the account's data with the PIN alone on a device without TrustZone.
+  ///
+  /// In en, this message translates to:
+  /// **'Continue'**
+  String get setupEncryptionContinue;
+
+  /// First-boot setup: button that goes on with the account's data not encrypted.
+  ///
+  /// In en, this message translates to:
+  /// **'Without encryption'**
+  String get setupEncryptionSkip;
+
+  /// First-boot setup: button that tries encrypting the account's data again.
+  ///
+  /// In en, this message translates to:
+  /// **'Try again'**
+  String get setupEncryptionRetry;
+
+  /// First-boot setup: title of the optional recovery key step.
+  ///
+  /// In en, this message translates to:
+  /// **'Recovery key'**
+  String get setupRecoveryTitle;
+
+  /// First-boot setup: what a recovery key is for, and that skipping it makes none.
+  ///
+  /// In en, this message translates to:
+  /// **'If the PIN ever stops opening your data, for example after Android or a firmware update clears the device’s TrustZone, a recovery key still opens it. Anyone who has the key can open your data too: skip it and none is made.'**
+  String get setupRecoveryBody;
+
+  /// First-boot setup: shown with the recovery key's digits.
+  ///
+  /// In en, this message translates to:
+  /// **'Write these 48 digits down and keep them away from the device. They show only now, and the device keeps no copy.'**
+  String get setupRecoveryWriteDown;
+
+  /// First-boot setup: button that goes on without making a recovery key.
+  ///
+  /// In en, this message translates to:
+  /// **'No recovery key'**
+  String get setupRecoverySkip;
+
+  /// First-boot setup: button that makes the recovery key.
+  ///
+  /// In en, this message translates to:
+  /// **'Create one'**
+  String get setupRecoveryCreate;
+
+  /// First-boot setup: button under the shown recovery key that goes on.
+  ///
+  /// In en, this message translates to:
+  /// **'I wrote it down'**
+  String get setupRecoveryDone;
+
+  /// First-boot setup: under the encryption question; reason is the helper's message.
+  ///
+  /// In en, this message translates to:
+  /// **'What went wrong: {reason}'**
+  String setupEncryptionReason(String reason);
+
+  /// First-boot setup: making the recovery key failed; reason is the helper's message.
+  ///
+  /// In en, this message translates to:
+  /// **'The recovery key was not made: {reason}'**
+  String setupRecoveryFailed(String reason);
+
   /// Title of the sheet an application opens to ask for the screen lock, when it gives no title of its own.
   ///
   /// In en, this message translates to:
@@ -9883,6 +9979,18 @@ abstract class AppLocalizations {
   /// **'Swipe up on home to see every app'**
   String get homeEditorDrawerDetail;
 
+  /// Home page editor: switch that puts newly installed apps on home; off, they show only in the app drawer.
+  ///
+  /// In en, this message translates to:
+  /// **'New apps on home'**
+  String get homeEditorNewApps;
+
+  /// Home page editor: what the new apps on home switch does.
+  ///
+  /// In en, this message translates to:
+  /// **'Off, new apps wait in the drawer'**
+  String get homeEditorNewAppsDetail;
+
   /// Home page editor: switch that keeps the bottom row of icons the same on every page.
   ///
   /// In en, this message translates to:
@@ -9906,6 +10014,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'All apps'**
   String get homeDrawerSemantics;
+
+  /// Row of the menu a hold on a home app opens: opens Settings on that app, where it can be uninstalled.
+  ///
+  /// In en, this message translates to:
+  /// **'App info'**
+  String get homeAppMenuAppInfo;
+
+  /// Row of the menu a hold on a home app opens, while the app drawer is on: takes the app off home; the drawer keeps it.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove from home'**
+  String get homeAppMenuRemoveFromHome;
+
+  /// Row of the menu a hold on an app inside a home folder opens: moves the app out of the folder onto the page.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove from folder'**
+  String get homeAppMenuRemoveFromFolder;
 
   /// Power action that starts Denial again in the same session, closing open apps.
   ///
@@ -10002,6 +10128,66 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Storm'**
   String get weatherConditionStorm;
+
+  /// Home page editor: button that opens the home widget picker.
+  ///
+  /// In en, this message translates to:
+  /// **'Widgets'**
+  String get homeEditorWidgets;
+
+  /// Home page editor: description of the widgets picker action.
+  ///
+  /// In en, this message translates to:
+  /// **'Add widgets to your home pages'**
+  String get homeEditorWidgetsDetail;
+
+  /// Title of the home screen widget picker sheet.
+  ///
+  /// In en, this message translates to:
+  /// **'Widgets'**
+  String get homeWidgetPickerTitle;
+
+  /// Shown in the widget picker when no widget providers have installed widgets.
+  ///
+  /// In en, this message translates to:
+  /// **'No widgets available'**
+  String get homeWidgetPickerEmpty;
+
+  /// Accessible label for the refresh button in the widget picker.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh widgets'**
+  String get homeWidgetPickerRefresh;
+
+  /// Action button on the widget resize frame that removes the widget from home.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove'**
+  String get homeWidgetRemove;
+
+  /// Action button on the widget resize frame that opens the widget's settings.
+  ///
+  /// In en, this message translates to:
+  /// **'Configure'**
+  String get homeWidgetConfigure;
+
+  /// Subtitle on a placed widget tile whose provider service is stopped.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap to start'**
+  String get homeWidgetTapToStart;
+
+  /// Subtitle on a placed widget tile whose provider reports the widget unavailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Widget unavailable'**
+  String get homeWidgetUnavailable;
+
+  /// Subtitle on a placed widget tile that requires initial setup.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap to set up'**
+  String get homeWidgetNeedsSetup;
 }
 
 class _AppLocalizationsDelegate

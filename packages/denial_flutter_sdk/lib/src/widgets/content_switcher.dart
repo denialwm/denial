@@ -1,5 +1,7 @@
 import 'package:flutter/widgets.dart';
 
+import '../../motion.dart';
+
 /// Changes page content without applying opacity to the page's material.
 /// DenialContentPane consumes the animation only around its content slivers.
 /// Outgoing content fades away before the next page enters, so opaque page
@@ -29,7 +31,7 @@ class _DenialContentSwitcherState extends State<DenialContentSwitcher>
   @override
   void initState() {
     super.initState();
-    controller = AnimationController(
+    controller = MotionController(
       vsync: this,
       duration: widget.duration ~/ 2,
       value: 1,

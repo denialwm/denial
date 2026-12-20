@@ -11,13 +11,11 @@ import '../../motion.dart';
 class ShellSurfaceTransition extends StatefulWidget {
   const ShellSurfaceTransition({
     required this.visible,
-    required this.durationScale,
     required this.child,
     super.key,
   });
 
   final bool visible;
-  final double durationScale;
   final Widget child;
 
   @override
@@ -34,23 +32,21 @@ class _ShellSurfaceTransitionState extends State<ShellSurfaceTransition>
   void initState() {
     super.initState();
     _hasShown = widget.visible;
-    _controller = AnimationController(
-      vsync: this,
-      value: widget.visible ? 1 : 0,
-    );
+    _controller = MotionController(vsync: this, value: widget.visible ? 1 : 0);
     _opacity = _controller.drive(CurveTween(curve: Motion.standard));
   }
 
   void _updateDurations() {
     final reduced = MediaQuery.disableAnimationsOf(context);
-    Duration scaled(Duration base) => reduced
+    // Read on every update, so a change of animation speed reaches the
+    // next fade.
+    _controller.duration = reduced
         ? Duration.zero
-        : Duration(
-            microseconds: (base.inMicroseconds * widget.durationScale).round(),
-          );
-    _controller.duration = scaled(Motion.desktopPanelFadeOpen);
-    _controller.reverseDuration = scaled(Motion.desktopPanelFadeClose);
-    if (reduced || widget.durationScale == 0) {
+        : Motion.desktopPanelFadeOpen;
+    _controller.reverseDuration = reduced
+        ? Duration.zero
+        : Motion.desktopPanelFadeClose;
+    if (reduced) {
       _controller.value = widget.visible ? 1 : 0;
     }
   }

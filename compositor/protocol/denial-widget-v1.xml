@@ -1,0 +1,450 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="denial_widget_v1">
+  <copyright>
+    Copyright 2026 Denial contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+  <description summary="grid widgets embedded in the compositor shell">
+    A widget is a live client surface placed in a compositor-owned grid (such
+    as a phone home screen). The compositor and its shell own placement,
+    sizing, clipping, visibility, persistence and touch arbitration against
+    home gestures; the client provides the widget surface and handles
+    interactions inside it.
+
+    Nothing in this protocol is specific to one runtime or toolkit. Static
+    widget catalogs live on disk under $XDG_DATA_DIRS/denial/widget-providers/
+    and $XDG_DATA_HOME/denial/widget-providers/, so the shell can list widgets
+    and show placeholders while a provider is stopped. This protocol covers
+    live widget instances, on-demand preview generation and catalog refresh
+    notifications.
+
+    Each placed widget has a compositor-owned stable instance_id (UUID). A
+    single instance may have different grid sizes across orientations; the
+    compositor reports all known orientation sizes up front so the provider
+    can prepare responsive layouts once without waking its widgets on every
+    rotation.
+
+    Because a single Wayland client may also host ordinary application
+    windows alongside widgets, protocol errors in this extension are reserved
+    for client programming bugs. Conditions that can occur through startup or
+    reconnect races (such as a duplicate provider_id or a kind leaving the
+    catalog) are handled non-fatally.
+
+    This global is restricted to unsandboxed clients. Other compositors need
+    not expose it; clients must remain usable without it.
+  </description>
+
+  <interface name="denial_widget_manager_v1" version="1">
+    <description summary="register a widget provider with the compositor"/>
+
+    <enum name="error">
+      <entry name="invalid_provider_id" value="1"
+             summary="provider_id is empty, too long, or contains invalid characters"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="release this manager binding">
+        Existing widget source and widget objects remain valid.
+      </description>
+    </request>
+
+    <request name="register_source">
+      <description summary="register this client as the live provider for provider_id">
+        provider_id must be 1 to 128 ASCII bytes from [a-z0-9._-] (not "." or
+        ".."), matching the provider's directory under
+        denial/widget-providers/.
+
+        Only one live source may own a given provider_id at a time, and a
+        system provider.json may restrict which client executables may claim
+        it. If another live source already owns provider_id or the client is
+        not authorized to claim it, the compositor does not raise a fatal
+        protocol error; instead it emits denial_widget_source_v1.rejected and
+        makes the new source object inert.
+
+        Otherwise, once the shell's saved layout is known, the compositor
+        emits instance for each placed widget belonging to this provider,
+        followed by instances_done.
+      </description>
+      <arg name="id" type="new_id" interface="denial_widget_source_v1"/>
+      <arg name="provider_id" type="string"/>
+    </request>
+  </interface>
+
+  <interface name="denial_widget_source_v1" version="1">
+    <description summary="a connected widget provider">
+      Represents one provider process supplying live widget instances for a
+      provider_id. Destroying this object releases the provider_id so a new
+      connection may claim it, makes all child denial_widget_v1 objects inert
+      (accepting only destroy and sending no further events), and snapshots
+      and unmaps their surfaces. The client must still destroy its child
+      widget objects.
+    </description>
+
+    <enum name="reject_reason">
+      <description summary="why register_source was rejected non-fatally"/>
+      <entry name="provider_exists" value="1"
+             summary="another live source already owns this provider_id"/>
+      <entry name="unauthorized" value="2"
+             summary="client executable is not authorized by provider.json for this provider_id"/>
+    </enum>
+
+    <enum name="instance_flag">
+      <description summary="flags carried by an instance event"/>
+      <entry name="added" value="1"
+             summary="newly added by an interactive user action (not a session restore)"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="disconnect this widget source">
+        Releases provider_id and makes all child denial_widget_v1 objects
+        inert (only destroy is accepted; no further events are sent). The
+        compositor snapshots and unmaps their surfaces while preserving all
+        placed slots in the shell until the provider reconnects.
+      </description>
+    </request>
+
+    <request name="catalog_changed">
+      <description summary="the on-disk widget catalog manifest was updated">
+        Sent after the provider atomically replaces its manifest.json on disk.
+        generation is a monotonic counter matching the manifest's generation
+        field. Ignored if this source is inert.
+      </description>
+      <arg name="generation" type="uint"/>
+    </request>
+
+    <request name="preview_ready">
+      <description summary="a requested preview image is ready on disk">
+        Answers a request_preview event after the provider atomically writes
+        the PNG into $XDG_CACHE_HOME/denial/widget-previews/{provider_id}/
+        named {preview_key}-{width}x{height}.png (mode 0600).
+        serial matches the request_preview serial; zero may be used for
+        unsolicited updates. Unknown or stale kinds are silently ignored.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="kind" type="string"/>
+    </request>
+
+    <request name="preview_failed">
+      <description summary="a requested preview image could not be generated">
+        Answers a request_preview event when the provider cannot render a
+        preview for kind (for example the kind was removed or failed to
+        inflate), so the picker stops waiting and falls back to the icon.
+        Unknown or stale kinds are silently ignored.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="kind" type="string"/>
+    </request>
+
+    <event name="rejected">
+      <description summary="register_source was rejected without disconnecting the client">
+        Sent immediately after register_source if provider_id is already owned
+        by another live source or the client is not authorized to claim it.
+        This source object is inert: further requests other than destroy are
+        ignored and no further events will be sent. The client should destroy
+        this object.
+      </description>
+      <arg name="reason" type="uint" enum="reject_reason"/>
+    </event>
+
+    <event name="instance">
+      <description summary="bind a placed widget instance">
+        Sent for each placed widget owned by this provider on initial sync and
+        whenever the user adds a new widget.
+
+        instance_id is a compositor-owned stable identifier (UUID). kind is an
+        opaque UTF-8 identifier matching an entry in this provider's
+        manifest.json (for example carrying a profile prefix).
+
+        sizes is an array of packed native-endian uint32 pairs (width, height)
+        in logical pixels representing the widget's known sizes across display
+        orientations (at least one pair when placed, or empty if unknown yet).
+
+        flags is a bitfield of instance_flag. When instance_flag.added is set,
+        this instance was just placed by an interactive user action (the
+        provider may immediately open setup UI if required); when clear, it is
+        a session restore (unknown local bindings must report needs_setup
+        instead of popping setup windows unprompted).
+
+        activation_token is a compositor-issued xdg_activation_v1 token for
+        interactive placement, or the empty string (including on restore or if
+        minting failed).
+
+        After this event, the compositor sends initial configure, appearance
+        and state events on the new denial_widget_v1 object.
+      </description>
+      <arg name="id" type="new_id" interface="denial_widget_v1"/>
+      <arg name="instance_id" type="string"/>
+      <arg name="kind" type="string"/>
+      <arg name="sizes" type="array"/>
+      <arg name="flags" type="uint"/>
+      <arg name="activation_token" type="string"/>
+    </event>
+
+    <event name="instances_done">
+      <description summary="initial instance enumeration finished">
+        Sent after the initial burst of instance events for a newly registered
+        source.
+
+        When authoritative is non-zero, the shell successfully loaded its
+        persisted layout and has emitted every placed instance for this
+        provider; the provider may safely delete orphaned local bindings that
+        were not listed. When authoritative is zero, the layout was unavailable
+        or failed to load, and the provider must not delete local state.
+      </description>
+      <arg name="authoritative" type="uint"/>
+    </event>
+
+    <event name="request_preview">
+      <description summary="render a lazy preview image for the widget picker">
+        Sent when the user opens the picker and a preview PNG for kind is
+        missing or stale. width and height are the target image dimensions in
+        physical pixels, and scale_120 is the target output scale in 1/120th
+        units (matching wp_fractional_scale_v1) so the provider can compute
+        logical dimensions and density.
+
+        The provider writes {preview_key}-{width}x{height}.png atomically
+        (mode 0600) inside its preview cache directory and replies with
+        preview_ready, or replies with preview_failed on failure.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="kind" type="string"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="scale_120" type="uint"/>
+    </event>
+
+    <event name="refresh_catalog">
+      <description summary="refresh the on-disk catalog manifest if needed">
+        Sent when the user opens the widget picker so providers whose dynamic
+        previews or metadata only update on demand can refresh manifest.json
+        and emit catalog_changed.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="denial_widget_v1" version="1">
+    <description summary="one placed grid widget instance">
+      Owns the dedicated widget surface role for one placed instance. The
+      client attaches a wl_surface via attach_surface, acknowledges configure
+      events with ack_configure, and commits buffers sized for the configured
+      logical geometry (scaled via wp_fractional_scale_v1 and wp_viewporter as
+      usual).
+
+      Widget surfaces never receive keyboard focus, never appear in window
+      lists or overview, and are clipped and positioned solely by the shell.
+    </description>
+
+    <enum name="error">
+      <entry name="role" value="1"
+             summary="the wl_surface already has another role"/>
+      <entry name="surface_attached" value="2"
+             summary="this widget already has an attached wl_surface"/>
+      <entry name="invalid_serial" value="3"
+             summary="ack_configure serial was never sent on this widget"/>
+      <entry name="invalid_status" value="4"
+             summary="unknown widget status value"/>
+      <entry name="invalid_axis" value="5"
+             summary="axis is not vertical or horizontal"/>
+    </enum>
+
+    <enum name="state">
+      <description summary="visibility and power state of this widget"/>
+      <entry name="frozen" value="0"
+             summary="not currently visible; pause rendering, clocks and GPU resources"/>
+      <entry name="live" value="1"
+             summary="visible on an active, lit output; render updates normally"/>
+    </enum>
+
+    <enum name="appearance_flag">
+      <description summary="per-tile appearance hints from the shell"/>
+      <entry name="on_light_background" value="1"
+             summary="the wallpaper beneath this widget tile is light"/>
+    </enum>
+
+    <enum name="status">
+      <description summary="provider-reported lifecycle state of this instance"/>
+      <entry name="loading" value="0"
+             summary="binding or preparing initial content"/>
+      <entry name="ready" value="1"
+             summary="normal interactive content is available"/>
+      <entry name="needs_setup" value="2"
+             summary="requires user configuration before showing live content"/>
+      <entry name="unavailable" value="3"
+             summary="temporarily unavailable (for example disabled or errored)"/>
+      <entry name="gone" value="4"
+             summary="permanently removed, uninstalled, or initial setup cancelled"/>
+    </enum>
+
+    <enum name="status_flag">
+      <description summary="orthogonal properties of this widget instance"/>
+      <entry name="time_sensitive" value="1"
+             summary="displays live time or elapsed duration; never show a stale snapshot"/>
+      <entry name="reconfigurable" value="2"
+             summary="supports user-triggered reconfiguration via reconfigure"/>
+    </enum>
+
+    <enum name="axis">
+      <description summary="drag axis consumed by an interactive region inside the widget"/>
+      <entry name="vertical" value="1"
+             summary="vertical scroll (for example a list widget)"/>
+      <entry name="horizontal" value="2"
+             summary="horizontal scroll (for example a pager or carousel)"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="release this widget object">
+        Detaches any attached wl_surface (removing its widget role) and
+        destroys this protocol object. Destroying the object does not delete
+        the user's placed grid slot; only the compositor's removed event
+        indicates permanent removal.
+      </description>
+    </request>
+
+    <request name="attach_surface">
+      <description summary="assign the widget role to a wl_surface">
+        Gives surface the dedicated denial_widget_v1 role and binds it to this
+        instance. If surface already has a role, raises error.role. If this
+        widget already has a live attached surface, raises
+        error.surface_attached.
+
+        On attach_surface, even while this widget is frozen, the compositor
+        must send wl_surface.enter for the grid's output and
+        wp_fractional_scale_v1.preferred_scale (when bound for surface) before
+        or with the next configure so the client knows its output density
+        before rendering its first frame.
+
+        If the attached wl_surface is later destroyed by the client while this
+        denial_widget_v1 remains alive, the client may attach a replacement
+        surface.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+
+    <request name="ack_configure">
+      <description summary="acknowledge a configure event">
+        Double-buffered state, applied on the next wl_surface.commit of the
+        attached surface (or immediately if no surface is attached yet).
+
+        serial must match any serial previously sent by configure on this
+        widget; acknowledging a newer serial implicitly acknowledges all older
+        ones. A serial never sent on this widget raises error.invalid_serial.
+
+        While frozen, the client may defer ack_configure until it next becomes
+        live and renders for the new size.
+      </description>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <request name="set_status">
+      <description summary="report this instance's lifecycle status and flags">
+        Immediate state. status is a value from the status enum; flags is a
+        bitmask of status_flag values (unknown bits are ignored).
+
+        Setting status to gone informs the compositor that initial setup was
+        cancelled or the backing widget kind permanently disappeared. The
+        compositor decides whether to delete the slot or keep a placeholder,
+        and sends removed only if it actually deletes the slot.
+
+        When status_flag.time_sensitive is set, the compositor must not write
+        a cached snapshot for this instance and must delete any existing one.
+      </description>
+      <arg name="status" type="uint" enum="status"/>
+      <arg name="flags" type="uint"/>
+    </request>
+
+    <request name="set_gesture_regions">
+      <description summary="declare surface-local regions that consume drags">
+        Declares rectangles in surface-local logical coordinates where the
+        widget handles drag gestures along axis (must be axis.vertical or
+        axis.horizontal; any other value raises error.invalid_axis), so the
+        shell yields those drags instead of stealing them for home navigation
+        (such as the notification shade or app drawer).
+
+        Passing a null region clears the declared regions for axis. Double-
+        buffered state, copied from region and applied on the next
+        wl_surface.commit.
+      </description>
+      <arg name="axis" type="uint" enum="axis"/>
+      <arg name="region" type="object" interface="wl_region" allow-null="true"/>
+    </request>
+
+    <event name="configure">
+      <description summary="set the widget's logical size">
+        Requests the widget to draw at width by height logical pixels. flags
+        is reserved for future use (zero in version 1; unknown bits must be
+        ignored).
+
+        While live, the client acknowledges with ack_configure(serial) and
+        commits a matching buffer. While frozen, the client may defer
+        ack_configure until it becomes live again; meanwhile the compositor
+        fits the retained buffer or snapshot into the new tile geometry.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="flags" type="uint"/>
+    </event>
+
+    <event name="sizes">
+      <description summary="update the widget's known orientation sizes">
+        Packed array of native-endian uint32 pairs (width, height) in logical
+        pixels, sent whenever the widget's span changes in any orientation.
+      </description>
+      <arg name="sizes" type="array"/>
+    </event>
+
+    <event name="state">
+      <description summary="visibility and power state changed">
+        Sent after instance creation and whenever the widget transitions
+        between live and frozen. While frozen, the compositor retains the
+        widget's last committed image (or its own snapshot) and withholds
+        wl_surface.frame callbacks. Buffer commits remain legal while frozen
+        (for example in-flight frames during transition) and update the
+        retained image without waking frame pacing.
+      </description>
+      <arg name="state" type="uint" enum="state"/>
+    </event>
+
+    <event name="appearance">
+      <description summary="per-tile appearance hints changed">
+        Sent after instance creation and whenever the backdrop luminance under
+        this widget tile changes. flags is a bitmask of appearance_flag.
+      </description>
+      <arg name="flags" type="uint"/>
+    </event>
+
+    <event name="cancel_touch">
+      <description summary="cancel active touch contacts on this widget only">
+        Sent when the shell claims an in-progress touch sequence over this
+        widget (for example a horizontal home page swipe, a long-press to
+        resize or move, or a vertical shade pull outside a scrollable region).
+
+        Unlike wl_touch.cancel, which cancels every touch across the entire
+        Wayland client connection, this event cancels only contacts targeting
+        this widget instance so other windows owned by the same client are
+        unaffected. After sending cancel_touch, the compositor sends no
+        further wl_touch events (including wl_touch.up) for those contacts,
+        and the client must discard them.
+      </description>
+    </event>
+
+    <event name="reconfigure">
+      <description summary="open this widget's setup or configuration UI">
+        Sent when the user asks to configure a reconfigurable widget or taps
+        a widget in needs_setup state. activation_token is a compositor-issued
+        xdg_activation_v1 token the provider may pass to focus its setup
+        window, or empty if none was minted.
+      </description>
+      <arg name="activation_token" type="string"/>
+    </event>
+
+    <event name="removed">
+      <description summary="the user permanently removed this widget">
+        Sent when the user deletes this widget from the home grid (or when the
+        compositor deletes the slot after set_status(gone)). The provider
+        should permanently release any backing binding (such as an Android
+        appWidgetId) and destroy this denial_widget_v1 object.
+      </description>
+    </event>
+  </interface>
+</protocol>

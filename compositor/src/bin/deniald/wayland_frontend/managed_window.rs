@@ -239,6 +239,114 @@ fn motif_hides_title_bar(decorations: Option<MwmDecorationsHint>) -> bool {
     })
 }
 
+/// Whether a Motif decoration hint asks for neither border nor title bar:
+/// `decorations = 0`, as Electron's `frame: false` sets, or `ALL` minus
+/// both.
+#[cfg(feature = "xwayland")]
+fn motif_asks_frameless(decorations: Option<MwmDecorationsHint>) -> bool {
+    decorations.is_some_and(|decorations| {
+        let all = decorations.contains(MwmDecorationsHint::ALL);
+        all == decorations.contains(MwmDecorationsHint::TITLE)
+            && all == decorations.contains(MwmDecorationsHint::BORDER)
+    })
+}
+
+/// An X11 window that asks for no frame at all and draws with alpha draws
+/// its own shape (a transparent bar, a widget), so Denial's frame would
+/// outline its transparent area. An opaque one, as Steam's, keeps the frame
+/// without its title bar.
+#[cfg(feature = "xwayland")]
+#[derive(Default)]
+struct X11OwnShape {
+    asks_frameless: Cell<bool>,
+    alpha: Cell<bool>,
+}
+
+/// Reads the window's Motif hint and the buffer it shows again, after the
+/// hint changed or once its surface is known: the buffer may have come
+/// first.
+#[cfg(feature = "xwayland")]
+pub(super) fn refresh_x11_own_shape(surface: &X11Surface) {
+    let data = surface.user_data();
+    data.insert_if_missing(X11OwnShape::default);
+    let Some(shape) = data.get::<X11OwnShape>() else {
+        return;
+    };
+    let asks_frameless = motif_asks_frameless(surface.motif_hints().decorations);
+    shape.asks_frameless.set(asks_frameless);
+    let alpha = asks_frameless
+        && surface.wl_surface().is_some_and(|root| {
+            smithay::backend::renderer::utils::with_renderer_surface_state(&root, |state| {
+                state
+                    .buffer()
+                    .is_some_and(|buffer| buffer_has_alpha(buffer))
+            })
+            .unwrap_or(false)
+        });
+    shape.alpha.set(alpha);
+}
+
+/// Notes whether the buffer a frameless-asking X11 window just attached has
+/// alpha. True when that changed whether the window draws its own shape.
+#[cfg(feature = "xwayland")]
+pub(super) fn note_x11_buffer_alpha(
+    surface: &X11Surface,
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+) -> bool {
+    let Some(shape) = surface.user_data().get::<X11OwnShape>() else {
+        return false;
+    };
+    if !shape.asks_frameless.get() {
+        return false;
+    }
+    let alpha = buffer_has_alpha(buffer);
+    shape.alpha.replace(alpha) != alpha
+}
+
+#[cfg(feature = "xwayland")]
+fn buffer_has_alpha(
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+) -> bool {
+    use smithay::backend::allocator::{Buffer as _, Fourcc};
+    use smithay::reexports::wayland_server::protocol::wl_shm::Format;
+    if let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
+        return matches!(
+            dmabuf.format().code,
+            Fourcc::Argb8888
+                | Fourcc::Abgr8888
+                | Fourcc::Rgba8888
+                | Fourcc::Bgra8888
+                | Fourcc::Argb2101010
+                | Fourcc::Abgr2101010
+                | Fourcc::Rgba1010102
+                | Fourcc::Bgra1010102
+                | Fourcc::Abgr16161616f
+        );
+    }
+    smithay::wayland::shm::with_buffer_contents(buffer, |_, _, data| {
+        matches!(
+            data.format,
+            Format::Argb8888
+                | Format::Abgr8888
+                | Format::Rgba8888
+                | Format::Bgra8888
+                | Format::Argb2101010
+                | Format::Abgr2101010
+                | Format::Rgba1010102
+                | Format::Bgra1010102
+        )
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "xwayland")]
+fn x11_draws_own_shape(surface: &X11Surface) -> bool {
+    surface
+        .user_data()
+        .get::<X11OwnShape>()
+        .is_some_and(|shape| shape.asks_frameless.get() && shape.alpha.get())
+}
+
 #[cfg(feature = "xwayland")]
 fn x11_click_through(surface: &X11Surface) -> bool {
     surface
@@ -354,15 +462,17 @@ impl<'a> ManagedWindow<'a> {
                         maximized: surface.is_maximized(),
                         resizing: false,
                     },
-                    // Motif hints do not take Denial's frame away, only its
-                    // title bar (`client_title_bar`). Protocol-level popups and override-redirect surfaces are
+                    // Motif hints take only Denial's title bar away
+                    // (`client_title_bar`), except from a window that draws
+                    // its own shape. Protocol-level popups and override-redirect surfaces are
                     // excluded from the managed toplevel frame, and so is a
                     // window that lets clicks through part of its rectangle:
                     // a frame around a desktop pet's transparent area would
                     // float on the screen.
                     server_side_decorated: !surface.is_override_redirect()
                         && !protocol_popup
-                        && !x11_click_through(surface),
+                        && !x11_click_through(surface)
+                        && !x11_draws_own_shape(surface),
                     client_title_bar: motif_hides_title_bar(surface.motif_hints().decorations),
                     auxiliary,
                     override_redirect: surface.is_override_redirect(),
@@ -916,6 +1026,19 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "xwayland")]
+    #[test]
+    fn only_a_hint_without_border_and_title_asks_for_no_frame() {
+        use MwmDecorationsHint as Hint;
+        assert!(!motif_asks_frameless(None));
+        assert!(motif_asks_frameless(Some(Hint::empty())));
+        assert!(motif_asks_frameless(Some(
+            Hint::ALL | Hint::TITLE | Hint::BORDER
+        )));
+        assert!(!motif_asks_frameless(Some(Hint::BORDER)));
+        assert!(!motif_asks_frameless(Some(Hint::ALL | Hint::TITLE)));
+        assert!(!motif_asks_frameless(Some(Hint::ALL)));
+    }
+
     #[test]
     fn a_motif_hint_without_the_title_bar_hides_only_the_title_bar() {
         use MwmDecorationsHint as Hint;

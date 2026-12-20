@@ -22,6 +22,7 @@ class ShellBackdropBlur extends StatelessWidget {
     this.borderRadius,
     this.blendMode = ui.BlendMode.src,
     this.opacity,
+    this.backdropOpacity,
     this.clipUnfiltered = true,
     super.key,
   }) : assert(strength >= 0 && strength <= 1),
@@ -46,6 +47,11 @@ class ShellBackdropBlur extends StatelessWidget {
   /// separate-child glass must not be isolated with controls in an opacity group.
   final Animation<double>? opacity;
 
+  /// Optional opacity applied only to the backdrop layer when [separateChild]
+  /// is true (falling back to [opacity] when omitted), allowing the foreground
+  /// child to fade through its own snapshot without a second opacity layer.
+  final Animation<double>? backdropOpacity;
+
   /// Clip [child] to [borderRadius] even when no filter runs. Pass false for
   /// a child that paints its own rounded shape, such as a decorated tile, to
   /// spare it a clip on every frame.
@@ -63,10 +69,11 @@ class ShellBackdropBlur extends StatelessWidget {
             theme.backdropBlurSigma > 0) &&
         (!useWindowAlphaThreshold || theme.backdropBlurOpacityThreshold < 1.0);
     final enabled = available && resolvedStrength > 0;
-    Widget fade(Widget value) => opacity == null
-        ? value
-        : FadeTransition(opacity: opacity!, child: value);
-    final effectiveBlendMode = opacity == null
+    final effectiveBackdropOpacity = backdropOpacity ?? opacity;
+    Widget fadeWith(Animation<double>? anim, Widget value) =>
+        anim == null ? value : FadeTransition(opacity: anim, child: value);
+    Widget fade(Widget value) => fadeWith(opacity, value);
+    final effectiveBlendMode = effectiveBackdropOpacity == null
         ? blendMode
         : ui.BlendMode.srcOver;
     final Widget filtered;
@@ -95,11 +102,13 @@ class ShellBackdropBlur extends StatelessWidget {
           ? Stack(
               fit: StackFit.passthrough,
               children: [
-                Positioned.fill(child: fade(backdrop)),
+                Positioned.fill(
+                  child: fadeWith(effectiveBackdropOpacity, backdrop),
+                ),
                 fade(child),
               ],
             )
-          : fade(backdrop);
+          : fadeWith(effectiveBackdropOpacity, backdrop);
     } else {
       filtered = fade(child);
     }

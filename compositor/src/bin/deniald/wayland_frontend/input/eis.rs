@@ -22,10 +22,8 @@ use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::reis::eis;
 
 use super::super::super::portal_ipc::EisCommand;
-use super::flutter_route::{
-    route_absolute_pointer_motion, route_pointer_button, route_relative_pointer_motion,
-    route_scroll,
-};
+use super::emulated;
+use super::flutter_route::route_pointer_button;
 use super::*;
 
 /// One emulated-input connection: what the user allowed it, its seat once
@@ -186,44 +184,24 @@ fn route(state: &mut RuntimeState, request: u32, event: InputEvent<EiInput>) -> 
                 key_state == KeyState::Pressed,
             ) && process_keyboard_transition(state, keycode, key_state, event.time())
         }
+        // EI deltas are logical pixels.
         InputEvent::PointerMotion { event } => {
-            state.note_user_activity();
-            // EI deltas are logical pixels; the route takes device units,
-            // which it divides by the scene scale.
-            let scale = state.frontend().atlas_scale;
-            route_relative_pointer_motion(
-                state,
-                event.delta().upscale(scale),
-                event.delta_unaccel().upscale(scale),
-                event.time(),
-            )
+            emulated::relative_motion(state, event.delta(), event.delta_unaccel(), event.time())
         }
         InputEvent::PointerMotionAbsolute { event } => {
-            state.note_user_activity();
             // Region coordinates are global logical ones: every region is an
             // output's logical rectangle.
             let position = Point::from((event.x(), event.y()));
-            route_absolute_pointer_motion(state, position, event.time())
+            emulated::absolute_motion(state, position, event.time())
         }
         InputEvent::PointerButton { event } => {
             let code = event.button_code();
             let button_state = event.state();
             let pressed = button_state == ButtonState::Pressed;
-            if !transition(state, request, None, Some(code), pressed) {
-                return false;
-            }
-            state.note_user_activity();
-            if pressed {
-                let frontend = state.frontend_mut();
-                let output = frontend.output_id_at(frontend.pointer_location);
-                frontend.note_press_output(output);
-            }
-            route_pointer_button(state, code, button_state, event.time())
+            transition(state, request, None, Some(code), pressed)
+                && emulated::button(state, code, button_state, event.time())
         }
-        InputEvent::PointerAxis { event } => {
-            state.note_user_activity();
-            route_scroll(state, &event)
-        }
+        InputEvent::PointerAxis { event } => emulated::scroll(state, &event),
         _ => false,
     }
 }

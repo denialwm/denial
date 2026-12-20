@@ -4,13 +4,12 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/widgets.dart';
 
+import 'package:denial_flutter_sdk/settings.dart' show ShellAppearanceSettings;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import '../widgets/desktop_visibility_transition.dart';
 
 import 'package:denial_flutter_sdk/diagnostics.dart';
-
-import 'desktop_workspace.dart';
 
 Color desktopWindowBorderColor({
   required bool pinned,
@@ -27,12 +26,48 @@ Color desktopWindowBorderColor({
   return inactiveColor;
 }
 
+/// The border of a window that is not the focused one, in logical pixels.
+const double desktopWindowHairline = 1.0;
+
+/// How wide the border the desktop paints outside a framed window is, in
+/// logical pixels: the focused window's width from the settings while its
+/// border takes the accent, [desktopWindowHairline] otherwise.
+///
+/// It is a whole number of the screen's pixels, at least one, so its outer
+/// edge lies on the pixel grid as the window's does and every pixel of it is
+/// solid at every scale.
+double desktopWindowBorderWidth({
+  required bool active,
+  required ShellThemeData theme,
+  required double devicePixelRatio,
+}) {
+  final requested = active && theme.focusedWindowBorderEnabled
+      ? theme.focusedWindowBorderWidth
+      : desktopWindowHairline;
+  final width = requested.isFinite
+      ? requested.clamp(
+          ShellAppearanceSettings.minFocusedWindowBorderWidth,
+          ShellAppearanceSettings.maxFocusedWindowBorderWidth,
+        )
+      : desktopWindowHairline;
+  final ratio = devicePixelRatio.isFinite && devicePixelRatio > 0.0
+      ? devicePixelRatio
+      : 1.0;
+  return math.max(1.0, (width * ratio).roundToDouble()) / ratio;
+}
+
+/// The radius of a border [width] wide around a window whose corners have
+/// [radius]: the same centre, so the border is as wide in the corners as
+/// along the edges. A square window keeps a square border.
+double desktopWindowBorderRadius(double radius, double width) =>
+    radius > 0.0 ? radius + width : 0.0;
+
 /// Keeps the static server-side decoration isolated from the live client
 /// texture and from the stateful focus border.
 ///
 /// Only the shadow picture is marked complex. Applying the hint to a single
 /// [CustomPaint] with both a background and foreground painter would also
-/// force a full-window cache for the inexpensive frame and focus border.
+/// force a full-window cache for the inexpensive focus border.
 class DesktopWindowFrameLayers extends StatelessWidget {
   const DesktopWindowFrameLayers({
     required this.windowId,
@@ -42,7 +77,7 @@ class DesktopWindowFrameLayers extends StatelessWidget {
     required this.borderColor,
     required this.child,
     this.frameMargins = EdgeInsets.zero,
-    this.drawFrame = true,
+    this.borderWidth = 0.0,
     super.key,
   });
 
@@ -52,11 +87,20 @@ class DesktopWindowFrameLayers extends StatelessWidget {
   /// What the frame takes around the content, whose edges lie on the pixel
   /// grid: see [desktopWindowShadowHole].
   final EdgeInsets frameMargins;
+
+  /// The window's corner radius, which its shadow follows.
   final double radius;
+
+  /// What [borderColor] is laid over, so a translucent colour still draws a
+  /// solid border.
   final Color frameColor;
   final Color borderColor;
   final Widget child;
-  final bool drawFrame;
+
+  /// How wide a border this paints outside the window, from
+  /// [desktopWindowBorderWidth]; none at zero. The desktop's own frame has
+  /// its window's plane draw it instead.
+  final double borderWidth;
 
   @override
   Widget build(BuildContext context) {
@@ -83,14 +127,15 @@ class DesktopWindowFrameLayers extends StatelessWidget {
           ),
         ),
         child,
-        if (drawFrame)
+        if (borderWidth > 0.0)
           DesktopVisibilityFade(
             child: IgnorePointer(
               child: CustomPaint(
-                painter: DesktopWindowFramePainter(
+                painter: DesktopWindowBorderPainter(
                   windowId: windowId,
                   devicePixelRatio: devicePixelRatio,
                   radius: radius,
+                  width: borderWidth,
                   frameColor: frameColor,
                   borderColor: borderColor,
                 ),
@@ -154,7 +199,7 @@ class RenderDesktopWindowRepaintBoundary extends RenderRepaintBoundary {
 ///
 /// The content of a resting window lies on the pixel grid and the frame ends
 /// a margin outside it, which is not a whole number of pixels at every scale:
-/// a 1 px border at scale 1.5 ends on half a pixel. The shadow is clipped
+/// a margin of 1 at scale 1.5 ends on half a pixel. The shadow is clipped
 /// with hard edges, and a hard edge through the middle of a pixel row goes to
 /// one side or the other depending on how the picture is rasterized. The
 /// engine draws the shadow live in some frames and from a cached picture in
@@ -349,7 +394,7 @@ DesktopRoundedFrameGeometry desktopRoundedFrameGeometry({
   );
 }
 
-/// Paints the opaque frame and its stateful border with an analytic one-
+/// Paints a window's border outside it, [width] wide, with an analytic one-
 /// physical-pixel coverage fringe.
 ///
 /// Impeller can therefore render the rounded silhouette smoothly even when
@@ -357,36 +402,39 @@ DesktopRoundedFrameGeometry desktopRoundedFrameGeometry({
 /// and four radius-sized corner patches are shaded; no save-layer or output-
 /// sized attachment is allocated. The fringe extends half a physical pixel
 /// beyond both boundaries so fractional-scale pixels are not dropped before
-/// the shader can assign their coverage. The center stays clear so client-
-/// provided per-pixel alpha keeps its existing compositing semantics.
-class DesktopWindowFramePainter extends CustomPainter {
-  const DesktopWindowFramePainter({
+/// the shader can assign their coverage. Nothing is painted over the window.
+class DesktopWindowBorderPainter extends CustomPainter {
+  const DesktopWindowBorderPainter({
     this.windowId = 0,
     required this.devicePixelRatio,
     required this.radius,
+    required this.width,
     required this.frameColor,
     this.borderColor,
   });
 
   final int windowId;
   final double devicePixelRatio;
+
+  /// The window's corner radius; the border's outer one is wider by [width].
   final double radius;
+  final double width;
   final Color frameColor;
   final Color? borderColor;
 
   @override
   void paint(Canvas canvas, Size size) {
     DesktopWindowRenderTelemetry.recordBorderPaint(windowId, size);
-    if (size.isEmpty) {
+    if (size.isEmpty || width <= 0.0) {
       return;
     }
 
     _paintRoundedFrame(
       canvas,
-      Offset.zero & size,
-      radius: radius,
-      frameThickness: DesktopMetrics.frameBorder,
-      borderThickness: DesktopMetrics.frameBorder,
+      (Offset.zero & size).inflate(width),
+      radius: desktopWindowBorderRadius(radius, width),
+      frameThickness: width,
+      borderThickness: width,
       devicePixelRatio: _resolvedDevicePixelRatio,
       frameColor: frameColor,
       borderColor: borderColor,
@@ -399,10 +447,11 @@ class DesktopWindowFramePainter extends CustomPainter {
       : 1.0;
 
   @override
-  bool shouldRepaint(covariant DesktopWindowFramePainter oldDelegate) {
+  bool shouldRepaint(covariant DesktopWindowBorderPainter oldDelegate) {
     return windowId != oldDelegate.windowId ||
         devicePixelRatio != oldDelegate.devicePixelRatio ||
         radius != oldDelegate.radius ||
+        width != oldDelegate.width ||
         frameColor != oldDelegate.frameColor ||
         borderColor != oldDelegate.borderColor;
   }

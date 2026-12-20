@@ -5472,6 +5472,63 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get setupEncryptionTitle => 'Your data is not encrypted';
+
+  @override
+  String get setupEncryptionTrustZone =>
+      'This device’s TrustZone, the part of its chip that keeps the encryption key, does not seem to work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.';
+
+  @override
+  String get setupEncryptionFailed =>
+      'Encrypting your data did not work. Go on without encryption? Anyone who holds the device could then read your data. Settings shows how to encrypt it later.';
+
+  @override
+  String get setupEncryptionNoTrustZoneTitle => 'No secure encryption';
+
+  @override
+  String get setupEncryptionNoTrustZone =>
+      'This device does not have the hardware, or the driver for it, to encrypt your data securely. It can be encrypted with your PIN alone, which someone who has the device and time could break. Continue?';
+
+  @override
+  String get setupEncryptionContinue => 'Continue';
+
+  @override
+  String get setupEncryptionSkip => 'Without encryption';
+
+  @override
+  String get setupEncryptionRetry => 'Try again';
+
+  @override
+  String get setupRecoveryTitle => 'Recovery key';
+
+  @override
+  String get setupRecoveryBody =>
+      'If the PIN ever stops opening your data, for example after Android or a firmware update clears the device’s TrustZone, a recovery key still opens it. Anyone who has the key can open your data too: skip it and none is made.';
+
+  @override
+  String get setupRecoveryWriteDown =>
+      'Write these 48 digits down and keep them away from the device. They show only now, and the device keeps no copy.';
+
+  @override
+  String get setupRecoverySkip => 'No recovery key';
+
+  @override
+  String get setupRecoveryCreate => 'Create one';
+
+  @override
+  String get setupRecoveryDone => 'I wrote it down';
+
+  @override
+  String setupEncryptionReason(String reason) {
+    return 'What went wrong: $reason';
+  }
+
+  @override
+  String setupRecoveryFailed(String reason) {
+    return 'The recovery key was not made: $reason';
+  }
+
+  @override
   String get userVerificationTitle => 'Confirm it’s you';
 
   @override
@@ -5537,6 +5594,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get homeEditorDrawerDetail => 'Swipe up on home to see every app';
 
   @override
+  String get homeEditorNewApps => 'New apps on home';
+
+  @override
+  String get homeEditorNewAppsDetail => 'Off, new apps wait in the drawer';
+
+  @override
   String get homeEditorSharedRow => 'Fixed bottom row';
 
   @override
@@ -5548,6 +5611,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get homeDrawerSemantics => 'All apps';
+
+  @override
+  String get homeAppMenuAppInfo => 'App info';
+
+  @override
+  String get homeAppMenuRemoveFromHome => 'Remove from home';
+
+  @override
+  String get homeAppMenuRemoveFromFolder => 'Remove from folder';
 
   @override
   String get powerActionRestartDenial => 'Restart Denial';
@@ -5600,4 +5672,34 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get weatherConditionStorm => 'Storm';
+
+  @override
+  String get homeEditorWidgets => 'Widgets';
+
+  @override
+  String get homeEditorWidgetsDetail => 'Add widgets to your home pages';
+
+  @override
+  String get homeWidgetPickerTitle => 'Widgets';
+
+  @override
+  String get homeWidgetPickerEmpty => 'No widgets available';
+
+  @override
+  String get homeWidgetPickerRefresh => 'Refresh widgets';
+
+  @override
+  String get homeWidgetRemove => 'Remove';
+
+  @override
+  String get homeWidgetConfigure => 'Configure';
+
+  @override
+  String get homeWidgetTapToStart => 'Tap to start';
+
+  @override
+  String get homeWidgetUnavailable => 'Widget unavailable';
+
+  @override
+  String get homeWidgetNeedsSetup => 'Tap to set up';
 }

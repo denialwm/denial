@@ -160,10 +160,21 @@ class HomeResizeController {
     target.value = anchor;
   }
 
-  /// Lets go of the handle: the frame settles onto the widget's span.
+  /// Lets go of the handle: the frame settles onto the widget's span and
+  /// emits one final configure for external widgets.
   void endHandle() {
+    final wasHeld = _edge != null;
     _edge = null;
     frame.value = null;
+    if (!wasHeld) return;
+    final index = target.value;
+    final grid = _host.grid;
+    final item = index == null || grid == null || index >= grid.slots.length
+        ? null
+        : grid.slots[index];
+    if (item != null && item.isWidget) {
+      _host.onWidgetResizeCommitted(item);
+    }
   }
 
   void dispose() {

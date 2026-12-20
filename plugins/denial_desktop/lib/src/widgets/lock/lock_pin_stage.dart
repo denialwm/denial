@@ -41,9 +41,9 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
   /// Character codes, scrubbed as soon as they are sent or dropped.
   final List<int> _digits = <int>[];
   final FocusNode _keys = FocusNode(debugLabel: 'lock-pin-keys');
-  late final AnimationController _shake = AnimationController(
+  late final AnimationController _shake = MotionController(
     vsync: this,
-    duration: _pinShakeDuration,
+    duration: Motion.scaled(_pinShakeDuration),
   );
   late final Animation<Offset> _shakeOffset = _shake.drive(
     const _PinShakeOffset(),
@@ -316,9 +316,9 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
   /// Character codes, scrubbed as soon as they are sent or dropped.
   final List<int> _digits = <int>[];
   final FocusNode _keys = FocusNode(debugLabel: 'sim-pin-keys');
-  late final AnimationController _shake = AnimationController(
+  late final AnimationController _shake = MotionController(
     vsync: this,
-    duration: _pinShakeDuration,
+    duration: Motion.scaled(_pinShakeDuration),
   );
   late final Animation<Offset> _shakeOffset = _shake.drive(
     const _PinShakeOffset(),
@@ -893,15 +893,15 @@ class _PinDot extends StatefulWidget {
 }
 
 class _PinDotState extends State<_PinDot> with TickerProviderStateMixin {
-  late final AnimationController _fill = AnimationController(
+  late final AnimationController _fill = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 320),
-    reverseDuration: const Duration(milliseconds: 220),
+    duration: Motion.scaled(const Duration(milliseconds: 320)),
+    reverseDuration: Motion.scaled(const Duration(milliseconds: 220)),
     value: widget.filled ? 1.0 : 0.0,
   );
-  late final AnimationController _ripple = AnimationController(
+  late final AnimationController _ripple = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 480),
+    duration: Motion.scaled(const Duration(milliseconds: 480)),
   );
   late final Animation<double> _disc = CurvedAnimation(
     parent: _fill,
@@ -1246,9 +1246,9 @@ class _PinKeyPress extends StatefulWidget {
 
 class _PinKeyPressState extends State<_PinKeyPress>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _press = AnimationController(
+  late final AnimationController _press = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 260),
+    duration: Motion.scaled(const Duration(milliseconds: 260)),
   );
 
   @override

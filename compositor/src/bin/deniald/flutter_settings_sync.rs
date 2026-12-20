@@ -8,13 +8,26 @@ pub(super) fn synchronize_flutter_window_commands(
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
     let commands = runtime.drain_window_commands().collect::<Vec<_>>();
-    if events.secure_session_locked() {
+    let widget_commands = runtime.drain_widget_commands().collect::<Vec<_>>();
+    let secure_locked = events.secure_session_locked();
+    if secure_locked {
         wayland_frontend::refuse_window_commands(events, commands);
     } else {
         wayland_frontend::apply_window_commands(events, commands)?;
     }
+    if !widget_commands.is_empty() {
+        wayland_frontend::apply_widget_commands(events, widget_commands, secure_locked);
+    }
     while let Some(result) = events.window_events.place_results.pop_front() {
         runtime.send_window_place_result(result)?;
+    }
+    let widget_events = events
+        .wayland
+        .as_mut()
+        .map(wayland_frontend::WaylandFrontend::drain_widget_events)
+        .unwrap_or_default();
+    for event in widget_events {
+        runtime.send_widget_event(&event)?;
     }
     Ok(())
 }
@@ -181,6 +194,7 @@ pub(super) fn synchronize_settings(
                 if result.is_ok() {
                     sync_text_prediction_languages(events, &previous_prediction_languages);
                     sync_keyboard_resize(events, previous_keyboard_resize);
+                    events.frontend().sync_automation_protocols();
                 }
                 let (revision, document) = {
                     let frontend = events.frontend_mut();
@@ -659,6 +673,7 @@ fn synchronize_external_settings(
     }
     sync_text_prediction_languages(events, &previous_prediction_languages);
     sync_keyboard_resize(events, previous_keyboard_resize);
+    events.frontend().sync_automation_protocols();
 }
 
 /// `osk.resizeApps` changed: resize or restore the window the keyboard
@@ -831,6 +846,7 @@ fn synchronize_control_settings(
                         events.input_device_capabilities_changed = true;
                         sync_text_prediction_languages(events, &previous_prediction_languages);
                         sync_keyboard_resize(events, previous_keyboard_resize);
+                        events.frontend().sync_automation_protocols();
                         if let Err(error) = runtime.send_settings_document_response(
                             0,
                             revision,
@@ -1233,17 +1249,20 @@ pub(super) fn send_flutter_window_event(
 }
 
 /// How outputs take a new rotation: the animated turn draws on the outputs
-/// that turn, so it runs only when one of them is lit. An output that is off
-/// draws nothing, and its turn would wait for ROTATION_LIMIT after the wake.
+/// that turn, so it runs only when one of them is lit. An output that is off,
+/// or waking with no frame shown yet, draws nothing, and its turn would wait
+/// for ROTATION_LIMIT after the wake.
 pub(super) fn rotation_transition<'a>(
     outputs: impl IntoIterator<Item = &'a ConnectedOutput>,
     scanouts: &[Scanout],
+    scheduler: &output_scheduler::OutputScheduler,
 ) -> flutter_runtime::OutputGeometryTransition {
     let lit_turn = outputs.into_iter().any(|output| {
         scanouts.iter().any(|scanout| {
             scanout.output.id == output.id
                 && scanout.output.transform != output.transform
                 && scanout.powered
+                && scheduler.shows_frames(output.id)
         })
     });
     if lit_turn {
@@ -1259,6 +1278,7 @@ pub(super) fn apply_automatic_orientation(
     topology: &mut TopologyManager,
     configuration: &mut RuntimeOutputConfiguration,
     rotation: OutputTransform,
+    scheduler: &output_scheduler::OutputScheduler,
     events: &mut RuntimeState,
     flutter: &mut flutter_runtime::FlutterRuntime,
 ) -> Result<(), Box<dyn Error>> {
@@ -1281,7 +1301,7 @@ pub(super) fn apply_automatic_orientation(
         return Ok(());
     }
 
-    let transition = rotation_transition(&outputs, scanouts);
+    let transition = rotation_transition(&outputs, scanouts, scheduler);
     apply_resident_output_geometry(
         scanouts,
         swapchain,

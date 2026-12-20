@@ -191,7 +191,8 @@ class DesktopAppsRepository {
     Map<String, String?> iconCache,
     _IconSearchPlan iconSearchPlan,
   ) async {
-    final fields = _parseDesktopEntryLines(await file.readAsLines());
+    final lines = await file.readAsLines();
+    final fields = _parseDesktopEntryLines(lines);
 
     if ((fields['Type'] ?? 'Application') != 'Application') {
       return null;
@@ -243,7 +244,52 @@ class DesktopAppsRepository {
       icon: icon,
       iconPath: iconPath,
       startupWmClass: fields['StartupWMClass']?.trim(),
+      actions: _desktopActions(
+        lines,
+        _desktopStringList(fields['Actions']),
+        (icon) => iconCache.putIfAbsent(
+          icon,
+          () => _resolveIconPath(icon, plan: iconSearchPlan),
+        ),
+      ),
     );
+  }
+
+  /// The `[Desktop Action id]` groups [ids] name, in their order. An action
+  /// without a name or a command is left out: it has nothing to show or run.
+  List<DesktopAppAction> _desktopActions(
+    List<String> lines,
+    List<String> ids,
+    String? Function(String icon) resolveIcon,
+  ) {
+    if (ids.isEmpty) {
+      return const <DesktopAppAction>[];
+    }
+    final groups = _parseDesktopActionGroups(lines, ids.toSet());
+    final actions = <DesktopAppAction>[];
+    final seen = <String>{};
+    for (final id in ids) {
+      final fields = groups[id];
+      if (fields == null || !seen.add(id)) {
+        continue;
+      }
+      final name = _localizedDesktopValue(fields, 'Name')?.trim();
+      final exec = fields['Exec']?.trim();
+      if (name == null || name.isEmpty || exec == null || exec.isEmpty) {
+        continue;
+      }
+      final icon = fields['Icon']?.trim();
+      actions.add(
+        DesktopAppAction(
+          id: id,
+          name: _unescapeDesktopValue(name),
+          exec: exec,
+          icon: icon == null || icon.isEmpty ? null : icon,
+          iconPath: icon == null || icon.isEmpty ? null : resolveIcon(icon),
+        ),
+      );
+    }
+    return List<DesktopAppAction>.unmodifiable(actions);
   }
 
   String? _localizedDesktopValue(Map<String, String> fields, String key) {
@@ -878,6 +924,45 @@ Map<String, String> _parseDesktopEntryLines(Iterable<String> lines) {
     fields[line.substring(0, equals)] = line.substring(equals + 1);
   }
   return fields;
+}
+
+/// The fields of each `[Desktop Action id]` group whose id is in [ids]. A
+/// group that repeats keeps its first fields.
+Map<String, Map<String, String>> _parseDesktopActionGroups(
+  Iterable<String> lines,
+  Set<String> ids,
+) {
+  const prefix = '[Desktop Action ';
+  final groups = <String, Map<String, String>>{};
+  Map<String, String>? fields;
+  for (final rawLine in lines) {
+    final line = rawLine.trim();
+    if (line.isEmpty || line.startsWith('#')) {
+      continue;
+    }
+    if (line.startsWith('[') && line.endsWith(']')) {
+      fields = null;
+      if (line.startsWith(prefix)) {
+        final id = line.substring(prefix.length, line.length - 1);
+        if (ids.contains(id) && !groups.containsKey(id)) {
+          fields = groups[id] = <String, String>{};
+        }
+      }
+      continue;
+    }
+    final current = fields;
+    if (current == null) {
+      continue;
+    }
+    final equals = line.indexOf('=');
+    if (equals <= 0) {
+      continue;
+    }
+    current[line.substring(0, equals).trimRight()] = line
+        .substring(equals + 1)
+        .trimLeft();
+  }
+  return groups;
 }
 
 Map<String, String> _readDesktopEntryFields(File file) {

@@ -131,6 +131,10 @@ fn interactive_service_work_pending(events: &RuntimeState, now: Instant) -> bool
             .wayland
             .as_ref()
             .is_some_and(wayland_frontend::WaylandFrontend::has_shell_drop_events)
+        || events
+            .wayland
+            .as_ref()
+            .is_some_and(wayland_frontend::WaylandFrontend::has_widget_events)
 }
 
 fn output_transaction_waiting(
@@ -215,6 +219,9 @@ fn process_flutter_event_batch(
         events.scene_sync.mark_dirty();
     }
     synchronize_authentication_boundary(events);
+    if events.home_unlock_pending {
+        read_unlocked_home(runtime, events);
+    }
     wayland_frontend::synchronize_over_lock_window(events);
     synchronize_flutter_window_commands(runtime, events)?;
     Ok(())
@@ -252,6 +259,7 @@ fn synchronize_periodic_shell_services(
     synchronize_system_control_events(runtime, events)?;
     synchronize_notification_events(runtime, events)?;
     synchronize_xembed_tray(runtime, events)?;
+    synchronize_activation_tokens(runtime, events)?;
     synchronize_shell_keyboard(runtime, events)?;
     synchronize_settings(runtime, events)?;
     let settings_revision = events.frontend().settings.revision();
@@ -497,6 +505,7 @@ impl Session<'_, '_> {
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        timeout = events.wake_orientation.limit_dispatch_timeout(now, timeout);
         timeout = self.heap_trim.limit_dispatch_timeout(now, timeout);
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
@@ -582,6 +591,7 @@ impl Session<'_, '_> {
             );
             self.events.frontend_mut().settings.current_sensor_rotation =
                 self.output_configuration.sensor_rotation;
+            self.events.wake_orientation.expire(iteration_now);
             if let Some(orientation) = self.events.pending_orientation.take() {
                 orientation.update_rotation(&mut self.pending_sensor_rotation);
                 debug!(?orientation, rotation = ?self.pending_sensor_rotation, "observed device orientation");
@@ -770,6 +780,13 @@ impl Session<'_, '_> {
                     continue;
                 }
             }
+            if self
+                .events
+                .frontend_mut()
+                .process_widget_snapshots(self.renderer, false)?
+            {
+                self.events.scene_sync.mark_dirty();
+            }
             synchronize_flutter_scene_and_input(
                 &self.output_control,
                 self.flutter,
@@ -865,6 +882,16 @@ impl Session<'_, '_> {
             self.frame_scheduler.idle_ticks(!frames_wanted);
             let now = Instant::now();
             let any_powered = self.scanouts.iter().any(|scanout| scanout.powered);
+            let transitioned_to_dpms_off = self.heap_trim.any_output_powered && !any_powered;
+            if transitioned_to_dpms_off {
+                self.events
+                    .frontend_mut()
+                    .queue_persistence_widget_snapshots(now, true);
+            } else if !frames_wanted && any_powered {
+                self.events
+                    .frontend_mut()
+                    .queue_persistence_widget_snapshots(now, false);
+            }
             if self.heap_trim.should_trim(now, frames_wanted, any_powered) {
                 crate::trim_allocator_heap();
             }
@@ -886,6 +913,9 @@ impl Session<'_, '_> {
             {
                 dispatch_timeout = dispatch_timeout.min(deadline.saturating_duration_since(now));
             }
+            if self.events.frontend().has_in_flight_widget_snapshots() {
+                dispatch_timeout = dispatch_timeout.min(Duration::from_millis(2));
+            }
             self.install_pending_ready_fence_watches()?;
             // Events queued outside a client dispatch, such as a buffer
             // release on its GPU fence, wait in each client's buffer until a
@@ -906,6 +936,10 @@ impl Session<'_, '_> {
     }
 
     fn shutdown(&mut self, restore_framebuffer: bool) -> Result<(), Box<dyn Error>> {
+        if let Some(frontend) = self.events.wayland.as_mut() {
+            frontend.queue_persistence_widget_snapshots(Instant::now(), true);
+            let _ = frontend.process_widget_snapshots(self.renderer, true);
+        }
         cancel_active_screenshot(
             &mut self.screenshot_manager,
             self.flutter,

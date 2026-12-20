@@ -57,6 +57,7 @@ import 'mobile_notification_history.dart';
 import 'shade_backdrop_scene.dart';
 import 'shade_dismiss_gesture.dart';
 import 'shade_expansion_motion.dart';
+import 'shade_live_scope.dart';
 import 'shade_reference_geometry.dart';
 import 'status_bar.dart';
 import '../../state/phone_desk.dart';
@@ -77,7 +78,7 @@ final _blurFraction = Animatable<double>.fromCallback(
 /// ColorOS-style split notification and control-center shade. [progress] is
 /// `0` when hidden and `1` when open. The originating half of the status bar
 /// selects a page; a horizontal swipe switches pages once fully expanded.
-class QuickSettingsShade extends ConsumerWidget {
+class QuickSettingsShade extends ConsumerStatefulWidget {
   const QuickSettingsShade({
     super.key,
     required this.progress,
@@ -94,8 +95,9 @@ class QuickSettingsShade extends ConsumerWidget {
   final bool closed;
 
   /// True while the shade is visible or animating. When false (completely
-  /// closed and offstage), the shade drops live provider subscriptions and
-  /// returns an inert placeholder. Defaults to `active || !closed`, so a
+  /// closed and offstage), the shade drops live provider subscriptions via
+  /// [ShadeLiveScope] while retaining its built subtree so reopening does not
+  /// re-inflate every tile and slider. Defaults to `active || !closed`, so a
   /// non-interactive preview with `active: false, closed: false` still renders.
   final bool? live;
   final ShadePage page;
@@ -108,7 +110,14 @@ class QuickSettingsShade extends ConsumerWidget {
   final Animation<double>? sheet;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<QuickSettingsShade> createState() => _QuickSettingsShadeState();
+}
+
+class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
+  Widget? _frozen;
+
+  @override
+  Widget build(BuildContext context) {
     ref.listen<bool>(
       referenceShellProvider.select(
         (state) =>
@@ -120,15 +129,23 @@ class QuickSettingsShade extends ConsumerWidget {
         }
       },
     );
-    final isLive = live ?? (active || !closed);
+    final isLive = widget.live ?? (widget.active || !widget.closed);
     if (!isLive) {
-      return const SizedBox.shrink();
+      return ShadeLiveScope(
+        live: false,
+        child: _frozen ?? const SizedBox.shrink(),
+      );
     }
     final editing = ref.watch(
       mobileQuickTileEditProvider.select((state) => state.editing),
     );
     final controller = ref.read(referenceShellProvider.notifier);
-    final sheet = this.sheet;
+    final sheet = widget.sheet;
+    final progress = widget.progress;
+    final active = widget.active;
+    final closed = widget.closed;
+    final page = widget.page;
+    final onPageChanged = widget.onPageChanged;
     final contents = sheet ?? progress;
 
     final shade = IgnorePointer(
@@ -214,14 +231,17 @@ class QuickSettingsShade extends ConsumerWidget {
         ),
       ),
     );
-    if (sheet == null) return shade;
-    // The sheet is real glass over the live scene, a moving wallpaper
-    // included: nothing in it draws the frost captured once.
-    return WindowBackdropCache(
-      backdrop: null,
-      motion: const AlwaysStoppedAnimation<double>(0),
-      child: shade,
-    );
+    final Widget built = sheet == null
+        ? shade
+        // The sheet is real glass over the live scene, a moving wallpaper
+        // included: nothing in it draws the frost captured once.
+        : WindowBackdropCache(
+            backdrop: null,
+            motion: const AlwaysStoppedAnimation<double>(0),
+            child: shade,
+          );
+    _frozen = built;
+    return ShadeLiveScope(live: true, child: built);
   }
 }
 
@@ -590,7 +610,7 @@ class _ShadePagerState extends State<_ShadePager>
   @override
   void initState() {
     super.initState();
-    _settle = AnimationController(vsync: this, duration: Motion.cardSettle)
+    _settle = MotionController(vsync: this, duration: Motion.cardSettle)
       ..addListener(() {
         final animation = _settleValue;
         if (animation != null) _setDragFraction(animation.value);
@@ -745,11 +765,12 @@ class _ShadePagerState extends State<_ShadePager>
         _currentIndex = currentIndex;
         _syncPages();
         final pixelRatio = MediaQuery.devicePixelRatioOf(context);
+        final outerLive = ShadeLiveScope.of(context);
         Widget buildPage(ShadePage page) {
           final index = _index(page, direction);
           final isCurrent = index == currentIndex;
           final offstage = !isCurrent && _dragFraction == 0;
-          final pageLive = !offstage;
+          final pageLive = outerLive && !offstage;
           return Positioned.fill(
             child: CompositedTranslation(
               translation: _pageTranslations[index],
@@ -763,17 +784,20 @@ class _ShadePagerState extends State<_ShadePager>
                   // its glass and lists off screen.
                   child: Offstage(
                     offstage: offstage,
-                    child: page == ShadePage.quickSettings
-                        ? _ControlCenterPage(
-                            progress: widget.progress,
-                            active: pageLive,
-                          )
-                        : _NotificationCenterPage(
-                            progress: widget.progress,
-                            closed: widget.closed,
-                            active: widget.active && isCurrent,
-                            live: pageLive,
-                          ),
+                    child: ShadeLiveScope(
+                      live: pageLive,
+                      child: page == ShadePage.quickSettings
+                          ? _ControlCenterPage(
+                              progress: widget.progress,
+                              active: pageLive,
+                            )
+                          : _NotificationCenterPage(
+                              progress: widget.progress,
+                              closed: widget.closed,
+                              active: widget.active && isCurrent,
+                              live: pageLive,
+                            ),
+                    ),
                   ),
                 ),
               ),
@@ -839,6 +863,7 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
   final ScrollController _scrollController = ScrollController();
   List<String> _editAvailableIds = const <String>[];
   Set<String> _registeredIds = MobileQuickTileIds.all;
+  Widget? _frozen;
 
   @override
   void dispose() {
@@ -864,14 +889,14 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.active) {
-      return const SizedBox.shrink();
+    if (!widget.active || !ShadeLiveScope.of(context)) {
+      return _frozen ?? const SizedBox.shrink();
     }
     final editing = ref.watch(
       mobileQuickTileEditProvider.select((state) => state.editing),
     );
     final padding = MediaQuery.paddingOf(context);
-    return ShadeDismissGesture(
+    return _frozen = ShadeDismissGesture(
       progress: widget.progress,
       enabled: !editing,
       child: Padding(
@@ -930,7 +955,7 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
   }
 }
 
-class _NotificationCenterPage extends ConsumerWidget {
+class _NotificationCenterPage extends LiveGatedConsumerWidget {
   const _NotificationCenterPage({
     required this.progress,
     required this.closed,
@@ -944,10 +969,10 @@ class _NotificationCenterPage extends ConsumerWidget {
   final bool live;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    if (!live) {
-      return const SizedBox.shrink();
-    }
+  bool get isLive => live;
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final padding = MediaQuery.paddingOf(context);
     final empty =
         ref.watch(
@@ -992,7 +1017,7 @@ class _NotificationCenterPage extends ConsumerWidget {
   }
 }
 
-class _QuickSettingsTilesSection extends ConsumerWidget {
+class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
   const _QuickSettingsTilesSection({
     required this.progress,
     this.active = true,
@@ -1007,10 +1032,10 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
   onTilesCataloged;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    if (!active) {
-      return const SizedBox.shrink();
-    }
+  bool get isLive => active;
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final editState = ref.watch(mobileQuickTileEditProvider);
     final editing = editState.editing;
     final savedLayout = ref.watch(mobileQuickTileSavedLayoutProvider);
@@ -1246,11 +1271,11 @@ class _QuickSettingsTilesSection extends ConsumerWidget {
   }
 }
 
-class _WifiQuickTile extends ConsumerWidget {
+class _WifiQuickTile extends LiveGatedConsumerWidget {
   const _WifiQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final wifi = ref.watch(
       networkConnectivityProvider.select((state) {
         final snapshot = state.snapshot;
@@ -1300,11 +1325,11 @@ class _WifiQuickTile extends ConsumerWidget {
   }
 }
 
-class _BluetoothQuickTile extends ConsumerWidget {
+class _BluetoothQuickTile extends LiveGatedConsumerWidget {
   const _BluetoothQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final bluetooth = ref.watch(
       bluetoothProvider.select((state) {
         var connectedCount = 0;
@@ -1358,11 +1383,11 @@ class _BluetoothQuickTile extends ConsumerWidget {
   }
 }
 
-class _PowerProfileQuickTile extends ConsumerWidget {
+class _PowerProfileQuickTile extends LiveGatedConsumerWidget {
   const _PowerProfileQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final profile = ref.watch(
       quickSettingsProvider.select((state) => state.profile),
     );
@@ -1380,11 +1405,11 @@ class _PowerProfileQuickTile extends ConsumerWidget {
   }
 }
 
-class _DndQuickTile extends ConsumerWidget {
+class _DndQuickTile extends LiveGatedConsumerWidget {
   const _DndQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final doNotDisturb = ref.watch(
       desktopNotificationsProvider.select((state) => state.doNotDisturb),
     );
@@ -1410,11 +1435,11 @@ class _DndQuickTile extends ConsumerWidget {
   }
 }
 
-class _TriggerPointsQuickTile extends ConsumerWidget {
+class _TriggerPointsQuickTile extends LiveGatedConsumerWidget {
   const _TriggerPointsQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final triggerAppTitle = ref.watch(
       referenceShellProvider.select((state) => state.foregroundWindow?.title),
     );
@@ -1433,11 +1458,11 @@ class _TriggerPointsQuickTile extends ConsumerWidget {
   }
 }
 
-class _AutoRotateQuickTile extends ConsumerWidget {
+class _AutoRotateQuickTile extends LiveGatedConsumerWidget {
   const _AutoRotateQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final rotationLock = ref.watch(
       rotationLockProvider.select(
         (state) => (
@@ -1464,11 +1489,11 @@ class _AutoRotateQuickTile extends ConsumerWidget {
   }
 }
 
-class _ScreenRecordingQuickTile extends ConsumerWidget {
+class _ScreenRecordingQuickTile extends LiveGatedConsumerWidget {
   const _ScreenRecordingQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final recording = ref.watch(
       screenRecordingProvider.select(
         (state) => (recording: state.recording, busy: state.busy),
@@ -1490,11 +1515,11 @@ class _ScreenRecordingQuickTile extends ConsumerWidget {
   }
 }
 
-class _DesktopModeQuickTile extends ConsumerWidget {
+class _DesktopModeQuickTile extends LiveGatedConsumerWidget {
   const _DesktopModeQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final isDesktop = ref.watch(
       referenceShellPresentationProvider.select(
         (presentation) => presentation == ReferenceShellProfile.desktop,
@@ -1515,11 +1540,11 @@ class _DesktopModeQuickTile extends ConsumerWidget {
   }
 }
 
-class _AirplaneModeQuickTile extends ConsumerWidget {
+class _AirplaneModeQuickTile extends LiveGatedConsumerWidget {
   const _AirplaneModeQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final airplaneMode = ref.watch(
       airplaneModeProvider.select(
         (state) => (enabled: state.enabled, busy: state.busy),
@@ -1541,11 +1566,11 @@ class _AirplaneModeQuickTile extends ConsumerWidget {
   }
 }
 
-class _FlashlightQuickTile extends ConsumerWidget {
+class _FlashlightQuickTile extends LiveGatedConsumerWidget {
   const _FlashlightQuickTile();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final flashlight = ref.watch(
       flashlightProvider.select(
         (state) => (
@@ -1666,16 +1691,16 @@ String _bluetoothStatusLabel(
   return l10n.commonOn;
 }
 
-class _BrightnessRangeBar extends ConsumerWidget {
+class _BrightnessRangeBar extends LiveGatedConsumerWidget {
   const _BrightnessRangeBar({this.active = true});
 
   final bool active;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    if (!active) {
-      return const SizedBox.shrink();
-    }
+  bool get isLive => active;
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final part = ShellPart.of(context);
     final output = ref.watch(
       sceneDisplayLayoutProvider(part).select((layout) => layout?.mainOutput),
@@ -1712,16 +1737,16 @@ class _BrightnessRangeBar extends ConsumerWidget {
   }
 }
 
-class _VolumeRangeBar extends ConsumerWidget {
+class _VolumeRangeBar extends LiveGatedConsumerWidget {
   const _VolumeRangeBar({this.active = true});
 
   final bool active;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    if (!active) {
-      return const SizedBox.shrink();
-    }
+  bool get isLive => active;
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final volume = ref.watch(
       quickSettingsProvider.select((state) => state.volume),
     );
@@ -1741,16 +1766,16 @@ class _VolumeRangeBar extends ConsumerWidget {
 
 /// The desktop grade's saturation: grey at the bottom, unchanged in the
 /// middle, double at the top. It changes the grade Settings edits.
-class _SaturationRangeBar extends ConsumerWidget {
+class _SaturationRangeBar extends LiveGatedConsumerWidget {
   const _SaturationRangeBar({this.active = true});
 
   final bool active;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    if (!active) {
-      return const SizedBox.shrink();
-    }
+  bool get isLive => active;
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final grade = ref.watch(desktopSaturationProvider);
     final controller = ref.read(desktopSaturationProvider.notifier);
     return LiquidRangeBar(

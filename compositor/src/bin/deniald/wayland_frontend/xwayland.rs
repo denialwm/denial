@@ -1301,6 +1301,7 @@ impl XWaylandShellHandler for RuntimeState {
     }
 
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        super::managed_window::refresh_x11_own_shape(&surface);
         let frontend = self.frontend_mut();
         let stable_id = frontend.register_window(&wl_surface).get();
         let mapped_window = {
@@ -1537,6 +1538,9 @@ impl XwmHandler for RuntimeState {
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         if !x11_property_affects_scene(property) {
             return;
+        }
+        if matches!(property, WmWindowProperty::MotifHints) {
+            super::managed_window::refresh_x11_own_shape(&window);
         }
         let Some(element) = window_for_x11(self, &window) else {
             return;

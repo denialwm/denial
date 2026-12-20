@@ -181,6 +181,7 @@ class ShellOskPanel extends StatefulWidget {
     this.onSwipeKey,
     this.autocorrect = true,
     this.showKeyPopup = true,
+    this.split = true,
     this.textInputState,
     this.textInputStates,
     this.predictions,
@@ -226,6 +227,10 @@ class ShellOskPanel extends StatefulWidget {
 
   /// Shows a key bubble above the finger while a key is pressed.
   final bool showKeyPopup;
+
+  /// A panel wide enough for it splits in two halves
+  /// ([ReferenceShellMetrics.oskSplit]); without it the panel stays whole.
+  final bool split;
 
   /// Initial editor state when the keyboard mounts; [textInputStates] delivers
   /// subsequent updates.
@@ -1609,8 +1614,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         ? null
         : _strip;
     final view = MediaQuery.sizeOf(context);
-    final split = !deck && ReferenceShellMetrics.oskSplit(view);
-    final atSides = !deck && ReferenceShellMetrics.oskShortcutsAtSides(view);
+    final split =
+        !deck && ReferenceShellMetrics.oskSplit(view, split: widget.split);
+    final atSides =
+        !deck &&
+        ReferenceShellMetrics.oskShortcutsAtSides(view, split: widget.split);
     final shortcutRow = !deck && widget.shortcuts && !atSides && !split;
     _ctrlOnSymbols = !deck && !atSides && !shortcutRow && !split;
 

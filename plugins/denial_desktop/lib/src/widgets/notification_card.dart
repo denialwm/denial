@@ -327,6 +327,8 @@ Widget mobileCardGlass(
       ? WindowBackdropCache.maybeOf(context)
       : null;
   if (cache == null) {
+    final reveal = NotificationReveal.maybeOf(context);
+    final revealed = NotificationReveal.revealed(context, surface);
     return ShellBackdropBlur(
       grouped: groupedBackdrop,
       blur:
@@ -335,7 +337,8 @@ Widget mobileCardGlass(
       separateChild: true,
       borderRadius: radius,
       opacity: fade,
-      child: surface,
+      backdropOpacity: fade ?? reveal,
+      child: revealed,
     );
   }
   // The shared frost replaces a live blur pass per card.

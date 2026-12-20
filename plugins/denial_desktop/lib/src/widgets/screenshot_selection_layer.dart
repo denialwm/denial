@@ -59,7 +59,7 @@ class _ScreenshotSelectionSurfaceState
   @override
   void initState() {
     super.initState();
-    _take = AnimationController(vsync: this, duration: Motion.screenshotTake)
+    _take = MotionController(vsync: this, duration: Motion.screenshotTake)
       ..addStatusListener(_handleTakeStatus);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {

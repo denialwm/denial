@@ -2,7 +2,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
-import 'package:denial_flutter_sdk/motion.dart' show SelectedListenable;
+import 'package:denial_flutter_sdk/motion.dart'
+    show Motion, MotionController, SelectedListenable;
 import 'package:denial_flutter_sdk/rendering.dart';
 
 import '../home_drag_controller.dart';
@@ -18,6 +19,7 @@ class HomeGridPage extends StatelessWidget {
     required this.page,
     required this.geometry,
     this.bottomRow = false,
+    this.isThumbnail = false,
   });
 
   final List<HomeGridItem?> slots;
@@ -27,6 +29,7 @@ class HomeGridPage extends StatelessWidget {
   /// Only the shared bottom row, which stays put over the pages; a page
   /// otherwise leaves it out.
   final bool bottomRow;
+  final bool isThumbnail;
 
   bool _shared(int index) =>
       geometry.sharedBottomRow && geometry.inBottomRow(index);
@@ -52,6 +55,7 @@ class HomeGridPage extends StatelessWidget {
               rect: geometry.itemRect(index, item),
               item: item,
               index: index,
+              isThumbnail: isThumbnail,
             ),
       ],
     );
@@ -67,6 +71,7 @@ class HomeSlidingTile extends StatefulWidget {
     required this.item,
     required this.index,
     this.inFolder = false,
+    this.isThumbnail = false,
   });
 
   final Rect rect;
@@ -75,6 +80,7 @@ class HomeSlidingTile extends StatefulWidget {
   /// The item's grid anchor, or its folder's.
   final int index;
   final bool inFolder;
+  final bool isThumbnail;
 
   /// Long presses lift tiles a little sooner than the platform default.
   static const Duration holdDuration = Duration(milliseconds: 380);
@@ -95,9 +101,9 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
     with SingleTickerProviderStateMixin {
   final _offset = ValueNotifier(Offset.zero);
   late final _slide =
-      AnimationController(
+      MotionController(
           vsync: this,
-          duration: const Duration(milliseconds: 260),
+          duration: Motion.scaled(const Duration(milliseconds: 260)),
         )
         ..addListener(_glide)
         ..addStatusListener(_slideStatus);
@@ -231,6 +237,18 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
     );
   }
 
+  void _secondaryTap(TapUpDetails details) {
+    final rect = _globalRect();
+    if (rect == null) return;
+    _interactions!.hold(
+      widget.item,
+      widget.index,
+      rect,
+      details.globalPosition,
+      inFolder: widget.inFolder,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
@@ -244,6 +262,15 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
                 GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
                   TapGestureRecognizer.new,
                   (recognizer) => recognizer.onTap = _tap,
+                )
+          else if (item.isWidget && !widget.isThumbnail)
+            // Secondary click (BTN_RIGHT) opens the resize/configure frame on
+            // desktop/tablet mouse setups without competing with primary touch
+            // taps delivered to the widget.
+            TapGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                  TapGestureRecognizer.new,
+                  (recognizer) => recognizer.onSecondaryTapUp = _secondaryTap,
                 ),
           LongPressGestureRecognizer:
               GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
@@ -261,6 +288,7 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
               item: item,
               merging: look.merging,
               iconHidden: look.iconHidden,
+              isThumbnail: widget.isThumbnail,
             );
             // Stationary tiles share their page's single RepaintBoundary so
             // horizontal page swipes place each page as one cached slice.

@@ -4,6 +4,7 @@ import 'package:denial_flutter_sdk/effects.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_sdk/input.dart';
 import 'package:flutter/widgets.dart';
+import 'package:denial_flutter_sdk/motion.dart';
 
 /// A deck element on the shell's panel material: the same backdrop, backing
 /// gradient, outline and roundness as panels, HUDs and notifications.
@@ -77,7 +78,7 @@ class _DeckKeyButtonState extends State<DeckKeyButton>
   static const _minimumVisible = Duration(milliseconds: 90);
   static const _fadeOut = Duration(milliseconds: 220);
 
-  late final _pressed = AnimationController(vsync: this);
+  late final _pressed = MotionController(vsync: this);
   Timer? _holdTimer;
   Timer? _releaseTimer;
   DateTime? _pressedAt;

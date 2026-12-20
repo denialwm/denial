@@ -68,6 +68,10 @@ class PhoneDeskInputComposer {
         ...desk.shellRegions,
       ],
       windows: windows,
+      sharedWidgetRegions: <InputWidgetRegion>[
+        for (final widget in phone.sharedWidgetRegions) widget.shift(origin),
+        ...desk.sharedWidgetRegions,
+      ],
       softwareKeyboardRegions: <Rect>[
         for (final rect in phone.softwareKeyboardRegions) rect.shift(origin),
       ],

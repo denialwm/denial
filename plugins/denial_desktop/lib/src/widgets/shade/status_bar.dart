@@ -18,6 +18,8 @@ import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../burn_in_shift.dart';
 import 'shade_expansion_motion.dart';
+import 'shade_live_scope.dart';
+import 'plugin_status_marks.dart';
 import 'shade_reference_geometry.dart';
 import 'status_glyphs.dart';
 
@@ -369,12 +371,11 @@ class _ShadeHeaderStatusLayerState
   final _clockOffset = ValueNotifier<Offset>(Offset.zero);
   final _dateOffset = ValueNotifier<Offset>(Offset.zero);
   late final _dateOpacity = ValueNotifier<double>(_dateAlpha());
-  late final Animation<double> _dateOpacityAnimation =
-      Animation<double>.fromValueListenable(_dateOpacity);
 
   late bool _shown = widget.progress.value > 0;
   _StatusGeometry? _geometry;
   TextDirection? _direction;
+  Widget? _frozen;
 
   double _dateAlpha() {
     final fraction = ColorOsShadeMotion.translationFraction(
@@ -436,6 +437,9 @@ class _ShadeHeaderStatusLayerState
 
   @override
   Widget build(BuildContext context) {
+    if (!ShadeLiveScope.of(context)) {
+      return _frozen ?? const SizedBox.shrink();
+    }
     final foreground = _statusForeground(context, ref);
     final panelText = context.shellColors.panelText;
     final dateColor = context.shellColors.textSecondary;
@@ -446,7 +450,7 @@ class _ShadeHeaderStatusLayerState
       _direction = direction;
       _syncOffsets();
     }
-    return IgnorePointer(
+    return _frozen = IgnorePointer(
       child: RepaintBoundary(
         child: !_shown
             ? const SizedBox.expand()
@@ -508,9 +512,18 @@ class _ShadeHeaderStatusLayerState
                     top: geometry.dateStartTop,
                     child: CompositedTranslation(
                       translation: _dateOffset,
-                      child: FadeTransition(
-                        opacity: _dateOpacityAnimation,
-                        child: _StatusDate(color: dateColor),
+                      child: ValueListenableBuilder<double>(
+                        valueListenable: _dateOpacity,
+                        builder: (context, alpha, _) {
+                          if (alpha <= 0) return const SizedBox.shrink();
+                          return _StatusDate(
+                            color: alpha >= 1
+                                ? dateColor
+                                : dateColor.withValues(
+                                    alpha: dateColor.a * alpha,
+                                  ),
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -618,6 +631,7 @@ class _StatusClockState extends ConsumerState<_StatusClock> {
   String? _cachedTime;
   String? _cachedPrefix;
   String? _cachedSuffix;
+  Widget? _frozen;
 
   @override
   void didChangeDependencies() {
@@ -627,6 +641,9 @@ class _StatusClockState extends ConsumerState<_StatusClock> {
 
   @override
   Widget build(BuildContext context) {
+    if (!ShadeLiveScope.of(context)) {
+      return _frozen ?? const SizedBox.shrink();
+    }
     final now = ref.watch(clockProvider).value ?? DateTime.now();
     final key = _clockFormatKey(context, now);
     if (_cachedKey != key || _cachedTime == null) {
@@ -646,7 +663,7 @@ class _StatusClockState extends ConsumerState<_StatusClock> {
     final suffix = _cachedSuffix;
     // The line box keeps room for descenders: the figures, not the box, sit
     // on the status marks' centre line.
-    return StatusCapCentred(
+    return _frozen = StatusCapCentred(
       extent: ShadeHeaderClock.fontSize,
       fontSize: ShadeHeaderClock.fontSize,
       child: Text.rich(
@@ -681,6 +698,7 @@ class _StatusDate extends ConsumerStatefulWidget {
 class _StatusDateState extends ConsumerState<_StatusDate> {
   _ClockFormatKey? _cachedKey;
   String? _cachedDate;
+  Widget? _frozen;
 
   @override
   void didChangeDependencies() {
@@ -690,13 +708,16 @@ class _StatusDateState extends ConsumerState<_StatusDate> {
 
   @override
   Widget build(BuildContext context) {
+    if (!ShadeLiveScope.of(context)) {
+      return _frozen ?? const SizedBox.shrink();
+    }
     final now = ref.watch(clockProvider).value ?? DateTime.now();
     final key = _clockFormatKey(context, now);
     if (_cachedKey != key || _cachedDate == null) {
       _cachedKey = key;
       _cachedDate = localizedLongDate(context, now);
     }
-    return Text(
+    return _frozen = Text(
       _cachedDate!,
       maxLines: 1,
       style: ShellText.base.copyWith(
@@ -709,14 +730,20 @@ class _StatusDateState extends ConsumerState<_StatusDate> {
   }
 }
 
-class _StatusCluster extends ConsumerWidget {
+class _StatusCluster extends LiveGatedConsumerWidget {
   const _StatusCluster({required this.color});
 
   final Color color;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    return StatusCluster(battery: ref.watch(batteryProvider), color: color);
+  Widget buildLive(BuildContext context, WidgetRef ref) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        PluginStatusMarks(color: color),
+        StatusCluster(battery: ref.watch(batteryProvider), color: color),
+      ],
+    );
   }
 }
 

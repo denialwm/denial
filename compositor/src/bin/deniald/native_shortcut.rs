@@ -104,6 +104,7 @@ const KEY_VOLUME_DOWN: u32 = 114;
 const KEY_VOLUME_UP: u32 = 115;
 const KEY_BRIGHTNESS_DOWN: u32 = 224;
 const KEY_BRIGHTNESS_UP: u32 = 225;
+const KEY_UNKNOWN: u32 = 240;
 const KEY_LEFT_CTRL: u32 = 29;
 const KEY_LEFT_ALT: u32 = 56;
 const KEY_RIGHT_CTRL: u32 = 97;
@@ -565,6 +566,20 @@ impl ShortcutManager {
 
     fn load_path(path: PathBuf) -> Result<Self, ShortcutError> {
         let (file, bytes, migration) = match fs::symlink_metadata(&path) {
+            // A locked encrypted home hides the file and takes no new one:
+            // the defaults serve until it unlocks and the file is read.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && super::authentication::home_key::locked() =>
+            {
+                let file = default_shortcut_file();
+                let persisted_bytes = render_shortcut_file(&file)?;
+                return Ok(Self {
+                    path,
+                    file,
+                    persisted_bytes,
+                });
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 write_default_file(&path)?;
                 read_and_parse(&path)?
@@ -1352,6 +1367,16 @@ fn parse_shortcut(expression: &str) -> Result<ShortcutTrigger, ShortcutError> {
     let (keycode, canonical_key) = parse_key(key_name).ok_or_else(|| {
         ShortcutError::Document(format!("unrecognized shortcut key {key_name:?}"))
     })?;
+    Ok(ShortcutTrigger {
+        modifiers,
+        key: TriggerKey::Evdev(keycode),
+        canonical: canonical_chord(modifiers, &canonical_key),
+    })
+}
+
+/// A chord as shortcuts store it: the modifiers in a fixed order, then the
+/// key.
+fn canonical_chord(modifiers: u8, key: &str) -> String {
     let mut canonical = Vec::new();
     for modifier in [
         Modifier::Super,
@@ -1360,15 +1385,11 @@ fn parse_shortcut(expression: &str) -> Result<ShortcutTrigger, ShortcutError> {
         Modifier::Shift,
     ] {
         if modifiers & modifier.flag() != 0 {
-            canonical.push(modifier.canonical_name().to_owned());
+            canonical.push(modifier.canonical_name());
         }
     }
-    canonical.push(canonical_key);
-    Ok(ShortcutTrigger {
-        modifiers,
-        key: TriggerKey::Evdev(keycode),
-        canonical: canonical.join("+"),
-    })
+    canonical.push(key);
+    canonical.join("+")
 }
 
 fn parse_gesture(name: &str) -> Option<ShortcutGesture> {
@@ -1727,17 +1748,20 @@ fn input_definition(
     }
 }
 
+/// The evdev keycodes of A to Z. Shortcuts name a key by where it is on a US
+/// layout, whatever the layout in use.
+const LETTER_KEYCODES: [u32; 26] = [
+    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45,
+    21, 44,
+];
+
 fn parse_key(name: &str) -> Option<(u32, String)> {
     let lower = name.to_ascii_lowercase();
     if lower.len() == 1 {
         let byte = lower.as_bytes()[0];
         if byte.is_ascii_lowercase() {
-            let keycodes = [
-                30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22,
-                47, 17, 45, 21, 44,
-            ];
             return Some((
-                keycodes[usize::from(byte - b'a')],
+                LETTER_KEYCODES[usize::from(byte - b'a')],
                 char::from(byte).to_ascii_uppercase().to_string(),
             ));
         }
@@ -1771,6 +1795,34 @@ fn parse_key(name: &str) -> Option<(u32, String)> {
                 .any(|alias| alias.eq_ignore_ascii_case(&lower)))
         .then(|| (key.keycode, key.canonical.to_owned()))
     })
+}
+
+/// The name `parse_key` reads as the key at `evdev_keycode`, if shortcuts
+/// can use it.
+fn key_name(evdev_keycode: u32) -> Option<String> {
+    if let Some(letter) = LETTER_KEYCODES
+        .iter()
+        .position(|keycode| *keycode == evdev_keycode)
+        .and_then(|index| u8::try_from(index).ok())
+    {
+        return Some(char::from(b'A' + letter).to_string());
+    }
+    let function = match evdev_keycode {
+        2..=10 => return Some((evdev_keycode - 1).to_string()),
+        11 => return Some("0".to_owned()),
+        59..=68 => Some(evdev_keycode - 58),
+        87 => Some(11),
+        88 => Some(12),
+        183..=194 => Some(evdev_keycode - 170),
+        _ => None,
+    };
+    if let Some(function) = function {
+        return Some(format!("F{function}"));
+    }
+    NAMED_KEYS
+        .iter()
+        .find(|key| key.keycode == evdev_keycode)
+        .map(|key| key.canonical.to_owned())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2089,7 +2141,10 @@ impl ShortcutEngine {
             return ShortcutDisposition::Consume;
         }
 
-        if pressed && self.logo_keys != 0 {
+        // KEY_UNKNOWN is a HID usage the kernel has no code for, so no one can
+        // press it on purpose. Some keyboards' second interface sends it all
+        // the time (#476): it must not take a SUPER tap away.
+        if pressed && self.logo_keys != 0 && evdev_keycode != KEY_UNKNOWN {
             self.logo_chorded = true;
         }
 
@@ -2349,6 +2404,10 @@ impl From<ShortcutTarget> for ShortcutDisposition {
 }
 
 pub(super) type NativeEscapeShortcut = ShortcutEngine;
+
+#[path = "native_shortcut/recording.rs"]
+mod recording;
+pub(super) use recording::{ChordRecorder, Recorded, RecorderKey};
 
 #[cfg(test)]
 #[path = "native_shortcut/tests.rs"]

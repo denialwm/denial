@@ -1,9 +1,15 @@
 //! `org.freedesktop.impl.portal.RemoteDesktop`, input only: an app the user
 //! allows gets an EIS connection (libei) for a keyboard, a pointer or both.
 //!
-//! Start asks the user through the Access dialog every time; nothing is
-//! remembered. ConnectToEIS then asks deniald for a connection limited to the
-//! devices the user allowed, and closing the session ends it. Screen sharing
+//! Start asks the user through the Access dialog. An app with an ID can be
+//! answered for good: the portal permission store keeps the answer in table
+//! `denial`, entry `remote-desktop`, by app ID: `yes` for "Always allow",
+//! `no` for "Never allow", `ask` once it was asked, as for Denial's other
+//! permissions, and Settings lists and changes them. A remembered answer
+//! covers whatever devices the app asks for. An app without an ID is asked
+//! every time: its answer would hold for every other app without one.
+//! ConnectToEIS then asks deniald for a connection limited to the devices
+//! the user allowed, and closing the session ends it. Screen sharing
 //! inside a remote-desktop session and the older `Notify*` methods are not
 //! offered; they would need a ScreenCast backend of Denial's own.
 
@@ -25,6 +31,18 @@ use crate::access::{self, Outcome, RESPONSE_DENIED, RESPONSE_ENDED, RESPONSE_GRA
 
 /// The devices this backend offers: a keyboard and a pointer, no touch.
 const AVAILABLE_DEVICES: u32 = EIS_DEVICE_KEYBOARD | EIS_DEVICE_POINTER;
+
+const PERMISSION_STORE_SERVICE: &str = "org.freedesktop.impl.portal.PermissionStore";
+const PERMISSION_STORE_PATH: &str = "/org/freedesktop/impl/portal/PermissionStore";
+const PERMISSION_STORE_INTERFACE: &str = "org.freedesktop.impl.portal.PermissionStore";
+const PERMISSION_TABLE: &str = "denial";
+const PERMISSION_ID: &str = "remote-desktop";
+/// The Access choice that makes an answer "always" or "never".
+const REMEMBER_CHOICE: &str = "remember";
+/// Stored answers. Any other value asks, like `ask`.
+const ALLOWED: &str = "yes";
+const DENIED: &str = "no";
+const ASKED: &str = "ask";
 
 type Results = HashMap<String, OwnedValue>;
 
@@ -180,6 +198,7 @@ impl RemoteDesktopInterface {
     async fn start(
         &self,
         #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] connection: &zbus::Connection,
         handle: OwnedObjectPath,
         session_handle: OwnedObjectPath,
         app_id: String,
@@ -190,16 +209,38 @@ impl RemoteDesktopInterface {
             Some(session) if session.granted == 0 && session.selected != 0 => session.selected,
             _ => return (RESPONSE_ENDED, Results::new()),
         };
-        let outcome =
-            access::ask_user(server, &handle, &self.dialog, request(&app_id, selected)).await;
-        let granted = match outcome {
-            Outcome::Answered { granted: true, .. } => selected,
-            Outcome::Answered { granted: false, .. } => {
-                info!(app_id = %app_id, "remote control denied");
-                return (RESPONSE_DENIED, Results::new());
+        let stored = stored_answer(connection, &app_id).await;
+        let allowed = match remembered(&app_id, &stored) {
+            Some(allowed) => {
+                info!(app_id = %app_id, allowed, "remote control answered as remembered");
+                allowed
             }
-            Outcome::Ended => return (RESPONSE_ENDED, Results::new()),
+            None => {
+                let outcome =
+                    access::ask_user(server, &handle, &self.dialog, request(&app_id, selected))
+                        .await;
+                let Outcome::Answered {
+                    granted, selected, ..
+                } = outcome
+                else {
+                    return (RESPONSE_ENDED, Results::new());
+                };
+                let remember = selected
+                    .get(REMEMBER_CHOICE)
+                    .is_some_and(|value| value == "true");
+                if let Some(value) = answer_to_store(&app_id, granted, remember, &stored)
+                    && let Err(error) = store_answer(connection, &app_id, value).await
+                {
+                    warn!(%error, app_id = %app_id, "could not store an app's remote-control answer");
+                }
+                granted
+            }
         };
+        if !allowed {
+            info!(app_id = %app_id, "remote control denied");
+            return (RESPONSE_DENIED, Results::new());
+        }
+        let granted = selected;
         // The session may have closed while the dialog was up.
         match lock(&self.sessions).get_mut(&session_handle) {
             Some(session) => session.granted = granted,
@@ -259,7 +300,107 @@ impl RemoteDesktopInterface {
     }
 }
 
-/// The Access dialog's question for `devices`.
+/// An app's answer in the permission store.
+#[derive(Debug, PartialEq)]
+enum Stored {
+    /// The store could not be read.
+    Unknown,
+    /// The app was never asked.
+    Never,
+    Value(String),
+}
+
+async fn stored_answer(connection: &zbus::Connection, app_id: &str) -> Stored {
+    if app_id.is_empty() {
+        return Stored::Never;
+    }
+    let reply = connection
+        .call_method(
+            Some(PERMISSION_STORE_SERVICE),
+            PERMISSION_STORE_PATH,
+            Some(PERMISSION_STORE_INTERFACE),
+            "Lookup",
+            &(PERMISSION_TABLE, PERMISSION_ID),
+        )
+        .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        // The entry exists once something was stored in it.
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.freedesktop.portal.Error.NotFound" =>
+        {
+            return Stored::Never;
+        }
+        Err(error) => {
+            warn!(%error, "could not read stored remote-control answers");
+            return Stored::Unknown;
+        }
+    };
+    match reply
+        .body()
+        .deserialize::<(HashMap<String, Vec<String>>, OwnedValue)>()
+    {
+        Ok((permissions, _)) => match permissions.get(app_id).and_then(|values| values.first()) {
+            Some(value) => Stored::Value(value.clone()),
+            None => Stored::Never,
+        },
+        Err(error) => {
+            warn!(%error, "could not read stored remote-control answers");
+            Stored::Unknown
+        }
+    }
+}
+
+async fn store_answer(
+    connection: &zbus::Connection,
+    app_id: &str,
+    value: &str,
+) -> zbus::Result<()> {
+    connection
+        .call_method(
+            Some(PERMISSION_STORE_SERVICE),
+            PERMISSION_STORE_PATH,
+            Some(PERMISSION_STORE_INTERFACE),
+            "SetPermission",
+            &(PERMISSION_TABLE, true, PERMISSION_ID, app_id, vec![value]),
+        )
+        .await
+        .map(drop)
+}
+
+/// The answer an app has for good, if it has one.
+fn remembered(app_id: &str, stored: &Stored) -> Option<bool> {
+    match stored {
+        _ if app_id.is_empty() => None,
+        Stored::Value(value) if value == ALLOWED => Some(true),
+        Stored::Value(value) if value == DENIED => Some(false),
+        _ => None,
+    }
+}
+
+/// What to store after the user answered: the answer when they asked to
+/// remember it, else `ask` for an app never asked before, so Settings lists
+/// it. Nothing for an app without an ID.
+fn answer_to_store(
+    app_id: &str,
+    granted: bool,
+    remember: bool,
+    stored: &Stored,
+) -> Option<&'static str> {
+    if app_id.is_empty() {
+        None
+    } else if remember {
+        Some(if granted { ALLOWED } else { DENIED })
+    } else if *stored == Stored::Never {
+        Some(ASKED)
+    } else {
+        None
+    }
+}
+
+/// The Access dialog's question for `devices`. An app with an ID can be
+/// answered for good: Denial's dialog shows the remember choice as "Always
+/// allow" and "Never allow".
 fn request(app_id: &str, devices: u32) -> serde_json::Value {
     let what = match devices {
         EIS_DEVICE_KEYBOARD => "your keyboard",
@@ -280,7 +421,16 @@ fn request(app_id: &str, devices: u32) -> serde_json::Value {
         "body": "It can type and click in every app until it stops.",
         "grantLabel": "Allow",
         "denyLabel": "Deny",
-        "choices": [],
+        "choices": if app_id.is_empty() {
+            json!([])
+        } else {
+            json!([{
+                "id": REMEMBER_CHOICE,
+                "label": "Remember this answer",
+                "options": [],
+                "initial": "false",
+            }])
+        },
     })
 }
 
@@ -330,5 +480,45 @@ mod tests {
             "An app wants to use your mouse."
         );
         assert_eq!(both["schema"], access::SCHEMA);
+    }
+
+    #[test]
+    fn only_an_app_with_an_id_can_be_answered_for_good() {
+        let choices = &request("org.example.Remote", AVAILABLE_DEVICES)["choices"];
+        assert_eq!(choices[0]["id"], REMEMBER_CHOICE);
+        assert_eq!(choices[0]["initial"], "false");
+        assert_eq!(request("", AVAILABLE_DEVICES)["choices"], json!([]));
+    }
+
+    #[test]
+    fn a_remembered_answer_decides_without_asking() {
+        let value = |value: &str| Stored::Value(value.to_owned());
+        let app = "org.example.Remote";
+        assert_eq!(remembered(app, &value(ALLOWED)), Some(true));
+        assert_eq!(remembered(app, &value(DENIED)), Some(false));
+        assert_eq!(remembered(app, &value(ASKED)), None);
+        assert_eq!(remembered(app, &value("other")), None);
+        assert_eq!(remembered(app, &Stored::Never), None);
+        assert_eq!(remembered(app, &Stored::Unknown), None);
+        // An answer stored for no ID would hold for every app without one.
+        assert_eq!(remembered("", &value(ALLOWED)), None);
+    }
+
+    #[test]
+    fn the_store_keeps_remembered_answers_and_lists_asked_apps() {
+        let app = "org.example.Remote";
+        let asked = Stored::Value(ASKED.to_owned());
+        assert_eq!(answer_to_store(app, true, true, &asked), Some(ALLOWED));
+        assert_eq!(
+            answer_to_store(app, false, true, &Stored::Never),
+            Some(DENIED)
+        );
+        assert_eq!(
+            answer_to_store(app, true, false, &Stored::Never),
+            Some(ASKED)
+        );
+        assert_eq!(answer_to_store(app, false, false, &asked), None);
+        assert_eq!(answer_to_store(app, true, false, &Stored::Unknown), None);
+        assert_eq!(answer_to_store("", true, true, &Stored::Never), None);
     }
 }

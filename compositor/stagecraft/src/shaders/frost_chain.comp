@@ -1,0 +1,143 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+precision highp float;
+precision highp int;
+// Single-dispatch chained frost compute pass: derives a stacked material's
+// frost directly from an earlier covering opaque-flat material's frost tile,
+// evaluating its exact GlassFlat color + overlay shading per downsampled texel
+// and running the child's separable Gaussian blur in LDS (radius <= 12).
+// Eliminates the intervening full-resolution target store, downsample, and load.
+#include "glass_color.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dst;
+
+layout(push_constant) uniform FrostChainPass {
+  vec4 parent_limits;
+  vec4 color_r;
+  vec4 color_g;
+  vec4 color_b;
+  vec4 overlay;
+  vec2 origin;
+  vec2 pixel_step;
+  uvec2 out_size;
+  float sigma_x;
+  float sigma_y;
+  // bits 0..7 = rx, bits 8..15 = ry, bit 16 = apply_color.
+  uint rx_ry_flags;
+  // mat_op * (1.0 - overlay.a) * op (already folded with any extra overlay).
+  float mat_scale;
+}
+pass;
+
+shared uint tile_in[40][41];
+shared uint tile_h[40][17];
+shared float wx[13];
+shared float wy[13];
+
+mediump vec4 sampleParent(ivec2 coord) {
+  const vec2 uv = clamp(
+      pass.origin + vec2(coord) * pass.pixel_step,
+      pass.parent_limits.xy,
+      pass.parent_limits.zw);
+  mediump vec4 material = textureLod(source, uv, 0.0);
+  if ((pass.rx_ry_flags & 0x10000u) != 0u) {
+    material = applyGlassColor(material, pass.color_r, pass.color_g, pass.color_b);
+  }
+  const mediump vec4 overlay = pass.overlay;
+  const mediump float mat_scale = pass.mat_scale;
+  return overlay + material * mat_scale;
+}
+
+void main() {
+  const uint rx_u = pass.rx_ry_flags & 0xffu;
+  const uint ry_u = (pass.rx_ry_flags >> 8u) & 0xffu;
+
+  if (gl_LocalInvocationIndex == 0u) {
+    const float falloff_x = -0.5 / (pass.sigma_x * pass.sigma_x);
+    float total_x = 1.0;
+    wx[0] = 1.0;
+    for (uint k = 1u; k <= rx_u; ++k) {
+      const float w = exp(float(k * k) * falloff_x);
+      wx[k] = w;
+      total_x += 2.0 * w;
+    }
+    const float inv_x = 1.0 / total_x;
+    for (uint k = 0u; k <= rx_u; ++k) {
+      wx[k] *= inv_x;
+    }
+  } else if (gl_LocalInvocationIndex == 1u) {
+    const float falloff_y = -0.5 / (pass.sigma_y * pass.sigma_y);
+    float total_y = 1.0;
+    wy[0] = 1.0;
+    for (uint k = 1u; k <= ry_u; ++k) {
+      const float w = exp(float(k * k) * falloff_y);
+      wy[k] = w;
+      total_y += 2.0 * w;
+    }
+    const float inv_y = 1.0 / total_y;
+    for (uint k = 0u; k <= ry_u; ++k) {
+      wy[k] *= inv_y;
+    }
+  }
+
+  const ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 16;
+  const ivec2 max_coord = ivec2(pass.out_size) - ivec2(1);
+  const int lx = int(gl_LocalInvocationID.x);
+  const int ly = int(gl_LocalInvocationID.y);
+  const int rx = int(rx_u);
+  const int ry = int(ry_u);
+  const int min_tx = 12 - rx;
+  const int max_tx = 28 + rx;
+  const int min_ty = 12 - ry;
+  const int max_ty = 28 + ry;
+
+  for (int oy = 0; oy < 40; oy += 16) {
+    const int ty = ly + oy;
+    if (ty < min_ty || ty >= max_ty) {
+      continue;
+    }
+    const int sy = clamp(wg_origin.y + ty - 12, 0, max_coord.y);
+    for (int ox = 0; ox < 40; ox += 16) {
+      const int tx = lx + ox;
+      if (tx < min_tx || tx >= max_tx) {
+        continue;
+      }
+      const int sx = clamp(wg_origin.x + tx - 12, 0, max_coord.x);
+      tile_in[ty][tx] = packUnorm4x8(sampleParent(ivec2(sx, sy)));
+    }
+  }
+  memoryBarrierShared();
+  barrier();
+
+  const mediump float wx0 = wx[0];
+  for (int oy = 0; oy < 40; oy += 16) {
+    const int ty = ly + oy;
+    if (ty < min_ty || ty >= max_ty) {
+      continue;
+    }
+    mediump vec4 acc = unpackUnorm4x8(tile_in[ty][lx + 12]) * wx0;
+    for (int k = 1; k <= rx; ++k) {
+      const mediump float w = wx[k];
+      acc += (unpackUnorm4x8(tile_in[ty][lx + 12 - k]) +
+              unpackUnorm4x8(tile_in[ty][lx + 12 + k])) * w;
+    }
+    tile_h[ty][lx] = packUnorm4x8(acc);
+  }
+  memoryBarrierShared();
+  barrier();
+
+  const ivec2 out_coord = wg_origin + ivec2(lx, ly);
+  if (out_coord.x < int(pass.out_size.x) && out_coord.y < int(pass.out_size.y)) {
+    const mediump float wy0 = wy[0];
+    mediump vec4 acc = unpackUnorm4x8(tile_h[ly + 12][lx]) * wy0;
+    for (int k = 1; k <= ry; ++k) {
+      const mediump float w = wy[k];
+      acc += (unpackUnorm4x8(tile_h[ly + 12 - k][lx]) +
+              unpackUnorm4x8(tile_h[ly + 12 + k][lx])) * w;
+    }
+    imageStore(dst, out_coord, acc);
+  }
+}

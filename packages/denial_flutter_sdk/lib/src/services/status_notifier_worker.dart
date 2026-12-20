@@ -48,11 +48,12 @@ class _StatusNotifierWorkerHost {
   Future<bool> _invoke(Object? payload) async {
     final backend = _requireBackend();
     if (payload is! List<Object?> ||
-        payload.length != 4 ||
+        payload.length != 5 ||
         payload[0] is! String ||
         payload[1] is! int ||
         payload[2] is! double ||
-        payload[3] is! double) {
+        payload[3] is! double ||
+        payload[4] is! String?) {
       throw const FormatException('Invalid StatusNotifier action');
     }
     final actionIndex = payload[1]! as int;
@@ -64,6 +65,7 @@ class _StatusNotifierWorkerHost {
       SystemTrayAction.values[actionIndex],
       payload[2]! as double,
       payload[3]! as double,
+      activationToken: payload[4] as String?,
     );
   }
 
@@ -83,14 +85,16 @@ class _StatusNotifierWorkerHost {
 
   Future<bool> _activate(Object? payload) async {
     if (payload is! List<Object?> ||
-        payload.length != 2 ||
+        payload.length != 3 ||
         payload[0] is! String ||
-        payload[1] is! int) {
+        payload[1] is! int ||
+        payload[2] is! String?) {
       throw const FormatException('Invalid StatusNotifier menu action');
     }
     return _requireBackend().activateMenuEntry(
       payload[0]! as String,
       payload[1]! as int,
+      activationToken: payload[2] as String?,
     );
   }
 

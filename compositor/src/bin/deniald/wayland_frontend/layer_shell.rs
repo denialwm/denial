@@ -138,6 +138,144 @@ impl WaylandFrontend {
     }
 }
 
+/// Whether a layer surface showed a buffer at its last root commit, so its
+/// keyboard follows it appearing and going away (a launcher toggled).
+#[derive(Default)]
+struct LayerShown(std::sync::atomic::AtomicBool);
+
+/// Which way the keyboard moves when a layer surface appears or goes away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayerKeyboardMove {
+    Take,
+    GiveBack,
+    Stay,
+}
+
+/// A top or overlay surface that takes keys (a launcher, a dialog) takes the
+/// keyboard as it appears, as a new window does; one that goes away gives
+/// it back. Bottom and background surfaces still take it on a tap.
+fn layer_keyboard_move(
+    was_shown: bool,
+    shown: bool,
+    layer: WlrLayer,
+    interactivity: KeyboardInteractivity,
+) -> LayerKeyboardMove {
+    match (was_shown, shown) {
+        (false, true)
+            if matches!(layer, WlrLayer::Top | WlrLayer::Overlay)
+                && interactivity != KeyboardInteractivity::None =>
+        {
+            LayerKeyboardMove::Take
+        }
+        (true, false) => LayerKeyboardMove::GiveBack,
+        _ => LayerKeyboardMove::Stay,
+    }
+}
+
+#[cfg(test)]
+mod layer_keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn an_on_demand_launcher_takes_the_keyboard_as_it_appears() {
+        for layer in [WlrLayer::Top, WlrLayer::Overlay] {
+            for interactivity in [
+                KeyboardInteractivity::OnDemand,
+                KeyboardInteractivity::Exclusive,
+            ] {
+                assert_eq!(
+                    layer_keyboard_move(false, true, layer, interactivity),
+                    LayerKeyboardMove::Take
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn panels_and_wallpapers_do_not_take_the_keyboard() {
+        assert_eq!(
+            layer_keyboard_move(false, true, WlrLayer::Top, KeyboardInteractivity::None),
+            LayerKeyboardMove::Stay
+        );
+        for layer in [WlrLayer::Bottom, WlrLayer::Background] {
+            assert_eq!(
+                layer_keyboard_move(false, true, layer, KeyboardInteractivity::OnDemand),
+                LayerKeyboardMove::Stay
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_surface_gives_the_keyboard_back_and_later_commits_stay() {
+        assert_eq!(
+            layer_keyboard_move(true, false, WlrLayer::Top, KeyboardInteractivity::OnDemand),
+            LayerKeyboardMove::GiveBack
+        );
+        assert_eq!(
+            layer_keyboard_move(true, true, WlrLayer::Top, KeyboardInteractivity::OnDemand),
+            LayerKeyboardMove::Stay
+        );
+    }
+}
+
+impl RuntimeState {
+    /// Moves the keyboard when the layer surface `root` appears or goes away
+    /// with this root commit ([`layer_keyboard_move`]).
+    pub(super) fn settle_layer_keyboard(&mut self, root: &WlSurface) {
+        let shown =
+            with_renderer_surface_state(root, |state| state.buffer().is_some()).unwrap_or(false);
+        let was_shown = with_states(root, |states| {
+            states
+                .data_map
+                .get_or_insert_threadsafe(LayerShown::default)
+                .0
+                .swap(shown, std::sync::atomic::Ordering::Relaxed)
+        });
+        if was_shown == shown {
+            return;
+        }
+        let Some(layer) = self.frontend().layer_surface_for_surface(root) else {
+            return;
+        };
+        let movement = layer_keyboard_move(
+            was_shown,
+            shown,
+            layer.layer(),
+            layer.cached_state().keyboard_interactivity,
+        );
+        let target = KeyboardFocusTarget::Wayland(root.clone());
+        let Some(keyboard) = self.frontend().seat.get_keyboard() else {
+            return;
+        };
+        match movement {
+            LayerKeyboardMove::Take if self.client_activation_permitted() => {
+                super::focus::request_keyboard_focus(
+                    self,
+                    &keyboard,
+                    Some(target),
+                    SERIAL_COUNTER.next_serial(),
+                );
+            }
+            LayerKeyboardMove::GiveBack => {
+                let frontend = self.frontend_mut();
+                if frontend.shell_keyboard_focus.as_ref() == Some(&target) {
+                    frontend.shell_keyboard_focus = None;
+                }
+                if keyboard.current_focus() == Some(target)
+                    && !super::window_management::activate_topmost_window(self)
+                {
+                    super::focus::clear_keyboard_focus(
+                        self,
+                        &keyboard,
+                        SERIAL_COUNTER.next_serial(),
+                    );
+                }
+            }
+            LayerKeyboardMove::Take | LayerKeyboardMove::Stay => {}
+        }
+    }
+}
+
 impl WlrLayerShellHandler for RuntimeState {
     fn shell_state(&mut self) -> &mut WlrLayerShellState {
         &mut self.frontend_mut().layer_shell_state

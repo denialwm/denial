@@ -2,6 +2,9 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/rendering.dart';
+
+import 'shade_live_scope.dart';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/state.dart';
@@ -197,6 +200,148 @@ class _StatusLabel extends StatelessWidget {
   }
 }
 
+/// Builds a closed round-capped stadium path along the segment [a]..[b].
+Path _capsulePath(Offset a, Offset b, double width) {
+  final r = width / 2;
+  final delta = b - a;
+  final len = delta.distance;
+  if (len < 1e-6) {
+    return Path()..addOval(Rect.fromCircle(center: a, radius: r));
+  }
+  final ux = delta.dx / len;
+  final uy = delta.dy / len;
+  final nx = uy * r;
+  final ny = -ux * r;
+  final radius = Radius.circular(r);
+  return Path()
+    ..moveTo(a.dx + nx, a.dy + ny)
+    ..lineTo(b.dx + nx, b.dy + ny)
+    ..arcToPoint(Offset(b.dx - nx, b.dy - ny), radius: radius)
+    ..lineTo(a.dx - nx, a.dy - ny)
+    ..arcToPoint(Offset(a.dx + nx, a.dy + ny), radius: radius)
+    ..close();
+}
+
+/// Builds a closed filled path equivalent to stroking a circular arc with
+/// [StrokeCap.round] and [strokeWidth].
+Path _roundedArcPath(
+  Offset center,
+  double radius,
+  double startAngle,
+  double sweepAngle,
+  double strokeWidth,
+) {
+  final half = strokeWidth / 2;
+  final rOut = radius + half;
+  final rIn = radius - half;
+  final endAngle = startAngle + sweepAngle;
+  final c0 = math.cos(startAngle);
+  final s0 = math.sin(startAngle);
+  final c1 = math.cos(endAngle);
+  final s1 = math.sin(endAngle);
+  final out0 = Offset(center.dx + rOut * c0, center.dy + rOut * s0);
+  final out1 = Offset(center.dx + rOut * c1, center.dy + rOut * s1);
+  final in1 = Offset(center.dx + rIn * c1, center.dy + rIn * s1);
+  final in0 = Offset(center.dx + rIn * c0, center.dy + rIn * s0);
+  final cap = Radius.circular(half);
+  final largeArc = sweepAngle.abs() > math.pi;
+  return Path()
+    ..moveTo(out0.dx, out0.dy)
+    ..arcToPoint(out1, radius: Radius.circular(rOut), largeArc: largeArc)
+    ..arcToPoint(in1, radius: cap)
+    ..arcToPoint(
+      in0,
+      radius: Radius.circular(rIn),
+      largeArc: largeArc,
+      clockwise: false,
+    )
+    ..arcToPoint(out0, radius: cap)
+    ..close();
+}
+
+/// Builds a closed filled path equivalent to filling a circular sector and
+/// stroking it with [StrokeJoin.round] and [joinWidth].
+Path _roundedWedgePath(
+  Offset origin,
+  double radius,
+  double startAngle,
+  double sweepAngle,
+  double joinWidth,
+) {
+  final r = joinWidth / 2;
+  final endAngle = startAngle + sweepAngle;
+  final u0 = Offset(math.cos(startAngle), math.sin(startAngle));
+  final u1 = Offset(math.cos(endAngle), math.sin(endAngle));
+  final n0 = Offset(u0.dy, -u0.dx);
+  final n1 = Offset(-u1.dy, u1.dx);
+  final cLeft = origin + u0 * radius;
+  final cRight = origin + u1 * radius;
+  final pLeftIn = cLeft + n0 * r;
+  final pLeftOut = origin + u0 * (radius + r);
+  final pRightIn = origin + u1 * (radius + r);
+  final pRightOut = cRight + n1 * r;
+  final pApexIn = origin + n1 * r;
+  final pApexOut = origin + n0 * r;
+  final corner = Radius.circular(r);
+  return Path()
+    ..moveTo(pLeftIn.dx, pLeftIn.dy)
+    ..arcToPoint(pLeftOut, radius: corner)
+    ..arcToPoint(
+      pRightIn,
+      radius: Radius.circular(radius + r),
+      largeArc: sweepAngle > math.pi,
+    )
+    ..arcToPoint(pRightOut, radius: corner)
+    ..lineTo(pApexIn.dx, pApexIn.dy)
+    ..arcToPoint(pApexOut, radius: corner)
+    ..close();
+}
+
+/// Expands a simple counter-clockwise polygon (in Y-down coordinates) outward
+/// by [radius], rounding convex corners and intersecting concave notches, so
+/// it draws as one filled path equivalent to fill + round-joined stroke.
+Path _offsetRoundedCcwPolygon(List<Offset> vertices, double radius) {
+  final n = vertices.length;
+  final dirs = List<Offset>.generate(n, (i) {
+    final d = vertices[(i + 1) % n] - vertices[i];
+    return d / d.distance;
+  });
+  final normals = List<Offset>.generate(
+    n,
+    (i) => Offset(-dirs[i].dy, dirs[i].dx),
+  );
+  final path = Path();
+  final corner = Radius.circular(radius);
+  for (var i = 0; i < n; i++) {
+    final prev = (i + n - 1) % n;
+    final v = vertices[i];
+    final uPrev = dirs[prev];
+    final uNext = dirs[i];
+    final nPrev = normals[prev];
+    final nNext = normals[i];
+    final cross = uPrev.dx * uNext.dy - uPrev.dy * uNext.dx;
+    if (cross < 0) {
+      final start = v + nPrev * radius;
+      final end = v + nNext * radius;
+      if (i == 0) {
+        path.moveTo(start.dx, start.dy);
+      } else {
+        path.lineTo(start.dx, start.dy);
+      }
+      path.arcToPoint(end, radius: corner, clockwise: false);
+    } else {
+      final denom = 1.0 + nPrev.dx * nNext.dx + nPrev.dy * nNext.dy;
+      final miter = v + (nPrev + nNext) * (radius / denom);
+      if (i == 0) {
+        path.moveTo(miter.dx, miter.dy);
+      } else {
+        path.lineTo(miter.dx, miter.dy);
+      }
+    }
+  }
+  return path..close();
+}
+
 // Cellular signal --------------------------------------------------------
 
 const double _barWidth = 3;
@@ -278,6 +423,54 @@ class _SignalPainter extends CustomPainter {
   /// Bars keep this clear of the badge.
   static const double _badgeClearance = 1.1;
 
+  static final Path _badgedClipPath = Path.combine(
+    PathOperation.difference,
+    Path()..addRect(const Rect.fromLTRB(0, 0, _signalWidth, _grid)),
+    Path()..addRRect(
+      RRect.fromLTRBR(
+        -_badgeClearance,
+        -_badgeClearance,
+        _badge + _badgeClearance,
+        _badge + _badgeClearance,
+        const Radius.circular(_badgeClearance + 1),
+      ),
+    ),
+  );
+
+  static final Path _noServicePath = Path.combine(
+    PathOperation.union,
+    _capsulePath(const Offset(0.75, 0.75), const Offset(4.25, 4.25), 1.45),
+    _capsulePath(const Offset(4.25, 0.75), const Offset(0.75, 4.25), 1.45),
+  );
+
+  static final Path _lockedPath = Path.combine(
+    PathOperation.union,
+    Path()
+      ..moveTo(0.8, 2.6)
+      ..lineTo(0.8, 1.7)
+      ..arcToPoint(const Offset(4.2, 1.7), radius: const Radius.circular(1.7))
+      ..lineTo(4.2, 2.6)
+      ..lineTo(3.2, 2.6)
+      ..lineTo(3.2, 1.7)
+      ..arcToPoint(
+        const Offset(1.8, 1.7),
+        radius: const Radius.circular(0.7),
+        clockwise: false,
+      )
+      ..lineTo(1.8, 2.6)
+      ..close(),
+    Path()
+      ..addRRect(RRect.fromLTRBR(0.3, 2.3, 4.7, 5, const Radius.circular(0.7))),
+  );
+
+  static final RRect _unavailableStem = RRect.fromLTRBR(
+    2.5 - 0.725,
+    0.75 - 0.725,
+    2.5 + 0.725,
+    2.5 + 0.725,
+    const Radius.circular(0.725),
+  );
+
   @override
   void paint(Canvas canvas, Size size) {
     canvas.scale(size.height / _grid);
@@ -286,21 +479,7 @@ class _SignalPainter extends CustomPainter {
     final badged = mark != CellularMark.bars;
     canvas.save();
     if (badged) {
-      canvas.clipPath(
-        Path.combine(
-          PathOperation.difference,
-          Path()..addRect(const Rect.fromLTRB(0, 0, _signalWidth, _grid)),
-          Path()..addRRect(
-            RRect.fromLTRBR(
-              -_badgeClearance,
-              -_badgeClearance,
-              _badge + _badgeClearance,
-              _badge + _badgeClearance,
-              const Radius.circular(_badgeClearance + 1),
-            ),
-          ),
-        ),
-      );
+      canvas.clipPath(_badgedClipPath);
     }
     for (var i = 0; i < 4; i++) {
       final left = i * (_barWidth + _barGap);
@@ -317,46 +496,18 @@ class _SignalPainter extends CustomPainter {
     }
     canvas.restore();
     if (!badged) return;
-    final stroke = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.45
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
     switch (mark) {
       case CellularMark.bars:
         break;
       case CellularMark.noService:
-        canvas
-          ..drawLine(const Offset(0.75, 0.75), const Offset(4.25, 4.25), stroke)
-          ..drawLine(
-            const Offset(4.25, 0.75),
-            const Offset(0.75, 4.25),
-            stroke,
-          );
+        canvas.drawPath(_noServicePath, lit);
       case CellularMark.unavailable:
         canvas
-          ..drawLine(const Offset(2.5, 0.75), const Offset(2.5, 2.5), stroke)
+          ..drawRRect(_unavailableStem, lit)
           ..drawCircle(const Offset(2.5, 4.25), 0.75, lit);
       case CellularMark.locked:
         // A padlock: a shackle over its body.
-        stroke.strokeWidth = 1;
-        canvas
-          ..drawPath(
-            Path()
-              ..moveTo(1.3, 2.6)
-              ..lineTo(1.3, 1.7)
-              ..arcToPoint(
-                const Offset(3.7, 1.7),
-                radius: const Radius.circular(1.2),
-              )
-              ..lineTo(3.7, 2.6),
-            stroke,
-          )
-          ..drawRRect(
-            RRect.fromLTRBR(0.3, 2.3, 4.7, 5, const Radius.circular(0.7)),
-            lit,
-          );
+        canvas.drawPath(_lockedPath, lit);
     }
   }
 
@@ -435,58 +586,42 @@ class _WifiPainter extends CustomPainter {
   final int level;
   final Color color;
 
+  static const double _start = -math.pi / 2 - _wifiHalfAngle;
+  static const double _sweep = 2 * _wifiHalfAngle;
+  static final Offset _origin = Offset(_wifiHalfWidth, _wifiOriginY);
+  static final Path _wedgePath = _roundedWedgePath(
+    _origin,
+    _wifiWedge,
+    _start,
+    _sweep,
+    _wifiJoin,
+  );
+  static final Path _innerArcPath = _roundedArcPath(
+    _origin,
+    _wifiInner,
+    _start,
+    _sweep,
+    _wifiArc,
+  );
+  static final Path _outerArcPath = _roundedArcPath(
+    _origin,
+    _wifiOuter,
+    _start,
+    _sweep,
+    _wifiArc,
+  );
+
   @override
   void paint(Canvas canvas, Size size) {
     canvas.scale(size.height / _grid);
-    final origin = Offset(_wifiHalfWidth, _wifiOriginY);
     Color tone(int segment) =>
         segment < level ? color : color.withValues(alpha: _dimAlpha);
-    const start = -math.pi / 2 - _wifiHalfAngle;
-    const sweep = 2 * _wifiHalfAngle;
-    final wedge = Path()
-      ..moveTo(origin.dx, origin.dy)
-      ..arcTo(
-        Rect.fromCircle(center: origin, radius: _wifiWedge),
-        start,
-        sweep,
-        false,
-      )
-      ..close();
-    // The wedge is filled and stroked round: a dimmed one is drawn opaque
-    // in a layer at its alpha, so the overlap does not show as a rim.
-    final wedgeTone = tone(0);
-    final layered = wedgeTone.a < 1;
-    if (layered) {
-      canvas.saveLayer(
-        wedge.getBounds().inflate(_wifiJoin),
-        Paint()..color = Color.fromRGBO(0, 0, 0, wedgeTone.a),
-      );
-    }
-    final opaque = wedgeTone.withValues(alpha: 1);
+    // Filled paths avoid stroked drawPath/drawArc and saveLayer so the status
+    // bar stays on Stagecraft's direct-draw path without full-screen fallback.
     canvas
-      ..drawPath(wedge, Paint()..color = opaque)
-      ..drawPath(
-        wedge,
-        Paint()
-          ..color = opaque
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = _wifiJoin
-          ..strokeJoin = StrokeJoin.round,
-      );
-    if (layered) canvas.restore();
-    for (final (segment, radius) in [(1, _wifiInner), (2, _wifiOuter)]) {
-      canvas.drawArc(
-        Rect.fromCircle(center: origin, radius: radius),
-        start,
-        sweep,
-        false,
-        Paint()
-          ..color = tone(segment)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = _wifiArc
-          ..strokeCap = StrokeCap.round,
-      );
-    }
+      ..drawPath(_wedgePath, Paint()..color = tone(0))
+      ..drawPath(_innerArcPath, Paint()..color = tone(1))
+      ..drawPath(_outerArcPath, Paint()..color = tone(2));
   }
 
   @override
@@ -632,30 +767,28 @@ class _BatteryPainter extends CustomPainter {
     }
   }
 
-  /// A lightning bolt 9 tall, its corners softened.
-  static void _paintBolt(Canvas canvas, Offset centre, Color color) {
+  static final Path _boltPath = () {
     const width = 5.8;
     const height = 9.0;
     Offset at(double x, double y) =>
-        centre + Offset((x - 0.5) * width, (y - 0.5) * height);
-    final bolt = Path()
-      ..moveTo(at(0.64, 0).dx, at(0.64, 0).dy)
-      ..lineTo(at(0.06, 0.58).dx, at(0.06, 0.58).dy)
-      ..lineTo(at(0.47, 0.58).dx, at(0.47, 0.58).dy)
-      ..lineTo(at(0.36, 1).dx, at(0.36, 1).dy)
-      ..lineTo(at(0.94, 0.42).dx, at(0.94, 0.42).dy)
-      ..lineTo(at(0.53, 0.42).dx, at(0.53, 0.42).dy)
-      ..close();
+        Offset((x - 0.5) * width, (y - 0.5) * height);
+    return _offsetRoundedCcwPolygon([
+      at(0.64, 0),
+      at(0.06, 0.58),
+      at(0.47, 0.58),
+      at(0.36, 1),
+      at(0.94, 0.42),
+      at(0.53, 0.42),
+    ], 0.3);
+  }();
+
+  /// A lightning bolt 9 tall, its corners softened.
+  static void _paintBolt(Canvas canvas, Offset centre, Color color) {
     canvas
-      ..drawPath(bolt, Paint()..color = color)
-      ..drawPath(
-        bolt,
-        Paint()
-          ..color = color
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 0.6
-          ..strokeJoin = StrokeJoin.round,
-      );
+      ..save()
+      ..translate(centre.dx, centre.dy)
+      ..drawPath(_boltPath, Paint()..color = color)
+      ..restore();
   }
 
   /// A plug lying along the battery, its prongs toward the nub, in a box
@@ -860,13 +993,13 @@ class StatusIconCluster extends StatelessWidget {
 
 enum _CellularSemanticState { connected, locked, unavailable, disconnected }
 
-class MobileConnectivityMarks extends ConsumerWidget {
+class MobileConnectivityMarks extends LiveGatedConsumerWidget {
   const MobileConnectivityMarks({super.key, this.color, this.scale = 1});
   final Color? color;
   final double scale;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget buildLive(BuildContext context, WidgetRef ref) {
     final wifi = ref.watch(
       networkConnectivityProvider.select((state) {
         final connected = state.snapshot.connectedNetwork;

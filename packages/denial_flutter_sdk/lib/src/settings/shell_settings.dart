@@ -250,6 +250,7 @@ class ShellAppearanceSettings {
     this.windowTransparencyAccepted = false,
     this.homeLabelSize = defaultHomeLabelSize,
     this.focusedWindowBorderEnabled = true,
+    this.focusedWindowBorderWidth = defaultFocusedWindowBorderWidth,
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
     this.cursorSize = shellCursorDefaultSize,
@@ -306,6 +307,13 @@ class ShellAppearanceSettings {
 
   static const double defaultHomeLabelSize = 13;
   final bool focusedWindowBorderEnabled;
+
+  /// How wide the focused window's border is, in logical pixels. The desktop
+  /// rounds it to whole pixels of the screen the window is on, at least one.
+  final double focusedWindowBorderWidth;
+  static const double defaultFocusedWindowBorderWidth = 1;
+  static const double minFocusedWindowBorderWidth = 1;
+  static const double maxFocusedWindowBorderWidth = 8;
   final double focusedWindowOpacity;
   final double unfocusedWindowOpacity;
   final double cursorSize;
@@ -338,6 +346,7 @@ class ShellAppearanceSettings {
     bool? windowTransparencyAccepted,
     double? homeLabelSize,
     bool? focusedWindowBorderEnabled,
+    double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
     double? cursorSize,
@@ -372,6 +381,8 @@ class ShellAppearanceSettings {
       homeLabelSize: homeLabelSize ?? this.homeLabelSize,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
+      focusedWindowBorderWidth:
+          focusedWindowBorderWidth ?? this.focusedWindowBorderWidth,
       focusedWindowOpacity: focusedWindowOpacity ?? this.focusedWindowOpacity,
       unfocusedWindowOpacity:
           unfocusedWindowOpacity ?? this.unfocusedWindowOpacity,
@@ -405,6 +416,7 @@ class ShellAppearanceSettings {
       'windowTransparencyAccepted': windowTransparencyAccepted,
       'homeLabelSize': homeLabelSize,
       'focusedWindowBorderEnabled': focusedWindowBorderEnabled,
+      'focusedWindowBorderWidth': focusedWindowBorderWidth,
       'focusedWindowOpacity': focusedWindowOpacity,
       'unfocusedWindowOpacity': unfocusedWindowOpacity,
       'cursorSize': cursorSize,
@@ -436,6 +448,7 @@ class ShellAppearanceSettings {
         other.windowTransparencyAccepted == windowTransparencyAccepted &&
         other.homeLabelSize == homeLabelSize &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
+        other.focusedWindowBorderWidth == focusedWindowBorderWidth &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
         other.cursorSize == cursorSize &&
@@ -466,7 +479,7 @@ class ShellAppearanceSettings {
       windowTransparencyAccepted,
       homeLabelSize,
     ),
-    focusedWindowBorderEnabled,
+    Object.hash(focusedWindowBorderEnabled, focusedWindowBorderWidth),
     focusedWindowOpacity,
     unfocusedWindowOpacity,
     cursorSize,
@@ -740,12 +753,21 @@ class ShellOverlaySettings {
       height: 74,
       margin: 10,
     ),
+    this.openOverFullscreen = true,
   });
 
   final ShellPopupPlacement launcher;
   final ShellPopupPlacement dashboard;
   final ShellPopupPlacement notifications;
   final ShellPopupPlacement systemHud;
+
+  /// Whether the screen edges open the launcher and the dashboard while a
+  /// full-screen window shows on the output that holds them
+  /// (`overlays.openOverFullscreen`). Off, their hover and swipe strips
+  /// rest there until the window leaves full screen, so the pointer and the
+  /// fingers at the edge stay with the window. Shortcuts still open them. On
+  /// by default.
+  final bool openOverFullscreen;
 
   ShellPopupPlacement placementFor(ShellOverlaySurface surface) {
     return switch (surface) {
@@ -761,6 +783,7 @@ class ShellOverlaySettings {
     ShellPopupPlacement placement,
   ) {
     return ShellOverlaySettings(
+      openOverFullscreen: openOverFullscreen,
       launcher: surface == ShellOverlaySurface.launcher ? placement : launcher,
       dashboard: surface == ShellOverlaySurface.dashboard
           ? placement
@@ -780,7 +803,18 @@ class ShellOverlaySettings {
       'dashboard': _placementToJson(dashboard),
       'notifications': _placementToJson(notifications),
       'systemHud': _placementToJson(systemHud),
+      'openOverFullscreen': openOverFullscreen,
     };
+  }
+
+  ShellOverlaySettings copyWith({bool? openOverFullscreen}) {
+    return ShellOverlaySettings(
+      launcher: launcher,
+      dashboard: dashboard,
+      notifications: notifications,
+      systemHud: systemHud,
+      openOverFullscreen: openOverFullscreen ?? this.openOverFullscreen,
+    );
   }
 
   @override
@@ -789,12 +823,18 @@ class ShellOverlaySettings {
         other.launcher == launcher &&
         other.dashboard == dashboard &&
         other.notifications == notifications &&
-        other.systemHud == systemHud;
+        other.systemHud == systemHud &&
+        other.openOverFullscreen == openOverFullscreen;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(launcher, dashboard, notifications, systemHud);
+  int get hashCode => Object.hash(
+    launcher,
+    dashboard,
+    notifications,
+    systemHud,
+    openOverFullscreen,
+  );
 }
 
 /// Which side of a tablet's landscape lock screen keeps the PIN pad.
@@ -1386,10 +1426,15 @@ class ShellOskSettings {
     this.predictionLanguages = const <String>['en'],
     this.activePredictionLanguage,
     this.resizeApps = false,
+    this.split = true,
   });
 
   final bool autocorrect;
   final bool keyPopup;
+
+  /// A keyboard on a view wide enough for it parts in two halves, one under
+  /// each thumb. Off, it stays one board across the view.
+  final bool split;
 
   /// deniald resizes the phone app the keyboard types into to the space
   /// above it, once per keyboard motion, instead of the keyboard covering it.
@@ -1440,6 +1485,7 @@ class ShellOskSettings {
     String? activePredictionLanguage,
     bool clearActivePredictionLanguage = false,
     bool? resizeApps,
+    bool? split,
   }) {
     return ShellOskSettings(
       autocorrect: autocorrect ?? this.autocorrect,
@@ -1449,6 +1495,7 @@ class ShellOskSettings {
           ? null
           : activePredictionLanguage ?? this.activePredictionLanguage,
       resizeApps: resizeApps ?? this.resizeApps,
+      split: split ?? this.split,
     );
   }
 
@@ -1458,6 +1505,7 @@ class ShellOskSettings {
     'predictionLanguages': predictionLanguages,
     'activePredictionLanguage': activePredictionLanguage,
     'resizeApps': resizeApps,
+    'split': split,
   };
 
   factory ShellOskSettings.fromJson(Object? value) {
@@ -1500,6 +1548,7 @@ class ShellOskSettings {
       resizeApps: json['resizeApps'] is bool
           ? json['resizeApps'] as bool
           : defaults.resizeApps,
+      split: json['split'] is bool ? json['split'] as bool : defaults.split,
     );
   }
 
@@ -1510,7 +1559,8 @@ class ShellOskSettings {
         other.keyPopup == keyPopup &&
         listEquals(other.predictionLanguages, predictionLanguages) &&
         other.activePredictionLanguage == activePredictionLanguage &&
-        other.resizeApps == resizeApps;
+        other.resizeApps == resizeApps &&
+        other.split == split;
   }
 
   @override
@@ -1520,6 +1570,7 @@ class ShellOskSettings {
     Object.hashAll(predictionLanguages),
     activePredictionLanguage,
     resizeApps,
+    split,
   );
 }
 
@@ -2127,6 +2178,12 @@ class ShellSettings {
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
             : defaults.appearance.focusedWindowBorderEnabled,
+        focusedWindowBorderWidth: _number(
+          appearanceJson['focusedWindowBorderWidth'],
+          defaults.appearance.focusedWindowBorderWidth,
+          ShellAppearanceSettings.minFocusedWindowBorderWidth,
+          ShellAppearanceSettings.maxFocusedWindowBorderWidth,
+        ),
         focusedWindowOpacity: _number(
           appearanceJson['focusedWindowOpacity'],
           defaults.appearance.focusedWindowOpacity,
@@ -2257,6 +2314,9 @@ class ShellSettings {
           minWidth: 220,
           minHeight: 64,
         ),
+        openOverFullscreen: overlaysJson['openOverFullscreen'] is bool
+            ? overlaysJson['openOverFullscreen'] as bool
+            : defaults.overlays.openOverFullscreen,
       ),
       animations: ShellAnimationSettings(
         windowCloseEffect: _enumValue(

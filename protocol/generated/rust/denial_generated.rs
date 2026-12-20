@@ -3118,12 +3118,497 @@ impl<'a> flatbuffers::Verifiable for PetRequestKind {
 
 impl flatbuffers::SimpleToVerifyInSlice for PetRequestKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MIN_PAYLOAD: u8 = 0;
+pub const ENUM_MIN_WIDGET_AXIS: u8 = 1;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_PAYLOAD: u8 = 26;
+pub const ENUM_MAX_WIDGET_AXIS: u8 = 2;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_PAYLOAD: [Payload; 27] = [
+pub const ENUM_VALUES_WIDGET_AXIS: [WidgetAxis; 2] = [
+  WidgetAxis::Vertical,
+  WidgetAxis::Horizontal,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct WidgetAxis(pub u8);
+#[allow(non_upper_case_globals)]
+impl WidgetAxis {
+  pub const Vertical: Self = Self(1);
+  pub const Horizontal: Self = Self(2);
+
+  pub const ENUM_MIN: u8 = 1;
+  pub const ENUM_MAX: u8 = 2;
+  pub const ENUM_VALUES: &'static [Self] = &[
+    Self::Vertical,
+    Self::Horizontal,
+  ];
+  /// Returns the variant's name or "" if unknown.
+  pub fn variant_name(self) -> Option<&'static str> {
+    match self {
+      Self::Vertical => Some("Vertical"),
+      Self::Horizontal => Some("Horizontal"),
+      _ => None,
+    }
+  }
+}
+impl core::fmt::Debug for WidgetAxis {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    if let Some(name) = self.variant_name() {
+      f.write_str(name)
+    } else {
+      f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+    }
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for WidgetAxis {
+  type Inner = Self;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    let b = unsafe { flatbuffers::read_scalar_at::<u8>(buf, loc) };
+    Self(b)
+  }
+}
+
+impl flatbuffers::Push for WidgetAxis {
+    type Output = WidgetAxis;
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { flatbuffers::emplace_scalar::<u8>(dst, self.0); }
+    }
+}
+
+impl flatbuffers::EndianScalar for WidgetAxis {
+  type Scalar = u8;
+  #[inline]
+  fn to_little_endian(self) -> u8 {
+    self.0.to_le()
+  }
+  #[inline]
+  #[allow(clippy::wrong_self_convention)]
+  fn from_little_endian(v: u8) -> Self {
+    let b = u8::from_le(v);
+    Self(b)
+  }
+}
+
+impl<'a> flatbuffers::Verifiable for WidgetAxis {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    u8::run_verifier(v, pos)
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for WidgetAxis {}
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_WIDGET_STATUS: u8 = 0;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_WIDGET_STATUS: u8 = 4;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_WIDGET_STATUS: [WidgetStatus; 5] = [
+  WidgetStatus::Loading,
+  WidgetStatus::Ready,
+  WidgetStatus::NeedsSetup,
+  WidgetStatus::Unavailable,
+  WidgetStatus::Gone,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct WidgetStatus(pub u8);
+#[allow(non_upper_case_globals)]
+impl WidgetStatus {
+  pub const Loading: Self = Self(0);
+  pub const Ready: Self = Self(1);
+  pub const NeedsSetup: Self = Self(2);
+  pub const Unavailable: Self = Self(3);
+  pub const Gone: Self = Self(4);
+
+  pub const ENUM_MIN: u8 = 0;
+  pub const ENUM_MAX: u8 = 4;
+  pub const ENUM_VALUES: &'static [Self] = &[
+    Self::Loading,
+    Self::Ready,
+    Self::NeedsSetup,
+    Self::Unavailable,
+    Self::Gone,
+  ];
+  /// Returns the variant's name or "" if unknown.
+  pub fn variant_name(self) -> Option<&'static str> {
+    match self {
+      Self::Loading => Some("Loading"),
+      Self::Ready => Some("Ready"),
+      Self::NeedsSetup => Some("NeedsSetup"),
+      Self::Unavailable => Some("Unavailable"),
+      Self::Gone => Some("Gone"),
+      _ => None,
+    }
+  }
+}
+impl core::fmt::Debug for WidgetStatus {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    if let Some(name) = self.variant_name() {
+      f.write_str(name)
+    } else {
+      f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+    }
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for WidgetStatus {
+  type Inner = Self;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    let b = unsafe { flatbuffers::read_scalar_at::<u8>(buf, loc) };
+    Self(b)
+  }
+}
+
+impl flatbuffers::Push for WidgetStatus {
+    type Output = WidgetStatus;
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { flatbuffers::emplace_scalar::<u8>(dst, self.0); }
+    }
+}
+
+impl flatbuffers::EndianScalar for WidgetStatus {
+  type Scalar = u8;
+  #[inline]
+  fn to_little_endian(self) -> u8 {
+    self.0.to_le()
+  }
+  #[inline]
+  #[allow(clippy::wrong_self_convention)]
+  fn from_little_endian(v: u8) -> Self {
+    let b = u8::from_le(v);
+    Self(b)
+  }
+}
+
+impl<'a> flatbuffers::Verifiable for WidgetStatus {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    u8::run_verifier(v, pos)
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for WidgetStatus {}
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_WIDGET_STATE: u8 = 0;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_WIDGET_STATE: u8 = 1;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_WIDGET_STATE: [WidgetState; 2] = [
+  WidgetState::Frozen,
+  WidgetState::Live,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct WidgetState(pub u8);
+#[allow(non_upper_case_globals)]
+impl WidgetState {
+  pub const Frozen: Self = Self(0);
+  pub const Live: Self = Self(1);
+
+  pub const ENUM_MIN: u8 = 0;
+  pub const ENUM_MAX: u8 = 1;
+  pub const ENUM_VALUES: &'static [Self] = &[
+    Self::Frozen,
+    Self::Live,
+  ];
+  /// Returns the variant's name or "" if unknown.
+  pub fn variant_name(self) -> Option<&'static str> {
+    match self {
+      Self::Frozen => Some("Frozen"),
+      Self::Live => Some("Live"),
+      _ => None,
+    }
+  }
+}
+impl core::fmt::Debug for WidgetState {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    if let Some(name) = self.variant_name() {
+      f.write_str(name)
+    } else {
+      f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+    }
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for WidgetState {
+  type Inner = Self;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    let b = unsafe { flatbuffers::read_scalar_at::<u8>(buf, loc) };
+    Self(b)
+  }
+}
+
+impl flatbuffers::Push for WidgetState {
+    type Output = WidgetState;
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { flatbuffers::emplace_scalar::<u8>(dst, self.0); }
+    }
+}
+
+impl flatbuffers::EndianScalar for WidgetState {
+  type Scalar = u8;
+  #[inline]
+  fn to_little_endian(self) -> u8 {
+    self.0.to_le()
+  }
+  #[inline]
+  #[allow(clippy::wrong_self_convention)]
+  fn from_little_endian(v: u8) -> Self {
+    let b = u8::from_le(v);
+    Self(b)
+  }
+}
+
+impl<'a> flatbuffers::Verifiable for WidgetState {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    u8::run_verifier(v, pos)
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for WidgetState {}
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_WIDGET_REQUEST_KIND: u8 = 0;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_WIDGET_REQUEST_KIND: u8 = 10;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_WIDGET_REQUEST_KIND: [WidgetRequestKind; 11] = [
+  WidgetRequestKind::SyncInstances,
+  WidgetRequestKind::CreateInstance,
+  WidgetRequestKind::Configure,
+  WidgetRequestKind::UpdateSizes,
+  WidgetRequestKind::SetState,
+  WidgetRequestKind::SetAppearance,
+  WidgetRequestKind::Reconfigure,
+  WidgetRequestKind::Remove,
+  WidgetRequestKind::RequestPreview,
+  WidgetRequestKind::RefreshCatalog,
+  WidgetRequestKind::ClaimTouch,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct WidgetRequestKind(pub u8);
+#[allow(non_upper_case_globals)]
+impl WidgetRequestKind {
+  pub const SyncInstances: Self = Self(0);
+  pub const CreateInstance: Self = Self(1);
+  pub const Configure: Self = Self(2);
+  pub const UpdateSizes: Self = Self(3);
+  pub const SetState: Self = Self(4);
+  pub const SetAppearance: Self = Self(5);
+  pub const Reconfigure: Self = Self(6);
+  pub const Remove: Self = Self(7);
+  pub const RequestPreview: Self = Self(8);
+  pub const RefreshCatalog: Self = Self(9);
+  pub const ClaimTouch: Self = Self(10);
+
+  pub const ENUM_MIN: u8 = 0;
+  pub const ENUM_MAX: u8 = 10;
+  pub const ENUM_VALUES: &'static [Self] = &[
+    Self::SyncInstances,
+    Self::CreateInstance,
+    Self::Configure,
+    Self::UpdateSizes,
+    Self::SetState,
+    Self::SetAppearance,
+    Self::Reconfigure,
+    Self::Remove,
+    Self::RequestPreview,
+    Self::RefreshCatalog,
+    Self::ClaimTouch,
+  ];
+  /// Returns the variant's name or "" if unknown.
+  pub fn variant_name(self) -> Option<&'static str> {
+    match self {
+      Self::SyncInstances => Some("SyncInstances"),
+      Self::CreateInstance => Some("CreateInstance"),
+      Self::Configure => Some("Configure"),
+      Self::UpdateSizes => Some("UpdateSizes"),
+      Self::SetState => Some("SetState"),
+      Self::SetAppearance => Some("SetAppearance"),
+      Self::Reconfigure => Some("Reconfigure"),
+      Self::Remove => Some("Remove"),
+      Self::RequestPreview => Some("RequestPreview"),
+      Self::RefreshCatalog => Some("RefreshCatalog"),
+      Self::ClaimTouch => Some("ClaimTouch"),
+      _ => None,
+    }
+  }
+}
+impl core::fmt::Debug for WidgetRequestKind {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    if let Some(name) = self.variant_name() {
+      f.write_str(name)
+    } else {
+      f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+    }
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for WidgetRequestKind {
+  type Inner = Self;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    let b = unsafe { flatbuffers::read_scalar_at::<u8>(buf, loc) };
+    Self(b)
+  }
+}
+
+impl flatbuffers::Push for WidgetRequestKind {
+    type Output = WidgetRequestKind;
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { flatbuffers::emplace_scalar::<u8>(dst, self.0); }
+    }
+}
+
+impl flatbuffers::EndianScalar for WidgetRequestKind {
+  type Scalar = u8;
+  #[inline]
+  fn to_little_endian(self) -> u8 {
+    self.0.to_le()
+  }
+  #[inline]
+  #[allow(clippy::wrong_self_convention)]
+  fn from_little_endian(v: u8) -> Self {
+    let b = u8::from_le(v);
+    Self(b)
+  }
+}
+
+impl<'a> flatbuffers::Verifiable for WidgetRequestKind {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    u8::run_verifier(v, pos)
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for WidgetRequestKind {}
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_WIDGET_EVENT_KIND: u8 = 0;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_WIDGET_EVENT_KIND: u8 = 4;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_WIDGET_EVENT_KIND: [WidgetEventKind; 5] = [
+  WidgetEventKind::SourceConnected,
+  WidgetEventKind::SourceDisconnected,
+  WidgetEventKind::CatalogChanged,
+  WidgetEventKind::PreviewReady,
+  WidgetEventKind::PreviewFailed,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct WidgetEventKind(pub u8);
+#[allow(non_upper_case_globals)]
+impl WidgetEventKind {
+  pub const SourceConnected: Self = Self(0);
+  pub const SourceDisconnected: Self = Self(1);
+  pub const CatalogChanged: Self = Self(2);
+  pub const PreviewReady: Self = Self(3);
+  pub const PreviewFailed: Self = Self(4);
+
+  pub const ENUM_MIN: u8 = 0;
+  pub const ENUM_MAX: u8 = 4;
+  pub const ENUM_VALUES: &'static [Self] = &[
+    Self::SourceConnected,
+    Self::SourceDisconnected,
+    Self::CatalogChanged,
+    Self::PreviewReady,
+    Self::PreviewFailed,
+  ];
+  /// Returns the variant's name or "" if unknown.
+  pub fn variant_name(self) -> Option<&'static str> {
+    match self {
+      Self::SourceConnected => Some("SourceConnected"),
+      Self::SourceDisconnected => Some("SourceDisconnected"),
+      Self::CatalogChanged => Some("CatalogChanged"),
+      Self::PreviewReady => Some("PreviewReady"),
+      Self::PreviewFailed => Some("PreviewFailed"),
+      _ => None,
+    }
+  }
+}
+impl core::fmt::Debug for WidgetEventKind {
+  fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+    if let Some(name) = self.variant_name() {
+      f.write_str(name)
+    } else {
+      f.write_fmt(format_args!("<UNKNOWN {:?}>", self.0))
+    }
+  }
+}
+impl<'a> flatbuffers::Follow<'a> for WidgetEventKind {
+  type Inner = Self;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    let b = unsafe { flatbuffers::read_scalar_at::<u8>(buf, loc) };
+    Self(b)
+  }
+}
+
+impl flatbuffers::Push for WidgetEventKind {
+    type Output = WidgetEventKind;
+    #[inline]
+    unsafe fn push(&self, dst: &mut [u8], _written_len: usize) {
+        unsafe { flatbuffers::emplace_scalar::<u8>(dst, self.0); }
+    }
+}
+
+impl flatbuffers::EndianScalar for WidgetEventKind {
+  type Scalar = u8;
+  #[inline]
+  fn to_little_endian(self) -> u8 {
+    self.0.to_le()
+  }
+  #[inline]
+  #[allow(clippy::wrong_self_convention)]
+  fn from_little_endian(v: u8) -> Self {
+    let b = u8::from_le(v);
+    Self(b)
+  }
+}
+
+impl<'a> flatbuffers::Verifiable for WidgetEventKind {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    u8::run_verifier(v, pos)
+  }
+}
+
+impl flatbuffers::SimpleToVerifyInSlice for WidgetEventKind {}
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MIN_PAYLOAD: u8 = 0;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+pub const ENUM_MAX_PAYLOAD: u8 = 28;
+#[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
+#[allow(non_camel_case_types)]
+pub const ENUM_VALUES_PAYLOAD: [Payload; 29] = [
   Payload::NONE,
   Payload::InputLayout,
   Payload::WindowSnapshot,
@@ -3151,6 +3636,8 @@ pub const ENUM_VALUES_PAYLOAD: [Payload; 27] = [
   Payload::TextPrediction,
   Payload::PluginSettingsPages,
   Payload::PluginWindowRules,
+  Payload::WidgetRequest,
+  Payload::WidgetEvent,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -3185,9 +3672,11 @@ impl Payload {
   pub const TextPrediction: Self = Self(24);
   pub const PluginSettingsPages: Self = Self(25);
   pub const PluginWindowRules: Self = Self(26);
+  pub const WidgetRequest: Self = Self(27);
+  pub const WidgetEvent: Self = Self(28);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 26;
+  pub const ENUM_MAX: u8 = 28;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::NONE,
     Self::InputLayout,
@@ -3216,6 +3705,8 @@ impl Payload {
     Self::TextPrediction,
     Self::PluginSettingsPages,
     Self::PluginWindowRules,
+    Self::WidgetRequest,
+    Self::WidgetEvent,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -3247,6 +3738,8 @@ impl Payload {
       Self::TextPrediction => Some("TextPrediction"),
       Self::PluginSettingsPages => Some("PluginSettingsPages"),
       Self::PluginWindowRules => Some("PluginWindowRules"),
+      Self::WidgetRequest => Some("WidgetRequest"),
+      Self::WidgetEvent => Some("WidgetEvent"),
       _ => None,
     }
   }
@@ -6179,6 +6672,8 @@ impl<'a> WindowSnapshot<'a> {
   pub const VT_RESTORED_WINDOW_IDS: flatbuffers::VOffsetT = 6;
   pub const VT_DELTA: flatbuffers::VOffsetT = 8;
   pub const VT_WINDOW_ORDER: flatbuffers::VOffsetT = 10;
+  pub const VT_WIDGETS: flatbuffers::VOffsetT = 12;
+  pub const VT_WIDGETS_INCLUDED: flatbuffers::VOffsetT = 14;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -6190,9 +6685,11 @@ impl<'a> WindowSnapshot<'a> {
     args: &'args WindowSnapshotArgs<'args>
   ) -> flatbuffers::WIPOffset<WindowSnapshot<'bldr>> {
     let mut builder = WindowSnapshotBuilder::new(_fbb);
+    if let Some(x) = args.widgets { builder.add_widgets(x); }
     if let Some(x) = args.window_order { builder.add_window_order(x); }
     if let Some(x) = args.restored_window_ids { builder.add_restored_window_ids(x); }
     if let Some(x) = args.windows { builder.add_windows(x); }
+    builder.add_widgets_included(args.widgets_included);
     builder.add_delta(args.delta);
     builder.finish()
   }
@@ -6226,6 +6723,20 @@ impl<'a> WindowSnapshot<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, u64>>>(WindowSnapshot::VT_WINDOW_ORDER, None)}
   }
+  #[inline]
+  pub fn widgets(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetDescription<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetDescription>>>>(WindowSnapshot::VT_WIDGETS, None)}
+  }
+  #[inline]
+  pub fn widgets_included(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(WindowSnapshot::VT_WIDGETS_INCLUDED, Some(false)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for WindowSnapshot<'_> {
@@ -6239,6 +6750,8 @@ impl flatbuffers::Verifiable for WindowSnapshot<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, u64>>>("restored_window_ids", Self::VT_RESTORED_WINDOW_IDS, false)?
      .visit_field::<bool>("delta", Self::VT_DELTA, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, u64>>>("window_order", Self::VT_WINDOW_ORDER, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WidgetDescription>>>>("widgets", Self::VT_WIDGETS, false)?
+     .visit_field::<bool>("widgets_included", Self::VT_WIDGETS_INCLUDED, false)?
      .finish();
     Ok(())
   }
@@ -6248,6 +6761,8 @@ pub struct WindowSnapshotArgs<'a> {
     pub restored_window_ids: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u64>>>,
     pub delta: bool,
     pub window_order: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u64>>>,
+    pub widgets: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetDescription<'a>>>>>,
+    pub widgets_included: bool,
 }
 impl<'a> Default for WindowSnapshotArgs<'a> {
   #[inline]
@@ -6257,6 +6772,8 @@ impl<'a> Default for WindowSnapshotArgs<'a> {
       restored_window_ids: None,
       delta: false,
       window_order: None,
+      widgets: None,
+      widgets_included: false,
     }
   }
 }
@@ -6283,6 +6800,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowSnapshotBuilder<'a, 'b, A
     self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WindowSnapshot::VT_WINDOW_ORDER, window_order);
   }
   #[inline]
+  pub fn add_widgets(&mut self, widgets: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<WidgetDescription<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WindowSnapshot::VT_WIDGETS, widgets);
+  }
+  #[inline]
+  pub fn add_widgets_included(&mut self, widgets_included: bool) {
+    self.fbb_.push_slot::<bool>(WindowSnapshot::VT_WIDGETS_INCLUDED, widgets_included, false);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowSnapshotBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowSnapshotBuilder {
@@ -6304,6 +6829,8 @@ impl core::fmt::Debug for WindowSnapshot<'_> {
       ds.field("restored_window_ids", &self.restored_window_ids());
       ds.field("delta", &self.delta());
       ds.field("window_order", &self.window_order());
+      ds.field("widgets", &self.widgets());
+      ds.field("widgets_included", &self.widgets_included());
       ds.finish()
   }
 }
@@ -13905,6 +14432,1472 @@ impl core::fmt::Debug for PetRequest<'_> {
       ds.finish()
   }
 }
+pub enum WidgetGestureRegionOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct WidgetGestureRegion<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for WidgetGestureRegion<'a> {
+  type Inner = WidgetGestureRegion<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> WidgetGestureRegion<'a> {
+  pub const VT_AXIS: flatbuffers::VOffsetT = 4;
+  pub const VT_RECT: flatbuffers::VOffsetT = 6;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    WidgetGestureRegion { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args WidgetGestureRegionArgs<'args>
+  ) -> flatbuffers::WIPOffset<WidgetGestureRegion<'bldr>> {
+    let mut builder = WidgetGestureRegionBuilder::new(_fbb);
+    if let Some(x) = args.rect { builder.add_rect(x); }
+    builder.add_axis(args.axis);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn axis(&self) -> WidgetAxis {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WidgetAxis>(WidgetGestureRegion::VT_AXIS, Some(WidgetAxis::Vertical)).unwrap()}
+  }
+  #[inline]
+  pub fn rect(&self) -> Option<&'a WireRect> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WireRect>(WidgetGestureRegion::VT_RECT, None)}
+  }
+}
+
+impl flatbuffers::Verifiable for WidgetGestureRegion<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<WidgetAxis>("axis", Self::VT_AXIS, false)?
+     .visit_field::<WireRect>("rect", Self::VT_RECT, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct WidgetGestureRegionArgs<'a> {
+    pub axis: WidgetAxis,
+    pub rect: Option<&'a WireRect>,
+}
+impl<'a> Default for WidgetGestureRegionArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    WidgetGestureRegionArgs {
+      axis: WidgetAxis::Vertical,
+      rect: None,
+    }
+  }
+}
+
+pub struct WidgetGestureRegionBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WidgetGestureRegionBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_axis(&mut self, axis: WidgetAxis) {
+    self.fbb_.push_slot::<WidgetAxis>(WidgetGestureRegion::VT_AXIS, axis, WidgetAxis::Vertical);
+  }
+  #[inline]
+  pub fn add_rect(&mut self, rect: &WireRect) {
+    self.fbb_.push_slot_always::<&WireRect>(WidgetGestureRegion::VT_RECT, rect);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WidgetGestureRegionBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    WidgetGestureRegionBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<WidgetGestureRegion<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for WidgetGestureRegion<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("WidgetGestureRegion");
+      ds.field("axis", &self.axis());
+      ds.field("rect", &self.rect());
+      ds.finish()
+  }
+}
+pub enum WidgetSizeOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct WidgetSize<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for WidgetSize<'a> {
+  type Inner = WidgetSize<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> WidgetSize<'a> {
+  pub const VT_WIDTH: flatbuffers::VOffsetT = 4;
+  pub const VT_HEIGHT: flatbuffers::VOffsetT = 6;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    WidgetSize { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args WidgetSizeArgs
+  ) -> flatbuffers::WIPOffset<WidgetSize<'bldr>> {
+    let mut builder = WidgetSizeBuilder::new(_fbb);
+    builder.add_height(args.height);
+    builder.add_width(args.width);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn width(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetSize::VT_WIDTH, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn height(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetSize::VT_HEIGHT, Some(0)).unwrap()}
+  }
+}
+
+impl flatbuffers::Verifiable for WidgetSize<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<u32>("width", Self::VT_WIDTH, false)?
+     .visit_field::<u32>("height", Self::VT_HEIGHT, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct WidgetSizeArgs {
+    pub width: u32,
+    pub height: u32,
+}
+impl<'a> Default for WidgetSizeArgs {
+  #[inline]
+  fn default() -> Self {
+    WidgetSizeArgs {
+      width: 0,
+      height: 0,
+    }
+  }
+}
+
+pub struct WidgetSizeBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WidgetSizeBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_width(&mut self, width: u32) {
+    self.fbb_.push_slot::<u32>(WidgetSize::VT_WIDTH, width, 0);
+  }
+  #[inline]
+  pub fn add_height(&mut self, height: u32) {
+    self.fbb_.push_slot::<u32>(WidgetSize::VT_HEIGHT, height, 0);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WidgetSizeBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    WidgetSizeBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<WidgetSize<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for WidgetSize<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("WidgetSize");
+      ds.field("width", &self.width());
+      ds.field("height", &self.height());
+      ds.finish()
+  }
+}
+pub enum WidgetDescriptionOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct WidgetDescription<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for WidgetDescription<'a> {
+  type Inner = WidgetDescription<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> WidgetDescription<'a> {
+  pub const VT_WIDGET_ID: flatbuffers::VOffsetT = 4;
+  pub const VT_INSTANCE_ID: flatbuffers::VOffsetT = 6;
+  pub const VT_PROVIDER_ID: flatbuffers::VOffsetT = 8;
+  pub const VT_KIND: flatbuffers::VOffsetT = 10;
+  pub const VT_SURFACE_ID: flatbuffers::VOffsetT = 12;
+  pub const VT_TEXTURE_ID: flatbuffers::VOffsetT = 14;
+  pub const VT_WIDTH: flatbuffers::VOffsetT = 16;
+  pub const VT_HEIGHT: flatbuffers::VOffsetT = 18;
+  pub const VT_SURFACE_WIDTH: flatbuffers::VOffsetT = 20;
+  pub const VT_SURFACE_HEIGHT: flatbuffers::VOffsetT = 22;
+  pub const VT_TEXTURE_SOURCE_X: flatbuffers::VOffsetT = 24;
+  pub const VT_TEXTURE_SOURCE_Y: flatbuffers::VOffsetT = 26;
+  pub const VT_TEXTURE_SOURCE_WIDTH: flatbuffers::VOffsetT = 28;
+  pub const VT_TEXTURE_SOURCE_HEIGHT: flatbuffers::VOffsetT = 30;
+  pub const VT_TRANSFORM: flatbuffers::VOffsetT = 32;
+  pub const VT_SCALE_120: flatbuffers::VOffsetT = 34;
+  pub const VT_SURFACES: flatbuffers::VOffsetT = 36;
+  pub const VT_STATUS: flatbuffers::VOffsetT = 38;
+  pub const VT_STATUS_FLAGS: flatbuffers::VOffsetT = 40;
+  pub const VT_LIVE_SURFACE: flatbuffers::VOffsetT = 42;
+  pub const VT_SOURCE_CONNECTED: flatbuffers::VOffsetT = 44;
+  pub const VT_GESTURE_REGIONS: flatbuffers::VOffsetT = 46;
+  pub const VT_SNAPSHOT_PATH: flatbuffers::VOffsetT = 48;
+  pub const VT_SNAPSHOT_GENERATION: flatbuffers::VOffsetT = 50;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    WidgetDescription { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args WidgetDescriptionArgs<'args>
+  ) -> flatbuffers::WIPOffset<WidgetDescription<'bldr>> {
+    let mut builder = WidgetDescriptionBuilder::new(_fbb);
+    builder.add_snapshot_generation(args.snapshot_generation);
+    builder.add_texture_source_height(args.texture_source_height);
+    builder.add_texture_source_width(args.texture_source_width);
+    builder.add_texture_source_y(args.texture_source_y);
+    builder.add_texture_source_x(args.texture_source_x);
+    builder.add_surface_height(args.surface_height);
+    builder.add_surface_width(args.surface_width);
+    builder.add_texture_id(args.texture_id);
+    builder.add_surface_id(args.surface_id);
+    builder.add_widget_id(args.widget_id);
+    if let Some(x) = args.snapshot_path { builder.add_snapshot_path(x); }
+    if let Some(x) = args.gesture_regions { builder.add_gesture_regions(x); }
+    builder.add_status_flags(args.status_flags);
+    if let Some(x) = args.surfaces { builder.add_surfaces(x); }
+    builder.add_scale_120(args.scale_120);
+    builder.add_transform(args.transform);
+    builder.add_height(args.height);
+    builder.add_width(args.width);
+    if let Some(x) = args.kind { builder.add_kind(x); }
+    if let Some(x) = args.provider_id { builder.add_provider_id(x); }
+    if let Some(x) = args.instance_id { builder.add_instance_id(x); }
+    builder.add_source_connected(args.source_connected);
+    builder.add_live_surface(args.live_surface);
+    builder.add_status(args.status);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn widget_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WidgetDescription::VT_WIDGET_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn instance_id(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetDescription::VT_INSTANCE_ID, None)}
+  }
+  #[inline]
+  pub fn provider_id(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetDescription::VT_PROVIDER_ID, None)}
+  }
+  #[inline]
+  pub fn kind(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetDescription::VT_KIND, None)}
+  }
+  #[inline]
+  pub fn surface_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WidgetDescription::VT_SURFACE_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn texture_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WidgetDescription::VT_TEXTURE_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn width(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetDescription::VT_WIDTH, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn height(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetDescription::VT_HEIGHT, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn surface_width(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WidgetDescription::VT_SURFACE_WIDTH, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn surface_height(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WidgetDescription::VT_SURFACE_HEIGHT, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn texture_source_x(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_X, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn texture_source_y(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_Y, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn texture_source_width(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_WIDTH, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn texture_source_height(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_HEIGHT, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn transform(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetDescription::VT_TRANSFORM, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn scale_120(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetDescription::VT_SCALE_120, Some(120)).unwrap()}
+  }
+  #[inline]
+  pub fn surfaces(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<SurfaceLayer<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<SurfaceLayer>>>>(WidgetDescription::VT_SURFACES, None)}
+  }
+  #[inline]
+  pub fn status(&self) -> WidgetStatus {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WidgetStatus>(WidgetDescription::VT_STATUS, Some(WidgetStatus::Loading)).unwrap()}
+  }
+  #[inline]
+  pub fn status_flags(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetDescription::VT_STATUS_FLAGS, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn live_surface(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(WidgetDescription::VT_LIVE_SURFACE, Some(false)).unwrap()}
+  }
+  #[inline]
+  pub fn source_connected(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(WidgetDescription::VT_SOURCE_CONNECTED, Some(false)).unwrap()}
+  }
+  #[inline]
+  pub fn gesture_regions(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetGestureRegion<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetGestureRegion>>>>(WidgetDescription::VT_GESTURE_REGIONS, None)}
+  }
+  #[inline]
+  pub fn snapshot_path(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetDescription::VT_SNAPSHOT_PATH, None)}
+  }
+  #[inline]
+  pub fn snapshot_generation(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WidgetDescription::VT_SNAPSHOT_GENERATION, Some(0)).unwrap()}
+  }
+}
+
+impl flatbuffers::Verifiable for WidgetDescription<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<u64>("widget_id", Self::VT_WIDGET_ID, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("instance_id", Self::VT_INSTANCE_ID, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("provider_id", Self::VT_PROVIDER_ID, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("kind", Self::VT_KIND, false)?
+     .visit_field::<u64>("surface_id", Self::VT_SURFACE_ID, false)?
+     .visit_field::<u64>("texture_id", Self::VT_TEXTURE_ID, false)?
+     .visit_field::<u32>("width", Self::VT_WIDTH, false)?
+     .visit_field::<u32>("height", Self::VT_HEIGHT, false)?
+     .visit_field::<f64>("surface_width", Self::VT_SURFACE_WIDTH, false)?
+     .visit_field::<f64>("surface_height", Self::VT_SURFACE_HEIGHT, false)?
+     .visit_field::<f64>("texture_source_x", Self::VT_TEXTURE_SOURCE_X, false)?
+     .visit_field::<f64>("texture_source_y", Self::VT_TEXTURE_SOURCE_Y, false)?
+     .visit_field::<f64>("texture_source_width", Self::VT_TEXTURE_SOURCE_WIDTH, false)?
+     .visit_field::<f64>("texture_source_height", Self::VT_TEXTURE_SOURCE_HEIGHT, false)?
+     .visit_field::<u32>("transform", Self::VT_TRANSFORM, false)?
+     .visit_field::<u32>("scale_120", Self::VT_SCALE_120, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<SurfaceLayer>>>>("surfaces", Self::VT_SURFACES, false)?
+     .visit_field::<WidgetStatus>("status", Self::VT_STATUS, false)?
+     .visit_field::<u32>("status_flags", Self::VT_STATUS_FLAGS, false)?
+     .visit_field::<bool>("live_surface", Self::VT_LIVE_SURFACE, false)?
+     .visit_field::<bool>("source_connected", Self::VT_SOURCE_CONNECTED, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WidgetGestureRegion>>>>("gesture_regions", Self::VT_GESTURE_REGIONS, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("snapshot_path", Self::VT_SNAPSHOT_PATH, false)?
+     .visit_field::<u64>("snapshot_generation", Self::VT_SNAPSHOT_GENERATION, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct WidgetDescriptionArgs<'a> {
+    pub widget_id: u64,
+    pub instance_id: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub provider_id: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub kind: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub surface_id: u64,
+    pub texture_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub surface_width: f64,
+    pub surface_height: f64,
+    pub texture_source_x: f64,
+    pub texture_source_y: f64,
+    pub texture_source_width: f64,
+    pub texture_source_height: f64,
+    pub transform: u32,
+    pub scale_120: u32,
+    pub surfaces: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<SurfaceLayer<'a>>>>>,
+    pub status: WidgetStatus,
+    pub status_flags: u32,
+    pub live_surface: bool,
+    pub source_connected: bool,
+    pub gesture_regions: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetGestureRegion<'a>>>>>,
+    pub snapshot_path: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub snapshot_generation: u64,
+}
+impl<'a> Default for WidgetDescriptionArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    WidgetDescriptionArgs {
+      widget_id: 0,
+      instance_id: None,
+      provider_id: None,
+      kind: None,
+      surface_id: 0,
+      texture_id: 0,
+      width: 0,
+      height: 0,
+      surface_width: 0.0,
+      surface_height: 0.0,
+      texture_source_x: 0.0,
+      texture_source_y: 0.0,
+      texture_source_width: 0.0,
+      texture_source_height: 0.0,
+      transform: 0,
+      scale_120: 120,
+      surfaces: None,
+      status: WidgetStatus::Loading,
+      status_flags: 0,
+      live_surface: false,
+      source_connected: false,
+      gesture_regions: None,
+      snapshot_path: None,
+      snapshot_generation: 0,
+    }
+  }
+}
+
+pub struct WidgetDescriptionBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WidgetDescriptionBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_widget_id(&mut self, widget_id: u64) {
+    self.fbb_.push_slot::<u64>(WidgetDescription::VT_WIDGET_ID, widget_id, 0);
+  }
+  #[inline]
+  pub fn add_instance_id(&mut self, instance_id: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetDescription::VT_INSTANCE_ID, instance_id);
+  }
+  #[inline]
+  pub fn add_provider_id(&mut self, provider_id: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetDescription::VT_PROVIDER_ID, provider_id);
+  }
+  #[inline]
+  pub fn add_kind(&mut self, kind: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetDescription::VT_KIND, kind);
+  }
+  #[inline]
+  pub fn add_surface_id(&mut self, surface_id: u64) {
+    self.fbb_.push_slot::<u64>(WidgetDescription::VT_SURFACE_ID, surface_id, 0);
+  }
+  #[inline]
+  pub fn add_texture_id(&mut self, texture_id: u64) {
+    self.fbb_.push_slot::<u64>(WidgetDescription::VT_TEXTURE_ID, texture_id, 0);
+  }
+  #[inline]
+  pub fn add_width(&mut self, width: u32) {
+    self.fbb_.push_slot::<u32>(WidgetDescription::VT_WIDTH, width, 0);
+  }
+  #[inline]
+  pub fn add_height(&mut self, height: u32) {
+    self.fbb_.push_slot::<u32>(WidgetDescription::VT_HEIGHT, height, 0);
+  }
+  #[inline]
+  pub fn add_surface_width(&mut self, surface_width: f64) {
+    self.fbb_.push_slot::<f64>(WidgetDescription::VT_SURFACE_WIDTH, surface_width, 0.0);
+  }
+  #[inline]
+  pub fn add_surface_height(&mut self, surface_height: f64) {
+    self.fbb_.push_slot::<f64>(WidgetDescription::VT_SURFACE_HEIGHT, surface_height, 0.0);
+  }
+  #[inline]
+  pub fn add_texture_source_x(&mut self, texture_source_x: f64) {
+    self.fbb_.push_slot::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_X, texture_source_x, 0.0);
+  }
+  #[inline]
+  pub fn add_texture_source_y(&mut self, texture_source_y: f64) {
+    self.fbb_.push_slot::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_Y, texture_source_y, 0.0);
+  }
+  #[inline]
+  pub fn add_texture_source_width(&mut self, texture_source_width: f64) {
+    self.fbb_.push_slot::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_WIDTH, texture_source_width, 0.0);
+  }
+  #[inline]
+  pub fn add_texture_source_height(&mut self, texture_source_height: f64) {
+    self.fbb_.push_slot::<f64>(WidgetDescription::VT_TEXTURE_SOURCE_HEIGHT, texture_source_height, 0.0);
+  }
+  #[inline]
+  pub fn add_transform(&mut self, transform: u32) {
+    self.fbb_.push_slot::<u32>(WidgetDescription::VT_TRANSFORM, transform, 0);
+  }
+  #[inline]
+  pub fn add_scale_120(&mut self, scale_120: u32) {
+    self.fbb_.push_slot::<u32>(WidgetDescription::VT_SCALE_120, scale_120, 120);
+  }
+  #[inline]
+  pub fn add_surfaces(&mut self, surfaces: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<SurfaceLayer<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetDescription::VT_SURFACES, surfaces);
+  }
+  #[inline]
+  pub fn add_status(&mut self, status: WidgetStatus) {
+    self.fbb_.push_slot::<WidgetStatus>(WidgetDescription::VT_STATUS, status, WidgetStatus::Loading);
+  }
+  #[inline]
+  pub fn add_status_flags(&mut self, status_flags: u32) {
+    self.fbb_.push_slot::<u32>(WidgetDescription::VT_STATUS_FLAGS, status_flags, 0);
+  }
+  #[inline]
+  pub fn add_live_surface(&mut self, live_surface: bool) {
+    self.fbb_.push_slot::<bool>(WidgetDescription::VT_LIVE_SURFACE, live_surface, false);
+  }
+  #[inline]
+  pub fn add_source_connected(&mut self, source_connected: bool) {
+    self.fbb_.push_slot::<bool>(WidgetDescription::VT_SOURCE_CONNECTED, source_connected, false);
+  }
+  #[inline]
+  pub fn add_gesture_regions(&mut self, gesture_regions: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<WidgetGestureRegion<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetDescription::VT_GESTURE_REGIONS, gesture_regions);
+  }
+  #[inline]
+  pub fn add_snapshot_path(&mut self, snapshot_path: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetDescription::VT_SNAPSHOT_PATH, snapshot_path);
+  }
+  #[inline]
+  pub fn add_snapshot_generation(&mut self, snapshot_generation: u64) {
+    self.fbb_.push_slot::<u64>(WidgetDescription::VT_SNAPSHOT_GENERATION, snapshot_generation, 0);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WidgetDescriptionBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    WidgetDescriptionBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<WidgetDescription<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for WidgetDescription<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("WidgetDescription");
+      ds.field("widget_id", &self.widget_id());
+      ds.field("instance_id", &self.instance_id());
+      ds.field("provider_id", &self.provider_id());
+      ds.field("kind", &self.kind());
+      ds.field("surface_id", &self.surface_id());
+      ds.field("texture_id", &self.texture_id());
+      ds.field("width", &self.width());
+      ds.field("height", &self.height());
+      ds.field("surface_width", &self.surface_width());
+      ds.field("surface_height", &self.surface_height());
+      ds.field("texture_source_x", &self.texture_source_x());
+      ds.field("texture_source_y", &self.texture_source_y());
+      ds.field("texture_source_width", &self.texture_source_width());
+      ds.field("texture_source_height", &self.texture_source_height());
+      ds.field("transform", &self.transform());
+      ds.field("scale_120", &self.scale_120());
+      ds.field("surfaces", &self.surfaces());
+      ds.field("status", &self.status());
+      ds.field("status_flags", &self.status_flags());
+      ds.field("live_surface", &self.live_surface());
+      ds.field("source_connected", &self.source_connected());
+      ds.field("gesture_regions", &self.gesture_regions());
+      ds.field("snapshot_path", &self.snapshot_path());
+      ds.field("snapshot_generation", &self.snapshot_generation());
+      ds.finish()
+  }
+}
+pub enum WidgetInstanceSpecOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct WidgetInstanceSpec<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for WidgetInstanceSpec<'a> {
+  type Inner = WidgetInstanceSpec<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> WidgetInstanceSpec<'a> {
+  pub const VT_INSTANCE_ID: flatbuffers::VOffsetT = 4;
+  pub const VT_PROVIDER_ID: flatbuffers::VOffsetT = 6;
+  pub const VT_KIND: flatbuffers::VOffsetT = 8;
+  pub const VT_WIDTH: flatbuffers::VOffsetT = 10;
+  pub const VT_HEIGHT: flatbuffers::VOffsetT = 12;
+  pub const VT_SIZES: flatbuffers::VOffsetT = 14;
+  pub const VT_STATE: flatbuffers::VOffsetT = 16;
+  pub const VT_APPEARANCE_FLAGS: flatbuffers::VOffsetT = 18;
+  pub const VT_MONITOR_ID: flatbuffers::VOffsetT = 20;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    WidgetInstanceSpec { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args WidgetInstanceSpecArgs<'args>
+  ) -> flatbuffers::WIPOffset<WidgetInstanceSpec<'bldr>> {
+    let mut builder = WidgetInstanceSpecBuilder::new(_fbb);
+    builder.add_monitor_id(args.monitor_id);
+    builder.add_appearance_flags(args.appearance_flags);
+    if let Some(x) = args.sizes { builder.add_sizes(x); }
+    builder.add_height(args.height);
+    builder.add_width(args.width);
+    if let Some(x) = args.kind { builder.add_kind(x); }
+    if let Some(x) = args.provider_id { builder.add_provider_id(x); }
+    if let Some(x) = args.instance_id { builder.add_instance_id(x); }
+    builder.add_state(args.state);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn instance_id(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetInstanceSpec::VT_INSTANCE_ID, None)}
+  }
+  #[inline]
+  pub fn provider_id(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetInstanceSpec::VT_PROVIDER_ID, None)}
+  }
+  #[inline]
+  pub fn kind(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetInstanceSpec::VT_KIND, None)}
+  }
+  #[inline]
+  pub fn width(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetInstanceSpec::VT_WIDTH, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn height(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetInstanceSpec::VT_HEIGHT, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn sizes(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetSize<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetSize>>>>(WidgetInstanceSpec::VT_SIZES, None)}
+  }
+  #[inline]
+  pub fn state(&self) -> WidgetState {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WidgetState>(WidgetInstanceSpec::VT_STATE, Some(WidgetState::Frozen)).unwrap()}
+  }
+  #[inline]
+  pub fn appearance_flags(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetInstanceSpec::VT_APPEARANCE_FLAGS, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn monitor_id(&self) -> i64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<i64>(WidgetInstanceSpec::VT_MONITOR_ID, Some(-1)).unwrap()}
+  }
+}
+
+impl flatbuffers::Verifiable for WidgetInstanceSpec<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("instance_id", Self::VT_INSTANCE_ID, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("provider_id", Self::VT_PROVIDER_ID, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("kind", Self::VT_KIND, false)?
+     .visit_field::<u32>("width", Self::VT_WIDTH, false)?
+     .visit_field::<u32>("height", Self::VT_HEIGHT, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WidgetSize>>>>("sizes", Self::VT_SIZES, false)?
+     .visit_field::<WidgetState>("state", Self::VT_STATE, false)?
+     .visit_field::<u32>("appearance_flags", Self::VT_APPEARANCE_FLAGS, false)?
+     .visit_field::<i64>("monitor_id", Self::VT_MONITOR_ID, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct WidgetInstanceSpecArgs<'a> {
+    pub instance_id: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub provider_id: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub kind: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub width: u32,
+    pub height: u32,
+    pub sizes: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetSize<'a>>>>>,
+    pub state: WidgetState,
+    pub appearance_flags: u32,
+    pub monitor_id: i64,
+}
+impl<'a> Default for WidgetInstanceSpecArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    WidgetInstanceSpecArgs {
+      instance_id: None,
+      provider_id: None,
+      kind: None,
+      width: 0,
+      height: 0,
+      sizes: None,
+      state: WidgetState::Frozen,
+      appearance_flags: 0,
+      monitor_id: -1,
+    }
+  }
+}
+
+pub struct WidgetInstanceSpecBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WidgetInstanceSpecBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_instance_id(&mut self, instance_id: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetInstanceSpec::VT_INSTANCE_ID, instance_id);
+  }
+  #[inline]
+  pub fn add_provider_id(&mut self, provider_id: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetInstanceSpec::VT_PROVIDER_ID, provider_id);
+  }
+  #[inline]
+  pub fn add_kind(&mut self, kind: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetInstanceSpec::VT_KIND, kind);
+  }
+  #[inline]
+  pub fn add_width(&mut self, width: u32) {
+    self.fbb_.push_slot::<u32>(WidgetInstanceSpec::VT_WIDTH, width, 0);
+  }
+  #[inline]
+  pub fn add_height(&mut self, height: u32) {
+    self.fbb_.push_slot::<u32>(WidgetInstanceSpec::VT_HEIGHT, height, 0);
+  }
+  #[inline]
+  pub fn add_sizes(&mut self, sizes: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<WidgetSize<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetInstanceSpec::VT_SIZES, sizes);
+  }
+  #[inline]
+  pub fn add_state(&mut self, state: WidgetState) {
+    self.fbb_.push_slot::<WidgetState>(WidgetInstanceSpec::VT_STATE, state, WidgetState::Frozen);
+  }
+  #[inline]
+  pub fn add_appearance_flags(&mut self, appearance_flags: u32) {
+    self.fbb_.push_slot::<u32>(WidgetInstanceSpec::VT_APPEARANCE_FLAGS, appearance_flags, 0);
+  }
+  #[inline]
+  pub fn add_monitor_id(&mut self, monitor_id: i64) {
+    self.fbb_.push_slot::<i64>(WidgetInstanceSpec::VT_MONITOR_ID, monitor_id, -1);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WidgetInstanceSpecBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    WidgetInstanceSpecBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<WidgetInstanceSpec<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for WidgetInstanceSpec<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("WidgetInstanceSpec");
+      ds.field("instance_id", &self.instance_id());
+      ds.field("provider_id", &self.provider_id());
+      ds.field("kind", &self.kind());
+      ds.field("width", &self.width());
+      ds.field("height", &self.height());
+      ds.field("sizes", &self.sizes());
+      ds.field("state", &self.state());
+      ds.field("appearance_flags", &self.appearance_flags());
+      ds.field("monitor_id", &self.monitor_id());
+      ds.finish()
+  }
+}
+pub enum WidgetRequestOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct WidgetRequest<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for WidgetRequest<'a> {
+  type Inner = WidgetRequest<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> WidgetRequest<'a> {
+  pub const VT_KIND: flatbuffers::VOffsetT = 4;
+  pub const VT_AUTHORITATIVE: flatbuffers::VOffsetT = 6;
+  pub const VT_INSTANCES: flatbuffers::VOffsetT = 8;
+  pub const VT_INSTANCE: flatbuffers::VOffsetT = 10;
+  pub const VT_INSTANCE_ID: flatbuffers::VOffsetT = 12;
+  pub const VT_PROVIDER_ID: flatbuffers::VOffsetT = 14;
+  pub const VT_WIDGET_KIND: flatbuffers::VOffsetT = 16;
+  pub const VT_WIDTH: flatbuffers::VOffsetT = 18;
+  pub const VT_HEIGHT: flatbuffers::VOffsetT = 20;
+  pub const VT_SCALE_120: flatbuffers::VOffsetT = 22;
+  pub const VT_SERIAL: flatbuffers::VOffsetT = 24;
+  pub const VT_SIZES: flatbuffers::VOffsetT = 26;
+  pub const VT_STATE: flatbuffers::VOffsetT = 28;
+  pub const VT_APPEARANCE_FLAGS: flatbuffers::VOffsetT = 30;
+  pub const VT_WIDGET_ID: flatbuffers::VOffsetT = 32;
+  pub const VT_MONITOR_ID: flatbuffers::VOffsetT = 34;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    WidgetRequest { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args WidgetRequestArgs<'args>
+  ) -> flatbuffers::WIPOffset<WidgetRequest<'bldr>> {
+    let mut builder = WidgetRequestBuilder::new(_fbb);
+    builder.add_monitor_id(args.monitor_id);
+    builder.add_widget_id(args.widget_id);
+    builder.add_appearance_flags(args.appearance_flags);
+    if let Some(x) = args.sizes { builder.add_sizes(x); }
+    builder.add_serial(args.serial);
+    builder.add_scale_120(args.scale_120);
+    builder.add_height(args.height);
+    builder.add_width(args.width);
+    if let Some(x) = args.widget_kind { builder.add_widget_kind(x); }
+    if let Some(x) = args.provider_id { builder.add_provider_id(x); }
+    if let Some(x) = args.instance_id { builder.add_instance_id(x); }
+    if let Some(x) = args.instance { builder.add_instance(x); }
+    if let Some(x) = args.instances { builder.add_instances(x); }
+    builder.add_state(args.state);
+    builder.add_authoritative(args.authoritative);
+    builder.add_kind(args.kind);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn kind(&self) -> WidgetRequestKind {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WidgetRequestKind>(WidgetRequest::VT_KIND, Some(WidgetRequestKind::SyncInstances)).unwrap()}
+  }
+  #[inline]
+  pub fn authoritative(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(WidgetRequest::VT_AUTHORITATIVE, Some(false)).unwrap()}
+  }
+  #[inline]
+  pub fn instances(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetInstanceSpec<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetInstanceSpec>>>>(WidgetRequest::VT_INSTANCES, None)}
+  }
+  #[inline]
+  pub fn instance(&self) -> Option<WidgetInstanceSpec<'a>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<WidgetInstanceSpec>>(WidgetRequest::VT_INSTANCE, None)}
+  }
+  #[inline]
+  pub fn instance_id(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetRequest::VT_INSTANCE_ID, None)}
+  }
+  #[inline]
+  pub fn provider_id(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetRequest::VT_PROVIDER_ID, None)}
+  }
+  #[inline]
+  pub fn widget_kind(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetRequest::VT_WIDGET_KIND, None)}
+  }
+  #[inline]
+  pub fn width(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetRequest::VT_WIDTH, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn height(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetRequest::VT_HEIGHT, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn scale_120(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetRequest::VT_SCALE_120, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn serial(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetRequest::VT_SERIAL, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn sizes(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetSize<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetSize>>>>(WidgetRequest::VT_SIZES, None)}
+  }
+  #[inline]
+  pub fn state(&self) -> WidgetState {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WidgetState>(WidgetRequest::VT_STATE, Some(WidgetState::Frozen)).unwrap()}
+  }
+  #[inline]
+  pub fn appearance_flags(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetRequest::VT_APPEARANCE_FLAGS, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn widget_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WidgetRequest::VT_WIDGET_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn monitor_id(&self) -> i64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<i64>(WidgetRequest::VT_MONITOR_ID, Some(-1)).unwrap()}
+  }
+}
+
+impl flatbuffers::Verifiable for WidgetRequest<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<WidgetRequestKind>("kind", Self::VT_KIND, false)?
+     .visit_field::<bool>("authoritative", Self::VT_AUTHORITATIVE, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WidgetInstanceSpec>>>>("instances", Self::VT_INSTANCES, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<WidgetInstanceSpec>>("instance", Self::VT_INSTANCE, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("instance_id", Self::VT_INSTANCE_ID, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("provider_id", Self::VT_PROVIDER_ID, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("widget_kind", Self::VT_WIDGET_KIND, false)?
+     .visit_field::<u32>("width", Self::VT_WIDTH, false)?
+     .visit_field::<u32>("height", Self::VT_HEIGHT, false)?
+     .visit_field::<u32>("scale_120", Self::VT_SCALE_120, false)?
+     .visit_field::<u32>("serial", Self::VT_SERIAL, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WidgetSize>>>>("sizes", Self::VT_SIZES, false)?
+     .visit_field::<WidgetState>("state", Self::VT_STATE, false)?
+     .visit_field::<u32>("appearance_flags", Self::VT_APPEARANCE_FLAGS, false)?
+     .visit_field::<u64>("widget_id", Self::VT_WIDGET_ID, false)?
+     .visit_field::<i64>("monitor_id", Self::VT_MONITOR_ID, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct WidgetRequestArgs<'a> {
+    pub kind: WidgetRequestKind,
+    pub authoritative: bool,
+    pub instances: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetInstanceSpec<'a>>>>>,
+    pub instance: Option<flatbuffers::WIPOffset<WidgetInstanceSpec<'a>>>,
+    pub instance_id: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub provider_id: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub widget_kind: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub width: u32,
+    pub height: u32,
+    pub scale_120: u32,
+    pub serial: u32,
+    pub sizes: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetSize<'a>>>>>,
+    pub state: WidgetState,
+    pub appearance_flags: u32,
+    pub widget_id: u64,
+    pub monitor_id: i64,
+}
+impl<'a> Default for WidgetRequestArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    WidgetRequestArgs {
+      kind: WidgetRequestKind::SyncInstances,
+      authoritative: false,
+      instances: None,
+      instance: None,
+      instance_id: None,
+      provider_id: None,
+      widget_kind: None,
+      width: 0,
+      height: 0,
+      scale_120: 0,
+      serial: 0,
+      sizes: None,
+      state: WidgetState::Frozen,
+      appearance_flags: 0,
+      widget_id: 0,
+      monitor_id: -1,
+    }
+  }
+}
+
+pub struct WidgetRequestBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WidgetRequestBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_kind(&mut self, kind: WidgetRequestKind) {
+    self.fbb_.push_slot::<WidgetRequestKind>(WidgetRequest::VT_KIND, kind, WidgetRequestKind::SyncInstances);
+  }
+  #[inline]
+  pub fn add_authoritative(&mut self, authoritative: bool) {
+    self.fbb_.push_slot::<bool>(WidgetRequest::VT_AUTHORITATIVE, authoritative, false);
+  }
+  #[inline]
+  pub fn add_instances(&mut self, instances: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<WidgetInstanceSpec<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetRequest::VT_INSTANCES, instances);
+  }
+  #[inline]
+  pub fn add_instance(&mut self, instance: flatbuffers::WIPOffset<WidgetInstanceSpec<'b >>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<WidgetInstanceSpec>>(WidgetRequest::VT_INSTANCE, instance);
+  }
+  #[inline]
+  pub fn add_instance_id(&mut self, instance_id: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetRequest::VT_INSTANCE_ID, instance_id);
+  }
+  #[inline]
+  pub fn add_provider_id(&mut self, provider_id: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetRequest::VT_PROVIDER_ID, provider_id);
+  }
+  #[inline]
+  pub fn add_widget_kind(&mut self, widget_kind: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetRequest::VT_WIDGET_KIND, widget_kind);
+  }
+  #[inline]
+  pub fn add_width(&mut self, width: u32) {
+    self.fbb_.push_slot::<u32>(WidgetRequest::VT_WIDTH, width, 0);
+  }
+  #[inline]
+  pub fn add_height(&mut self, height: u32) {
+    self.fbb_.push_slot::<u32>(WidgetRequest::VT_HEIGHT, height, 0);
+  }
+  #[inline]
+  pub fn add_scale_120(&mut self, scale_120: u32) {
+    self.fbb_.push_slot::<u32>(WidgetRequest::VT_SCALE_120, scale_120, 0);
+  }
+  #[inline]
+  pub fn add_serial(&mut self, serial: u32) {
+    self.fbb_.push_slot::<u32>(WidgetRequest::VT_SERIAL, serial, 0);
+  }
+  #[inline]
+  pub fn add_sizes(&mut self, sizes: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<WidgetSize<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetRequest::VT_SIZES, sizes);
+  }
+  #[inline]
+  pub fn add_state(&mut self, state: WidgetState) {
+    self.fbb_.push_slot::<WidgetState>(WidgetRequest::VT_STATE, state, WidgetState::Frozen);
+  }
+  #[inline]
+  pub fn add_appearance_flags(&mut self, appearance_flags: u32) {
+    self.fbb_.push_slot::<u32>(WidgetRequest::VT_APPEARANCE_FLAGS, appearance_flags, 0);
+  }
+  #[inline]
+  pub fn add_widget_id(&mut self, widget_id: u64) {
+    self.fbb_.push_slot::<u64>(WidgetRequest::VT_WIDGET_ID, widget_id, 0);
+  }
+  #[inline]
+  pub fn add_monitor_id(&mut self, monitor_id: i64) {
+    self.fbb_.push_slot::<i64>(WidgetRequest::VT_MONITOR_ID, monitor_id, -1);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WidgetRequestBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    WidgetRequestBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<WidgetRequest<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for WidgetRequest<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("WidgetRequest");
+      ds.field("kind", &self.kind());
+      ds.field("authoritative", &self.authoritative());
+      ds.field("instances", &self.instances());
+      ds.field("instance", &self.instance());
+      ds.field("instance_id", &self.instance_id());
+      ds.field("provider_id", &self.provider_id());
+      ds.field("widget_kind", &self.widget_kind());
+      ds.field("width", &self.width());
+      ds.field("height", &self.height());
+      ds.field("scale_120", &self.scale_120());
+      ds.field("serial", &self.serial());
+      ds.field("sizes", &self.sizes());
+      ds.field("state", &self.state());
+      ds.field("appearance_flags", &self.appearance_flags());
+      ds.field("widget_id", &self.widget_id());
+      ds.field("monitor_id", &self.monitor_id());
+      ds.finish()
+  }
+}
+pub enum WidgetEventOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct WidgetEvent<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for WidgetEvent<'a> {
+  type Inner = WidgetEvent<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> WidgetEvent<'a> {
+  pub const VT_KIND: flatbuffers::VOffsetT = 4;
+  pub const VT_PROVIDER_ID: flatbuffers::VOffsetT = 6;
+  pub const VT_GENERATION: flatbuffers::VOffsetT = 8;
+  pub const VT_SERIAL: flatbuffers::VOffsetT = 10;
+  pub const VT_WIDGET_KIND: flatbuffers::VOffsetT = 12;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    WidgetEvent { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args WidgetEventArgs<'args>
+  ) -> flatbuffers::WIPOffset<WidgetEvent<'bldr>> {
+    let mut builder = WidgetEventBuilder::new(_fbb);
+    if let Some(x) = args.widget_kind { builder.add_widget_kind(x); }
+    builder.add_serial(args.serial);
+    builder.add_generation(args.generation);
+    if let Some(x) = args.provider_id { builder.add_provider_id(x); }
+    builder.add_kind(args.kind);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn kind(&self) -> WidgetEventKind {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WidgetEventKind>(WidgetEvent::VT_KIND, Some(WidgetEventKind::CatalogChanged)).unwrap()}
+  }
+  #[inline]
+  pub fn provider_id(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetEvent::VT_PROVIDER_ID, None)}
+  }
+  #[inline]
+  pub fn generation(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetEvent::VT_GENERATION, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn serial(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(WidgetEvent::VT_SERIAL, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn widget_kind(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(WidgetEvent::VT_WIDGET_KIND, None)}
+  }
+}
+
+impl flatbuffers::Verifiable for WidgetEvent<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<WidgetEventKind>("kind", Self::VT_KIND, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("provider_id", Self::VT_PROVIDER_ID, false)?
+     .visit_field::<u32>("generation", Self::VT_GENERATION, false)?
+     .visit_field::<u32>("serial", Self::VT_SERIAL, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("widget_kind", Self::VT_WIDGET_KIND, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct WidgetEventArgs<'a> {
+    pub kind: WidgetEventKind,
+    pub provider_id: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub generation: u32,
+    pub serial: u32,
+    pub widget_kind: Option<flatbuffers::WIPOffset<&'a str>>,
+}
+impl<'a> Default for WidgetEventArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    WidgetEventArgs {
+      kind: WidgetEventKind::CatalogChanged,
+      provider_id: None,
+      generation: 0,
+      serial: 0,
+      widget_kind: None,
+    }
+  }
+}
+
+pub struct WidgetEventBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WidgetEventBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_kind(&mut self, kind: WidgetEventKind) {
+    self.fbb_.push_slot::<WidgetEventKind>(WidgetEvent::VT_KIND, kind, WidgetEventKind::CatalogChanged);
+  }
+  #[inline]
+  pub fn add_provider_id(&mut self, provider_id: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetEvent::VT_PROVIDER_ID, provider_id);
+  }
+  #[inline]
+  pub fn add_generation(&mut self, generation: u32) {
+    self.fbb_.push_slot::<u32>(WidgetEvent::VT_GENERATION, generation, 0);
+  }
+  #[inline]
+  pub fn add_serial(&mut self, serial: u32) {
+    self.fbb_.push_slot::<u32>(WidgetEvent::VT_SERIAL, serial, 0);
+  }
+  #[inline]
+  pub fn add_widget_kind(&mut self, widget_kind: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WidgetEvent::VT_WIDGET_KIND, widget_kind);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WidgetEventBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    WidgetEventBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<WidgetEvent<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for WidgetEvent<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("WidgetEvent");
+      ds.field("kind", &self.kind());
+      ds.field("provider_id", &self.provider_id());
+      ds.field("generation", &self.generation());
+      ds.field("serial", &self.serial());
+      ds.field("widget_kind", &self.widget_kind());
+      ds.finish()
+  }
+}
 pub enum EnvelopeOffset {}
 #[derive(Copy, Clone, PartialEq)]
 
@@ -14371,6 +16364,36 @@ impl<'a> Envelope<'a> {
     }
   }
 
+  #[inline]
+  #[allow(non_snake_case)]
+  pub fn payload_as_widget_request(&self) -> Option<WidgetRequest<'a>> {
+    if self.payload_type() == Payload::WidgetRequest {
+      self.payload().map(|t| {
+       // Safety:
+       // Created from a valid Table for this object
+       // Which contains a valid union in this slot
+       unsafe { WidgetRequest::init_from_table(t) }
+     })
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  #[allow(non_snake_case)]
+  pub fn payload_as_widget_event(&self) -> Option<WidgetEvent<'a>> {
+    if self.payload_type() == Payload::WidgetEvent {
+      self.payload().map(|t| {
+       // Safety:
+       // Created from a valid Table for this object
+       // Which contains a valid union in this slot
+       unsafe { WidgetEvent::init_from_table(t) }
+     })
+    } else {
+      None
+    }
+  }
+
 }
 
 impl flatbuffers::Verifiable for Envelope<'_> {
@@ -14411,6 +16434,8 @@ impl flatbuffers::Verifiable for Envelope<'_> {
           Payload::TextPrediction => v.verify_union_variant::<flatbuffers::ForwardsUOffset<TextPrediction>>("Payload::TextPrediction", pos),
           Payload::PluginSettingsPages => v.verify_union_variant::<flatbuffers::ForwardsUOffset<PluginSettingsPages>>("Payload::PluginSettingsPages", pos),
           Payload::PluginWindowRules => v.verify_union_variant::<flatbuffers::ForwardsUOffset<PluginWindowRules>>("Payload::PluginWindowRules", pos),
+          Payload::WidgetRequest => v.verify_union_variant::<flatbuffers::ForwardsUOffset<WidgetRequest>>("Payload::WidgetRequest", pos),
+          Payload::WidgetEvent => v.verify_union_variant::<flatbuffers::ForwardsUOffset<WidgetEvent>>("Payload::WidgetEvent", pos),
           _ => Ok(()),
         }
      })?
@@ -14663,6 +16688,20 @@ impl core::fmt::Debug for Envelope<'_> {
         },
         Payload::PluginWindowRules => {
           if let Some(x) = self.payload_as_plugin_window_rules() {
+            ds.field("payload", &x)
+          } else {
+            ds.field("payload", &"InvalidFlatbuffer: Union discriminant does not match value.")
+          }
+        },
+        Payload::WidgetRequest => {
+          if let Some(x) = self.payload_as_widget_request() {
+            ds.field("payload", &x)
+          } else {
+            ds.field("payload", &"InvalidFlatbuffer: Union discriminant does not match value.")
+          }
+        },
+        Payload::WidgetEvent => {
+          if let Some(x) = self.payload_as_widget_event() {
             ds.field("payload", &x)
           } else {
             ds.field("payload", &"InvalidFlatbuffer: Union discriminant does not match value.")

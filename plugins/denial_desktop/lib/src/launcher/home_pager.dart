@@ -23,6 +23,7 @@ class HomePager extends StatefulWidget {
     required this.viewportKey,
     required this.onLayout,
     required this.onPageChanged,
+    this.onScrollStateChanged,
   });
 
   /// Null while the grid loads.
@@ -40,6 +41,9 @@ class HomePager extends StatefulWidget {
   final GlobalKey viewportKey;
   final ValueChanged<HomeGridGeometry> onLayout;
   final ValueChanged<int> onPageChanged;
+
+  /// Reports `(scrolling, userDrag)` whenever the pager starts or settles.
+  final void Function(bool scrolling, bool userDrag)? onScrollStateChanged;
 
   static const double inset = 22;
   static const double dotsReservedHeight = 7;
@@ -76,7 +80,7 @@ class _HomePagerState extends State<HomePager> {
       Listenable.merge([interactions.drag.drag, interactions.resize.target]),
       () => (
         locked: interactions.drag.active || interactions.resize.active,
-        extraPage: interactions.drag.active,
+        extraPage: interactions.drag.engaged,
       ),
     );
   }
@@ -142,20 +146,33 @@ class _HomePagerState extends State<HomePager> {
                 : context.l10n.commonLoading,
           );
         } else {
-          final pager = ValueListenableBuilder<_PagerMode>(
-            valueListenable: _mode!,
-            builder: (context, mode, _) => PageView.builder(
-              controller: widget.controller,
-              physics: mode.locked
-                  ? const NeverScrollableScrollPhysics()
-                  : null,
-              // Keep the neighbors built, and every visited page alive: a
-              // swipe would otherwise build its incoming page's tiles, and
-              // re-decode their vector icons, on its first frame.
-              allowImplicitScrolling: true,
-              itemCount: pageCount + (mode.extraPage ? 1 : 0),
-              onPageChanged: widget.onPageChanged,
-              itemBuilder: (context, page) => _page(page, slots, geometry),
+          final pager = NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification is ScrollStartNotification) {
+                widget.onScrollStateChanged?.call(
+                  true,
+                  notification.dragDetails != null,
+                );
+              } else if (notification is ScrollEndNotification) {
+                widget.onScrollStateChanged?.call(false, false);
+              }
+              return false;
+            },
+            child: ValueListenableBuilder<_PagerMode>(
+              valueListenable: _mode!,
+              builder: (context, mode, _) => PageView.builder(
+                controller: widget.controller,
+                physics: mode.locked
+                    ? const NeverScrollableScrollPhysics()
+                    : null,
+                // Keep the neighbors built, and every visited page alive: a
+                // swipe would otherwise build its incoming page's tiles, and
+                // re-decode their vector icons, on its first frame.
+                allowImplicitScrolling: true,
+                itemCount: pageCount + (mode.extraPage ? 1 : 0),
+                onPageChanged: widget.onPageChanged,
+                itemBuilder: (context, page) => _page(page, slots, geometry),
+              ),
             ),
           );
           content = geometry.sharedBottomRow

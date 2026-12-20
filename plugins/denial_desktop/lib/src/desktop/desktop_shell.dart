@@ -143,8 +143,8 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   /// The window frame whose margins the metrics hold.
   ShellWindowFrame? _windowFrame;
 
-  /// Takes the margins of [frame], or of the desktop's own border without
-  /// one. Returns whether the frame changed.
+  /// Takes the margins of [frame], or the desktop's own frame's, which are
+  /// none, without one. Returns whether the frame changed.
   bool _useWindowFrame(ShellWindowFrame? frame) {
     if (identical(frame, _windowFrame) && _windowFrameApplied) {
       return false;
@@ -1113,7 +1113,6 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
             closeEffect: animations.windowCloseEffect,
             minimizedWindowPlacement: minimizedWindowPlacement,
             panelTravel: animations.panelTravel,
-            panelDurationScale: animations.durationScale,
             windowSwitcher: windowSwitcher,
             displayLayout: displayLayout,
             showFrameTimingOverlay: ref.watch(shellFrameTimingOverlayProvider),

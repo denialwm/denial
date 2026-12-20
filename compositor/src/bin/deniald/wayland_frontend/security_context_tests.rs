@@ -20,10 +20,12 @@ use super::super::ambient;
 use super::super::exact_placement;
 use super::super::foreign_toplevel::ForeignToplevelManagement;
 use super::super::gamma_control::GammaControlManager;
+use super::super::input::virtual_pointer::VirtualPointers;
 use super::super::input_method::InputMethodManager;
 use super::super::output_power::OutputPowerManager;
 use super::super::pet;
 use super::super::screencopy::ScreencopyManager;
+use super::super::widget;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -196,10 +198,12 @@ fn sandboxed_clients_are_hidden_from_privileged_globals() {
     let _gamma = GammaControlManager::new(&handle);
     let _power = OutputPowerManager::new(&handle);
     let _im = InputMethodManager::new(&handle);
+    let _virtual_pointers = VirtualPointers::new(&handle, true);
     let _ftl_list = ForeignToplevelListState::new_with_filter::<RuntimeState>(&handle, is_unsandboxed_client);
     ambient::init(&handle);
     exact_placement::init(&handle);
     pet::init(&handle);
+    widget::init(&handle);
     crate::user_verify::init(&handle);
     crate::fingerprint_verify::init(&handle);
 
@@ -222,9 +226,11 @@ fn sandboxed_clients_are_hidden_from_privileged_globals() {
         "zwlr_output_power_manager_v1",
         "zwp_virtual_keyboard_manager_v1",
         "zwp_input_method_manager_v2",
+        "zwlr_virtual_pointer_manager_v1",
         "denial_ambient_manager_v1",
         "denial_exact_placement_manager_v1",
         "denial_pet_manager_v1",
+        "denial_widget_manager_v1",
         "denial_user_verifier_v1",
         "denial_fingerprint_verifier_v1",
     ];
@@ -279,6 +285,43 @@ fn sandboxed_clients_are_hidden_from_privileged_globals() {
             "sandboxed client unexpectedly saw privileged global {iface}"
         );
     }
+}
+
+/// `automation.protocols` decides whether programs that connect see the
+/// virtual pointer global; sandboxed programs never do.
+#[test]
+fn the_virtual_pointer_global_follows_the_automation_setting() {
+    let mut display = Display::<RuntimeState>::new().unwrap();
+    let mut handle = display.handle();
+    let virtual_pointers = VirtualPointers::new(&handle, false);
+    // SAFETY: getuid has no preconditions.
+    let session_uid = unsafe { libc::getuid() };
+    let mut state = RuntimeState::default();
+    let mut sees_it = |security_context: Option<SecurityContext>| {
+        let (mut socket, server) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        handle
+            .insert_client(server, make_client_state(session_uid, security_context))
+            .unwrap();
+        socket.write_all(&encode_message(1, 1, &[2])).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        registry_globals(&read_events(&mut display, &mut socket), 2)
+            .into_iter()
+            .any(|(_, iface, _)| iface == "zwlr_virtual_pointer_manager_v1")
+    };
+    let sandboxed = || {
+        Some(SecurityContext {
+            sandbox_engine: Some("org.flatpak".to_owned()),
+            app_id: Some("org.example.App".to_owned()),
+            instance_id: Some("7".to_owned()),
+        })
+    };
+    assert!(!sees_it(None));
+    virtual_pointers.offer(true);
+    assert!(sees_it(None));
+    assert!(!sees_it(sandboxed()));
+    virtual_pointers.offer(false);
+    assert!(!sees_it(None));
 }
 
 fn bind_security_context_manager(

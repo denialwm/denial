@@ -15,7 +15,6 @@ class DesktopPanelTransition extends StatefulWidget {
     required this.child,
     this.entryDirection = const Offset(-1, 0),
     this.entryDistance = 0,
-    this.durationScale = 1,
     this.keyboardPolicy = ShellKeyboardPolicy.none,
     this.maintainState = false,
     this.onOpened,
@@ -27,7 +26,6 @@ class DesktopPanelTransition extends StatefulWidget {
   final Widget child;
   final Offset entryDirection;
   final double entryDistance;
-  final double durationScale;
   final ShellKeyboardPolicy keyboardPolicy;
   final VoidCallback? onOpened;
   final VoidCallback? onClosed;
@@ -60,11 +58,11 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
   void initState() {
     super.initState();
     _showChild = widget.visible;
-    _controller = AnimationController(
+    _controller = MotionController(
       vsync: this,
       value: widget.visible ? 1.0 : 0.0,
-      duration: _scaledDuration(_openingDuration, widget.durationScale),
-      reverseDuration: _scaledDuration(_closingDuration, widget.durationScale),
+      duration: _openingDuration,
+      reverseDuration: _closingDuration,
     );
     _progress = CurvedAnimation(
       parent: _controller,
@@ -82,8 +80,7 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
   @override
   void didUpdateWidget(covariant DesktopPanelTransition oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.durationScale != oldWidget.durationScale ||
-        widget.entryDirection != oldWidget.entryDirection) {
+    if (widget.entryDirection != oldWidget.entryDirection) {
       _updateDurations();
     }
     if (widget.visible == oldWidget.visible) {
@@ -97,6 +94,8 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
       return;
     }
 
+    // The animation speed may have changed since the last open or close.
+    _updateDurations();
     if (widget.visible) {
       _showChild = true;
       _offstage = false;
@@ -126,12 +125,8 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
   void _updateDurations() {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     _controller
-      ..duration = reduceMotion
-          ? Duration.zero
-          : _scaledDuration(_openingDuration, widget.durationScale)
-      ..reverseDuration = reduceMotion
-          ? Duration.zero
-          : _scaledDuration(_closingDuration, widget.durationScale);
+      ..duration = reduceMotion ? Duration.zero : _openingDuration
+      ..reverseDuration = reduceMotion ? Duration.zero : _closingDuration;
   }
 
   Duration get _openingDuration => widget.entryDirection == Offset.zero
@@ -220,8 +215,4 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
     }
     return panel;
   }
-}
-
-Duration _scaledDuration(Duration duration, double scale) {
-  return Duration(microseconds: (duration.inMicroseconds * scale).round());
 }

@@ -72,6 +72,52 @@ Future<void> launchHomeApp(
   if (!started) shell.failAppLaunch(requestId);
 }
 
+/// Runs [action], one of home's [app]'s own shortcuts, from its icon at
+/// [iconRect], in global coordinates. An app not running yet grows out of
+/// the icon as from a launch. A running one is asked as it is: a shortcut
+/// may open a window or only change what the app does, so nothing waits
+/// for a window.
+Future<void> launchHomeAppAction(
+  WidgetRef ref,
+  HomeGridItem app,
+  DesktopAppAction action,
+  Rect iconRect,
+) async {
+  final desktop = app.app;
+  if (desktop == null) return;
+  ref
+      .read(applicationRecentsProvider.notifier)
+      .record(desktopApplicationRecentId(desktop.id));
+  final shell = ref.read(referenceShellProvider.notifier);
+  final launcher = ref.read(appLauncherProvider);
+  final expectedAppIds = launcher.expectedWindowAppIds(desktop);
+  if (launcher.usesLegacyTextInput(desktop)) {
+    shell.registerLegacyTextInputAppIds(expectedAppIds);
+  }
+  final windows = ref.read(referenceShellProvider);
+  final running =
+      launcher.findOpenWindow(desktop, windows.openAppWindows) ??
+      launcher.findOpenWindow(desktop, windows.desk.openAppWindows);
+  if (running != null) {
+    await launcher.launchAction(desktop, action);
+    return;
+  }
+  final requestId = shell.beginAppLaunch(
+    appName: desktop.name,
+    iconPath: desktop.iconPath,
+    expectedAppIds: expectedAppIds,
+    sourceRect: iconRect,
+    sourceItemId: app.id,
+  );
+  if (requestId == null) return;
+  final started = await launcher.launchAction(
+    desktop,
+    action,
+    launchRequestId: requestId,
+  );
+  if (!started) shell.failAppLaunch(requestId);
+}
+
 void _launchLocal(
   BuildContext context,
   WidgetRef ref,

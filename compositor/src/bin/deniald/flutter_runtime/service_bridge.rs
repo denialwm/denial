@@ -98,6 +98,21 @@ impl FlutterRuntime {
         self.wire.drain_settings_commands()
     }
 
+    pub fn drain_widget_commands(&mut self) -> impl Iterator<Item = wire::WidgetCommand> + '_ {
+        self.wire.drain_widget_commands()
+    }
+
+    pub fn send_widget_event(&mut self, event: &wire::WidgetEvent) -> Result<(), Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let encoded = self.wire.encode_widget_event(event)?;
+        engine.send_platform_message(wire::TO_FLUTTER_CHANNEL, encoded)?;
+        Ok(())
+    }
+
     pub fn take_plugin_actions(&mut self) -> Option<crate::plugin_actions::ActionCatalog> {
         self.wire.take_plugin_actions()
     }
@@ -675,6 +690,23 @@ impl FlutterRuntime {
                     .send_platform_message(FLASHLIGHT_STATE_CHANNEL, &packet)?;
             }
         }
+        Ok(())
+    }
+
+    pub fn drain_activation_token_requests(&mut self) -> impl Iterator<Item = u64> + '_ {
+        self.pending_activation_tokens.drain(..)
+    }
+
+    /// Answers the shell's activation token request `id`.
+    pub fn send_activation_token(&mut self, id: u64, token: &str) -> Result<(), Box<dyn Error>> {
+        let mut packet = Vec::with_capacity(8 + token.len());
+        packet.extend_from_slice(&id.to_le_bytes());
+        packet.extend_from_slice(token.as_bytes());
+        self.host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine()
+            .send_platform_message(ACTIVATION_TOKEN_STATE_CHANNEL, &packet)?;
         Ok(())
     }
 

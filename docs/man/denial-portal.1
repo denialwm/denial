@@ -10,6 +10,8 @@ denial-portal \- serve Denial's desktop portal backend
 is the D-Bus-activated backend for
 .BR org.freedesktop.impl.portal.Settings ,
 .BR org.freedesktop.impl.portal.Access ,
+.BR org.freedesktop.impl.portal.AppChooser ,
+.BR org.freedesktop.impl.portal.FileChooser ,
 .B org.freedesktop.impl.portal.RemoteDesktop
 and
 .BR org.freedesktop.impl.portal.Inhibit ,
@@ -35,6 +37,16 @@ is emitted only when the public portal value changes.
 For Access, it shows each permission question in Denial's dialog and returns
 the user's answer to the caller, which keeps it.
 .PP
+For AppChooser, it asks in the same dialog which app opens a link or file,
+once or always; always also makes the app the default in
+.IR mimeapps.list .
+.PP
+For FileChooser, the same dialog picks the files or the folder an app opens,
+the file it saves, or the folder it saves several files into, and returns
+them as
+.B file://
+URIs. The dialog never writes a file; the app does.
+.PP
 For RemoteDesktop, it offers input only. Start asks the user in the same
 dialog every time; ConnectToEIS then asks
 .BR deniald (1)
@@ -48,9 +60,13 @@ interactive invocation is not required.
 .SH OPTIONS
 .TP
 .BI \-\-dialog " PROGRAM"
-The program Access requests start, with
+The program the dialogs start as: Access and RemoteDesktop with
 .BR \-\-access ,
-to show their dialog: Denial's Polkit agent. The default is
+AppChooser with
+.B \-\-app\-chooser
+and FileChooser with
+.BR \-\-file\-chooser :
+Denial's Polkit agent. The default is
 .IR /usr/lib/denial-apps/polkit .
 .SH FILES
 .TP

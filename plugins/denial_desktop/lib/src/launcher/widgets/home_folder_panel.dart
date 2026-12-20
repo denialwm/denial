@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -13,6 +14,7 @@ import 'package:denial_flutter_sdk/tokens.dart';
 import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
 import 'home_app_tile.dart';
+import 'home_frost.dart';
 import 'home_grid_page.dart';
 
 /// The open folder: a glass panel that grows out of the folder's icon over
@@ -42,16 +44,22 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
   static const Color _scrim = Color(0x47000000);
   static const Color _tint = Color(0x24ffffff);
 
-  late final _open = AnimationController(
+  late final _open = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 380),
-    reverseDuration: const Duration(milliseconds: 300),
+    duration: Motion.scaled(const Duration(milliseconds: 380)),
+    reverseDuration: Motion.scaled(const Duration(milliseconds: 300)),
   );
 
-  /// The contents appear once the panel has mostly grown, and leave before
-  /// it shrinks back.
+  /// The name above the panel appears once the panel has mostly grown, and
+  /// leaves before it shrinks back.
   late final _content = _open.drive(
     CurveTween(curve: const Interval(0.45, 1, curve: Curves.easeOut)),
+  );
+
+  /// The apps grow with the panel from the folder's icon, inside its glass,
+  /// so they show as soon as it starts and never outside it.
+  late final _apps = _open.drive(
+    CurveTween(curve: const Interval(0, 0.3, curve: Curves.easeOut)),
   );
   late HomeFolderController _folders;
   bool _attached = false;
@@ -140,6 +148,13 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
           .renameFolder(found.index, name);
     }
     if (mounted) setState(() {});
+  }
+
+  /// Escape leaves the name as it was.
+  void _cancelEditing() {
+    if (!_editing) return;
+    setState(() => _editing = false);
+    _nameFocus.unfocus();
   }
 
   void _startEditing(String name) {
@@ -251,7 +266,7 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: _folders.close,
-                child: _Frost(overlay: _scrim, opacity: _open),
+                child: HomeFrost(overlay: _scrim, opacity: _open),
               ),
               RetainedWindowMotion(
                 progress: _open,
@@ -262,7 +277,7 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
                     shown.origin.width * HomeTileMetrics.iconRadiusFraction,
                 endRadius: context.shellTheme.scaledRadius(_radius),
                 transformChild: false,
-                child: const _Frost(overlay: _tint),
+                child: const HomeFrost(overlay: _tint),
               ),
               // A tap between the apps stays on the panel, not the scrim.
               if (_folders.open.value != null)
@@ -276,7 +291,11 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
                   opacity: _content,
                   child: Center(
                     child: _editing
-                        ? _NameField(controller: _name, focusNode: _nameFocus)
+                        ? _NameField(
+                            controller: _name,
+                            focusNode: _nameFocus,
+                            onCancel: _cancelEditing,
+                          )
                         : GestureDetector(
                             onTap: () => _startEditing(name),
                             child: Text(
@@ -291,20 +310,34 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
               ),
               Positioned.fromRect(
                 rect: _card,
-                child: FadeSnapshot(
-                  opacity: _content,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      for (var position = 0; position < apps.length; position++)
-                        HomeSlidingTile(
-                          key: ValueKey(apps[position].id),
-                          rect: _localTile(position),
-                          item: apps[position],
-                          index: found.index,
-                          inFolder: true,
-                        ),
-                    ],
+                child: RetainedWindowMotion(
+                  progress: _open,
+                  begin: shown.origin,
+                  beginIsGlobal: true,
+                  end: Offset.zero & _card.size,
+                  beginRadius:
+                      shown.origin.width * HomeTileMetrics.iconRadiusFraction,
+                  endRadius: context.shellTheme.scaledRadius(_radius),
+                  cover: true,
+                  child: FadeSnapshot(
+                    opacity: _apps,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        for (
+                          var position = 0;
+                          position < apps.length;
+                          position++
+                        )
+                          HomeSlidingTile(
+                            key: ValueKey(apps[position].id),
+                            rect: _localTile(position),
+                            item: apps[position],
+                            index: found.index,
+                            inFolder: true,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -316,46 +349,16 @@ class _HomeFolderPanelState extends ConsumerState<HomeFolderPanel>
   }
 }
 
-/// The frosted wallpaper over [overlay], fading in with [opacity]. Without
-/// a captured frost, the overlay alone darkens or lightens what is beneath.
-class _Frost extends StatelessWidget {
-  const _Frost({required this.overlay, this.opacity});
-
-  final Color overlay;
-  final Animation<double>? opacity;
-
-  @override
-  Widget build(BuildContext context) {
-    final cache = WindowBackdropCache.maybeOf(context);
-    if (cache == null) {
-      final fallback = ColoredBox(
-        color: overlay.withValues(alpha: math.min(1, overlay.a * 2.4)),
-      );
-      final fade = opacity;
-      return fade == null
-          ? fallback
-          : FadeTransition(opacity: fade, child: fallback);
-    }
-    return WindowBackdropCache(
-      backdrop: cache.backdrop,
-      motion: cache.motion,
-      overlayColor: overlay,
-      child: Builder(
-        builder: (context) => WindowBackdropSlice(
-          cache: WindowBackdropCache.maybeOf(context)!,
-          opacity: opacity,
-          fadeOverlay: true,
-        ),
-      ),
-    );
-  }
-}
-
 class _NameField extends StatelessWidget {
-  const _NameField({required this.controller, required this.focusNode});
+  const _NameField({
+    required this.controller,
+    required this.focusNode,
+    required this.onCancel,
+  });
 
   final TextEditingController controller;
   final FocusNode focusNode;
+  final VoidCallback onCancel;
 
   static const TextStyle style = TextStyle(
     color: ShellMediaColors.lightForeground,
@@ -372,18 +375,23 @@ class _NameField extends StatelessWidget {
       type: MaterialType.transparency,
       child: Semantics(
         hint: context.l10n.homeFolderRename,
-        child: TextField(
-          controller: controller,
-          focusNode: focusNode,
-          textAlign: TextAlign.center,
-          maxLength: 40,
-          maxLines: 1,
-          style: style,
-          cursorColor: ShellMediaColors.lightForeground,
-          textInputAction: TextInputAction.done,
-          decoration: const InputDecoration.collapsed(hintText: null)
-              .copyWith(counterText: ''),
-          onSubmitted: (_) => focusNode.unfocus(),
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.escape): onCancel,
+          },
+          child: TextField(
+            controller: controller,
+            focusNode: focusNode,
+            textAlign: TextAlign.center,
+            maxLength: 40,
+            maxLines: 1,
+            style: style,
+            cursorColor: ShellMediaColors.lightForeground,
+            textInputAction: TextInputAction.done,
+            decoration: const InputDecoration.collapsed(hintText: null)
+                .copyWith(counterText: ''),
+            onSubmitted: (_) => focusNode.unfocus(),
+          ),
         ),
       ),
     );

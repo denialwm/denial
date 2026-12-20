@@ -41,6 +41,7 @@ class DesktopApplicationLauncher extends ConsumerStatefulWidget {
 class _DesktopApplicationLauncherHostState
     extends ConsumerState<DesktopApplicationLauncher> {
   List<HomeGridItem?>? _slots;
+  List<HomeGridItem>? _offHome;
   LocalFlutterApplicationRegistry? _registry;
   Locale? _locale;
   List<LauncherApplication> _applications = const [];
@@ -50,18 +51,23 @@ class _DesktopApplicationLauncherHostState
   void _updateCatalog(
     BuildContext context,
     List<HomeGridItem?>? slots,
+    List<HomeGridItem>? offHome,
     LocalFlutterApplicationRegistry registry,
   ) {
     final locale = Localizations.localeOf(context);
     if (identical(_slots, slots) &&
+        identical(_offHome, offHome) &&
         identical(_registry, registry) &&
         _locale == locale) {
       return;
     }
     _slots = slots;
+    _offHome = offHome;
     _registry = registry;
     _locale = locale;
+    // Apps taken off home are in the drawer, and here too.
     final desktopApps = HomeGridLayout.appsIn(slots ?? const <HomeGridItem?>[])
+        .followedBy(offHome ?? const <HomeGridItem>[])
         .map((item) => item.app)
         .whereType<DesktopApp>();
     _desktopApps = {
@@ -177,6 +183,11 @@ class _DesktopApplicationLauncherHostState
       context,
       ref.watch(
         homeGridControllerProvider.select((state) => state.asData?.value.slots),
+      ),
+      ref.watch(
+        homeGridControllerProvider.select(
+          (state) => state.asData?.value.offHome,
+        ),
       ),
       ref.watch(localFlutterApplicationRegistryProvider),
     );

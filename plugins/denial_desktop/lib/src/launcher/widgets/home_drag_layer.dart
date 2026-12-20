@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -10,7 +12,8 @@ import 'home_tiles.dart';
 import 'rect_follower.dart';
 
 /// The tile lifted off home: it follows the finger, then settles into its
-/// cell, or shrinks into the folder that takes it.
+/// cell, or shrinks into the folder that takes it. Under its menu it only
+/// leans toward the finger until the finger carries it off.
 class HomeDragLayer extends StatefulWidget {
   const HomeDragLayer({super.key});
 
@@ -23,13 +26,13 @@ class _HomeDragLayerState extends State<HomeDragLayer>
   /// A lifted icon grows by this much.
   static const double _liftScale = 1.12;
 
-  late final _lift = AnimationController(
+  late final _lift = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 150),
+    duration: Motion.scaled(const Duration(milliseconds: 150)),
   );
-  late final _land = AnimationController(
+  late final _land = MotionController(
     vsync: this,
-    duration: const Duration(milliseconds: 240),
+    duration: Motion.scaled(const Duration(milliseconds: 240)),
   )..addStatusListener(_landed);
   final _rect = ValueNotifier(Rect.zero);
   late final _opacity = _land.drive(
@@ -37,17 +40,31 @@ class _HomeDragLayerState extends State<HomeDragLayer>
       (t) => _absorbed ? 1 - Curves.easeIn.transform(t) : 1,
     ),
   );
+
+  /// Catches the tile up with where it should be after a jump: the finger
+  /// carrying it off its menu, or leaving it to rest.
+  late final _catchUp = MotionController(
+    vsync: this,
+    duration: Motion.scaled(const Duration(milliseconds: 200)),
+    value: 1,
+  );
   late HomeDragController _drag;
   bool _attached = false;
   HomeDrag? _shown;
   Rect _landFrom = Rect.zero;
   bool _absorbed = false;
 
+  /// Where the tile's top left corner last drew, in global coordinates, and
+  /// how far from its target it was when [_catchUp] started.
+  Offset _drawnAt = Offset.zero;
+  Offset _gap = Offset.zero;
+
   @override
   void initState() {
     super.initState();
     _lift.addListener(_place);
     _land.addListener(_place);
+    _catchUp.addListener(_place);
   }
 
   @override
@@ -74,6 +91,7 @@ class _HomeDragLayerState extends State<HomeDragLayer>
     _detach();
     _lift.dispose();
     _land.dispose();
+    _catchUp.dispose();
     _rect.dispose();
     super.dispose();
   }
@@ -87,10 +105,17 @@ class _HomeDragLayerState extends State<HomeDragLayer>
     }
     if (previous == null || previous.item.id != drag.item.id) {
       _land.value = 0;
+      _catchUp.value = 1;
+      _gap = Offset.zero;
       _lift.forward(from: 0);
       setState(() => _shown = drag);
     } else {
       _shown = drag;
+      if (drag.landing == null &&
+          (previous.held != drag.held || previous.resting != drag.resting)) {
+        _gap = _drawnAt - _target(drag);
+        _catchUp.forward(from: 0);
+      }
     }
     final landing = drag.landing;
     if (landing != null && previous?.landing == null) {
@@ -107,8 +132,24 @@ class _HomeDragLayerState extends State<HomeDragLayer>
     }
   }
 
+  /// Where the tile's top left corner belongs. A held tile keeps to its
+  /// place on a rubber band, which gives less the further the finger pulls.
+  Offset _target(HomeDrag drag) {
+    final pointer = _drag.pointer.value;
+    if (!drag.held) return pointer - drag.grip;
+    if (drag.resting) return drag.anchor - drag.grip;
+    final pull = pointer - drag.anchor;
+    final distance = pull.distance;
+    if (distance == 0) return drag.anchor - drag.grip;
+    const reach = HomeDragController.engageDistance;
+    final give = reach * (1 - math.exp(-distance / reach)) / distance;
+    return drag.anchor + pull * give - drag.grip;
+  }
+
   Rect _liftedRect(HomeDrag drag) {
-    final rect = HomeDragController.visualRectFor(drag, _drag.pointer.value);
+    final settle = Motion.md3EmphasizedDecelerate.transform(_catchUp.value);
+    _drawnAt = _target(drag) + _gap * (1 - settle);
+    final rect = HomeDragController.visualRectFor(drag, _drawnAt + drag.grip);
     if (drag.item.resizable) return rect;
     final scale = 1 + (_liftScale - 1) * Motion.standard.transform(_lift.value);
     return Rect.fromCenter(

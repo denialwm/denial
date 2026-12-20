@@ -11,6 +11,9 @@ elsewhere, which may or may not be correct and may or may not fit where
 Denial is going, takes effort we would rather spend on Denial itself. So
 every change in Denial is written by the project.
 
+How the whole project is run, and why, is in the manual:
+[How Denial is run](https://manual.denialwm.org/docs/how-denial-is-run/).
+
 ## Issues are how to contribute
 
 Issues are very welcome, and they are what moves Denial forward:
