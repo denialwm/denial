@@ -62,6 +62,7 @@ import '../notification_banner.dart';
 import 'package:denial_flutter_sdk/effects.dart' show ShellBackdropBlur;
 import 'package:denial_flutter_sdk/rendering.dart';
 
+import '../shade/plugin_status_marks.dart';
 import '../shade/status_glyphs.dart';
 
 import 'sim_pin_lock.dart';

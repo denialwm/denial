@@ -52,6 +52,10 @@ denial_plugin:
     label: Quick settings tiles
     min: 0
     max: null
+  - contract: package:denial_flutter_sdk/status_bar.dart#ShellStatusMark
+    label: Status bar marks
+    min: 0
+    max: null
   - contract: package:denial_flutter_sdk/lock_screen.dart#ShellLockWidget
     label: Lock screen widgets
     min: 0

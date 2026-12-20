@@ -14,6 +14,7 @@ import 'package:denial_flutter_sdk/pets.dart';
 import 'package:denial_flutter_sdk/shell.dart' show EncryptedHome;
 import 'package:denial_flutter_sdk/actions.dart';
 import 'package:denial_flutter_sdk/plugin_settings.dart';
+import 'package:denial_flutter_sdk/status_bar.dart';
 import 'package:denial_flutter_sdk/window_frames.dart';
 import 'package:denial_flutter_sdk/window_rules.dart';
 import 'package:denial_sdk/composition.dart';
@@ -30,6 +31,7 @@ class ReferenceDesktop implements ShellApplication {
     this.launcherSources = const [],
     this.dashboardCards = const [],
     this.quickTiles = const [],
+    this.statusMarks = const [],
     this.lockWidgets = const [],
     this.settingsPages = const [],
     this.windowRules = const [],
@@ -44,6 +46,7 @@ class ReferenceDesktop implements ShellApplication {
   final List<ShellLauncherSource> launcherSources;
   final List<ShellDashboardCard> dashboardCards;
   final List<ShellQuickTile> quickTiles;
+  final List<ShellStatusMark> statusMarks;
   final List<ShellLockWidget> lockWidgets;
   final List<ShellSettingsPage> settingsPages;
   final List<ShellWindowRules> windowRules;
@@ -80,6 +83,7 @@ class ReferenceDesktop implements ShellApplication {
       launcherSources: launcherSources,
       dashboardCards: dashboardCards,
       quickTiles: quickTiles,
+      statusMarks: statusMarks,
       lockWidgets: lockWidgets,
       settingsPages: settingsPages,
       windowRules: windowRules,

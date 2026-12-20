@@ -19,6 +19,7 @@ import 'package:denial_flutter_sdk/tokens.dart';
 import '../burn_in_shift.dart';
 import 'shade_expansion_motion.dart';
 import 'shade_live_scope.dart';
+import 'plugin_status_marks.dart';
 import 'shade_reference_geometry.dart';
 import 'status_glyphs.dart';
 
@@ -736,7 +737,13 @@ class _StatusCluster extends LiveGatedConsumerWidget {
 
   @override
   Widget buildLive(BuildContext context, WidgetRef ref) {
-    return StatusCluster(battery: ref.watch(batteryProvider), color: color);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        PluginStatusMarks(color: color),
+        StatusCluster(battery: ref.watch(batteryProvider), color: color),
+      ],
+    );
   }
 }
 
