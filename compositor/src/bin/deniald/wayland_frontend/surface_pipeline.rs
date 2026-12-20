@@ -1589,12 +1589,18 @@ impl WaylandFrontend {
                     .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
             )),
             EditorEndpoint::Wayland { surface, .. } => {
-                let root = self.owning_toplevel_surface(&surface)?;
-                let window = self.window_for_root_surface(&root)?;
-                let root_origin = saturating_point_sub(
-                    self.window_geometry_target(&window).loc,
-                    window.geometry().loc,
-                );
+                let (root, root_origin) = match self.owning_toplevel_surface(&surface) {
+                    Some(root) => {
+                        let window = self.window_for_root_surface(&root)?;
+                        let origin = saturating_point_sub(
+                            self.window_geometry_target(&window).loc,
+                            window.geometry().loc,
+                        );
+                        (root, origin)
+                    }
+                    // An editor in a layer surface, such as a launcher.
+                    None => self.layer_surface_origin(&surface)?,
+                };
                 let surface_offset = self.surface_tree_offset(&root, &surface)?;
                 saturating_point_add(root_origin, surface_offset)
             }
@@ -1603,6 +1609,24 @@ impl WaylandFrontend {
             saturating_point_add(origin, rectangle.loc),
             rectangle.size,
         ))
+    }
+
+    /// The layer surface holding `surface`, and where its top left sits on
+    /// the desktop, as the scene arranges it.
+    fn layer_surface_origin(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(WlSurface, Point<i32, Logical>)> {
+        let root = self.toplevel_candidate_surface(surface);
+        self.outputs.iter().find_map(|entry| {
+            let map = layer_map_for_output(&entry.output);
+            let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
+            let geometry = map.layer_geometry(layer)?;
+            Some((
+                layer.wl_surface().clone(),
+                saturating_point_add(entry.logical_geometry.loc, geometry.loc),
+            ))
+        })
     }
 
     pub(super) fn place_input_method_popup(

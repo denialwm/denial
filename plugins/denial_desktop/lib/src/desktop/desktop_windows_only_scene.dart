@@ -46,6 +46,31 @@ Widget buildDesktopWindowsOnlyScene({
 }) {
   final canvas = Offset.zero & viewSize;
   final reduceMotion = MediaQuery.disableAnimationsOf(context);
+  Widget popupSurface(DenialWindow popup, Rect geometry) {
+    return Positioned.fromRect(
+      key: ValueKey<String>('desktop-popup-surface-${popup.objectId}'),
+      rect: geometry,
+      child: DesktopVisibilityTransition(
+        child: IgnorePointer(
+          child: WindowSurfaceTree(
+            window: popup,
+            includePopups: true,
+            presentationScale: desktopOutputPixelGridForMonitor(
+              displayLayout,
+              popup.monitorId,
+            )?.scale,
+            pixelGridOrigin:
+                desktopOutputPixelGridForMonitor(
+                  displayLayout,
+                  popup.monitorId,
+                )?.logicalRect.topLeft ??
+                Offset.zero,
+          ),
+        ),
+      ),
+    );
+  }
+
   return Stack(
     fit: StackFit.expand,
     children: [
@@ -99,30 +124,11 @@ Widget buildDesktopWindowsOnlyScene({
         onCancelOverviewDrag: onCancelOverviewDrag,
         heldLayers: heldLayers,
       ),
+      // Input method popups come after the top and overlay layers.
       for (final popup in popupSurfaces)
-        if (popup.geometry case final geometry?)
-          Positioned.fromRect(
-            key: ValueKey<String>('desktop-popup-surface-${popup.objectId}'),
-            rect: geometry,
-            child: DesktopVisibilityTransition(
-              child: IgnorePointer(
-                child: WindowSurfaceTree(
-                  window: popup,
-                  includePopups: true,
-                  presentationScale: desktopOutputPixelGridForMonitor(
-                    displayLayout,
-                    popup.monitorId,
-                  )?.scale,
-                  pixelGridOrigin:
-                      desktopOutputPixelGridForMonitor(
-                        displayLayout,
-                        popup.monitorId,
-                      )?.logicalRect.topLeft ??
-                      Offset.zero,
-                ),
-              ),
-            ),
-          ),
+        if (!popup.isInputMethodPopup)
+          if (popup.geometry case final geometry?)
+            popupSurface(popup, geometry),
       for (final surface in layerSurfaces)
         if (!surface.isHeld &&
             (surface.contentKind == DenialWindowContentKind.layerShellTop ||
@@ -133,6 +139,12 @@ Widget buildDesktopWindowsOnlyScene({
             surface: surface,
             displayLayout: displayLayout,
           ),
+      // A candidate list serves the focused editor, which may sit in a top
+      // or overlay layer surface such as a launcher.
+      for (final popup in popupSurfaces)
+        if (popup.isInputMethodPopup)
+          if (popup.geometry case final geometry?)
+            popupSurface(popup, geometry),
     ],
   );
 }

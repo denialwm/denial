@@ -1103,6 +1103,33 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
             switcher: windowSwitcher,
           );
 
+    Widget popupSurface(DenialWindow popup, Rect geometry) {
+      return RetainedAnimatedPositioned(
+        key: ValueKey<String>('desktop-popup-surface-${popup.objectId}'),
+        duration: reduceMotion ? Duration.zero : Motion.inputMethodPopup,
+        curve: Motion.standard,
+        rect: geometry,
+        child: DesktopVisibilityTransition(
+          child: IgnorePointer(
+            child: WindowSurfaceTree(
+              window: popup,
+              includePopups: true,
+              presentationScale: desktopOutputPixelGridForMonitor(
+                displayLayout,
+                popup.monitorId,
+              )?.scale,
+              pixelGridOrigin:
+                  desktopOutputPixelGridForMonitor(
+                    displayLayout,
+                    popup.monitorId,
+                  )?.logicalRect.topLeft ??
+                  Offset.zero,
+            ),
+          ),
+        ),
+      );
+    }
+
     final planes = Stack(
       fit: StackFit.expand,
       children: [
@@ -1277,36 +1304,11 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                   onLaunchLocalApp: onLaunchLocalApp,
                 ),
               ),
+              // Input method popups come after the top and overlay layers.
               for (final popup in popupSurfaces)
-                if (popup.geometry case final geometry?)
-                  RetainedAnimatedPositioned(
-                    key: ValueKey<String>(
-                      'desktop-popup-surface-${popup.objectId}',
-                    ),
-                    duration: reduceMotion
-                        ? Duration.zero
-                        : Motion.inputMethodPopup,
-                    curve: Motion.standard,
-                    rect: geometry,
-                    child: DesktopVisibilityTransition(
-                      child: IgnorePointer(
-                        child: WindowSurfaceTree(
-                          window: popup,
-                          includePopups: true,
-                          presentationScale: desktopOutputPixelGridForMonitor(
-                            displayLayout,
-                            popup.monitorId,
-                          )?.scale,
-                          pixelGridOrigin:
-                              desktopOutputPixelGridForMonitor(
-                                displayLayout,
-                                popup.monitorId,
-                              )?.logicalRect.topLeft ??
-                              Offset.zero,
-                        ),
-                      ),
-                    ),
-                  ),
+                if (!popup.isInputMethodPopup)
+                  if (popup.geometry case final geometry?)
+                    popupSurface(popup, geometry),
               if (showFrameTimingOverlay)
                 const Positioned(
                   top: 12,
@@ -1327,6 +1329,12 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
               surface: surface,
               displayLayout: displayLayout,
             ),
+        // A candidate list serves the focused editor, which may sit in a
+        // top or overlay layer surface such as a launcher.
+        for (final popup in popupSurfaces)
+          if (popup.isInputMethodPopup)
+            if (popup.geometry case final geometry?)
+              popupSurface(popup, geometry),
         const ClipboardTrayLayer(),
         Positioned.fill(
           child: ShellInputRegion(
