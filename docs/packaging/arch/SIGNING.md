@@ -75,6 +75,20 @@ git push origin v0.2.0
 tools/denial-builder release v0.2.0
 ```
 
+Phonewave's `image/publish` signs the phones' list of boot images
+(`images/boot/index.json.asc`, which Phonewave's `phonewave-boot` and
+Packages read) the same way, on this workstation, where the images were
+built and tried:
+
+```sh
+tools/denial-release-key sign-file FILE BACKUP_ARCHIVE RECOVERY_FILE
+```
+
+It writes `FILE.asc`, FILE clear-signed, and verifies it with gpgv against
+`packaging/arch/denial-repo-key.asc` alone, as a phone does. `image/publish`
+reads where the archive and the recovery file are from
+`~/.config/denial-os/release-key` (`archive=` and `recovery=` lines).
+
 ## Backup and pre-release checks
 
 The current second-NVMe backup protects against failure of the system drive;
