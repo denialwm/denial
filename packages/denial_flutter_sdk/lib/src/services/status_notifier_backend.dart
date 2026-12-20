@@ -498,11 +498,15 @@ class _StatusNotifierDbusBackend {
     String itemId,
     SystemTrayAction action,
     double positionX,
-    double positionY,
-  ) async {
+    double positionY, {
+    String? activationToken,
+  }) async {
     final registration = _registrations[itemId];
     if (registration == null || _disposed) {
       return false;
+    }
+    if (activationToken != null && action != SystemTrayAction.contextMenu) {
+      await _provideActivationToken(registration, activationToken);
     }
     final method = switch (action) {
       SystemTrayAction.activate => 'Activate',
@@ -593,7 +597,11 @@ class _StatusNotifierDbusBackend {
     }
   }
 
-  Future<bool> activateMenuEntry(String itemId, int entryId) async {
+  Future<bool> activateMenuEntry(
+    String itemId,
+    int entryId, {
+    String? activationToken,
+  }) async {
     final registration = _registrations[itemId];
     final item = _items[itemId];
     if (registration == null ||
@@ -603,6 +611,9 @@ class _StatusNotifierDbusBackend {
         item.menuPath.isEmpty ||
         item.menuPath == '/') {
       return false;
+    }
+    if (activationToken != null) {
+      await _provideActivationToken(registration, activationToken);
     }
     try {
       await DBusRemoteObject(
@@ -620,6 +631,27 @@ class _StatusNotifierDbusBackend {
       return true;
     } on Object {
       return false;
+    }
+  }
+
+  /// Hands the item the token for the window its next action shows, so
+  /// that window may take the focus. Items without the method (older
+  /// ones, the freedesktop name) show their window without it.
+  Future<void> _provideActivationToken(
+    _StatusNotifierRegistration registration,
+    String token,
+  ) async {
+    try {
+      await _remoteItem(registration)
+          .callMethod(
+            StatusNotifierService.itemInterface,
+            'ProvideXdgActivationToken',
+            <DBusValue>[DBusString(token)],
+            replySignature: DBusSignature(''),
+          )
+          .timeout(_methodTimeout);
+    } on Object {
+      // The action itself still goes out.
     }
   }
 

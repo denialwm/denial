@@ -81,7 +81,15 @@ class SystemTrayController extends Notifier<List<SystemTrayItem>>
     Offset position,
   ) async {
     if (item.source == SystemTrayItemSource.statusNotifier) {
-      return _statusNotifier.invoke(item, action, position);
+      final token = action == SystemTrayAction.contextMenu
+          ? null
+          : await _bridge.requestActivationToken();
+      return _statusNotifier.invoke(
+        item,
+        action,
+        position,
+        activationToken: token,
+      );
     }
     final prefix = 'xembed:';
     final windowId = item.id.startsWith(prefix)
@@ -104,11 +112,16 @@ class SystemTrayController extends Notifier<List<SystemTrayItem>>
     return _statusNotifier.loadMenu(item, parentId: parentId);
   }
 
-  Future<bool> activateMenuEntry(SystemTrayItem item, int entryId) {
+  Future<bool> activateMenuEntry(SystemTrayItem item, int entryId) async {
     if (item.source != SystemTrayItemSource.statusNotifier) {
-      return Future<bool>.value(false);
+      return false;
     }
-    return _statusNotifier.activateMenuEntry(item, entryId);
+    // A menu row such as "Show window" brings the app forward too.
+    return _statusNotifier.activateMenuEntry(
+      item,
+      entryId,
+      activationToken: await _bridge.requestActivationToken(),
+    );
   }
 
   void _publish() {

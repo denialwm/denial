@@ -28,6 +28,7 @@ import 'bridge/configuration_client.dart';
 import 'bridge/context.dart';
 import 'bridge/displays_client.dart';
 import 'bridge/events_client.dart';
+import 'bridge/activation_client.dart';
 import 'bridge/flashlight_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
@@ -82,6 +83,7 @@ class DenialBridge {
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
     _flashlight = BridgeFlashlightClient(_context);
+    _activation = BridgeActivationClient(_context);
     _audio = BridgeAudioClient(_context);
     _session = BridgeSessionClient(_context);
     _userVerification = BridgeUserVerificationClient(_context);
@@ -108,6 +110,7 @@ class DenialBridge {
       'denial/brightness_state': _brightness.handleBrightnessState,
       'denial/software_dimming_state': _brightness.handleSoftwareDimmingState,
       'denial/flashlight_state': _flashlight.handleFlashlightState,
+      BridgeActivationClient.stateChannel: _activation.handleState,
       denialUiDevelopmentStateChannel: _session.handleDevelopmentState,
       BridgeSessionClient.ambientDisplayChannel: _session.handleAmbientDisplay,
       BridgeSessionClient.displayPowerChannel: _session.handleDisplayPower,
@@ -129,6 +132,7 @@ class DenialBridge {
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
   late final BridgeFlashlightClient _flashlight;
+  late final BridgeActivationClient _activation;
   late final BridgeAudioClient _audio;
   late final BridgeSessionClient _session;
   late final BridgeUserVerificationClient _userVerification;
@@ -280,6 +284,10 @@ class DenialBridge {
       _flashlight.setFlashlight(on: on, level: level);
 
   bool toggleFlashlight() => _flashlight.toggleFlashlight();
+
+  /// A one-shot XDG activation token for an app the user asks, from the
+  /// shell, to show itself; null when deniald hands none out.
+  Future<String?> requestActivationToken() => _activation.requestToken();
 
   Stream<DesktopNotificationEvent> get notificationEvents =>
       _events.notificationEvents;
@@ -932,6 +940,7 @@ class DenialBridge {
     _displays.dispose();
     _brightness.dispose();
     _flashlight.dispose();
+    _activation.dispose();
     _audio.dispose();
     _session.dispose();
     _events.dispose();

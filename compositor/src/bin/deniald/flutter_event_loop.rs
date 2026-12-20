@@ -259,6 +259,7 @@ fn synchronize_periodic_shell_services(
     synchronize_system_control_events(runtime, events)?;
     synchronize_notification_events(runtime, events)?;
     synchronize_xembed_tray(runtime, events)?;
+    synchronize_activation_tokens(runtime, events)?;
     synchronize_shell_keyboard(runtime, events)?;
     synchronize_settings(runtime, events)?;
     let settings_revision = events.frontend().settings.revision();

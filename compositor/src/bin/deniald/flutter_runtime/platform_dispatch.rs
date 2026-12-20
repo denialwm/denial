@@ -225,6 +225,21 @@ impl FlutterRuntime {
                 ),
                 Err(error) => warn!(%error, "rejected Denial flashlight request from Flutter"),
             }
+        } else if message.channel.as_bytes() == ACTIVATION_TOKEN_CHANNEL.to_bytes() {
+            match <[u8; 8]>::try_from(message.data.as_slice()).map(u64::from_le_bytes) {
+                Ok(id) if id == 0 => warn!("rejected an activation token request without an id"),
+                Ok(_) if self.authentication.security_gate_locked() => {
+                    debug!("dropped an activation token request while the session is locked");
+                }
+                Ok(id) if self.pending_activation_tokens.len() < MAX_PENDING_ACTIVATION_TOKENS => {
+                    self.pending_activation_tokens.push_back(id);
+                }
+                Ok(_) => warn!(
+                    limit = MAX_PENDING_ACTIVATION_TOKENS,
+                    "dropped excess activation token request from Flutter"
+                ),
+                Err(_) => warn!("rejected a malformed activation token request"),
+            }
         } else if message.channel.as_bytes() == SOFTWARE_DIMMING_CHANNEL.to_bytes() {
             match crate::gamma_control::decode_software_dimming_request(&message.data) {
                 Ok(request)

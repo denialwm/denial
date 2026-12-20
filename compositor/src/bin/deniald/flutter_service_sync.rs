@@ -467,6 +467,26 @@ pub(super) fn synchronize_xembed_tray(
     Ok(())
 }
 
+/// Mints the XDG activation tokens the shell asked for, so an app it asks to
+/// show itself (a tray click) may take the focus.
+pub(super) fn synchronize_activation_tokens(
+    runtime: &mut flutter_runtime::FlutterRuntime,
+    events: &mut RuntimeState,
+) -> Result<(), Box<dyn Error>> {
+    let requests = runtime.drain_activation_token_requests().collect::<Vec<_>>();
+    if requests.is_empty() || events.secure_session_locked() {
+        return Ok(());
+    }
+    let Some(frontend) = events.wayland.as_mut() else {
+        return Ok(());
+    };
+    for id in requests {
+        let token = frontend.create_launch_activation_token();
+        runtime.send_activation_token(id, &token)?;
+    }
+    Ok(())
+}
+
 pub(super) fn synchronize_shell_keyboard(
     runtime: &mut flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,

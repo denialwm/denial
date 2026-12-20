@@ -223,7 +223,8 @@ use flutter_scene_sync::{
     synchronize_wayland_cursor, try_synchronize_flutter_buffers,
 };
 use flutter_service_sync::{
-    publish_software_keyboard_state, read_unlocked_home, synchronize_authentication_boundary,
+    publish_software_keyboard_state, read_unlocked_home, synchronize_activation_tokens,
+    synchronize_authentication_boundary,
     synchronize_clipboard, synchronize_fingerprint_display_wake, synchronize_notification_events,
     synchronize_shell_keyboard, synchronize_system_control_events, synchronize_xembed_tray,
 };

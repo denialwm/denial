@@ -135,6 +135,12 @@ const BRIGHTNESS_CHANNEL: &CStr = c"denial/brightness";
 const BRIGHTNESS_STATE_CHANNEL: &CStr = c"denial/brightness_state";
 const FLASHLIGHT_CHANNEL: &CStr = c"denial/flashlight";
 const FLASHLIGHT_STATE_CHANNEL: &CStr = c"denial/flashlight_state";
+/// The shell asks for an XDG activation token (a request id, u64 LE) before
+/// it asks an app to show itself, as a tray click does; deniald answers on
+/// [`ACTIVATION_TOKEN_STATE_CHANNEL`] with the id and the token.
+const ACTIVATION_TOKEN_CHANNEL: &CStr = c"denial/activation_token";
+const ACTIVATION_TOKEN_STATE_CHANNEL: &CStr = c"denial/activation_token_state";
+const MAX_PENDING_ACTIVATION_TOKENS: usize = 8;
 const SOFTWARE_DIMMING_CHANNEL: &CStr = c"denial/software_dimming";
 const SOFTWARE_DIMMING_STATE_CHANNEL: &CStr = c"denial/software_dimming_state";
 const WINDOW_CLOSE_COMPLETE_CHANNEL: &CStr = c"denial/window_close_complete";
@@ -567,6 +573,7 @@ pub struct FlutterRuntime {
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,
     pending_brightness_requests: VecDeque<super::system_controls::BrightnessRequest>,
     pending_flashlight_requests: VecDeque<super::system_controls::FlashlightRequest>,
+    pending_activation_tokens: VecDeque<u64>,
     pending_software_dimming_requests: VecDeque<super::gamma_control::SoftwareDimmingRequest>,
     pending_ui_development_commands: VecDeque<super::ui_development::UiDevelopmentCommand>,
     pub(super) input_deck_commands: VecDeque<super::input_deck::Command>,

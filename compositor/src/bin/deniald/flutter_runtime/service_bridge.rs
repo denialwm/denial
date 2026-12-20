@@ -693,6 +693,23 @@ impl FlutterRuntime {
         Ok(())
     }
 
+    pub fn drain_activation_token_requests(&mut self) -> impl Iterator<Item = u64> + '_ {
+        self.pending_activation_tokens.drain(..)
+    }
+
+    /// Answers the shell's activation token request `id`.
+    pub fn send_activation_token(&mut self, id: u64, token: &str) -> Result<(), Box<dyn Error>> {
+        let mut packet = Vec::with_capacity(8 + token.len());
+        packet.extend_from_slice(&id.to_le_bytes());
+        packet.extend_from_slice(token.as_bytes());
+        self.host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine()
+            .send_platform_message(ACTIVATION_TOKEN_STATE_CHANNEL, &packet)?;
+        Ok(())
+    }
+
     pub fn drain_audio_requests(
         &mut self,
     ) -> impl Iterator<Item = crate::system_controls::AudioRequest> + '_ {

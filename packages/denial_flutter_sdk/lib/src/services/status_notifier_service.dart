@@ -138,15 +138,28 @@ class StatusNotifierService {
   Future<bool> invoke(
     SystemTrayItem item,
     SystemTrayAction action,
-    Offset position,
-  ) {
+    Offset position, {
+    String? activationToken,
+  }) {
     final local = _localBackend;
     if (local != null) {
-      return local.invoke(item.id, action, position.dx, position.dy);
+      return local.invoke(
+        item.id,
+        action,
+        position.dx,
+        position.dy,
+        activationToken: activationToken,
+      );
     }
     return _worker!.invoke<bool>(
       operation: _StatusNotifierWorkerOperation.invoke,
-      payload: <Object?>[item.id, action.index, position.dx, position.dy],
+      payload: <Object?>[
+        item.id,
+        action.index,
+        position.dx,
+        position.dy,
+        activationToken,
+      ],
       decode: (response) => response == true,
     );
   }
@@ -166,14 +179,22 @@ class StatusNotifierService {
     );
   }
 
-  Future<bool> activateMenuEntry(SystemTrayItem item, int entryId) {
+  Future<bool> activateMenuEntry(
+    SystemTrayItem item,
+    int entryId, {
+    String? activationToken,
+  }) {
     final local = _localBackend;
     if (local != null) {
-      return local.activateMenuEntry(item.id, entryId);
+      return local.activateMenuEntry(
+        item.id,
+        entryId,
+        activationToken: activationToken,
+      );
     }
     return _worker!.invoke<bool>(
       operation: _StatusNotifierWorkerOperation.activateMenuEntry,
-      payload: <Object?>[item.id, entryId],
+      payload: <Object?>[item.id, entryId, activationToken],
       decode: (response) => response == true,
     );
   }
