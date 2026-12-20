@@ -494,7 +494,7 @@ impl RuntimeState {
 
     const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
 
-    fn output_wake_needed(&self) -> bool {
+    pub(super) fn output_wake_needed(&self) -> bool {
         let phone = self.idle_policy.phone_output();
         if self
             .output_power_requests

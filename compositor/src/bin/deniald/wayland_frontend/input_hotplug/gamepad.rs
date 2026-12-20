@@ -1,5 +1,8 @@
 //! Gamepads keep the session awake. libinput leaves them to the compositor,
 //! so deniald reads their evdev nodes itself, read only and never grabbed.
+//! They keep a lit screen on, but only the home button lights a dark one:
+//! a pocket presses a phone's shoulder triggers, a bag a controller's
+//! buttons.
 //! No seat backend hands out joydev nodes (`js*`): logind and seatd open
 //! evdev, DRM and a few others, and revoke what they gave on a pause.
 
@@ -36,6 +39,8 @@ const LIBINPUT_TYPES: [&str; 10] = [
 
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
+/// The home (guide) button.
+const BTN_MODE: usize = 0x13c;
 const ABS_CNT: usize = 0x40;
 /// joydev's activity step, 512 on its ±32767 scale, as a share of an axis'
 /// own range: a 16-bit stick moves 512, an 8-bit trigger or a hat 1.
@@ -119,15 +124,15 @@ fn watch(
         Generic::new(device, Interest::READ, Mode::Level),
         |_, device, state| {
             let mut buffer = [0u8; EVENT_BYTES * 64];
-            let mut activity = false;
+            let mut activity = Activity::default();
             loop {
                 match rustix_io::read(device.as_fd(), &mut buffer) {
                     Ok(0) => return Ok(PostAction::Remove),
                     Ok(read) => {
-                        activity |= events_have_activity(
+                        activity = activity.and(events_activity(
                             &buffer[..read],
                             &mut device.as_ref().axes.borrow_mut(),
-                        );
+                        ));
                     }
                     Err(rustix_io::Errno::AGAIN) => break,
                     // Unplugged, or revoked by a session pause; the resume
@@ -139,13 +144,37 @@ fn watch(
                     }
                 }
             }
-            if activity {
+            if activity.home || (activity.any && !screen_dark(state)) {
                 state.note_user_activity();
             }
             Ok(PostAction::Continue)
         },
     )?;
     Ok(())
+}
+
+/// Whether a screen is off (or showing only the always-on picture), which
+/// gamepad input other than home leaves so.
+fn screen_dark(state: &RuntimeState) -> bool {
+    state.output_wake_needed() || super::super::input::phone_panel_dark(state)
+}
+
+/// What a read of gamepad events amounts to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Activity {
+    /// A button, or an axis that moved its step: keeps a lit screen on.
+    any: bool,
+    /// The home button went down: lights a dark screen too.
+    home: bool,
+}
+
+impl Activity {
+    fn and(self, other: Self) -> Self {
+        Self {
+            any: self.any || other.any,
+            home: self.home || other.home,
+        }
+    }
 }
 
 struct SeatGamepadFd {
@@ -264,9 +293,9 @@ const EVENT_BYTES: usize = size_of::<libc::input_event>();
 
 /// Any button counts; an axis counts once it moved its step from where it
 /// last counted. An axis without a known position takes its first value as
-/// the baseline.
-fn events_have_activity(bytes: &[u8], axes: &mut Axes) -> bool {
-    let mut activity = false;
+/// the baseline. A press of home is noted apart.
+fn events_activity(bytes: &[u8], axes: &mut Axes) -> Activity {
+    let mut activity = Activity::default();
     for event in bytes.as_chunks::<EVENT_BYTES>().0 {
         // The time comes first; type, code and value close the struct.
         let kind = u16::from_ne_bytes([event[EVENT_BYTES - 8], event[EVENT_BYTES - 7]]);
@@ -281,7 +310,10 @@ fn events_have_activity(bytes: &[u8], axes: &mut Axes) -> bool {
             event[EVENT_BYTES - 1],
         ]);
         match kind {
-            EV_KEY => activity = true,
+            EV_KEY => {
+                activity.any = true;
+                activity.home |= code == BTN_MODE && value == 1;
+            }
             EV_ABS if code < ABS_CNT => {
                 if !axes.known[code] {
                     axes.last[code] = value;
@@ -290,7 +322,7 @@ fn events_have_activity(bytes: &[u8], axes: &mut Axes) -> bool {
                     >= axes.step[code] as u64
                 {
                     axes.last[code] = value;
-                    activity = true;
+                    activity.any = true;
                 }
             }
             _ => {}
@@ -356,25 +388,38 @@ mod tests {
     #[test]
     fn buttons_count_and_axes_count_after_their_step() {
         let mut axes = stick();
-        assert!(events_have_activity(&event(EV_KEY, 0x130, 1), &mut axes));
-        assert!(events_have_activity(&event(EV_KEY, 0x130, 0), &mut axes));
+        assert!(events_activity(&event(EV_KEY, 0x130, 1), &mut axes).any);
+        assert!(events_activity(&event(EV_KEY, 0x130, 0), &mut axes).any);
         // A stick's step is joydev's 512, an 8-bit trigger's 1.
-        assert!(!events_have_activity(&event(EV_ABS, 0, 400), &mut axes));
-        assert!(events_have_activity(&event(EV_ABS, 0, 600), &mut axes));
-        assert!(!events_have_activity(&event(EV_ABS, 0, 900), &mut axes));
-        assert!(!events_have_activity(&event(EV_ABS, 2, 0), &mut axes));
-        assert!(events_have_activity(&event(EV_ABS, 2, 1), &mut axes));
+        assert!(!events_activity(&event(EV_ABS, 0, 400), &mut axes).any);
+        assert!(events_activity(&event(EV_ABS, 0, 600), &mut axes).any);
+        assert!(!events_activity(&event(EV_ABS, 0, 900), &mut axes).any);
+        assert!(!events_activity(&event(EV_ABS, 2, 0), &mut axes).any);
+        assert!(events_activity(&event(EV_ABS, 2, 1), &mut axes).any);
         // Sync events and axes past the table never count.
-        assert!(!events_have_activity(&event(0, 0, 0), &mut axes));
-        assert!(!events_have_activity(&event(EV_ABS, 0x40, 9999), &mut axes));
+        assert!(!events_activity(&event(0, 0, 0), &mut axes).any);
+        assert!(!events_activity(&event(EV_ABS, 0x40, 9999), &mut axes).any);
+    }
+
+    #[test]
+    fn only_a_press_of_home_lights_a_dark_screen() {
+        let mut axes = stick();
+        let home = events_activity(&event(EV_KEY, BTN_MODE as u16, 1), &mut axes);
+        assert!(home.any && home.home);
+        let release = events_activity(&event(EV_KEY, BTN_MODE as u16, 0), &mut axes);
+        assert!(release.any && !release.home);
+        let south = events_activity(&event(EV_KEY, 0x130, 1), &mut axes);
+        assert!(south.any && !south.home);
+        let stick = events_activity(&event(EV_ABS, 0, 600), &mut axes);
+        assert!(stick.any && !stick.home);
     }
 
     #[test]
     fn an_unknown_axis_takes_its_first_value_as_baseline() {
         let mut axes = Axes::default();
-        assert!(!events_have_activity(&event(EV_ABS, 16, -1), &mut axes));
-        assert!(!events_have_activity(&event(EV_ABS, 16, -1), &mut axes));
-        assert!(events_have_activity(&event(EV_ABS, 16, 0), &mut axes));
+        assert!(!events_activity(&event(EV_ABS, 16, -1), &mut axes).any);
+        assert!(!events_activity(&event(EV_ABS, 16, -1), &mut axes).any);
+        assert!(events_activity(&event(EV_ABS, 16, 0), &mut axes).any);
     }
 
     #[test]
