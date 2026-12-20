@@ -8885,6 +8885,11 @@ impl<'a> TextInputState<'a> {
   pub const VT_ENTER_ACTION: flatbuffers::VOffsetT = 22;
   pub const VT_SELECTION_SERIAL: flatbuffers::VOffsetT = 24;
   pub const VT_SELECTION_EDITABLE: flatbuffers::VOffsetT = 26;
+  pub const VT_HAS_SELECTION_RECT: flatbuffers::VOffsetT = 28;
+  pub const VT_SELECTION_X: flatbuffers::VOffsetT = 30;
+  pub const VT_SELECTION_Y: flatbuffers::VOffsetT = 32;
+  pub const VT_SELECTION_WIDTH: flatbuffers::VOffsetT = 34;
+  pub const VT_SELECTION_HEIGHT: flatbuffers::VOffsetT = 36;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -8898,9 +8903,14 @@ impl<'a> TextInputState<'a> {
     let mut builder = TextInputStateBuilder::new(_fbb);
     builder.add_selection_serial(args.selection_serial);
     builder.add_activation_serial(args.activation_serial);
+    builder.add_selection_height(args.selection_height);
+    builder.add_selection_width(args.selection_width);
+    builder.add_selection_y(args.selection_y);
+    builder.add_selection_x(args.selection_x);
     if let Some(x) = args.text_before_cursor { builder.add_text_before_cursor(x); }
     builder.add_content_purpose(args.content_purpose);
     builder.add_content_hint(args.content_hint);
+    builder.add_has_selection_rect(args.has_selection_rect);
     builder.add_selection_editable(args.selection_editable);
     builder.add_enter_action(args.enter_action);
     builder.add_text_before_cursor_at_start(args.text_before_cursor_at_start);
@@ -8996,6 +9006,41 @@ impl<'a> TextInputState<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(TextInputState::VT_SELECTION_EDITABLE, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn has_selection_rect(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(TextInputState::VT_HAS_SELECTION_RECT, Some(false)).unwrap()}
+  }
+  #[inline]
+  pub fn selection_x(&self) -> i32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<i32>(TextInputState::VT_SELECTION_X, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn selection_y(&self) -> i32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<i32>(TextInputState::VT_SELECTION_Y, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn selection_width(&self) -> i32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<i32>(TextInputState::VT_SELECTION_WIDTH, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn selection_height(&self) -> i32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<i32>(TextInputState::VT_SELECTION_HEIGHT, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for TextInputState<'_> {
@@ -9017,6 +9062,11 @@ impl flatbuffers::Verifiable for TextInputState<'_> {
      .visit_field::<TextInputEnterAction>("enter_action", Self::VT_ENTER_ACTION, false)?
      .visit_field::<u64>("selection_serial", Self::VT_SELECTION_SERIAL, false)?
      .visit_field::<bool>("selection_editable", Self::VT_SELECTION_EDITABLE, false)?
+     .visit_field::<bool>("has_selection_rect", Self::VT_HAS_SELECTION_RECT, false)?
+     .visit_field::<i32>("selection_x", Self::VT_SELECTION_X, false)?
+     .visit_field::<i32>("selection_y", Self::VT_SELECTION_Y, false)?
+     .visit_field::<i32>("selection_width", Self::VT_SELECTION_WIDTH, false)?
+     .visit_field::<i32>("selection_height", Self::VT_SELECTION_HEIGHT, false)?
      .finish();
     Ok(())
   }
@@ -9034,6 +9084,11 @@ pub struct TextInputStateArgs<'a> {
     pub enter_action: TextInputEnterAction,
     pub selection_serial: u64,
     pub selection_editable: bool,
+    pub has_selection_rect: bool,
+    pub selection_x: i32,
+    pub selection_y: i32,
+    pub selection_width: i32,
+    pub selection_height: i32,
 }
 impl<'a> Default for TextInputStateArgs<'a> {
   #[inline]
@@ -9051,6 +9106,11 @@ impl<'a> Default for TextInputStateArgs<'a> {
       enter_action: TextInputEnterAction::Default,
       selection_serial: 0,
       selection_editable: false,
+      has_selection_rect: false,
+      selection_x: 0,
+      selection_y: 0,
+      selection_width: 0,
+      selection_height: 0,
     }
   }
 }
@@ -9109,6 +9169,26 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> TextInputStateBuilder<'a, 'b, A
     self.fbb_.push_slot::<bool>(TextInputState::VT_SELECTION_EDITABLE, selection_editable, false);
   }
   #[inline]
+  pub fn add_has_selection_rect(&mut self, has_selection_rect: bool) {
+    self.fbb_.push_slot::<bool>(TextInputState::VT_HAS_SELECTION_RECT, has_selection_rect, false);
+  }
+  #[inline]
+  pub fn add_selection_x(&mut self, selection_x: i32) {
+    self.fbb_.push_slot::<i32>(TextInputState::VT_SELECTION_X, selection_x, 0);
+  }
+  #[inline]
+  pub fn add_selection_y(&mut self, selection_y: i32) {
+    self.fbb_.push_slot::<i32>(TextInputState::VT_SELECTION_Y, selection_y, 0);
+  }
+  #[inline]
+  pub fn add_selection_width(&mut self, selection_width: i32) {
+    self.fbb_.push_slot::<i32>(TextInputState::VT_SELECTION_WIDTH, selection_width, 0);
+  }
+  #[inline]
+  pub fn add_selection_height(&mut self, selection_height: i32) {
+    self.fbb_.push_slot::<i32>(TextInputState::VT_SELECTION_HEIGHT, selection_height, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> TextInputStateBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     TextInputStateBuilder {
@@ -9138,6 +9218,11 @@ impl core::fmt::Debug for TextInputState<'_> {
       ds.field("enter_action", &self.enter_action());
       ds.field("selection_serial", &self.selection_serial());
       ds.field("selection_editable", &self.selection_editable());
+      ds.field("has_selection_rect", &self.has_selection_rect());
+      ds.field("selection_x", &self.selection_x());
+      ds.field("selection_y", &self.selection_y());
+      ds.field("selection_width", &self.selection_width());
+      ds.field("selection_height", &self.selection_height());
       ds.finish()
   }
 }

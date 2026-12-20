@@ -784,6 +784,14 @@ table TextInputState {
   // True when the current selection belongs to an editable non-terminal field
   // where Cut, Paste and SelectAll apply.
   selection_editable:bool;
+  // Optional selection/caret anchor rectangle in Flutter logical coordinates,
+  // reported when a Wayland text-input-v3 editor supplies a non-empty cursor
+  // rectangle so the mobile selection pill can float near the selected text.
+  has_selection_rect:bool;
+  selection_x:int;
+  selection_y:int;
+  selection_width:int;
+  selection_height:int;
 }
 
 // KeyboardCommand.flags: bit 0 means Ctrl is held; bit 1 is key press; bit 2

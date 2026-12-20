@@ -1574,6 +1574,45 @@ impl WaylandFrontend {
         target_offset
     }
 
+    fn wayland_surface_origin_global(&self, surface: &WlSurface) -> Option<Point<i32, Logical>> {
+        let (root, root_origin) = match self.owning_toplevel_surface(surface) {
+            Some(root) => {
+                let window = self.window_for_root_surface(&root)?;
+                let origin = saturating_point_sub(
+                    self.window_geometry_target(&window).loc,
+                    window.geometry().loc,
+                );
+                (root, origin)
+            }
+            // An editor in a layer surface, such as a launcher.
+            None => self.layer_surface_origin(surface)?,
+        };
+        let surface_offset = self.surface_tree_offset(&root, surface)?;
+        Some(saturating_point_add(root_origin, surface_offset))
+    }
+
+    pub(super) fn wayland_selection_rectangle_flutter(&self) -> Option<[i32; 4]> {
+        let (surface, rect) = self.text_input.wayland_cursor_rectangle()?;
+        let origin = self.wayland_surface_origin_global(&surface)?;
+        let global = saturating_point_add(origin, rect.loc);
+        let atlas_x = self
+            .atlas_origin
+            .x
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let atlas_y = self
+            .atlas_origin
+            .y
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        Some([
+            global.x.saturating_sub(atlas_x),
+            global.y.saturating_sub(atlas_y),
+            rect.size.w,
+            rect.size.h,
+        ])
+    }
+
     pub(super) fn input_method_editor_rectangle_global(&self) -> Option<Rectangle<i32, Logical>> {
         let editor = self.input_method.active_editor()?;
         let rectangle = editor.cursor_rectangle.unwrap_or_default();
@@ -1589,20 +1628,7 @@ impl WaylandFrontend {
                     .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
             )),
             EditorEndpoint::Wayland { surface, .. } => {
-                let (root, root_origin) = match self.owning_toplevel_surface(&surface) {
-                    Some(root) => {
-                        let window = self.window_for_root_surface(&root)?;
-                        let origin = saturating_point_sub(
-                            self.window_geometry_target(&window).loc,
-                            window.geometry().loc,
-                        );
-                        (root, origin)
-                    }
-                    // An editor in a layer surface, such as a launcher.
-                    None => self.layer_surface_origin(&surface)?,
-                };
-                let surface_offset = self.surface_tree_offset(&root, &surface)?;
-                saturating_point_add(root_origin, surface_offset)
+                self.wayland_surface_origin_global(&surface)?
             }
         };
         Some(Rectangle::new(

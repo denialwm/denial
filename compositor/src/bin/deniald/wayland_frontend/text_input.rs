@@ -779,6 +779,9 @@ pub(crate) struct SoftwareKeyboardState {
     pub selection_serial: u64,
     /// True when the active selection belongs to an editable non-terminal field.
     pub selection_editable: bool,
+    /// Optional `[x, y, width, height]` anchor rectangle in Flutter logical
+    /// coordinates when a Wayland `text-input-v3` editor reports a cursor rect.
+    pub selection_rect: Option<[i32; 4]>,
 }
 
 #[derive(Debug)]
@@ -1050,6 +1053,7 @@ impl TextInputManager {
             selection_serial,
             selection_editable: selection_serial != 0
                 && content_purpose != ContentPurpose::Terminal as u32,
+            selection_rect: None,
         }
     }
 
@@ -1100,7 +1104,33 @@ impl TextInputManager {
             enter_action: editor.enter_action,
             selection_serial,
             selection_editable: selection_serial != 0,
+            selection_rect: None,
         }
+    }
+
+    /// Returns the focused Wayland `text-input-v3` surface and its committed
+    /// non-empty cursor rectangle in logical surface-local coordinates.
+    pub(super) fn wayland_cursor_rectangle(
+        &self,
+    ) -> Option<(WlSurface, Rectangle<i32, smithay::utils::Logical>)> {
+        if self.targets_flutter() || self.broker.seat_focus != SeatFocusKind::Wayland {
+            return None;
+        }
+        let surface = self.focus_surface.as_ref()?.clone();
+        let active = self.sessions.active.as_ref()?;
+        let instance = self
+            .sessions
+            .instances
+            .iter()
+            .find(|instance| &instance.id == active && instance.entered)?;
+        let rect = instance.current.cursor_rectangle?;
+        if rect.width < 0 || rect.height <= 0 {
+            return None;
+        }
+        Some((
+            surface,
+            Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into()),
+        ))
     }
 
     pub(super) fn input_method_snapshot(&self) -> Option<EditorSnapshot> {
@@ -1581,6 +1611,9 @@ impl WaylandFrontend {
             } else if let Some(primary_serial) = self.primary_selection.overlay_serial() {
                 state.selection_serial = primary_serial | PRIMARY_SELECTION_SERIAL_TAG;
                 state.selection_editable = state.active && !is_terminal;
+            }
+            if state.selection_serial != 0 {
+                state.selection_rect = self.wayland_selection_rectangle_flutter();
             }
         }
         state

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/effects.dart';
 import 'package:denial_flutter_sdk/input.dart';
@@ -7,12 +8,14 @@ import 'package:denial_flutter_sdk/platform.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/theme.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
 
+import '../../state/osk_split.dart';
 import '../../state/reference_shell_controller.dart';
-import '../../widgets/edge_panel_layer.dart';
+import '../../state/reference_shell_metrics.dart';
 import '../../widgets/lock/lock_screen_layer.dart'
     show userVerificationVisibleProvider;
 import '../../widgets/shade/shade_progress.dart' show shadeProgressProvider;
@@ -21,7 +24,7 @@ import '../setup/first_user_account.dart' show firstUserHelperProvider;
 /// Whether the mobile selection action pill is currently shown over the scene.
 ///
 /// Watched by the OSK suggestion strip so the clipboard paste chip does not
-/// compete with the selection pill when both would sit adjacent.
+/// compete with the selection pill while both would be visible at once.
 final mobileSelectionOverlayVisibleProvider =
     NotifierProvider<_MobileSelectionOverlayVisibleNotifier, bool>(
       _MobileSelectionOverlayVisibleNotifier.new,
@@ -42,10 +45,12 @@ class _MobileSelectionOverlayVisibleNotifier extends Notifier<bool> {
 ///
 /// Appears when the focused shell field or Wayland/XWayland client exposes a
 /// non-sensitive text selection (from `text-input-v3`, `primary-selection-v1`,
-/// X11 `PRIMARY`, or Flutter's text input). Mounted inside the mobile scene
-/// below the status-bar shade so pulling down quick settings always covers it,
-/// and rides cleanly above the on-screen keyboard when open without stealing
-/// editor focus.
+/// X11 `PRIMARY`, or Flutter's text input). Anchors right above (or below) the
+/// selected text whenever Flutter's `EditableTextState` or Wayland's
+/// `text-input-v3` cursor rectangle gives us its coordinates, and falls back to
+/// riding above the on-screen keyboard or bottom gesture bar when a client only
+/// exposes primary selection without geometry. Mounted inside the mobile scene
+/// below the status-bar shade so pulling down quick settings always covers it.
 class MobileSelectionOverlayLayer extends ConsumerStatefulWidget {
   const MobileSelectionOverlayLayer({super.key});
 
@@ -57,16 +62,23 @@ class MobileSelectionOverlayLayer extends ConsumerStatefulWidget {
 class _MobileSelectionOverlayLayerState
     extends ConsumerState<MobileSelectionOverlayLayer>
     with SingleTickerProviderStateMixin {
+  static const double _horizontalMargin = 16.0;
   static const double _bottomClearance = 40.0;
   static const double _keyboardGap = 12.0;
+  static const double _aboveSelectionGap = 16.0;
+  static const double _belowSelectionGap = 32.0;
   static const double _enterTravel = 8.0;
 
   late final AnimationController _controller;
   late final Animation<double> _fade;
   late final Animation<double> _slide;
   late final Animation<double> _shadeProgress;
+  late final ValueListenable<double> _edgePanelDrag;
+  late final ValueListenable<double> _edgePanelViewportScroll;
+  late final Listenable _viewportMotion;
   StreamSubscription<DenialTextInputState>? _subscription;
   DenialTextInputState? _textInput;
+  TextEditingController? _attachedEditableController;
   int _dismissedSerial = 0;
   bool _shadeActive = false;
   bool _targetVisible = false;
@@ -93,6 +105,15 @@ class _MobileSelectionOverlayLayerState
     _shadeProgress = ref.read(shadeProgressProvider)
       ..addListener(_onShadeProgress);
     _shadeActive = _shadeProgress.value > 0.01;
+    final shellController = ref.read(referenceShellProvider.notifier);
+    _edgePanelDrag = shellController.edgePanelDrag;
+    _edgePanelViewportScroll = shellController.edgePanelViewportScroll;
+    _viewportMotion = Listenable.merge([
+      _edgePanelDrag,
+      _edgePanelViewportScroll,
+    ]);
+    FocusManager.instance.addListener(_onFocusChanged);
+    _syncAttachedEditableController();
     final bridge = ref.read(denialBridgeProvider);
     _textInput = bridge.currentTextInputState;
     _subscription = bridge.textInputStates.listen(_onTextInputState);
@@ -100,6 +121,9 @@ class _MobileSelectionOverlayLayerState
 
   @override
   void dispose() {
+    FocusManager.instance.removeListener(_onFocusChanged);
+    _attachedEditableController?.removeListener(_onEditableControllerChanged);
+    _attachedEditableController = null;
     _shadeProgress.removeListener(_onShadeProgress);
     unawaited(_subscription?.cancel());
     _subscription = null;
@@ -107,6 +131,38 @@ class _MobileSelectionOverlayLayerState
       ..removeListener(_onAnimationTick)
       ..dispose();
     super.dispose();
+  }
+
+  EditableTextState? _focusedEditableState() {
+    final editable = FocusManager.instance.primaryFocus?.context
+        ?.findAncestorStateOfType<EditableTextState>();
+    if (editable == null || !editable.mounted) {
+      return null;
+    }
+    return editable;
+  }
+
+  void _syncAttachedEditableController() {
+    final next = _focusedEditableState()?.widget.controller;
+    if (identical(next, _attachedEditableController)) {
+      return;
+    }
+    _attachedEditableController?.removeListener(_onEditableControllerChanged);
+    _attachedEditableController = next;
+    _attachedEditableController?.addListener(_onEditableControllerChanged);
+  }
+
+  void _onFocusChanged() {
+    _syncAttachedEditableController();
+    if (_mountedPill && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onEditableControllerChanged() {
+    if ((_mountedPill || (_textInput?.selectionSerial ?? 0) != 0) && mounted) {
+      setState(() {});
+    }
   }
 
   void _onAnimationTick() {
@@ -131,8 +187,10 @@ class _MobileSelectionOverlayLayerState
     final previous = _textInput;
     final changed =
         previous?.selectionSerial != next.selectionSerial ||
-        previous?.selectionEditable != next.selectionEditable;
+        previous?.selectionEditable != next.selectionEditable ||
+        previous?.selectionRect != next.selectionRect;
     _textInput = next;
+    _syncAttachedEditableController();
     if (next.selectionSerial == 0) {
       _dismissedSerial = 0;
     }
@@ -172,23 +230,97 @@ class _MobileSelectionOverlayLayerState
     }
   }
 
+  Rect? _resolveAnchorRect({
+    required RenderBox? overlayBox,
+    required Size viewSize,
+    required double keyboardPan,
+    required bool primaryWindowHandlesKeyboard,
+    required DenialTextInputState? input,
+  }) {
+    final editable = _focusedEditableState();
+    final safeOverlayBox =
+        overlayBox != null && overlayBox.attached && overlayBox.hasSize
+        ? overlayBox
+        : null;
+    if (editable != null &&
+        !editable.widget.obscureText &&
+        !editable.textEditingValue.selection.isCollapsed &&
+        editable.renderEditable.attached &&
+        editable.renderEditable.hasSize) {
+      final anchors = editable.contextMenuAnchors;
+      final primary = safeOverlayBox != null
+          ? safeOverlayBox.globalToLocal(anchors.primaryAnchor)
+          : anchors.primaryAnchor;
+      final secondaryGlobal = anchors.secondaryAnchor;
+      final secondary = secondaryGlobal != null
+          ? (safeOverlayBox != null
+                ? safeOverlayBox.globalToLocal(secondaryGlobal)
+                : secondaryGlobal)
+          : null;
+      final top = primary.dy;
+      final bottom = secondary != null && secondary.dy >= top
+          ? secondary.dy
+          : top + 32.0;
+      final centerX = primary.dx;
+      if (centerX.isFinite && top.isFinite && bottom.isFinite) {
+        return Rect.fromLTRB(centerX, top, centerX, bottom);
+      }
+    }
+
+    final remoteRect = input?.selectionRect;
+    if (remoteRect != null && remoteRect.width >= 0 && remoteRect.height > 0) {
+      final panY = primaryWindowHandlesKeyboard ? 0.0 : -keyboardPan;
+      final topLeftGlobal = Offset(remoteRect.x, remoteRect.y + panY);
+      final bottomRightGlobal = Offset(
+        remoteRect.x + remoteRect.width,
+        remoteRect.y + remoteRect.height + panY,
+      );
+      final topLeft = safeOverlayBox != null
+          ? safeOverlayBox.globalToLocal(topLeftGlobal)
+          : topLeftGlobal;
+      final bottomRight = safeOverlayBox != null
+          ? safeOverlayBox.globalToLocal(bottomRightGlobal)
+          : bottomRightGlobal;
+      final local = Rect.fromPoints(topLeft, bottomRight);
+      if (local.left.isFinite &&
+          local.top.isFinite &&
+          local.right.isFinite &&
+          local.bottom.isFinite &&
+          local.bottom >= 0 &&
+          local.top <= viewSize.height &&
+          local.right >= 0 &&
+          local.left <= viewSize.width) {
+        return local;
+      }
+    }
+
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final shell = ref.watch(
+      referenceShellProvider.select(
+        (state) => (
+          suppressed:
+              state.lockLayerVisible ||
+              state.overviewVisible ||
+              state.quickSettingsEngaged ||
+              state.quickSettingsDragActive ||
+              state.launchTransitionActive ||
+              state.systemOverlay != null,
+          edgePanelVisible: state.edgePanelVisible,
+          oskShortcuts: state.oskShortcuts,
+          primaryWindowHandlesKeyboard: state.primaryWindowHandlesKeyboard,
+        ),
+      ),
+    );
     final suppressed =
         _shadeActive ||
-        ref.watch(
-          referenceShellProvider.select(
-            (state) =>
-                state.lockLayerVisible ||
-                state.overviewVisible ||
-                state.quickSettingsEngaged ||
-                state.quickSettingsDragActive ||
-                state.launchTransitionActive ||
-                state.systemOverlay != null,
-          ),
-        ) ||
+        shell.suppressed ||
         ref.watch(firstUserHelperProvider) != null ||
         ref.watch(userVerificationVisibleProvider);
+    final split = ref.watch(oskSplitProvider);
     final clipboard = ref.watch(clipboardHistoryProvider);
     final snapshot = clipboard.snapshot;
     final canPaste =
@@ -211,73 +343,181 @@ class _MobileSelectionOverlayLayerState
     final bridge = ref.read(denialBridgeProvider);
     final haptics = ref.read(hapticsServiceProvider);
     final l10n = context.l10n;
+    final viewPadding = MediaQuery.viewPaddingOf(context);
+    final topSafe =
+        viewPadding.top + ReferenceShellMetrics.statusBarHeight + 10;
 
-    return Positioned(
-      left: 16,
-      right: 16,
-      bottom: _bottomClearance,
-      child: KeyboardRide(
-        clearance: _bottomClearance,
-        gap: _keyboardGap,
-        child: Center(
-          child: IgnorePointer(
-            ignoring: !visible,
-            child: ExcludeSemantics(
-              excluding: !visible,
-              child: AnimatedBuilder(
-                animation: _slide,
-                builder: (context, child) {
-                  final dy = (1.0 - _slide.value) * _enterTravel;
-                  return dy == 0.0
-                      ? child!
-                      : Transform.translate(
-                          offset: Offset(0, dy),
-                          child: child,
-                        );
-                },
-                child: TextFieldTapRegion(
-                  child: ShellInputRegion(
-                    debugLabel: 'Mobile selection overlay',
-                    active: visible,
-                    keepEditorFocus: true,
-                    child: _SelectionOverlayPill(
-                      fade: _fade,
-                      editable: editable,
-                      canPaste: canPaste,
-                      copyLabel: l10n.selectionActionCopy,
-                      cutLabel: l10n.selectionActionCut,
-                      pasteLabel: l10n.selectionActionPaste,
-                      selectAllLabel: l10n.selectionActionSelectAll,
-                      dismissLabel: l10n.selectionActionDismiss,
-                      onCopy: () {
-                        haptics.tick();
-                        bridge.sendKeyboardCopy();
-                        _dismiss(serial);
-                      },
-                      onCut: () {
-                        haptics.tick();
-                        bridge.sendKeyboardCut();
-                        _dismiss(serial);
-                      },
-                      onPaste: () {
-                        haptics.tick();
-                        bridge.sendKeyboardPaste();
-                        _dismiss(serial);
-                      },
-                      onSelectAll: () {
-                        haptics.tick();
-                        bridge.sendKeyboardSelectAll();
-                      },
-                      onDismiss: () => _dismiss(serial),
+    return Positioned.fill(
+      child: LayoutBuilder(
+        builder: (layoutContext, constraints) {
+          final viewSize = constraints.biggest;
+          final panelHeight = ReferenceShellMetrics.edgePanelHeight(
+            viewSize,
+            shortcuts: shell.oskShortcuts,
+            split: split,
+          );
+          final overlayBox = layoutContext.findRenderObject() as RenderBox?;
+          return ListenableBuilder(
+            listenable: _viewportMotion,
+            builder: (context, child) {
+              final keyboardProgress = shell.edgePanelVisible
+                  ? 1.0
+                  : _edgePanelDrag.value;
+              final keyboardHeight = panelHeight * keyboardProgress;
+              final keyboardPan = _edgePanelViewportScroll.value.clamp(
+                0.0,
+                keyboardHeight,
+              );
+              final bottomSafe =
+                  viewSize.height -
+                  math.max(_bottomClearance, keyboardHeight + _keyboardGap);
+              final anchorRect = _resolveAnchorRect(
+                overlayBox: overlayBox,
+                viewSize: viewSize,
+                keyboardPan: keyboardPan,
+                primaryWindowHandlesKeyboard:
+                    shell.primaryWindowHandlesKeyboard,
+                input: input,
+              );
+              return CustomSingleChildLayout(
+                delegate: _SelectionOverlayLayoutDelegate(
+                  anchorRect: anchorRect,
+                  topSafe: topSafe,
+                  bottomSafe: bottomSafe,
+                  horizontalMargin: _horizontalMargin,
+                  aboveGap: _aboveSelectionGap,
+                  belowGap: _belowSelectionGap,
+                ),
+                child: child,
+              );
+            },
+            child: IgnorePointer(
+              ignoring: !visible,
+              child: ExcludeSemantics(
+                excluding: !visible,
+                child: AnimatedBuilder(
+                  animation: _slide,
+                  builder: (context, child) {
+                    final dy = (1.0 - _slide.value) * _enterTravel;
+                    return dy == 0.0
+                        ? child!
+                        : Transform.translate(
+                            offset: Offset(0, dy),
+                            child: child,
+                          );
+                  },
+                  child: TextFieldTapRegion(
+                    child: ShellInputRegion(
+                      debugLabel: 'Mobile selection overlay',
+                      active: visible,
+                      keepEditorFocus: true,
+                      child: _SelectionOverlayPill(
+                        fade: _fade,
+                        editable: editable,
+                        canPaste: canPaste,
+                        copyLabel: l10n.selectionActionCopy,
+                        cutLabel: l10n.selectionActionCut,
+                        pasteLabel: l10n.selectionActionPaste,
+                        selectAllLabel: l10n.selectionActionSelectAll,
+                        dismissLabel: l10n.selectionActionDismiss,
+                        onCopy: () {
+                          haptics.tick();
+                          bridge.sendKeyboardCopy();
+                          _dismiss(serial);
+                        },
+                        onCut: () {
+                          haptics.tick();
+                          bridge.sendKeyboardCut();
+                          _dismiss(serial);
+                        },
+                        onPaste: () {
+                          haptics.tick();
+                          bridge.sendKeyboardPaste();
+                          _dismiss(serial);
+                        },
+                        onSelectAll: () {
+                          haptics.tick();
+                          bridge.sendKeyboardSelectAll();
+                        },
+                        onDismiss: () => _dismiss(serial),
+                      ),
                     ),
                   ),
                 ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
+  }
+}
+
+class _SelectionOverlayLayoutDelegate extends SingleChildLayoutDelegate {
+  const _SelectionOverlayLayoutDelegate({
+    required this.anchorRect,
+    required this.topSafe,
+    required this.bottomSafe,
+    required this.horizontalMargin,
+    required this.aboveGap,
+    required this.belowGap,
+  });
+
+  final Rect? anchorRect;
+  final double topSafe;
+  final double bottomSafe;
+  final double horizontalMargin;
+  final double aboveGap;
+  final double belowGap;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    final maxWidth = math.max(0.0, constraints.maxWidth - horizontalMargin * 2);
+    return BoxConstraints(maxWidth: maxWidth, maxHeight: constraints.maxHeight);
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    final maxX = math.max(
+      horizontalMargin,
+      size.width - horizontalMargin - childSize.width,
+    );
+    final minY = topSafe;
+    final maxY = math.max(minY, bottomSafe - childSize.height);
+    final anchor = anchorRect;
+    if (anchor == null) {
+      final centeredX = ((size.width - childSize.width) / 2).clamp(
+        horizontalMargin,
+        maxX,
+      );
+      return Offset(centeredX, maxY);
+    }
+
+    final x = (anchor.center.dx - childSize.width / 2).clamp(
+      horizontalMargin,
+      maxX,
+    );
+    final aboveY = anchor.top - aboveGap - childSize.height;
+    final belowY = anchor.bottom + belowGap;
+    final double y;
+    if (aboveY >= minY && aboveY <= maxY) {
+      y = aboveY;
+    } else if (belowY >= minY && belowY <= maxY) {
+      y = belowY;
+    } else {
+      y = aboveY.clamp(minY, maxY);
+    }
+    return Offset(x, y);
+  }
+
+  @override
+  bool shouldRelayout(covariant _SelectionOverlayLayoutDelegate oldDelegate) {
+    return anchorRect != oldDelegate.anchorRect ||
+        topSafe != oldDelegate.topSafe ||
+        bottomSafe != oldDelegate.bottomSafe ||
+        horizontalMargin != oldDelegate.horizontalMargin ||
+        aboveGap != oldDelegate.aboveGap ||
+        belowGap != oldDelegate.belowGap;
   }
 }
 

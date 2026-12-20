@@ -1578,7 +1578,13 @@ fn encode_text_input_state(
         enter_action,
         selection_serial,
         selection_editable,
+        selection_rect,
     } = *state;
+    let (has_selection_rect, selection_x, selection_y, selection_width, selection_height) =
+        match selection_rect {
+            Some([x, y, width, height]) => (true, x, y, width, height),
+            None => (false, 0, 0, 0, 0),
+        };
     let enter_action = match enter_action {
         crate::wayland_frontend::TextInputEnterAction::Default => {
             fb::TextInputEnterAction::Default
@@ -1613,6 +1619,11 @@ fn encode_text_input_state(
             enter_action,
             selection_serial,
             selection_editable,
+            has_selection_rect,
+            selection_x,
+            selection_y,
+            selection_width,
+            selection_height,
         },
     );
     let envelope = fb::Envelope::create(
