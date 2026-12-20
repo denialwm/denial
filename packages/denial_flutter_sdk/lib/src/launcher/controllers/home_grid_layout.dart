@@ -133,11 +133,12 @@ class HomeGridLayout {
         continue;
       }
 
-      final placed = placeItemAt(slots, index, item);
+      final fitted = fitItem(item);
+      final placed = placeItemAt(slots, index, fitted);
       // A cell the bottom row's rules or another item take: the next free
       // one, so a folder keeps its apps.
       slots = identical(placed, slots)
-          ? placeItemAfter(slots, index, item)
+          ? placeItemAfter(slots, index, fitted)
           : placed;
       used
         ..add(item.id)
@@ -188,9 +189,10 @@ class HomeGridLayout {
         continue;
       }
 
-      final placed = placeItemAt(next, index, item);
+      final fitted = fitItem(item);
+      final placed = placeItemAt(next, index, fitted);
       next = identical(placed, next)
-          ? placeItemInFirstFreeSlot(next, item)
+          ? placeItemInFirstFreeSlot(next, fitted)
           : placed;
       placedIds
         ..add(item.id)
@@ -241,34 +243,72 @@ class HomeGridLayout {
     };
   }
 
+  /// Maximum rows an item may span in the current grid (above the bottom row
+  /// when one exists), or null before [rows] is known and without [pageSize].
+  static int? maxRowSpan({int? pageSize}) {
+    final cols = math.max(1, columns);
+    int? limit;
+    if (rows >= 2) {
+      limit = rows - 1;
+    } else if (rows == 1) {
+      limit = 1;
+    }
+    if (pageSize != null && pageSize > 0) {
+      final pageRows = math.max(1, pageSize ~/ cols);
+      limit = limit == null ? pageRows : math.min(limit, pageRows);
+    }
+    return limit;
+  }
+
+  /// [item] shrunk to the current grid's columns and usable rows (above the
+  /// bottom row when one exists), or [item] itself when it already fits.
+  static HomeGridItem fitItem(HomeGridItem item, {int? pageSize}) {
+    if (!item.resizable) return item;
+    final maxCols = math.max(1, columns);
+    final maxRows = maxRowSpan(pageSize: pageSize);
+    final targetCols = math.min(item.colSpan, maxCols);
+    final targetRows = maxRows == null
+        ? item.rowSpan
+        : math.min(item.rowSpan, maxRows);
+    if (item.isWidget &&
+        (targetCols < item.minColSpan || targetRows < item.minRowSpan)) {
+      final minCols = math.min(item.minColSpan, targetCols);
+      final minRows = math.min(item.minRowSpan, targetRows);
+      return item
+          .withWidgetSpanBounds(
+            minColSpan: minCols,
+            maxColSpan: math.max(minCols, math.min(item.maxColSpan, maxCols)),
+            minRowSpan: minRows,
+            maxRowSpan: maxRows == null
+                ? item.maxRowSpan
+                : math.max(minRows, math.min(item.maxRowSpan, maxRows)),
+          )
+          .resize(colSpan: targetCols, rowSpan: targetRows);
+    }
+    if (targetCols == item.colSpan && targetRows == item.rowSpan) {
+      return item;
+    }
+    return item.resize(colSpan: targetCols, rowSpan: targetRows);
+  }
+
   /// [slots] placed one after another, in order, into the current columns
   /// and pages of [pageSize]: the first layout of an orientation, from the
-  /// other's. A widget taller or wider than a page shrinks to fit it.
+  /// other's. A widget wider or taller than the usable grid shrinks to fit it.
   static List<HomeGridItem?> reflowSlots(
     List<HomeGridItem?> slots,
     int pageSize,
   ) {
-    final rows = math.max(1, pageSize ~/ columns);
     var next = <HomeGridItem?>[];
     var index = 0;
     for (final slot in slots) {
       if (slot == null) continue;
-      final item = slot.resize(
-        colSpan: math.min(slot.colSpan, columns),
-        rowSpan: math.min(slot.rowSpan, rows),
-      );
-      while (!canPlaceAt(
-        next,
-        index,
-        item,
-        pageSize,
-        ignoreAnchors: const {},
-      )) {
-        index += 1;
-      }
-      next = ensureListLength(next, cellsFor(index, item).last + 1);
-      next[index] = item;
-      index += 1;
+      final item = fitItem(slot, pageSize: pageSize);
+      final target =
+          _findReflowSlot(next, index, item, pageSize) ??
+          math.max(index, _occupiedEnd(next));
+      next = ensureListLength(next, cellsFor(target, item).last + 1);
+      next[target] = item;
+      index = target + 1;
     }
     return next;
   }
@@ -305,7 +345,7 @@ class HomeGridLayout {
   ) {
     final safePage = math.max(0, preferredPage);
     final start = pageSize > 0 ? safePage * pageSize : 0;
-    return placeItemAfter(slots, start, item);
+    return placeItemAfter(slots, start, fitItem(item, pageSize: pageSize));
   }
 
   /// Removes every slot matching widget [instanceId]. Returns null if absent.
@@ -348,21 +388,86 @@ class HomeGridLayout {
     int startIndex,
     HomeGridItem item,
   ) {
-    var next = [...slots];
-    for (var index = math.max(0, startIndex); ; index += 1) {
+    final fitted = fitItem(item);
+    final start = math.max(0, startIndex);
+    final target =
+        _findLegalSlot(slots, start, fitted) ??
+        math.max(start, _occupiedEnd(slots));
+    final next = ensureListLength([
+      ...slots,
+    ], cellsFor(target, fitted).last + 1);
+    next[target] = fitted;
+    return next;
+  }
+
+  static int? _findReflowSlot(
+    List<HomeGridItem?> slots,
+    int startIndex,
+    HomeGridItem item,
+    int pageSize,
+  ) {
+    if (columns <= 0 || pageSize <= 0) return null;
+    final start = math.max(0, startIndex);
+    final end = _occupiedEnd(slots);
+    final gridPageSize = rows >= 2 ? columns * rows : 0;
+    final cycle = gridPageSize > 0 ? _lcm(pageSize, gridPageSize) : pageSize;
+    final limit = math.max(math.max(start, end), gridPageSize) + cycle;
+    for (var index = start; index < limit; index += 1) {
+      if (canPlaceAt(slots, index, item, pageSize, ignoreAnchors: const {})) {
+        return index;
+      }
+    }
+    return null;
+  }
+
+  static int? _findLegalSlot(
+    List<HomeGridItem?> slots,
+    int startIndex,
+    HomeGridItem item,
+  ) {
+    if (columns <= 0) return null;
+    final start = math.max(0, startIndex);
+    final end = _occupiedEnd(slots);
+    final gridPageSize = rows >= 2 ? columns * rows : 0;
+    final cycle = gridPageSize > 0 ? gridPageSize : columns;
+    final limit = math.max(math.max(start, end), gridPageSize) + cycle;
+    for (var index = start; index < limit; index += 1) {
       if (!itemFitsAtColumn(item, index) || !_allowed(index, item)) {
         continue;
       }
       final cells = cellsFor(index, item);
-      final blocked = cells.any((cell) => anchorForCell(cell, next) != null);
-      if (blocked) {
+      if (cells.any((cell) => anchorForCell(cell, slots) != null)) {
         continue;
       }
-      next = ensureListLength(next, cells.last + 1);
-      next[index] = item;
-      return next;
+      return index;
     }
+    return null;
   }
+
+  static int _occupiedEnd(List<HomeGridItem?> slots) {
+    var end = slots.length;
+    if (columns <= 0) return end;
+    for (var index = 0; index < slots.length; index += 1) {
+      final item = slots[index];
+      if (item != null) {
+        end = math.max(end, cellsFor(index, item).last + 1);
+      }
+    }
+    return end;
+  }
+
+  static int _gcd(int a, int b) {
+    var x = a.abs();
+    var y = b.abs();
+    while (y != 0) {
+      final next = x % y;
+      x = y;
+      y = next;
+    }
+    return x == 0 ? 1 : x;
+  }
+
+  static int _lcm(int a, int b) => (a ~/ _gcd(a, b)) * b;
 
   /// The first free cell for a single-cell item at or after [index] on its
   /// page, else anywhere after it.
@@ -403,14 +508,37 @@ class HomeGridLayout {
     return true;
   }
 
-  /// [slots] with each item the bottom row's rules leave out moved to the
-  /// next cell that takes it; [slots] itself when every item keeps them.
+  /// [slots] with each item the grid's columns or bottom row's rules leave out
+  /// shrunk to fit and moved to the next cell that takes it; [slots] itself
+  /// when every item already fits and keeps them.
   static List<HomeGridItem?> conform(List<HomeGridItem?> slots) {
     var next = slots;
     for (var index = 0; index < slots.length; index += 1) {
       final item = slots[index];
-      if (item == null || _allowed(index, item)) continue;
-      next = placeItemAfter([...next]..[index] = null, index, item);
+      if (item == null) continue;
+      final fitted = fitItem(item);
+      final resized =
+          fitted.colSpan != item.colSpan || fitted.rowSpan != item.rowSpan;
+      final legalHere =
+          itemFitsAtColumn(fitted, index) && _allowed(index, fitted);
+      if (!resized && legalHere) continue;
+
+      final cleared = [...next]..[index] = null;
+      if (legalHere) {
+        final placed = placeItemAt(cleared, index, fitted);
+        if (!identical(placed, cleared)) {
+          next = placed;
+          continue;
+        }
+      }
+      final target = _findLegalSlot(cleared, index, fitted);
+      if (target != null) {
+        next = ensureListLength(cleared, cellsFor(target, fitted).last + 1);
+        next[target] = fitted;
+      } else if (resized) {
+        next = ensureListLength(cleared, cellsFor(index, fitted).last + 1);
+        next[index] = fitted;
+      }
     }
     return next;
   }
@@ -439,9 +567,10 @@ class HomeGridLayout {
     }
     var next = [...slots.sublist(0, start), ...slots.sublist(end)];
     for (final MapEntry(key: index, value: item) in kept.entries) {
-      final placed = placeItemAt(next, index, item);
+      final fitted = fitItem(item);
+      final placed = placeItemAt(next, index, fitted);
       next = identical(placed, next)
-          ? placeItemAfter(next, start, item)
+          ? placeItemAfter(next, start, fitted)
           : placed;
     }
     for (final item in displaced) {

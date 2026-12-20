@@ -406,7 +406,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final catalog = ref.read(widgetCatalogProvider).asData?.value.snapshot;
     final currentWidgets = grid.widgets.toList(growable: false);
     final allPlacedWidgets = gridController.allPlacedWidgets();
-    if (catalog != null && currentWidgets.isNotEmpty) {
+    if (catalog != null &&
+        currentWidgets.isNotEmpty &&
+        (gridController.orientation == null ||
+            gridController.orientation == geometry.orientation)) {
       final bounds =
           <
             String,

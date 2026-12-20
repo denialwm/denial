@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:isolate';
-import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -429,7 +428,11 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
     _orientation = orientation;
     if (shown == null) {
       // The slots are this orientation's layout from now on.
-      _save(current.slots);
+      final slots = HomeGridLayout.conform(current.slots);
+      if (!identical(slots, current.slots)) {
+        state = AsyncData(current.copyWith(slots: slots));
+      }
+      _save(slots);
       return;
     }
 
@@ -453,15 +456,11 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
         for (final item in slots)
           if (item != null && item.isWidget) ?item.widgetInstanceId,
       };
-      final maxRows = math.max(1, pageSize ~/ HomeGridLayout.columns);
       for (final widget in current.widgets) {
         final id = widget.widgetInstanceId;
         if (id == null || existingIds.contains(id)) continue;
         existingIds.add(id);
-        final clamped = widget.resize(
-          colSpan: math.min(widget.colSpan, HomeGridLayout.columns),
-          rowSpan: math.min(widget.rowSpan, maxRows),
-        );
+        final clamped = HomeGridLayout.fitItem(widget, pageSize: pageSize);
         slots = HomeGridLayout.placeItemInFirstFreeSlot(slots, clamped);
       }
     }
