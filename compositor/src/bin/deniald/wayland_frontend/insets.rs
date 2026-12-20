@@ -527,14 +527,9 @@ impl WaylandFrontend {
                 .filter(|window| self.mobile_window_geometry(window).is_some())
                 .collect::<Vec<_>>();
             self.mobile_shell = false;
-            for window in &windows {
-                if let Some(record) = self
-                    .window_root_surface(window)
-                    .and_then(|root| self.window_record_for_surface_mut(&root.id()))
-                {
-                    record.mobile_fullscreen = false;
-                }
-            }
+            // A window keeps its full-screen wish (`mobile_fullscreen`) for
+            // the way back: a client that asked once, when it mapped, does not
+            // ask again. Only the phone reads it.
             for window in &windows {
                 let Some(root) = self.window_root_surface(window) else {
                     continue;
@@ -638,9 +633,16 @@ impl WaylandFrontend {
     }
 
     /// A phone window's own full-screen request: it fills the output, or
-    /// returns below the status bar.
+    /// returns below the status bar. Elsewhere (Desktop view, a desk) the
+    /// request is only kept for the phone, and the caller applies it.
     pub(super) fn set_mobile_fullscreen(&mut self, window: &Window, fullscreen: bool) -> bool {
         if self.mobile_window_geometry(window).is_none() {
+            if let Some(record) = self
+                .window_root_surface(window)
+                .and_then(|root| self.window_record_for_surface_mut(&root.id()))
+            {
+                record.mobile_fullscreen = fullscreen;
+            }
             return false;
         }
         let Some(record) = self
