@@ -267,12 +267,15 @@ enum ShortcutActionKind : ubyte {
   ResetWindowWidth = 59,
   CyclePresetWindowWidth = 60,
   FocusNextMonitor = 61,
-  FocusPreviousMonitor = 62
+  FocusPreviousMonitor = 62,
+  ScrollLayoutUp = 63,
+  ScrollLayoutDown = 64
 }
 
 enum ShortcutInputKind : ubyte {
   Key = 0,
-  Gesture = 1
+  Gesture = 1,
+  Pointer = 2
 }
 
 enum ShortcutInputCategory : ubyte {
@@ -284,7 +287,8 @@ enum ShortcutInputCategory : ubyte {
   Media = 5,
   Hardware = 6,
   Special = 7,
-  Gesture = 8
+  Gesture = 8,
+  Pointer = 9
 }
 
 enum ShortcutValidationKind : ubyte {

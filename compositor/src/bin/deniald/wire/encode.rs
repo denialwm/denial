@@ -2054,6 +2054,8 @@ fn shortcut_action_to_wire(action: ShortcutAction) -> fb::ShortcutActionKind {
         ShortcutAction::MoveToWorkspace7 => fb::ShortcutActionKind::MoveToWorkspace7,
         ShortcutAction::MoveToWorkspace8 => fb::ShortcutActionKind::MoveToWorkspace8,
         ShortcutAction::MoveToWorkspace9 => fb::ShortcutActionKind::MoveToWorkspace9,
+        ShortcutAction::ScrollLayoutUp => fb::ShortcutActionKind::ScrollLayoutUp,
+        ShortcutAction::ScrollLayoutDown => fb::ShortcutActionKind::ScrollLayoutDown,
     }
 }
 
@@ -2061,6 +2063,7 @@ fn shortcut_input_kind_to_wire(kind: ShortcutInputKind) -> fb::ShortcutInputKind
     match kind {
         ShortcutInputKind::Key => fb::ShortcutInputKind::Key,
         ShortcutInputKind::Gesture => fb::ShortcutInputKind::Gesture,
+        ShortcutInputKind::Pointer => fb::ShortcutInputKind::Pointer,
     }
 }
 
@@ -2075,6 +2078,7 @@ fn shortcut_input_category_to_wire(category: ShortcutInputCategory) -> fb::Short
         ShortcutInputCategory::Hardware => fb::ShortcutInputCategory::Hardware,
         ShortcutInputCategory::Special => fb::ShortcutInputCategory::Special,
         ShortcutInputCategory::Gesture => fb::ShortcutInputCategory::Gesture,
+        ShortcutInputCategory::Pointer => fb::ShortcutInputCategory::Pointer,
     }
 }
 

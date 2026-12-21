@@ -694,7 +694,9 @@ enum ShortcutActionKind {
   ResetWindowWidth(59),
   CyclePresetWindowWidth(60),
   FocusNextMonitor(61),
-  FocusPreviousMonitor(62);
+  FocusPreviousMonitor(62),
+  ScrollLayoutUp(63),
+  ScrollLayoutDown(64);
 
   final int value;
   const ShortcutActionKind(this.value);
@@ -764,6 +766,8 @@ enum ShortcutActionKind {
       case 60: return ShortcutActionKind.CyclePresetWindowWidth;
       case 61: return ShortcutActionKind.FocusNextMonitor;
       case 62: return ShortcutActionKind.FocusPreviousMonitor;
+      case 63: return ShortcutActionKind.ScrollLayoutUp;
+      case 64: return ShortcutActionKind.ScrollLayoutDown;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -772,7 +776,7 @@ enum ShortcutActionKind {
       value == null ? null : ShortcutActionKind.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 62;
+  static const int maxValue = 64;
   static const fb.Reader<ShortcutActionKind> reader = _ShortcutActionKindReader();
 }
 
@@ -789,7 +793,8 @@ class _ShortcutActionKindReader extends fb.Reader<ShortcutActionKind> {
 
 enum ShortcutInputKind {
   Key(0),
-  Gesture(1);
+  Gesture(1),
+  Pointer(2);
 
   final int value;
   const ShortcutInputKind(this.value);
@@ -798,6 +803,7 @@ enum ShortcutInputKind {
     switch (value) {
       case 0: return ShortcutInputKind.Key;
       case 1: return ShortcutInputKind.Gesture;
+      case 2: return ShortcutInputKind.Pointer;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -806,7 +812,7 @@ enum ShortcutInputKind {
       value == null ? null : ShortcutInputKind.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 1;
+  static const int maxValue = 2;
   static const fb.Reader<ShortcutInputKind> reader = _ShortcutInputKindReader();
 }
 
@@ -830,7 +836,8 @@ enum ShortcutInputCategory {
   Media(5),
   Hardware(6),
   Special(7),
-  Gesture(8);
+  Gesture(8),
+  Pointer(9);
 
   final int value;
   const ShortcutInputCategory(this.value);
@@ -846,6 +853,7 @@ enum ShortcutInputCategory {
       case 6: return ShortcutInputCategory.Hardware;
       case 7: return ShortcutInputCategory.Special;
       case 8: return ShortcutInputCategory.Gesture;
+      case 9: return ShortcutInputCategory.Pointer;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -854,7 +862,7 @@ enum ShortcutInputCategory {
       value == null ? null : ShortcutInputCategory.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 8;
+  static const int maxValue = 9;
   static const fb.Reader<ShortcutInputCategory> reader = _ShortcutInputCategoryReader();
 }
 

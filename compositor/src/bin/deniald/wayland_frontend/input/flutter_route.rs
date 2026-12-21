@@ -1207,42 +1207,57 @@ pub(super) fn pointer_constraint_reactivation_suppressed(
         .is_some_and(|frontend| frontend.pointer_constraint_released_for_surface(surface))
 }
 
-fn route_super_scrolling_layout_wheel<B: InputBackend, E: PointerAxisEvent<B>>(
+/// A wheel turned with a chord a shortcut names. The layout scrolls by as
+/// much as the wheel turned; anything else happens once per step.
+fn route_wheel_shortcut<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) -> bool {
-    if event.source() != AxisSource::Wheel
-        || state.secure_session_locked()
-        || !state.native_escape_shortcut.super_pressed()
-    {
+    if event.source() != AxisSource::Wheel || state.secure_session_locked() {
         return false;
     }
-    let shell_owns_scene = state
+    let steps = |axis| {
+        event
+            .amount_v120(axis)
+            .map(|v120| v120 / V120_UNITS_PER_WHEEL_STEP)
+            .or_else(|| event.amount(axis).map(|angle| angle / WHEEL_ANGLE_PER_STEP))
+            .unwrap_or(0.0)
+    };
+    let Some((wheel, steps)) = wheel_turn(steps(Axis::Horizontal), steps(Axis::Vertical)) else {
+        return false;
+    };
+    let recording = state
         .wayland
         .as_ref()
-        .and_then(|frontend| frontend.input_layout.as_ref())
-        .is_some_and(InputLayoutSnapshot::exclusive_shell);
-    if shell_owns_scene {
-        return false;
+        .is_some_and(|frontend| frontend.shortcut_recording.listening());
+    if recording {
+        let taken = intercept_pointer_shortcut(state, wheel, true);
+        return intercept_pointer_shortcut(state, wheel, false) || taken;
     }
-    let vertical_delta = logical_axis_scroll_delta(
-        AxisSource::Wheel,
-        event.amount(Axis::Vertical),
-        event.amount_v120(Axis::Vertical),
-        1.0,
-    );
-    if vertical_delta == 0.0
-        || !state
+    let Some(disposition) = state.native_escape_shortcut.peek(wheel) else {
+        return false;
+    };
+    if !disposition.survives_shortcuts_inhibit()
+        && state
             .wayland
             .as_ref()
-            .is_some_and(WaylandFrontend::can_scroll_layout_horizontally)
+            .is_some_and(|frontend| frontend.shortcuts_inhibit.active())
     {
         return false;
     }
-
+    if let ShortcutDisposition::RequestScrollLayout { up } = disposition {
+        let handled = scroll_layout_by_wheel_steps(state, up, steps);
+        if handled {
+            state.native_escape_shortcut.note_pointer_axis();
+        }
+        return handled;
+    }
+    // A chord with Super is one from its first movement on.
     state.native_escape_shortcut.note_pointer_axis();
-    update_mouse_wheel_layout_scroll(state, vertical_delta);
-    finish_horizontal_layout_scroll(state, false, None);
+    for _ in 0..state.native_escape_shortcut.turn_wheel(wheel, steps) {
+        intercept_pointer_shortcut(state, wheel, true);
+        intercept_pointer_shortcut(state, wheel, false);
+    }
     true
 }
 
@@ -1250,7 +1265,7 @@ pub(super) fn route_pointer_axis<B: InputBackend, E: PointerAxisEvent<B>>(
     state: &mut RuntimeState,
     event: &E,
 ) {
-    if route_super_scrolling_layout_wheel(state, event) {
+    if route_wheel_shortcut(state, event) {
         return;
     }
     let source = event.source();
@@ -1982,6 +1997,11 @@ pub(in super::super) fn route_pointer_button(
         button_code,
         button_state,
     ) {
+        return true;
+    }
+    if is_shortcut_button(button_code)
+        && intercept_pointer_shortcut(state, button_code, button_state == ButtonState::Pressed)
+    {
         return true;
     }
     let pointer = state

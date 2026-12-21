@@ -420,6 +420,10 @@ generated.ShortcutActionKind _shortcutActionToWire(
       generated.ShortcutActionKind.MoveToWorkspace7,
     DenialShortcutAction.moveToWorkspace8 =>
       generated.ShortcutActionKind.MoveToWorkspace8,
+    DenialShortcutAction.scrollLayoutUp =>
+      generated.ShortcutActionKind.ScrollLayoutUp,
+    DenialShortcutAction.scrollLayoutDown =>
+      generated.ShortcutActionKind.ScrollLayoutDown,
     DenialShortcutAction.moveToWorkspace9 =>
       generated.ShortcutActionKind.MoveToWorkspace9,
   };
@@ -540,6 +544,10 @@ DenialShortcutAction _shortcutActionFromWire(
       DenialShortcutAction.moveToWorkspace7,
     generated.ShortcutActionKind.MoveToWorkspace8 =>
       DenialShortcutAction.moveToWorkspace8,
+    generated.ShortcutActionKind.ScrollLayoutUp =>
+      DenialShortcutAction.scrollLayoutUp,
+    generated.ShortcutActionKind.ScrollLayoutDown =>
+      DenialShortcutAction.scrollLayoutDown,
     generated.ShortcutActionKind.MoveToWorkspace9 =>
       DenialShortcutAction.moveToWorkspace9,
   };
@@ -551,6 +559,7 @@ DenialShortcutInputKind _shortcutInputKindFromWire(
   return switch (kind) {
     generated.ShortcutInputKind.Key => DenialShortcutInputKind.key,
     generated.ShortcutInputKind.Gesture => DenialShortcutInputKind.gesture,
+    generated.ShortcutInputKind.Pointer => DenialShortcutInputKind.pointer,
   };
 }
 
@@ -575,6 +584,8 @@ DenialShortcutInputCategory _shortcutInputCategoryFromWire(
       DenialShortcutInputCategory.special,
     generated.ShortcutInputCategory.Gesture =>
       DenialShortcutInputCategory.gesture,
+    generated.ShortcutInputCategory.Pointer =>
+      DenialShortcutInputCategory.pointer,
   };
 }
 

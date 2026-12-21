@@ -1515,10 +1515,10 @@ impl flatbuffers::SimpleToVerifyInSlice for SettingsResponseKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_SHORTCUT_ACTION_KIND: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_SHORTCUT_ACTION_KIND: u8 = 62;
+pub const ENUM_MAX_SHORTCUT_ACTION_KIND: u8 = 64;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 63] = [
+pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 65] = [
   ShortcutActionKind::Shutdown,
   ShortcutActionKind::OpenApplications,
   ShortcutActionKind::OpenOverview,
@@ -1582,6 +1582,8 @@ pub const ENUM_VALUES_SHORTCUT_ACTION_KIND: [ShortcutActionKind; 63] = [
   ShortcutActionKind::CyclePresetWindowWidth,
   ShortcutActionKind::FocusNextMonitor,
   ShortcutActionKind::FocusPreviousMonitor,
+  ShortcutActionKind::ScrollLayoutUp,
+  ShortcutActionKind::ScrollLayoutDown,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1652,9 +1654,11 @@ impl ShortcutActionKind {
   pub const CyclePresetWindowWidth: Self = Self(60);
   pub const FocusNextMonitor: Self = Self(61);
   pub const FocusPreviousMonitor: Self = Self(62);
+  pub const ScrollLayoutUp: Self = Self(63);
+  pub const ScrollLayoutDown: Self = Self(64);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 62;
+  pub const ENUM_MAX: u8 = 64;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::Shutdown,
     Self::OpenApplications,
@@ -1719,6 +1723,8 @@ impl ShortcutActionKind {
     Self::CyclePresetWindowWidth,
     Self::FocusNextMonitor,
     Self::FocusPreviousMonitor,
+    Self::ScrollLayoutUp,
+    Self::ScrollLayoutDown,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -1786,6 +1792,8 @@ impl ShortcutActionKind {
       Self::CyclePresetWindowWidth => Some("CyclePresetWindowWidth"),
       Self::FocusNextMonitor => Some("FocusNextMonitor"),
       Self::FocusPreviousMonitor => Some("FocusPreviousMonitor"),
+      Self::ScrollLayoutUp => Some("ScrollLayoutUp"),
+      Self::ScrollLayoutDown => Some("ScrollLayoutDown"),
       _ => None,
     }
   }
@@ -1844,12 +1852,13 @@ impl flatbuffers::SimpleToVerifyInSlice for ShortcutActionKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_SHORTCUT_INPUT_KIND: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_SHORTCUT_INPUT_KIND: u8 = 1;
+pub const ENUM_MAX_SHORTCUT_INPUT_KIND: u8 = 2;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_SHORTCUT_INPUT_KIND: [ShortcutInputKind; 2] = [
+pub const ENUM_VALUES_SHORTCUT_INPUT_KIND: [ShortcutInputKind; 3] = [
   ShortcutInputKind::Key,
   ShortcutInputKind::Gesture,
+  ShortcutInputKind::Pointer,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1859,18 +1868,21 @@ pub struct ShortcutInputKind(pub u8);
 impl ShortcutInputKind {
   pub const Key: Self = Self(0);
   pub const Gesture: Self = Self(1);
+  pub const Pointer: Self = Self(2);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 1;
+  pub const ENUM_MAX: u8 = 2;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::Key,
     Self::Gesture,
+    Self::Pointer,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
     match self {
       Self::Key => Some("Key"),
       Self::Gesture => Some("Gesture"),
+      Self::Pointer => Some("Pointer"),
       _ => None,
     }
   }
@@ -1929,10 +1941,10 @@ impl flatbuffers::SimpleToVerifyInSlice for ShortcutInputKind {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_SHORTCUT_INPUT_CATEGORY: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_SHORTCUT_INPUT_CATEGORY: u8 = 8;
+pub const ENUM_MAX_SHORTCUT_INPUT_CATEGORY: u8 = 9;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_SHORTCUT_INPUT_CATEGORY: [ShortcutInputCategory; 9] = [
+pub const ENUM_VALUES_SHORTCUT_INPUT_CATEGORY: [ShortcutInputCategory; 10] = [
   ShortcutInputCategory::Modifier,
   ShortcutInputCategory::Navigation,
   ShortcutInputCategory::Editing,
@@ -1942,6 +1954,7 @@ pub const ENUM_VALUES_SHORTCUT_INPUT_CATEGORY: [ShortcutInputCategory; 9] = [
   ShortcutInputCategory::Hardware,
   ShortcutInputCategory::Special,
   ShortcutInputCategory::Gesture,
+  ShortcutInputCategory::Pointer,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -1958,9 +1971,10 @@ impl ShortcutInputCategory {
   pub const Hardware: Self = Self(6);
   pub const Special: Self = Self(7);
   pub const Gesture: Self = Self(8);
+  pub const Pointer: Self = Self(9);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 8;
+  pub const ENUM_MAX: u8 = 9;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::Modifier,
     Self::Navigation,
@@ -1971,6 +1985,7 @@ impl ShortcutInputCategory {
     Self::Hardware,
     Self::Special,
     Self::Gesture,
+    Self::Pointer,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -1984,6 +1999,7 @@ impl ShortcutInputCategory {
       Self::Hardware => Some("Hardware"),
       Self::Special => Some("Special"),
       Self::Gesture => Some("Gesture"),
+      Self::Pointer => Some("Pointer"),
       _ => None,
     }
   }

@@ -1446,6 +1446,8 @@ fn shortcut_action_from_wire(action: fb::ShortcutActionKind) -> Result<ShortcutA
         fb::ShortcutActionKind::MoveToWorkspace7 => Ok(ShortcutAction::MoveToWorkspace7),
         fb::ShortcutActionKind::MoveToWorkspace8 => Ok(ShortcutAction::MoveToWorkspace8),
         fb::ShortcutActionKind::MoveToWorkspace9 => Ok(ShortcutAction::MoveToWorkspace9),
+        fb::ShortcutActionKind::ScrollLayoutUp => Ok(ShortcutAction::ScrollLayoutUp),
+        fb::ShortcutActionKind::ScrollLayoutDown => Ok(ShortcutAction::ScrollLayoutDown),
         _ => Err(WireError::Enumeration),
     }
 }
