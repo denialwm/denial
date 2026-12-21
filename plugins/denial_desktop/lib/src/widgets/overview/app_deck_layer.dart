@@ -190,7 +190,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   void initState() {
     super.initState();
     _indexCards();
-    _recentsFullyOpen = _computeRecentsFullyOpen();
+    _syncDeckState(notify: false);
     widget.deck.addListener(_update);
   }
 
@@ -214,19 +214,25 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   @override
   void didUpdateWidget(covariant AppDeckLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.deck != oldWidget.deck) {
+    final deckChanged = widget.deck != oldWidget.deck;
+    if (deckChanged) {
       oldWidget.deck.removeListener(_update);
       widget.deck.addListener(_update);
     }
-    if (!identical(widget.cards, oldWidget.cards)) _indexCards();
+    final cardsChanged = !identical(widget.cards, oldWidget.cards);
+    if (cardsChanged) _indexCards();
     if (!widget.recents) {
       _endRowDrag(null);
       _cancelPendingHold();
       _endDragSession();
     }
-    final fullyOpen = _computeRecentsFullyOpen();
-    if (fullyOpen != _recentsFullyOpen) {
-      _recentsFullyOpen = fullyOpen;
+    if (cardsChanged || deckChanged) {
+      _syncDeckState(notify: false);
+    } else {
+      final fullyOpen = _computeRecentsFullyOpen();
+      if (fullyOpen != _recentsFullyOpen) {
+        _recentsFullyOpen = fullyOpen;
+      }
     }
   }
 
@@ -277,10 +283,20 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   /// newer in front of older, in the same order however the row moves.
   void _update() {
     if (!mounted) return;
+    _syncDeckState(notify: true);
+  }
+
+  void _syncDeckState({required bool notify}) {
     final deck = widget.deck;
     final shown = deck.shown;
-    _open.value = shown;
-    widget.onProgressChanged?.call(shown);
+    if (shown != _open.value) {
+      _open.value = shown;
+      if (notify) {
+        widget.onProgressChanged?.call(shown);
+      }
+    } else if (notify) {
+      widget.onProgressChanged?.call(shown);
+    }
     final presenting = deck.presenting.value;
     final fullyOpen = _computeRecentsFullyOpen();
     final geometry = deck.geometry;
@@ -295,20 +311,33 @@ class _AppDeckLayerState extends State<AppDeckLayer>
         if (pose.rect.overlaps(screen)) ids.add(id);
       }
     }
-    if (presenting != _presenting) {
-      widget.onPresentationChanged(presenting);
+    final presentationChanged = presenting != _presenting;
+    if (presentationChanged) {
+      if (notify) {
+        widget.onPresentationChanged(presenting);
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) widget.onPresentationChanged(_presenting);
+        });
+      }
     }
     if (_dragSession != null) {
       _recomputeDropTarget();
     }
-    if (presenting != _presenting ||
+    if (presentationChanged ||
         fullyOpen != _recentsFullyOpen ||
         !listEquals(ids, _drawn)) {
-      setState(() {
+      if (notify) {
+        setState(() {
+          _presenting = presenting;
+          _recentsFullyOpen = fullyOpen;
+          _drawn = ids;
+        });
+      } else {
         _presenting = presenting;
         _recentsFullyOpen = fullyOpen;
         _drawn = ids;
-      });
+      }
     }
   }
 
@@ -739,10 +768,12 @@ class _AppDeckLayerState extends State<AppDeckLayer>
           onPointerUp: _handlePointerUp,
           onPointerCancel: _handlePointerCancel,
           child: GestureDetector(
-            onHorizontalDragStart: _startRowDrag,
-            onHorizontalDragUpdate: _moveRow,
-            onHorizontalDragEnd: _endRowDrag,
-            onHorizontalDragCancel: () => _endRowDrag(null),
+            onHorizontalDragStart: dragSession == null ? _startRowDrag : null,
+            onHorizontalDragUpdate: dragSession == null ? _moveRow : null,
+            onHorizontalDragEnd: dragSession == null ? _endRowDrag : null,
+            onHorizontalDragCancel: dragSession == null
+                ? () => _endRowDrag(null)
+                : null,
             child: ValueListenableBuilder<FrostedBackdrop?>(
               valueListenable:
                   widget.backdrop ??
@@ -789,6 +820,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
                           openProgress: _open,
                           labelWidth: geometry.card.width,
                           labelOpacity: _labelOpacity,
+                          dragActive: dragSession != null,
                           pressing: _pressingCardId == id,
                           dimmedSource:
                               dragSession != null &&
@@ -1058,6 +1090,7 @@ class _DeckCard extends StatefulWidget {
     required this.openProgress,
     required this.labelWidth,
     required this.labelOpacity,
+    required this.dragActive,
     required this.pressing,
     required this.dimmedSource,
     required this.liftedLocalFlutter,
@@ -1078,6 +1111,7 @@ class _DeckCard extends StatefulWidget {
 
   /// The card's icon and name above it; none without it.
   final Animation<double>? labelOpacity;
+  final bool dragActive;
   final bool pressing;
   final bool dimmedSource;
   final bool liftedLocalFlutter;
@@ -1130,6 +1164,9 @@ class _DeckCardState extends State<_DeckCard>
   void didUpdateWidget(covariant _DeckCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.pose != oldWidget.pose) _pose.base = widget.pose;
+    if (widget.dragActive && !oldWidget.dragActive && !_leaving) {
+      _settleBack();
+    }
   }
 
   @override
@@ -1146,7 +1183,7 @@ class _DeckCardState extends State<_DeckCard>
   }
 
   void _startDrag(DragStartDetails details) {
-    if (_leaving) return;
+    if (_leaving || widget.dragActive) return;
     _throw.stop(canceled: true);
     _pose.length = math.max(
       1.0,
@@ -1165,7 +1202,7 @@ class _DeckCardState extends State<_DeckCard>
   }
 
   void _moveDrag(DragUpdateDetails details) {
-    if (_leaving) return;
+    if (_leaving || widget.dragActive) return;
     _drag += details.delta.dy;
     final length = _pose.length;
     if (_drag <= 0) {
@@ -1179,7 +1216,7 @@ class _DeckCardState extends State<_DeckCard>
   }
 
   void _endDrag(DragEndDetails details) {
-    if (_leaving) return;
+    if (_leaving || widget.dragActive) return;
     final velocity = details.velocity.pixelsPerSecond.dy.clamp(-8000.0, 8000.0);
     final passed = _throw.value < -_pose.length * _dismissDistanceRatio;
     final flingUp = velocity < -_dismissFlingVelocity;
@@ -1222,7 +1259,7 @@ class _DeckCardState extends State<_DeckCard>
   }
 
   void _handleTapUp(TapUpDetails details) {
-    if (_leaving) return;
+    if (_leaving || widget.dragActive) return;
     final card = widget.card;
     if (!card.isSplit) {
       widget.onOpen(card);
@@ -1339,11 +1376,11 @@ class _DeckCardState extends State<_DeckCard>
           pose: _pose,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTapUp: _handleTapUp,
-            onVerticalDragStart: _startDrag,
-            onVerticalDragUpdate: _moveDrag,
-            onVerticalDragEnd: _endDrag,
-            onVerticalDragCancel: _settleBack,
+            onTapUp: widget.dragActive ? null : _handleTapUp,
+            onVerticalDragStart: widget.dragActive ? null : _startDrag,
+            onVerticalDragUpdate: widget.dragActive ? null : _moveDrag,
+            onVerticalDragEnd: widget.dragActive ? null : _endDrag,
+            onVerticalDragCancel: widget.dragActive ? null : _settleBack,
           ),
         ),
         if (labelOpacity != null && onMoveToDesk != null)

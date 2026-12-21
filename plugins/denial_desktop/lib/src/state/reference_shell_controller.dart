@@ -756,7 +756,14 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       return true;
     });
     if (_deck.presenting.value) {
-      _deck.reorder(_presentedOrder(next), ShellSprings.appStrip);
+      final (order, focusCardId) = _presentedOrderWithFocus(next);
+      _deck.reorder(order, ShellSprings.appStrip);
+      if (focusCardId != null && !_deck.row.held) {
+        final focusIndex = _deck.indexOf(focusCardId);
+        if (focusIndex != null) {
+          _deck.row.settle(focusIndex.toDouble(), ShellSprings.appStrip);
+        }
+      }
     }
     if (!_appSwitchOrderMatchesOpenApps(next)) {
       _appSwitchOrderTimer?.cancel();
@@ -1644,7 +1651,10 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   /// The row while the deck presents: its own order, without cards that
   /// closed, anchoring newly created or separated split cards right where the
   /// user dropped them, and appending brand-new apps at the end.
-  List<int> _presentedOrder([ReferenceShellState? target]) {
+  List<int> _presentedOrder([ReferenceShellState? target]) =>
+      _presentedOrderWithFocus(target).$1;
+
+  (List<int>, int?) _presentedOrderWithFocus([ReferenceShellState? target]) {
     final current = target ?? state;
     final open = current.deckCardsById;
     final previous = _deck.order;
@@ -1652,12 +1662,25 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
 
     final join = _pendingJoinAnchor;
     int? joinedCardId;
+    int? dissolvedJoinSourceCardId;
+    int? dissolvedJoinSurvivorId;
     if (join != null) {
       final candidate = current.deckCardOf(join.targetWindowId);
       if (candidate != null &&
           candidate.isSplit &&
           candidate.containsWindow(join.draggedWindowId)) {
         joinedCardId = candidate.id;
+        if (join.draggedCardId < 0 && !open.containsKey(join.draggedCardId)) {
+          dissolvedJoinSourceCardId = join.draggedCardId;
+          for (final card in current.deckCards) {
+            if (!card.isSplit &&
+                !previous.contains(card.id) &&
+                !_dismissedIds.contains(card.id)) {
+              dissolvedJoinSurvivorId = card.id;
+              break;
+            }
+          }
+        }
         _pendingJoinAnchor = null;
       }
     }
@@ -1700,6 +1723,14 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         result.add(joinedCardId);
         continue;
       }
+      if (dissolvedJoinSourceCardId != null &&
+          dissolvedJoinSurvivorId != null &&
+          id == dissolvedJoinSourceCardId &&
+          !result.contains(dissolvedJoinSurvivorId) &&
+          open.containsKey(dissolvedJoinSurvivorId)) {
+        result.add(dissolvedJoinSurvivorId);
+        continue;
+      }
       if (dissolvedSourceCardId != null &&
           dissolvedSurvivorId != null &&
           id == dissolvedSourceCardId &&
@@ -1736,7 +1767,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         ..clear()
         ..addAll(result);
     }
-    return result;
+    return (result, joinedCardId ?? separatedWindowId);
   }
 
   void _deckPresentingChanged() {
