@@ -20,9 +20,10 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 
 const MAX_GAMMA_LUT_ENTRIES: u32 = 65_536;
-/// LUT blobs we replaced, kept a little while: a flip already queued may
-/// still name one (`OutputGamma::by_flip`).
-const RETIRED_BLOBS: usize = 4;
+/// At most this many replaced LUT blobs wait for a flip to show a newer one
+/// (`GammaController::flip_presented`); past it the oldest goes. Two seconds
+/// of fade steps, far longer than a queued flip waits.
+const RETIRED_BLOBS: usize = 64;
 const SOFTWARE_DIMMING_PACKET_BYTES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,7 +120,8 @@ struct OutputGamma {
     flip: Option<u64>,
     /// The last pass set the LUT in a blocking ioctl.
     set_now: bool,
-    /// Replaced blobs, oldest first (`RETIRED_BLOBS`).
+    /// Replaced blobs, oldest first: a queued flip may still name one, so
+    /// each stays until a flip showing a newer one reached the screen.
     retired: Vec<u64>,
     /// The driver refused the last LUT.
     failed: bool,
@@ -445,6 +447,22 @@ impl GammaController {
             }
         }
         outcome
+    }
+
+    /// A flip showing `blob` reached output `output`'s screen: no flip
+    /// still queued names a blob replaced before it.
+    pub(super) fn flip_presented(&mut self, drm: &DrmDevice, output: OutputId, blob: u64) {
+        let Some(state) = self.outputs.get_mut(&output) else {
+            return;
+        };
+        let Some(older) = retired_before(&state.retired, state.installed_blob, blob) else {
+            return;
+        };
+        for retired in state.retired.drain(..older) {
+            if let Err(error) = drm.destroy_property_blob(retired) {
+                warn!(blob = retired, %error, "could not destroy replaced gamma LUT blob");
+            }
+        }
     }
 
     /// Sets the LUT a flip could not carry (its output presents nothing)
@@ -792,8 +810,20 @@ fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<
     install_blob(drm, state, blob, owned)
 }
 
-/// Keeps `previous` until `RETIRED_BLOBS` newer ones replaced it, then
-/// lets the oldest go: the CRTC keeps its own reference to what it shows.
+/// How many of the `retired` blobs (oldest first) no queued flip can name
+/// once a flip showing `shown` reached the screen: those up to and with it,
+/// or all when it is the newest, `installed`. None for a blob we do not know.
+fn retired_before(retired: &[u64], installed: Option<u64>, shown: u64) -> Option<usize> {
+    match retired.iter().position(|&blob| blob == shown) {
+        Some(index) => Some(index + 1),
+        None if installed == Some(shown) => Some(retired.len()),
+        None => None,
+    }
+}
+
+/// Keeps `previous` until a flip shows a newer blob, or `RETIRED_BLOBS`
+/// newer ones replaced it: the CRTC keeps its own reference to what it
+/// shows, but a queued flip names its blob only by its id.
 fn retire_blob(drm: &DrmDevice, state: &mut OutputGamma, previous: Option<u64>) {
     state.retired.extend(previous);
     while state.retired.len() > RETIRED_BLOBS {
@@ -1552,6 +1582,15 @@ mod tests {
             tinted_matrix(None, [1.0, 0.5, 0.25]),
             Some([1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.25])
         );
+    }
+
+    #[test]
+    fn a_shown_flip_lets_only_older_blobs_go() {
+        let retired = [11, 12, 13];
+        assert_eq!(retired_before(&retired, Some(14), 12), Some(2));
+        assert_eq!(retired_before(&retired, Some(14), 14), Some(3));
+        assert_eq!(retired_before(&retired, Some(14), 99), None);
+        assert_eq!(retired_before(&[], None, 0), None);
     }
 
     #[test]

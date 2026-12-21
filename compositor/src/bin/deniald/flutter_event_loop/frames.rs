@@ -345,6 +345,16 @@ impl Session<'_, '_> {
             gamma_topology: known_topology,
             ..
         } = self;
+        let presented_luts = scheduler.take_presented_luts();
+        if !presented_luts.is_empty() {
+            let mut controller = events
+                .gamma_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (output, blob) in presented_luts {
+                controller.flip_presented(drm, output, blob);
+            }
+        }
         let requests = flutter
             .drain_software_dimming_requests()
             .collect::<Vec<_>>();

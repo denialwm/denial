@@ -920,13 +920,14 @@ struct CrtcLut {
 }
 
 impl CrtcLut {
-    /// A flip carrying `wanted` reached the screen.
-    fn presented(&mut self) {
-        if let (Some(blob), Some((_, wanted))) = (self.in_flight.take(), self.wanted)
-            && blob == wanted
-        {
+    /// A flip reached the screen. The blob it carried, if any: `wanted` is
+    /// done when that was it.
+    fn presented(&mut self) -> Option<u64> {
+        let blob = self.in_flight.take()?;
+        if self.wanted.is_some_and(|(_, wanted)| wanted == blob) {
             self.wanted = None;
         }
+        Some(blob)
     }
 }
 
@@ -1967,6 +1968,9 @@ pub(super) struct OutputScheduler {
     refresh_announced: bool,
     /// Last settled cursor-sync inputs, to skip `plane_cursors()` when idle.
     last_cursor_sync: Option<CursorSyncSignature>,
+    /// Gamma LUT blobs flips showed, for the gamma controller to let older
+    /// ones go (`take_presented_luts`).
+    presented_luts: Vec<(OutputId, u64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2424,6 +2428,7 @@ impl OutputScheduler {
             refresh_changes: Vec::new(),
             refresh_announced: false,
             last_cursor_sync: None,
+            presented_luts: Vec::new(),
         })
     }
 
@@ -4043,7 +4048,9 @@ impl OutputScheduler {
             };
             events.pending.remove(&completion.crtc);
             let output_id = pipeline.output_id;
-            pipeline.crtc_lut.presented();
+            if let Some(blob) = pipeline.crtc_lut.presented() {
+                self.presented_luts.push((output_id, blob));
+            }
             let mut switched_blanking = None;
             if let Some(mode) = self
                 .refresh
@@ -4568,6 +4575,11 @@ impl OutputScheduler {
         };
         pipeline.crtc_lut.wanted = Some((property, blob));
         true
+    }
+
+    /// The LUT blobs flips showed since the last call, per output.
+    pub(super) fn take_presented_luts(&mut self) -> Vec<(OutputId, u64)> {
+        std::mem::take(&mut self.presented_luts)
     }
 
     /// Whether output `output`'s flips still carry a LUT to the screen.
