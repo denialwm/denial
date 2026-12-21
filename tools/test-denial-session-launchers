@@ -52,6 +52,9 @@ def terminate(signum, frame):
 signal.signal(signal.SIGTERM, terminate)
 record('launch:' + sys.stdin.readline().strip())
 record('args:' + ' '.join(sys.argv[1:]))
+for key in ('DENIAL_GPU_CACHE_DIR', 'MESA_SHADER_CACHE_DIR', 'DENIAL_INTERNAL_MESA_SHADER_CACHE'):
+    if key in os.environ:
+        record(f'env:{key}={os.environ[key]}')
 mode = os.environ.get('TEST_MODE', 'exit')
 if mode == 'crash':
     os.kill(os.getpid(), signal.SIGKILL)
@@ -332,4 +335,38 @@ sys.exit(int(os.environ.get('TEST_STATUS', '0')))
     result, log = run(command, env, events, 1)
     assert 'bundle engine does not match' in result.stderr and not log
     print('PASS: non-session build verification retains strict checks and original status')
+
+    # Unencrypted GPU cache directory sets internal Mesa shader cache only when
+    # MESA_SHADER_CACHE_DIR is not already set by the user.
+    command, env, events = fixture('gpu-cache-internal-mesa', packaged=True)
+    gpu_cache = base / 'gpu-cache-internal-mesa' / 'gpu-cache'
+    env.pop('MESA_SHADER_CACHE_DIR', None)
+    env.pop('DENIAL_INTERNAL_MESA_SHADER_CACHE', None)
+    env['DENIAL_GPU_CACHE_DIR'] = str(gpu_cache)
+    result, log = run(command, env, events, 0)
+    mesa_cache = gpu_cache / 'mesa_shader_cache'
+    assert mesa_cache.is_dir(), log
+    assert (mesa_cache.stat().st_mode & 0o777) == 0o700, oct(mesa_cache.stat().st_mode)
+    assert f'env:DENIAL_GPU_CACHE_DIR={gpu_cache}\n' in log, log
+    assert f'env:MESA_SHADER_CACHE_DIR={mesa_cache}\n' in log, log
+    assert 'env:DENIAL_INTERNAL_MESA_SHADER_CACHE=1\n' in log, log
+
+    command, env, events = fixture('gpu-cache-explicit-mesa', packaged=True)
+    gpu_cache = base / 'gpu-cache-explicit-mesa' / 'gpu-cache'
+    custom_mesa = base / 'gpu-cache-explicit-mesa' / 'user-mesa'
+    env['DENIAL_GPU_CACHE_DIR'] = str(gpu_cache)
+    env['MESA_SHADER_CACHE_DIR'] = str(custom_mesa)
+    env['DENIAL_INTERNAL_MESA_SHADER_CACHE'] = '1'
+    result, log = run(command, env, events, 0)
+    assert f'env:DENIAL_GPU_CACHE_DIR={gpu_cache}\n' in log, log
+    assert f'env:MESA_SHADER_CACHE_DIR={custom_mesa}\n' in log, log
+    assert 'env:DENIAL_INTERNAL_MESA_SHADER_CACHE=' not in log, log
+
+    command, env, events = fixture('gpu-cache-relative-ignored', packaged=True)
+    env.pop('MESA_SHADER_CACHE_DIR', None)
+    env['DENIAL_GPU_CACHE_DIR'] = 'relative/gpu-cache'
+    result, log = run(command, env, events, 0)
+    assert 'env:MESA_SHADER_CACHE_DIR=' not in log, log
+    assert 'env:DENIAL_INTERNAL_MESA_SHADER_CACHE=' not in log, log
+    print('PASS: packaged launcher configures DENIAL_GPU_CACHE_DIR and internal Mesa shader cache safely')
 PY
