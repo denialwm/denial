@@ -32,7 +32,7 @@ import 'recents_stats_panel.dart';
 ///  * tap opens a card (and focuses the tapped pane of a split card),
 ///  * swipe up closes the card's app (or all apps in a split card),
 ///  * horizontal drag scrolls the row,
-///  * holding a preview for 1 second lifts it to follow the finger: releasing
+///  * holding a preview for 500ms lifts it to follow the finger: releasing
 ///    over another preview creates or extends a split group, releasing in a gap
 ///    reorders cards, and lifting a tile out of a split card separates it.
 class AppDeckLayer extends StatefulWidget {
@@ -110,7 +110,7 @@ class AppDeckLayer extends StatefulWidget {
   /// Reorders [cardId] to [insertIndex] in the Recents row.
   final void Function(int cardId, int insertIndex)? onReorderCard;
 
-  /// Haptic cues for the 1-second hold-to-drag gesture.
+  /// Haptic cues for the 500ms hold-to-drag gesture.
   final VoidCallback? onHoldPrewarm;
   final VoidCallback? onHoldActivated;
   final VoidCallback? onDropTargetTick;
@@ -142,9 +142,9 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   /// threshold, 500 dp/s.
   static const double _flickSpeed = 500;
 
-  /// 1-second stationary hold lifts a preview under the finger.
-  static const Duration _holdDelay = Duration(seconds: 1);
-  static const Duration _holdPressHintDelay = Duration(milliseconds: 180);
+  /// 500ms stationary hold lifts a preview under the finger.
+  static const Duration _holdDelay = Duration(milliseconds: 500);
+  static const Duration _holdPressHintDelay = Duration(milliseconds: 120);
   static const double _holdMoveSlop = 14.0;
   static const double _edgeScrollMargin = 68.0;
   static const double _edgeScrollMaxCardsPerSecond = 1.5;
@@ -312,7 +312,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     }
   }
 
-  // 1-second hold-to-drag in Recents ------------------------------------------
+  // 500ms hold-to-drag in Recents ---------------------------------------------
 
   void _handlePointerDown(PointerDownEvent event) {
     _catchRow(event);
@@ -952,7 +952,7 @@ class _RecentsDropOverlay extends StatelessWidget {
   }
 }
 
-/// Floating lifted preview that tracks the finger smoothly after the 1s hold.
+/// Floating lifted preview that tracks the finger smoothly after the 500ms hold.
 class _RecentsDraggedPreview extends StatelessWidget {
   const _RecentsDraggedPreview({
     required this.session,
