@@ -306,7 +306,7 @@ struct Session<'a, 'event_loop> {
     swapchain: &'a mut RenderSwapchains,
     scanouts: &'a mut Vec<Scanout>,
     restore_state: &'a mut RestoreState,
-    drm_scanner: &'a mut DrmScanner<SimpleCrtcMapper>,
+    drm_scanner: &'a mut ConnectorScanner,
     allocator: &'a mut GbmAllocator<DrmDeviceFd>,
     scanout_allocator: &'a mut ScanoutAllocator,
     topology: &'a mut TopologyManager,
@@ -726,6 +726,9 @@ impl Session<'_, '_> {
                     }
                 }
             }
+            self.events
+                .frontend_mut()
+                .synchronize_headset_leases(self.drm, self.drm_scanner.headsets());
             if self.events.output_control_dirty {
                 continue;
             }
@@ -1101,7 +1104,7 @@ pub(super) struct FlutterEventLoopContext<'a, 'event_loop> {
     pub(super) swapchain: &'a mut RenderSwapchains,
     pub(super) scanouts: &'a mut Vec<Scanout>,
     pub(super) restore_state: &'a mut RestoreState,
-    pub(super) drm_scanner: &'a mut DrmScanner<SimpleCrtcMapper>,
+    pub(super) drm_scanner: &'a mut ConnectorScanner,
     pub(super) allocator: &'a mut GbmAllocator<DrmDeviceFd>,
     pub(super) scanout_allocator: &'a mut ScanoutAllocator,
     pub(super) topology: &'a mut TopologyManager,

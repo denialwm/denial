@@ -157,6 +157,8 @@ mod frame_timeline;
 mod gamma_control;
 #[path = "wayland_frontend/handlers.rs"]
 mod handlers;
+#[path = "wayland_frontend/headset_lease.rs"]
+mod headset_lease;
 #[path = "wayland_frontend/idle_inhibit.rs"]
 mod idle_inhibit;
 #[path = "wayland_frontend/implicit_fence.rs"]
@@ -545,6 +547,7 @@ pub(super) struct WaylandFrontend {
     pub shm_state: ShmState,
     pub dmabuf_state: DmabufState,
     drm_syncobj_state: Option<DrmSyncobjState>,
+    headset_leases: headset_lease::HeadsetLeases,
     dmabuf_global: Option<DmabufGlobal>,
     dmabuf_render_node: Option<DrmNode>,
     pending_dmabuf_imports: Vec<(Dmabuf, ImportNotifier)>,

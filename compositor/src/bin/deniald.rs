@@ -262,9 +262,9 @@ use output_control::{
     ShellControlCommand, SystemControlCommand, SystemControlWaitKind,
 };
 use output_topology::{
-    ConfiguredOutputs, ConnectedConnector, RuntimeOutputConfiguration, configured_outputs,
-    connected_outputs, scan_connected_connectors, stage_output_vrr, topology_for_outputs,
-    update_topology_for_outputs,
+    ConfiguredOutputs, ConnectedConnector, ConnectorScanner, RuntimeOutputConfiguration,
+    configured_outputs, connected_outputs, scan_connected_connectors, stage_output_vrr,
+    topology_for_outputs, update_topology_for_outputs,
 };
 use output_topology::{
     configuration_from_output_request, output_control_state, output_request_changes_only_transforms,

@@ -17,7 +17,7 @@ const DISPLAY_WAIT_RESCAN: Duration = Duration::from_secs(1);
 fn await_presentable_outputs(
     event_loop: &mut EventLoop<'_, RuntimeState>,
     drm: &mut DrmDevice,
-    drm_scanner: &mut DrmScanner<SimpleCrtcMapper>,
+    drm_scanner: &mut ConnectorScanner,
     max_outputs: usize,
     configuration: &mut RuntimeOutputConfiguration,
     policy_journal: &mut output_policy::OutputPolicyJournal,
@@ -490,7 +490,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         None
     };
 
-    let mut drm_scanner: DrmScanner<SimpleCrtcMapper> = DrmScanner::new();
+    let mut drm_scanner = ConnectorScanner::new();
     // Read only after the signal mask is in place: the D-Bus client starts a
     // worker thread.
     output_configuration.lid_closed = lid_switch::startup_closed();

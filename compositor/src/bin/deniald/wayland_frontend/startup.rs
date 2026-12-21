@@ -103,6 +103,7 @@ impl WaylandFrontend {
             warn!("DRM syncobj eventfd is unavailable; retaining implicit DMA-BUF synchronization");
             None
         };
+        let headset_leases = headset_lease::HeadsetLeases::new(&display_handle, &display_device);
         let output_manager_state =
             OutputManagerState::new_with_xdg_output::<RuntimeState>(&display_handle);
         let data_device_state = DataDeviceState::new::<RuntimeState>(&display_handle);
@@ -293,6 +294,7 @@ impl WaylandFrontend {
             shm_state,
             dmabuf_state,
             drm_syncobj_state,
+            headset_leases,
             dmabuf_global: None,
             dmabuf_render_node: None,
             pending_dmabuf_imports: Vec::new(),

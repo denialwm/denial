@@ -62,6 +62,54 @@ pub(super) struct ConnectedConnector {
     pub(super) crtc: crtc::Handle,
 }
 
+/// The DRM connectors with a display, each on a CRTC of its own.
+///
+/// VR headsets are kept apart: the kernel marks their connector
+/// `non-desktop`, and Denial never makes an output of one. Clients lease them
+/// (`wayland_frontend::headset_lease`).
+pub(super) struct ConnectorScanner {
+    scanner: DrmScanner<SimpleCrtcMapper>,
+    /// One property for every connector of the device, once one was found.
+    non_desktop: Option<property::Handle>,
+    headsets: Vec<ConnectedConnector>,
+}
+
+impl ConnectorScanner {
+    pub(super) fn new() -> Self {
+        Self {
+            scanner: DrmScanner::new(),
+            non_desktop: None,
+            headsets: Vec::new(),
+        }
+    }
+
+    /// The headsets of the last scan.
+    pub(super) fn headsets(&self) -> &[ConnectedConnector] {
+        &self.headsets
+    }
+
+    /// Whether the kernel says the display on `connector` is no part of a
+    /// desktop. False where it cannot say: a display is better lit than lost.
+    fn is_headset(&mut self, drm: &DrmDevice, connector: connector::Handle) -> bool {
+        let Ok(properties) = drm.get_properties(connector) else {
+            return false;
+        };
+        for (handle, value) in properties {
+            let non_desktop = match self.non_desktop {
+                Some(known) => known == handle,
+                None => drm
+                    .get_property(handle)
+                    .is_ok_and(|info| info.name().to_bytes() == b"non-desktop"),
+            };
+            if non_desktop {
+                self.non_desktop = Some(handle);
+                return value != 0;
+            }
+        }
+        false
+    }
+}
+
 impl RuntimeOutputConfiguration {
     pub(super) fn from_options(options: &Options) -> Self {
         let mut modes = options
@@ -151,25 +199,29 @@ pub(super) struct ConfiguredOutputs {
     pub(super) outputs: Vec<ConnectedOutput>,
     pub(super) selection: output_policy::OutputSelection,
     /// Connected connectors left off: by the configuration, a closed lid or
-    /// the output limit.
+    /// the output limit, and VR headsets.
     pub(super) unlit: Vec<connector::Handle>,
 }
 
 pub(super) fn connected_outputs(
-    scanner: &mut DrmScanner<SimpleCrtcMapper>,
+    scanner: &mut ConnectorScanner,
     drm: &DrmDevice,
     max_outputs: usize,
     configuration: &RuntimeOutputConfiguration,
 ) -> Result<ConfiguredOutputs, Box<dyn Error>> {
     let connected = scan_connected_connectors(scanner, drm)?;
-    configured_outputs(connected, max_outputs, configuration)
+    let mut configured = configured_outputs(connected, max_outputs, configuration)?;
+    configured
+        .unlit
+        .extend(scanner.headsets.iter().map(|headset| headset.info.handle()));
+    Ok(configured)
 }
 
 pub(super) fn scan_connected_connectors(
-    scanner: &mut DrmScanner<SimpleCrtcMapper>,
+    scanner: &mut ConnectorScanner,
     drm: &DrmDevice,
 ) -> Result<Vec<ConnectedConnector>, Box<dyn Error>> {
-    let scan = scanner.scan_connectors(drm)?;
+    let scan = scanner.scanner.scan_connectors(drm)?;
     for event in scan.iter() {
         match event {
             DrmScanEvent::Connected { connector, crtc } => info!(
@@ -189,10 +241,25 @@ pub(super) fn scan_connected_connectors(
             ),
         }
     }
+    let mut headsets = all_connected_connectors(&scanner.scanner);
+    headsets.retain(|connector| scanner.is_headset(drm, connector.info.handle()));
+    scanner.headsets = headsets;
     Ok(current_connected_connectors(scanner))
 }
 
-fn current_connected_connectors(scanner: &DrmScanner<SimpleCrtcMapper>) -> Vec<ConnectedConnector> {
+/// The connected displays the desktop may use.
+fn current_connected_connectors(scanner: &ConnectorScanner) -> Vec<ConnectedConnector> {
+    let mut connected = all_connected_connectors(&scanner.scanner);
+    connected.retain(|connector| {
+        !scanner
+            .headsets
+            .iter()
+            .any(|headset| headset.info.handle() == connector.info.handle())
+    });
+    connected
+}
+
+fn all_connected_connectors(scanner: &DrmScanner<SimpleCrtcMapper>) -> Vec<ConnectedConnector> {
     let mut connected = scanner
         .crtcs()
         .filter(|(connector, _)| connector.state() == connector::State::Connected)
@@ -338,7 +405,7 @@ pub(super) fn configured_outputs(
 }
 
 pub(super) fn output_control_state(
-    scanner: &DrmScanner<SimpleCrtcMapper>,
+    scanner: &ConnectorScanner,
     scanouts: &[Scanout],
     topology: &TopologyManager,
     configuration: &RuntimeOutputConfiguration,
