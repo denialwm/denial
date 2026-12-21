@@ -699,6 +699,29 @@ impl WaylandFrontend {
         );
     }
 
+    /// `apps.scale` enlarges an app only as far as it still fits the phone:
+    /// one that cannot get narrow enough would leave a strip of wallpaper
+    /// under it, or lose its sides.
+    pub(super) fn fit_enlarged_app(&mut self, window: &Window) {
+        let Some(root) = self.window_root_surface(window) else {
+            return;
+        };
+        if super::app_scale::factor(&root) <= 1.0 {
+            return;
+        }
+        let Some(geometry) = self.mobile_window_geometry(window) else {
+            return;
+        };
+        if !super::app_scale::fit_width(&root, geometry.size.w) {
+            return;
+        }
+        for entry in &self.outputs {
+            entry.output.change_current_state(None, None, None, None);
+        }
+        self.configure_mobile_window(window);
+        self.update_window_output_membership(window);
+    }
+
     pub(super) fn mobile_window_inset(&self, window: &Window) -> i32 {
         let Some(geometry) = self.mobile_window_geometry(window) else {
             return 0;

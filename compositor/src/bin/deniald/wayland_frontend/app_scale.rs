@@ -159,6 +159,39 @@ pub(super) fn convert_committed(surface: &WlSurface) {
     });
 }
 
+/// Lowers the scale `surface`'s client draws apps at where its narrowest
+/// window would be wider than `width`, logical, but never below the screen's
+/// own scale. Answers whether it did, so the client's outputs, scale and size
+/// need telling. The size limits must be converted already.
+pub(super) fn fit_width(surface: &WlSurface, width: i32) -> bool {
+    let Some(client) = surface.client() else {
+        return false;
+    };
+    let Some(data) = client.get_data::<DenialClientState>() else {
+        return false;
+    };
+    let minimum = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .min_size
+            .w
+    });
+    let Some(fitting) = fitting_scale(data.apps_scale(), minimum, width) else {
+        return false;
+    };
+    data.set_apps_scale(fitting);
+    true
+}
+
+/// The scale below `scale` that brings `minimum`, a width at `scale`, down to
+/// `width`. None where it fits as it is or `scale` enlarges nothing.
+fn fitting_scale(scale: f64, minimum: i32, width: i32) -> Option<f64> {
+    (scale > 1.0 && width > 0 && minimum > width)
+        .then(|| (scale * f64::from(width) / f64::from(minimum)).max(1.0))
+}
+
 fn resolve_implicit_geometry_size(
     asked: &VecDeque<(Size<i32, Logical>, Size<i32, Logical>)>,
     bbox: Size<i32, Logical>,
@@ -302,6 +335,21 @@ mod tests {
             scale_point(Point::from((-3, 7)), 1.5),
             Point::from((-5, 11))
         );
+    }
+
+    #[test]
+    fn an_app_too_wide_for_the_phone_is_enlarged_less() {
+        // Firefox is never narrower than 500 of its pixels: 875 at 1.75, on
+        // a screen 762 wide.
+        let minimum = scale_size(Size::from((500, 120)), 1.75).w;
+        let fitting = fitting_scale(1.75, minimum, 762).unwrap();
+        assert_eq!(scale_size(Size::from((762, 1168)), fitting.recip()).w, 500);
+        assert_eq!(scale_size(Size::from((500, 120)), fitting).w, 762);
+        assert_eq!(fitting_scale(fitting, 762, 762), None);
+        assert_eq!(fitting_scale(1.75, 700, 762), None);
+        // Too wide at the screen's own scale as well.
+        assert_eq!(fitting_scale(1.5, 1500, 762), Some(1.0));
+        assert_eq!(fitting_scale(1.0, 1500, 762), None);
     }
 
     #[test]

@@ -1568,6 +1568,9 @@ impl CompositorHandler for RuntimeState {
                 {
                     frontend.configure_mobile_window(window);
                 }
+                if root_committed && frontend.mobile_shell {
+                    frontend.fit_enlarged_app(window);
+                }
                 frontend.reconcile_committed_window_geometry(window);
                 if root_committed {
                     if buffer_removed {
