@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -190,12 +190,101 @@ impl Slots {
     }
 }
 
+/// One compute pipeline built ahead of need on `stagecraft-pso`.
+/// Shared with `GpuInner` through `slot` so whichever thread reaches it
+/// first compiles it once and the other reuses the handle.
+pub(super) struct ComputeWarmup {
+    pub(super) slot: Arc<Mutex<vk::Pipeline>>,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) module: vk::ShaderModule,
+    pub(super) label: &'static str,
+}
+
+/// Tracks whether `VkPipelineCache` has newly compiled pipelines that have not
+/// yet been persisted to disk.
+pub(super) struct CacheFlushState {
+    /// Incremented whenever a graphics or compute pipeline is compiled.
+    compiled_generation: AtomicU64,
+    /// Generation of the last idle flush attempt (whether the write succeeded
+    /// or failed, so an unwritable cache directory never spins the worker).
+    attempted_generation: AtomicU64,
+    /// Generation last successfully written to disk.
+    written_generation: AtomicU64,
+    /// Serializes cache snapshot reads and atomic file replacement.
+    write_lock: Mutex<()>,
+}
+
+impl CacheFlushState {
+    pub(super) fn new() -> Self {
+        Self {
+            compiled_generation: AtomicU64::new(0),
+            attempted_generation: AtomicU64::new(0),
+            written_generation: AtomicU64::new(0),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub(super) fn mark_compiled(&self) {
+        self.compiled_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn has_unattempted_changes(&self) -> bool {
+        self.compiled_generation.load(Ordering::Acquire)
+            > self.attempted_generation.load(Ordering::Acquire)
+    }
+
+    /// Flushes the pipeline cache when dirty.
+    ///
+    /// When `retry_failed` is false (idle flush), skips if no new pipelines
+    /// were compiled since the last attempt so an unwritable path never spins
+    /// the compile thread. When `retry_failed` is true (shutdown flush),
+    /// retries if any compiled generation has not been written yet.
+    pub(super) fn flush_with(
+        &self,
+        retry_failed: bool,
+        read_data: impl FnOnce() -> Option<Vec<u8>>,
+        write_data: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        let baseline = if retry_failed {
+            &self.written_generation
+        } else {
+            &self.attempted_generation
+        };
+        if self.compiled_generation.load(Ordering::Acquire) <= baseline.load(Ordering::Acquire) {
+            return false;
+        }
+        let _guard = lock(&self.write_lock);
+        let captured = self.compiled_generation.load(Ordering::Acquire);
+        if captured <= baseline.load(Ordering::Acquire) {
+            return false;
+        }
+        let wrote = match read_data() {
+            Some(data) if !data.is_empty() => write_data(&data),
+            _ => false,
+        };
+        self.attempted_generation
+            .fetch_max(captured, Ordering::Release);
+        if wrote {
+            self.written_generation
+                .fetch_max(captured, Ordering::Release);
+        }
+        wrote
+    }
+}
+
+enum BacklogItem {
+    Graphics(PipelineKey),
+    Compute(ComputeWarmup),
+}
+
 #[derive(Default)]
 struct Queue {
     /// Feature sets a frame asked for, drawn unspecialized until built.
     urgent: VecDeque<PipelineKey>,
-    /// What earlier sessions used, built ahead of need.
-    backlog: VecDeque<PipelineKey>,
+    /// What earlier sessions used, plus the compute shaders, built ahead of need.
+    backlog: VecDeque<BacklogItem>,
+    /// True while `stagecraft-pso` is compiling a compute pipeline.
+    compiling_compute: bool,
     stop: bool,
 }
 
@@ -228,10 +317,12 @@ struct Shared {
     /// Signalled whenever a slot leaves `Compiling`.
     settled: Condvar,
     queue: Mutex<Queue>,
-    /// Signalled when the queue gains work or stops.
+    /// Signalled when the queue gains work, cache becomes dirty, or stops.
     wake: Condvar,
-    /// Some pipeline was compiled, so the pipeline cache changed.
-    compiled: AtomicBool,
+    /// Tracks dirty generations of `VkPipelineCache` for idle and drop flushes.
+    cache: CacheFlushState,
+    /// On-disk location for persisting `VkPipelineCache`.
+    cache_path: Option<PathBuf>,
     list: Option<UsedList>,
 }
 
@@ -260,7 +351,8 @@ impl PipelineStore {
                 settled: Condvar::new(),
                 queue: Mutex::default(),
                 wake: Condvar::new(),
-                compiled: AtomicBool::new(false),
+                cache: CacheFlushState::new(),
+                cache_path: None,
                 list: None,
             }),
             builder: None,
@@ -270,12 +362,15 @@ impl PipelineStore {
     }
 
     /// Starts the compile thread with what the list at `list_path` names
-    /// that `usable` accepts (its target format can be drawn to).
+    /// that `usable` accepts (its target format can be drawn to), plus the
+    /// compute pipelines to precompile ahead of first glass/sample frames.
     pub(super) fn start(
         &mut self,
         builder: Builder,
         layouts: [vk::PipelineLayout; 2],
         list_path: Option<PathBuf>,
+        cache_path: Option<PathBuf>,
+        compute_warmups: Vec<ComputeWarmup>,
         usable: impl Fn(Entry) -> bool,
     ) {
         let list = list_path.map(|path| {
@@ -289,35 +384,20 @@ impl PipelineStore {
                 previous,
             }
         });
+        let compute_count = compute_warmups.len();
         let mut queue = Queue::default();
-        if let Some(list) = &list {
-            // Unspecialized first: the specialized ones fall back on them.
-            let key = |entry: Entry| PipelineKey {
-                program: entry.program,
-                format: entry.format,
-                layout: layouts[usize::from(entry.program.is_bindless())],
-                features: entry.features,
-            };
-            queue.backlog.extend(
-                list.previous
-                    .iter()
-                    .filter(|entry| entry.features == FEATURES_ALL)
-                    .map(|&entry| key(entry)),
-            );
-            queue.backlog.extend(
-                list.previous
-                    .iter()
-                    .filter(|entry| entry.features != FEATURES_ALL)
-                    .map(|&entry| key(entry)),
-            );
-        }
+        let previous = list
+            .as_ref()
+            .map_or(&[][..], |list| list.previous.as_slice());
+        queue.backlog = build_backlog(previous, layouts, compute_warmups);
         let backlog = queue.backlog.len();
         let shared = Arc::new(Shared {
             slots: Mutex::default(),
             settled: Condvar::new(),
             queue: Mutex::new(queue),
             wake: Condvar::new(),
-            compiled: AtomicBool::new(false),
+            cache: CacheFlushState::new(),
+            cache_path,
             list,
         });
         let worker = {
@@ -338,6 +418,7 @@ impl PipelineStore {
             .is_some_and(|value| !value.is_empty() && value != "0");
         tracing::debug!(
             backlog,
+            compute_warmups = compute_count,
             unspecialized,
             "Stagecraft pipeline compile thread started"
         );
@@ -382,20 +463,29 @@ impl PipelineStore {
             None => Err("Stagecraft pipeline before the device was made".into()),
         };
         let mut slots = lock(&shared.slots);
-        match built {
+        let compiled = match built {
             Ok(pipeline) => {
-                shared.compiled.store(true, Ordering::Release);
+                shared.cache.mark_compiled();
                 if let Some(slot) = slots.map.get_mut(&key) {
                     slot.state = State::Ready(pipeline);
                 }
                 slots.list(key);
+                true
             }
             Err(_) => {
                 slots.map.remove(&key);
+                false
             }
-        }
+        };
         drop(slots);
         shared.settled.notify_all();
+        if compiled {
+            // Wake `stagecraft-pso` so the new pipeline list entry and cache
+            // contents are persisted once idle.
+            let _queue = lock(&shared.queue);
+            drop(_queue);
+            shared.wake.notify_one();
+        }
         built
     }
 
@@ -429,9 +519,22 @@ impl PipelineStore {
         None
     }
 
-    /// Whether any pipeline was compiled, so the pipeline cache changed.
-    pub(super) fn compiled(&self) -> bool {
-        self.shared.compiled.load(Ordering::Acquire)
+    /// Records that a compute pipeline was compiled on the render thread and
+    /// wakes `stagecraft-pso` to persist the updated pipeline cache when idle.
+    pub(super) fn note_cache_compiled(&self) {
+        self.shared.cache.mark_compiled();
+        let _queue = lock(&self.shared.queue);
+        drop(_queue);
+        self.shared.wake.notify_one();
+    }
+
+    /// Persists `VkPipelineCache` if any compiled pipelines have not yet been
+    /// written to disk; called during shutdown after `stop`.
+    pub(super) fn flush_cache_on_drop(&self) {
+        let Some(builder) = &self.builder else {
+            return;
+        };
+        flush_pipeline_cache(&self.shared, &builder.device, builder.cache, true);
     }
 
     /// Stops the compile thread and waits for it: it finishes the pipeline
@@ -492,10 +595,11 @@ impl PipelineStore {
             {
                 let queue = lock(&self.shared.queue);
                 let slots = lock(&self.shared.slots);
-                let compiling = slots
-                    .map
-                    .values()
-                    .any(|slot| matches!(slot.state, State::Compiling));
+                let compiling = queue.compiling_compute
+                    || slots
+                        .map
+                        .values()
+                        .any(|slot| matches!(slot.state, State::Compiling));
                 if queue.urgent.is_empty() && queue.backlog.is_empty() && !compiling {
                     return;
                 }
@@ -505,21 +609,95 @@ impl PipelineStore {
     }
 }
 
+/// Orders startup precompilation: unspecialized graphics pipelines first
+/// (fallback targets), then the compute pipelines (frost blur and backdrop
+/// sampling), then specialized graphics pipelines from earlier sessions.
+fn build_backlog(
+    previous: &[Entry],
+    layouts: [vk::PipelineLayout; 2],
+    compute_warmups: Vec<ComputeWarmup>,
+) -> VecDeque<BacklogItem> {
+    let key = |entry: Entry| PipelineKey {
+        program: entry.program,
+        format: entry.format,
+        layout: layouts[usize::from(entry.program.is_bindless())],
+        features: entry.features,
+    };
+    let mut backlog = VecDeque::with_capacity(previous.len() + compute_warmups.len());
+    backlog.extend(
+        previous
+            .iter()
+            .filter(|entry| entry.features == FEATURES_ALL)
+            .map(|&entry| BacklogItem::Graphics(key(entry))),
+    );
+    backlog.extend(compute_warmups.into_iter().map(BacklogItem::Compute));
+    backlog.extend(
+        previous
+            .iter()
+            .filter(|entry| entry.features != FEATURES_ALL)
+            .map(|&entry| BacklogItem::Graphics(key(entry))),
+    );
+    backlog
+}
+
+enum WorkItem {
+    Graphics { key: PipelineKey, urgent: bool },
+    Compute(ComputeWarmup),
+}
+
+fn flush_pipeline_cache(
+    shared: &Shared,
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    retry_failed: bool,
+) -> bool {
+    if cache == vk::PipelineCache::null() {
+        return false;
+    }
+    let Some(path) = shared.cache_path.as_deref() else {
+        return false;
+    };
+    let flushed = shared.cache.flush_with(
+        retry_failed,
+        || {
+            // SAFETY: `device` and `cache` are live; `GpuInner::drop` joins
+            // `stagecraft-pso` before destroying either.
+            unsafe { device.get_pipeline_cache_data(cache) }.ok()
+        },
+        |data| super::device::write_cache_file(path, data),
+    );
+    if flushed {
+        tracing::debug!(
+            path = %path.display(),
+            "Stagecraft persisted Vulkan pipeline cache"
+        );
+    }
+    flushed
+}
+
 fn compile_thread(shared: &Shared, builder: &Builder) {
     let started = std::time::Instant::now();
     // Pipelines built ahead of need, until the backlog first runs out.
     let mut ahead = Some(0u32);
     loop {
         let mut queue = lock(&shared.queue);
-        let (key, urgent) = loop {
+        let work = loop {
             if queue.stop {
                 return;
             }
             if let Some(key) = queue.urgent.pop_front() {
-                break (key, true);
+                break WorkItem::Graphics { key, urgent: true };
             }
-            if let Some(key) = queue.backlog.pop_front() {
-                break (key, false);
+            if let Some(item) = queue.backlog.pop_front() {
+                match item {
+                    BacklogItem::Graphics(key) => {
+                        break WorkItem::Graphics { key, urgent: false };
+                    }
+                    BacklogItem::Compute(task) => {
+                        queue.compiling_compute = true;
+                        break WorkItem::Compute(task);
+                    }
+                }
             }
             if let Some(built) = ahead.take()
                 && built > 0
@@ -527,7 +705,7 @@ fn compile_thread(shared: &Shared, builder: &Builder) {
                 tracing::info!(
                     built,
                     ms = started.elapsed().as_millis() as u64,
-                    "Stagecraft built the pipelines of earlier sessions"
+                    "Stagecraft built startup pipelines"
                 );
             }
             // Idle: what this session added to the list survives a crash.
@@ -541,54 +719,106 @@ fn compile_thread(shared: &Shared, builder: &Builder) {
                 queue = lock(&shared.queue);
                 continue;
             }
+            // Idle: persist the Vulkan pipeline cache so a crash or hard reboot
+            // keeps everything compiled so far.
+            let flush_cache = shared.cache_path.is_some()
+                && builder.cache != vk::PipelineCache::null()
+                && shared.cache.has_unattempted_changes();
+            if flush_cache {
+                drop(queue);
+                flush_pipeline_cache(shared, &builder.device, builder.cache, false);
+                queue = lock(&shared.queue);
+                continue;
+            }
             queue = shared
                 .wake
                 .wait(queue)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         };
         drop(queue);
-        // A frame's request is claimed already; a backlog entry is claimed
-        // here unless a frame got to it first.
-        if !urgent {
-            let mut slots = lock(&shared.slots);
-            if slots.map.contains_key(&key) {
-                continue;
-            }
-            slots.map.insert(
-                key,
-                Slot {
-                    state: State::Compiling,
-                    listed: false,
-                },
-            );
-        }
-        let start = std::time::Instant::now();
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build(key)))
-            .unwrap_or_else(|_| Err("Stagecraft pipeline compile panicked".into()));
-        let state = match built {
-            Ok(pipeline) => {
-                shared.compiled.store(true, Ordering::Release);
-                tracing::debug!(
-                    program = key.program.name(),
-                    features = format_args!("{:#x}", key.features),
-                    urgent,
-                    ms = start.elapsed().as_secs_f64() * 1e3,
-                    "Stagecraft built a pipeline"
-                );
-                if !urgent && let Some(built) = &mut ahead {
-                    *built += 1;
+        match work {
+            WorkItem::Compute(task) => {
+                let start = std::time::Instant::now();
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::device::get_or_build_compute_pipeline(
+                        &builder.device,
+                        builder.cache,
+                        &task.slot,
+                        task.layout,
+                        task.module,
+                        task.label,
+                    )
+                }))
+                .unwrap_or_else(|_| Err("Stagecraft compute pipeline compile panicked".into()));
+                match built {
+                    Ok((_, true)) => {
+                        shared.cache.mark_compiled();
+                        tracing::debug!(
+                            pipeline = task.label,
+                            ms = start.elapsed().as_secs_f64() * 1e3,
+                            "Stagecraft precompiled a compute pipeline"
+                        );
+                        if let Some(built) = &mut ahead {
+                            *built += 1;
+                        }
+                    }
+                    Ok((_, false)) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            pipeline = task.label,
+                            %error,
+                            "Stagecraft could not precompile a compute pipeline"
+                        );
+                    }
                 }
-                State::Ready(pipeline)
+                lock(&shared.queue).compiling_compute = false;
             }
-            Err(error) => {
-                tracing::warn!(?key, %error, "Stagecraft could not build a pipeline");
-                State::Failed
+            WorkItem::Graphics { key, urgent } => {
+                // A frame's request is claimed already; a backlog entry is claimed
+                // here unless a frame got to it first.
+                if !urgent {
+                    let mut slots = lock(&shared.slots);
+                    if slots.map.contains_key(&key) {
+                        continue;
+                    }
+                    slots.map.insert(
+                        key,
+                        Slot {
+                            state: State::Compiling,
+                            listed: false,
+                        },
+                    );
+                }
+                let start = std::time::Instant::now();
+                let built =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build(key)))
+                        .unwrap_or_else(|_| Err("Stagecraft pipeline compile panicked".into()));
+                let state = match built {
+                    Ok(pipeline) => {
+                        shared.cache.mark_compiled();
+                        tracing::debug!(
+                            program = key.program.name(),
+                            features = format_args!("{:#x}", key.features),
+                            urgent,
+                            ms = start.elapsed().as_secs_f64() * 1e3,
+                            "Stagecraft built a pipeline"
+                        );
+                        if !urgent && let Some(built) = &mut ahead {
+                            *built += 1;
+                        }
+                        State::Ready(pipeline)
+                    }
+                    Err(error) => {
+                        tracing::warn!(?key, %error, "Stagecraft could not build a pipeline");
+                        State::Failed
+                    }
+                };
+                if let Some(slot) = lock(&shared.slots).map.get_mut(&key) {
+                    slot.state = state;
+                }
+                shared.settled.notify_all();
             }
-        };
-        if let Some(slot) = lock(&shared.slots).map.get_mut(&key) {
-            slot.state = state;
         }
-        shared.settled.notify_all();
     }
 }
 
@@ -617,12 +847,28 @@ fn save_list(shared: &Shared) {
         slots.saved = slots.listed.len();
     }
     let mut seen: HashSet<Entry> = entries.iter().copied().collect();
-    entries.extend(
-        list.previous
-            .iter()
-            .filter(|entry| seen.insert(**entry))
-            .copied(),
-    );
+    if list.previous.is_empty() {
+        // If reading the list failed at startup (for example, an encrypted
+        // home was still locked with ENOKEY), re-read whatever is on disk now
+        // so this session appends instead of clobbering earlier sessions.
+        match read_list_checked(&list.path) {
+            ReadListOutcome::Loaded(on_disk) => {
+                entries.extend(on_disk.into_iter().filter(|entry| seen.insert(*entry)));
+            }
+            ReadListOutcome::Missing => {}
+            ReadListOutcome::Unreadable => return,
+        }
+    } else {
+        entries.extend(
+            list.previous
+                .iter()
+                .filter(|entry| seen.insert(**entry))
+                .copied(),
+        );
+    }
+    if entries.is_empty() {
+        return;
+    }
     entries.truncate(LIST_MAX);
     let mut text = String::with_capacity(32 * (entries.len() + 1));
     text.push_str(LIST_HEADER);
@@ -638,13 +884,27 @@ fn save_list(shared: &Shared) {
     super::device::write_cache_file(&list.path, text.as_bytes());
 }
 
+enum ReadListOutcome {
+    Loaded(Vec<Entry>),
+    Missing,
+    Unreadable,
+}
+
+fn read_list_checked(path: &std::path::Path) -> ReadListOutcome {
+    match std::fs::read_to_string(path) {
+        Ok(text) => ReadListOutcome::Loaded(parse_list(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ReadListOutcome::Missing,
+        Err(_) => ReadListOutcome::Unreadable,
+    }
+}
+
 /// The list at `path`; empty when it is missing, from another version or
 /// unreadable. Lines it does not understand are left out.
 fn read_list(path: &std::path::Path) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    parse_list(&text)
+    match read_list_checked(path) {
+        ReadListOutcome::Loaded(entries) => entries,
+        ReadListOutcome::Missing | ReadListOutcome::Unreadable => Vec::new(),
+    }
 }
 
 fn parse_list(text: &str) -> Vec<Entry> {
@@ -765,7 +1025,8 @@ mod tests {
             settled: Condvar::new(),
             queue: Mutex::default(),
             wake: Condvar::new(),
-            compiled: AtomicBool::new(false),
+            cache: CacheFlushState::new(),
+            cache_path: None,
             list: Some(UsedList {
                 path: path.clone(),
                 layouts: [shared, vk::PipelineLayout::null()],
@@ -807,6 +1068,237 @@ mod tests {
         );
         let slots = lock(&state.slots);
         assert_eq!(slots.saved, slots.listed.len());
+    }
+
+    #[test]
+    fn save_list_merges_existing_on_disk_entries_when_startup_previous_was_empty() {
+        use ash::vk::Handle;
+        let path = std::env::temp_dir().join(format!(
+            "stagecraft-pipelines-merge-test-{}.txt",
+            std::process::id()
+        ));
+        let shared = vk::PipelineLayout::from_raw(1);
+        let format = vk::Format::B8G8R8A8_UNORM;
+        let entry = |program, features| Entry {
+            program,
+            format,
+            features,
+        };
+        let key = |program, features| PipelineKey {
+            program,
+            format,
+            layout: shared,
+            features,
+        };
+
+        // Pre-populate disk as an earlier session would have left it.
+        let earlier = format!(
+            "{LIST_HEADER}\n\
+             Shape {} {:#x}\n\
+             Compose {} 0x5\n",
+            format.as_raw(),
+            FEATURES_ALL,
+            format.as_raw(),
+        );
+        std::fs::write(&path, earlier).unwrap();
+
+        // Simulate a session whose startup read failed (empty `previous`).
+        let state = Shared {
+            slots: Mutex::default(),
+            settled: Condvar::new(),
+            queue: Mutex::default(),
+            wake: Condvar::new(),
+            cache: CacheFlushState::new(),
+            cache_path: None,
+            list: Some(UsedList {
+                path: path.clone(),
+                layouts: [shared, vk::PipelineLayout::null()],
+                previous: Vec::new(),
+            }),
+        };
+        {
+            let mut slots = lock(&state.slots);
+            let ready = State::Ready(vk::Pipeline::from_raw(9));
+            for k in [key(Program::Glass, FEATURES_ALL), key(Program::Compose, 0x5)] {
+                slots.map.insert(
+                    k,
+                    Slot {
+                        state: ready,
+                        listed: false,
+                    },
+                );
+                slots.list(k);
+            }
+        }
+        save_list(&state);
+        let saved = read_list(&path);
+        assert_eq!(
+            saved,
+            [
+                entry(Program::Glass, FEATURES_ALL),
+                entry(Program::Compose, 0x5),
+                entry(Program::Shape, FEATURES_ALL),
+            ]
+        );
+
+        // Saving with no session entries must also keep existing on-disk entries intact.
+        let empty_session = Shared {
+            slots: Mutex::default(),
+            settled: Condvar::new(),
+            queue: Mutex::default(),
+            wake: Condvar::new(),
+            cache: CacheFlushState::new(),
+            cache_path: None,
+            list: Some(UsedList {
+                path: path.clone(),
+                layouts: [shared, vk::PipelineLayout::null()],
+                previous: Vec::new(),
+            }),
+        };
+        save_list(&empty_session);
+        assert_eq!(read_list(&path), saved);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cache_flush_state_flushes_only_when_dirty_and_retries_failures_on_drop() {
+        let state = CacheFlushState::new();
+        let mut reads = 0usize;
+        let mut writes = 0usize;
+
+        assert!(!state.has_unattempted_changes());
+        assert!(!state.flush_with(
+            false,
+            || {
+                reads += 1;
+                Some(vec![1, 2, 3])
+            },
+            |_| {
+                writes += 1;
+                true
+            }
+        ));
+        assert_eq!((reads, writes), (0, 0));
+
+        // Compiling marks dirty; idle flush writes once and clears dirty state.
+        state.mark_compiled();
+        assert!(state.has_unattempted_changes());
+        assert!(state.flush_with(
+            false,
+            || {
+                reads += 1;
+                Some(vec![1, 2, 3])
+            },
+            |_| {
+                writes += 1;
+                true
+            }
+        ));
+        assert_eq!((reads, writes), (1, 1));
+        assert!(!state.has_unattempted_changes());
+
+        // Neither idle nor drop rewrites when nothing new was compiled.
+        assert!(!state.flush_with(false, || Some(vec![1]), |_| true));
+        assert!(!state.flush_with(true, || Some(vec![1]), |_| true));
+
+        // Failed idle write stops idle spinning, but drop flush retries and succeeds.
+        state.mark_compiled();
+        assert!(!state.flush_with(
+            false,
+            || {
+                reads += 1;
+                Some(vec![4, 5])
+            },
+            |_| {
+                writes += 1;
+                false
+            }
+        ));
+        assert_eq!((reads, writes), (2, 2));
+        assert!(!state.has_unattempted_changes());
+        assert!(state.flush_with(
+            true,
+            || {
+                reads += 1;
+                Some(vec![4, 5])
+            },
+            |_| {
+                writes += 1;
+                true
+            }
+        ));
+        assert_eq!((reads, writes), (3, 3));
+        assert!(!state.flush_with(true, || Some(vec![4, 5]), |_| true));
+
+        // A compile racing with an active flush keeps dirty state set for another flush.
+        state.mark_compiled();
+        assert!(state.flush_with(
+            false,
+            || Some(vec![6]),
+            |_| {
+                state.mark_compiled();
+                true
+            }
+        ));
+        assert!(state.has_unattempted_changes());
+    }
+
+    #[test]
+    fn backlog_places_compute_warmups_after_unspecialized_and_before_specialized() {
+        use ash::vk::Handle;
+        let shared = vk::PipelineLayout::from_raw(1);
+        let bindless = vk::PipelineLayout::from_raw(2);
+        let format = vk::Format::B8G8R8A8_UNORM;
+        let previous = [
+            Entry {
+                program: Program::Compose,
+                format,
+                features: 0x5,
+            },
+            Entry {
+                program: Program::Glass,
+                format,
+                features: FEATURES_ALL,
+            },
+            Entry {
+                program: Program::Glass,
+                format,
+                features: 0x200,
+            },
+        ];
+        let warmups = vec![
+            ComputeWarmup {
+                slot: Arc::new(Mutex::new(vk::Pipeline::null())),
+                layout: vk::PipelineLayout::from_raw(10),
+                module: vk::ShaderModule::from_raw(11),
+                label: "frost compute pipeline",
+            },
+            ComputeWarmup {
+                slot: Arc::new(Mutex::new(vk::Pipeline::null())),
+                layout: vk::PipelineLayout::from_raw(12),
+                module: vk::ShaderModule::from_raw(13),
+                label: "backdrop sample pipeline",
+            },
+        ];
+        let backlog = build_backlog(&previous, [shared, bindless], warmups);
+        let labels: Vec<&str> = backlog
+            .iter()
+            .map(|item| match item {
+                BacklogItem::Graphics(key) if key.features == FEATURES_ALL => "unspecialized",
+                BacklogItem::Graphics(_) => "specialized",
+                BacklogItem::Compute(task) => task.label,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "unspecialized",
+                "frost compute pipeline",
+                "backdrop sample pipeline",
+                "specialized",
+                "specialized",
+            ]
+        );
     }
 
     /// Each specialized program's `feature_mask` holds every bit its
