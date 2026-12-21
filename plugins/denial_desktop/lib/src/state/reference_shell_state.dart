@@ -322,6 +322,13 @@ class ReferenceShellState {
     return primaryWindow;
   }
 
+  /// The surfaces the compositor places on its own that show over the apps:
+  /// an input method's popup and the menus of X11 apps.
+  List<DenialWindow> get mobilePopupSurfaces =>
+      lockLayerVisible || launchTransitionActive || overviewVisible
+      ? const <DenialWindow>[]
+      : positionedPopupSurfaces;
+
   /// The app on screen asked for full screen: the status bar and the gesture
   /// pills step aside.
   bool get statusBarHidden =>

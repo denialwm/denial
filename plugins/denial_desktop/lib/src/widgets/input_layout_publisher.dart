@@ -55,6 +55,7 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
         (state) => (
           overviewVisible: state.overviewVisible,
           inputWindow: state.inputWindow,
+          popupSurfaces: state.mobilePopupSurfaces,
           launchRequestId: state.launchRequest?.requestId,
           launchingObjectId: state.launchingObjectId,
           // The shade's input region does not follow its drag.

@@ -24,6 +24,7 @@ import '../../widgets/edge_panel_layer.dart';
 import '../../widgets/shade/shade_progress.dart';
 import '../../widgets/shade/system_shade_layer.dart';
 import 'mobile_launcher_layer.dart';
+import 'mobile_popup_surface_layer.dart';
 import 'mobile_wallpaper_client.dart';
 import 'mobile_window_layers.dart';
 
@@ -148,6 +149,7 @@ class _MobileApplicationSceneState
                 ),
               ),
               const MobilePrimaryWindowLayer(),
+              const MobilePopupSurfaceLayer(),
               MobileAppDeckLayer(
                 backdrop: _wallpaperGlass,
                 onPresentationChanged: (active) =>

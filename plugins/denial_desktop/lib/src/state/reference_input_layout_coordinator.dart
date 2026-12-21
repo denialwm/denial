@@ -289,7 +289,22 @@ class ReferenceInputLayoutCoordinator {
     _publishInputLayout(
       viewSize: viewSize,
       shellRegions: shellRegions,
-      windows: inputRegions,
+      windows: <InputWindowRegion>[
+        // Clear of the apps' own popups, as on the desktop.
+        for (final popup in state.mobilePopupSurfaces)
+          InputWindowRegion(
+            window: popup,
+            surfaceId: popup.objectId,
+            rect: popup.geometry!.shift(
+              -_sceneOrigin - Offset(0, contentOffset),
+            ),
+            sourceRect: popup.contentCoordinateRect,
+            z: 1000000000,
+            hitTest: !appsMoving,
+            geometryLocked: true,
+          ),
+        ...inputRegions,
+      ],
       sharedWidgetRegions: homeWidgetsInteractive
           ? homeWidgetRegions.interactiveRegions
           : const <InputWidgetRegion>[],
