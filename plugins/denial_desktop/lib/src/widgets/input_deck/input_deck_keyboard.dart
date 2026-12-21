@@ -15,9 +15,12 @@ import 'input_deck_surface.dart';
 /// switching, and fcitx5 integration with the slide-in OSK, while using the
 /// deck's extra space for a number/function row and desktop side wings.
 class InputDeckKeyboard extends StatelessWidget {
-  const InputDeckKeyboard({required this.bridge, super.key});
+  const InputDeckKeyboard({required this.bridge, this.onTyped, super.key});
 
   final DenialBridge bridge;
+
+  /// Every key that types, but no shortcut.
+  final VoidCallback? onTyped;
 
   static const _padding = 10.0;
   static const _rowGap = 7.0;
@@ -35,7 +38,7 @@ class InputDeckKeyboard extends StatelessWidget {
       height - strip - 2 * _padding - 4 * _rowGap,
     );
     final row = innerHeight / _verticalRowUnits;
-    return 15.2 * (row * 1.15 + _keyGap) + 56.0;
+    return ShellOskPanel.deckColumns * (row * 1.45 + _keyGap) + 56.0;
   }
 
   @override
@@ -54,6 +57,7 @@ class InputDeckKeyboard extends StatelessWidget {
           child: ShellOskHost(
             presentation: ShellOskPresentation.deck,
             bridge: bridge,
+            onTyped: onTyped,
           ),
         ),
       ],

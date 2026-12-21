@@ -284,6 +284,12 @@ class ShellOskPanel extends StatefulWidget {
   /// desktop mode.
   final Widget? touchpad;
 
+  /// The input deck's keyboard, in letters: ten of them between a narrow
+  /// column of one key a row and the arrows.
+  static const _deckLeftColumns = 1.4;
+  static const _deckRightColumns = 2.6;
+  static const deckColumns = 10 + _deckLeftColumns + _deckRightColumns;
+
   @override
   State<ShellOskPanel> createState() => _ShellOskPanelState();
 }
@@ -1698,21 +1704,25 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
           topRow = shortcutRow ? _shortcutRow : null;
           topRowHeight = shortcutSpace - rowGap;
         }
-        final ({double keys, double side})? sides;
+        final ({double keys, double side, double? left})? sides;
         if (deckSides) {
           final inner = size.width - padding.horizontal;
           final wingGap = (keyGap * 2.5).clamp(10.0, 18.0);
-          final usable = math.max(0.0, inner - wingGap * 2);
-          final keysWidth = usable * (10.0 / 15.2);
-          final blockWidth = math.max(0.0, (usable - keysWidth) / 2);
+          final column =
+              math.max(0.0, inner - wingGap * 2) / ShellOskPanel.deckColumns;
           sides = (
-            keys: keysWidth,
-            side: math.max(0.0, (blockWidth - keyGap * 2) / 3),
+            keys: column * 10,
+            side: math.max(
+              0.0,
+              (column * ShellOskPanel._deckRightColumns - keyGap * 2) / 3,
+            ),
+            left: column * ShellOskPanel._deckLeftColumns,
           );
         } else if (atSides) {
           sides = (
             keys: math.min(view.shortestSide, size.width * 0.6),
             side: (rowHeight * 1.1).clamp(44.0, 76.0).toDouble(),
+            left: null,
           );
         } else {
           sides = null;
@@ -2351,7 +2361,8 @@ class _OskGeometry {
   /// rows are [sides].keys wide in the middle, and the shortcut keys stand
   /// in blocks three [sides].side keys wide at the edges, beside the two
   /// bottom rows: Esc and Tab over Ctrl and Alt on the left, the arrows as
-  /// an inverted T on the right.
+  /// an inverted T on the right. The input deck's left block holds one key a
+  /// row and is [sides].left wide.
   factory _OskGeometry.layout(
     List<_OskRowData> data, {
     required Size size,
@@ -2361,7 +2372,7 @@ class _OskGeometry {
     required double rowHeight,
     _OskRowData? topRow,
     double topRowHeight = 0,
-    ({double keys, double side})? sides,
+    ({double keys, double side, double? left})? sides,
     bool deckSides = false,
   }) {
     final count = data.length;
@@ -2374,16 +2385,17 @@ class _OskGeometry {
         List.generate(count, heightOf).fold(0.0, (sum, h) => sum + h);
     final inner = size.width - padding.horizontal;
     final block = sides == null ? 0.0 : sides.side * 3 + keyGap * 2;
+    final leftBlock = sides?.left ?? block;
     final keysWidth = sides == null
         ? inner
-        : math.min(sides.keys, inner - 2 * (block + keyGap * 2));
+        : math.min(sides.keys, inner - leftBlock - block - keyGap * 4);
     final keysLeft = sides == null
         ? padding.left
-        : padding.left + (inner - keysWidth) / 2;
+        : padding.left + leftBlock + (inner - keysWidth - leftBlock - block) / 2;
     // A touch between a side block and the rows goes to the nearer.
     final leftEdge = sides == null
         ? 0.0
-        : (padding.left + block + keysLeft) / 2;
+        : (padding.left + leftBlock + keysLeft) / 2;
     final rightEdge = sides == null
         ? size.width
         : (keysLeft + keysWidth + size.width - padding.right - block) / 2;
@@ -2430,7 +2442,7 @@ class _OskGeometry {
           _placeRow(
             leftKeys,
             left: padding.left,
-            width: block,
+            width: leftBlock,
             inset: 0,
             y: y,
             height: height,
@@ -2514,7 +2526,7 @@ class _OskGeometry {
             _placeRow(
               const [_escapeKey],
               left: padding.left,
-              width: block,
+              width: leftBlock,
               inset: 0,
               y: topY,
               height: topRowHeight,

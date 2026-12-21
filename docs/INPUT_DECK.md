@@ -17,9 +17,11 @@ and CPU/GPU charts are configurable. GPU charts show only available readings.
 Charts use the existing telemetry providers and subscribe only when displayed.
 
 The panel is arranged like a laptop: a slim strip with the charts and **Use as
-display**, the keyboard, and the touchpad directly below it. The keyboard keeps
-laptop key proportions on a 15-unit grid and centers itself instead of
-stretching keys on very wide displays; the touchpad width follows the keyboard.
+display**, the keyboard, and the touchpad directly below it. The keyboard is 14
+letters wide: ten for the letters, a narrow column with Esc, Tab, Ctrl, Alt and
+Super on the left and the arrows and navigation keys on the right. It fills a
+tablet's width and centers itself on very wide displays, where keys would get
+far wider than tall; the touchpad width follows the keyboard.
 The keyboard, touchpad and strip controls use the shell's panel material, so
 transparency mode, blur, glass, opacity and roundness follow Appearance.
 
@@ -31,11 +33,16 @@ transparency mode, blur, glass, opacity and roundness follow Appearance.
 - Double tap and hold drags. The left and right click zones along the
   touchpad's lower edge hold their buttons independently of touchpad taps, so a
   resting thumb and a moving finger drag, and both zones can chord.
-- Three- and four-finger swipes work across the entire input screen, including
-  the keyboard, charts, controls, wallpaper and touchpad. They use the existing
+- Three- and four-finger swipes work on the keyboard, charts, controls and
+  touchpad and on the wallpaper around them, but not where palms rest: the bare
+  screen on both sides of the touchpad and under it. They use the existing
   **Settings → Shortcuts** touchpad bindings and target the desktop under the
   pointer. Three-finger scrolling-layout gestures retain their continuous motion
   and end/cancel behavior.
+- A touch that lands on the touchpad within 300 ms of a typed key does nothing,
+  so a palm neither moves the pointer nor clicks. A finger that keeps moving
+  takes the pointer once the keys have rested. Modifiers and shortcuts are not
+  typing.
 - Keyboard contacts send balanced evdev press/release transitions. This includes
   modifiers, Super shortcuts, function/navigation keys and native repeat policy.
   Printable legends come from the active seat XKB layout and modifier state,
@@ -72,7 +79,10 @@ testing, so swipe detection does not depend on widget boundaries. Three or four
 contacts form a candidate; all participating fingers must move in a consistent
 direction before the shared touchpad recognizer can claim the sequence. Resting
 keyboard chords, a stationary modifier with one moving pad finger, and ordinary
-one/two-finger input continue normally. A fourth contact can promote a candidate
+one/two-finger input continue normally. The panel reports where palms rest with
+`palm_rests`, in its output's logical pixels. A contact that lands there is not
+part of any gesture: it completes no swipe, and one that stays down keeps none
+captured. A fourth contact can promote a candidate
 before recognition; after recognition, the gesture keeps its original identity.
 
 When a swipe wins, native code cancels its Flutter contacts, releases panel-owned
@@ -104,8 +114,8 @@ The display selector lists mapped touch outputs; only one can be reserved at a
 time. This does not invent a touchscreen capability for every connected monitor.
 
 The initial keyboard supplies an ISO-style desktop grid with XKB legends.
-Alternative geometries, language-specific extra keys, palm rejection using touch
-contact area, ordinary two-finger scroll inertia and an IME candidate strip are
+Alternative geometries, language-specific extra keys, palm rejection on the keys
+by touch contact area, ordinary two-finger scroll inertia and an IME candidate strip are
 future extensions. Ordinary XKB compose and input-method routing are retained.
 
 ## Why compositor routing

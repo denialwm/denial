@@ -10,6 +10,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import 'input_deck_surface.dart';
+import 'input_deck_typing.dart';
 
 /// A clickpad: the tracking surface above, left and right click zones along
 /// its lower edge. The zones hold their buttons independently of surface
@@ -18,10 +19,14 @@ class InputDeckTouchpad extends StatefulWidget {
   const InputDeckTouchpad({
     required this.bridge,
     required this.settings,
+    this.typing,
     super.key,
   });
   final DenialBridge bridge;
   final InputDeckSettings settings;
+
+  /// The keyboard above, where palms reach the touchpad while typing.
+  final InputDeckTyping? typing;
 
   @override
   State<InputDeckTouchpad> createState() => _InputDeckTouchpadState();
@@ -41,6 +46,58 @@ class _InputDeckTouchpadState extends State<InputDeckTouchpad>
     },
     button: (button, pressed) => widget.bridge.inputDeckButton(button, pressed),
   );
+
+  /// Touches that landed while typing, and when: palms, unless they start to
+  /// move once the keys have rested.
+  final _held = <int, (Duration, Offset)>{};
+
+  void _down(PointerDownEvent event) {
+    if (event.kind != PointerDeviceKind.touch) return;
+    if (widget.typing case final typing? when typing.active) {
+      _held[event.pointer] = (typing.now, event.localPosition);
+      return;
+    }
+    _begin(event);
+  }
+
+  void _begin(PointerEvent event) {
+    _contacts.down(event.pointer, event.localPosition);
+    _gestures.down(
+      event.pointer,
+      event.localPosition.dx,
+      event.localPosition.dy,
+      event.timeStamp,
+    );
+  }
+
+  void _move(PointerMoveEvent event) {
+    if (_held[event.pointer] case (final landed, final start)) {
+      if (!widget.typing!.releases(landed) ||
+          (event.localPosition - start).distance <= 8) {
+        return;
+      }
+      _held.remove(event.pointer);
+      _begin(event);
+      return;
+    }
+    _contacts.move(event.pointer, event.localPosition);
+    _gestures.move(
+      event.pointer,
+      event.localPosition.dx,
+      event.localPosition.dy,
+    );
+  }
+
+  void _end(PointerEvent event, {bool cancelled = false}) {
+    if (_held.remove(event.pointer) != null) return;
+    _contacts.up(event.pointer);
+    _gestures.up(event.pointer, event.timeStamp, cancelled: cancelled);
+  }
+
+  void _click(int button, bool pressed) {
+    if (pressed && (widget.typing?.active ?? false)) return;
+    widget.bridge.inputDeckButton(button, pressed, source: 1);
+  }
 
   @override
   void dispose() {
@@ -76,8 +133,7 @@ class _InputDeckTouchpadState extends State<InputDeckTouchpad>
                     Expanded(
                       child: _ClickZone(
                         label: l10n.inputDeckLeftClick,
-                        onTransition: (pressed) => widget.bridge
-                            .inputDeckButton(0x110, pressed, source: 1),
+                        onTransition: (pressed) => _click(0x110, pressed),
                       ),
                     ),
                     Padding(
@@ -90,8 +146,7 @@ class _InputDeckTouchpadState extends State<InputDeckTouchpad>
                     Expanded(
                       child: _ClickZone(
                         label: l10n.inputDeckRightClick,
-                        onTransition: (pressed) => widget.bridge
-                            .inputDeckButton(0x111, pressed, source: 1),
+                        onTransition: (pressed) => _click(0x111, pressed),
                       ),
                     ),
                   ],
@@ -108,32 +163,10 @@ class _InputDeckTouchpadState extends State<InputDeckTouchpad>
     label: context.l10n.inputDeckTouchpadHint,
     child: Listener(
       behavior: HitTestBehavior.opaque,
-      onPointerDown: (event) {
-        if (event.kind != PointerDeviceKind.touch) return;
-        _contacts.down(event.pointer, event.localPosition);
-        _gestures.down(
-          event.pointer,
-          event.localPosition.dx,
-          event.localPosition.dy,
-          event.timeStamp,
-        );
-      },
-      onPointerMove: (event) {
-        _contacts.move(event.pointer, event.localPosition);
-        _gestures.move(
-          event.pointer,
-          event.localPosition.dx,
-          event.localPosition.dy,
-        );
-      },
-      onPointerUp: (event) {
-        _contacts.up(event.pointer);
-        _gestures.up(event.pointer, event.timeStamp);
-      },
-      onPointerCancel: (event) {
-        _contacts.up(event.pointer);
-        _gestures.up(event.pointer, event.timeStamp, cancelled: true);
-      },
+      onPointerDown: _down,
+      onPointerMove: _move,
+      onPointerUp: _end,
+      onPointerCancel: (event) => _end(event, cancelled: true),
       child: ClipRect(
         child: RepaintBoundary(
           child: CustomPaint(

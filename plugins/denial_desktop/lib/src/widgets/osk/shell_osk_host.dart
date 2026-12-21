@@ -37,6 +37,7 @@ class ShellOskHost extends ConsumerStatefulWidget {
     this.onStripDragUpdate,
     this.onStripDragEnd,
     this.onStripDragCancel,
+    this.onTyped,
   });
 
   final ShellOskPresentation presentation;
@@ -47,6 +48,9 @@ class ShellOskHost extends ConsumerStatefulWidget {
   final ValueChanged<double>? onStripDragUpdate;
   final ValueChanged<double>? onStripDragEnd;
   final VoidCallback? onStripDragCancel;
+
+  /// Every key that types, but no shortcut.
+  final VoidCallback? onTyped;
 
   @override
   ConsumerState<ShellOskHost> createState() => _ShellOskHostState();
@@ -152,7 +156,10 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
       autocorrect: osk.autocorrect,
       showKeyPopup: osk.keyPopup,
       split: ref.watch(oskSplitProvider),
-      onKey: (intent) => sendShellOskIntent(activeBridge, intent),
+      onKey: (intent) {
+        if (!intent.ctrl && !intent.alt) widget.onTyped?.call();
+        sendShellOskIntent(activeBridge, intent);
+      },
       onSuperChanged: (pressed) {
         shell.noteKeyboardSuper(pressed);
         if (pressed) {
@@ -180,12 +187,15 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
         touchY: word.touchY,
         manualCapital: word.manualCapital,
       ),
-      onSwipe: (swipe) => activeBridge.requestSwipePrediction(
-        serial: swipe.serial,
-        x: swipe.x,
-        y: swipe.y,
-        milliseconds: swipe.milliseconds,
-      ),
+      onSwipe: (swipe) {
+        widget.onTyped?.call();
+        activeBridge.requestSwipePrediction(
+          serial: swipe.serial,
+          x: swipe.x,
+          y: swipe.y,
+          milliseconds: swipe.milliseconds,
+        );
+      },
       clipboardPreview: clipboardPreview,
       onPasteClipboard: clipboardPreview == null
           ? null

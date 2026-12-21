@@ -642,6 +642,15 @@ class DenialBridge {
       });
   void acknowledgeInputDeckContactCancelled(int device) =>
       _inputDeck.send({'kind': 'cancel_contact', 'device': device});
+
+  /// Where palms rest beside the deck's controls, on the deck's output.
+  /// Contacts that land there are no fingers of a swipe.
+  void setInputDeckPalmRests(List<Rect> areas) => _inputDeck.send({
+    'kind': 'palm_rests',
+    'areas': [
+      for (final area in areas) [area.left, area.top, area.right, area.bottom],
+    ],
+  });
   void releaseInputDeck() => _inputDeck.send({'kind': 'release'});
 
   void sendKeyboardText(String text) => _input.sendKeyboardText(text);
