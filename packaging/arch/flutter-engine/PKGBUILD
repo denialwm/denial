@@ -10,7 +10,14 @@ url='https://github.com/denialwm/denial'
 license=('BSD-3-Clause')
 depends=('fontconfig' 'glibc')
 _flutter_generation='3.50.3.denial1'
-provides=("denial-flutter-engine-abi=${_flutter_generation}")
+# The engine's Dart, as tools/read-denial-flutter-dart reads it from the
+# manifests. Apps built against the stock embedder API depend on this, not on
+# the generation: their compiled Dart only needs the same Dart.
+_flutter_dart='3.14.3'
+provides=(
+  "denial-flutter-engine-abi=${_flutter_generation}"
+  "denial-flutter-dart=${_flutter_dart}"
+)
 conflicts=('denial-flutter-engine-git')
 options=('!strip' '!debug')
 source_x86_64=('manifest.json')

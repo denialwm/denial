@@ -304,8 +304,26 @@ pkgver="${DENIAL_PACKAGE_VERSION}"
 epoch=1
 _flutter_generation=3.50.3.denial1
 
-provides=("denial-flutter-engine-abi=${_flutter_generation}")
+_flutter_dart=3.14.3
+
+provides=(
+  "denial-flutter-engine-abi=${_flutter_generation}"
+  "denial-flutter-dart=${_flutter_dart}"
+)
 ```
+
+`denial-flutter-dart` is the engine's Dart version, for Flutter apps that are
+not Denial. An app built with the stock Flutter SDK against the stock embedder
+API (`flutter_embedder.h`) runs on Denial's engine: Denial's additions to the
+embedder structures are optional, and its compiled Dart only needs the same
+Dart. Such an app depends on `denial-flutter-dart=X.Y.Z`, never on
+`denial-flutter-engine-abi`, so Denial's own engine changes install under it
+and only a Flutter update with a new Dart asks for its rebuild. Every format
+provides it (`denial-flutter-dart (= X.Y.Z)` in deb, `denial-flutter-dart =
+X.Y.Z` in rpm, `denial-flutter-dart=X.Y.Z` in apk), and
+`tools/read-denial-flutter-dart` reads it from the engine manifests. Raise it
+with the manifests' `dart_version` when the engine moves to a new Flutter; the
+package checks fail while a recipe names another.
 
 The build-only package advertises the matching AOT generation:
 

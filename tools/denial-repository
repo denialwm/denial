@@ -241,6 +241,10 @@ check_package_set() {
           'provides = denial-flutter-engine-abi=3.50.3.denial1' \
           <<<"$package_info" \
           || fail 'engine package does not provide the expected Flutter ABI'
+        grep -Fqx \
+          "provides = denial-flutter-dart=$("$ROOT/tools/read-denial-flutter-dart")" \
+          <<<"$package_info" \
+          || fail 'engine package does not provide its Dart version'
         engine_packages=$((engine_packages + 1))
         ;;
       denial)
@@ -432,6 +436,10 @@ for package in "${apk_inputs[@]}"; do
         'provides = denial-flutter-engine-abi-3.50.3.denial1' \
         <<<"$package_info" \
         || fail 'Alpine engine package has the wrong ABI capability'
+      grep -Fqx \
+        "provides = denial-flutter-dart=$("$ROOT/tools/read-denial-flutter-dart")" \
+        <<<"$package_info" \
+        || fail 'Alpine engine package does not provide its Dart version'
       ;;
     denial-plugin-manager)
       expected_filename="denial-plugin-manager-${release_version}-r1.apk"
