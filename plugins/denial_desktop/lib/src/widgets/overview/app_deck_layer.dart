@@ -4,6 +4,7 @@ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
@@ -186,8 +187,15 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   int? _pressingCardId;
 
   _RecentsDragSession? _dragSession;
+  _RecentsDropFlight? _dropFlight;
+  int _nextDropFlightId = 0;
   final _dragPointer = ValueNotifier<Offset>(Offset.zero);
   final _dragTarget = ValueNotifier<RecentsDropTarget>(const RecentsDropNone());
+  final _activePreviewRect = ValueNotifier<Rect>(Rect.zero);
+  Map<int, Rect> _windowLocalRects = const <int, Rect>{};
+  final Map<int, MobileSplitTileTransition> _tileTransitions =
+      <int, MobileSplitTileTransition>{};
+  int _transitionGeneration = 0;
   late final Ticker _autoScrollTicker = createTicker(_tickAutoScroll);
   Duration? _lastAutoScrollElapsed;
 
@@ -211,7 +219,12 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       ltr: Directionality.of(context) == TextDirection.ltr,
     );
     if (geometry != widget.deck.geometry) {
+      final sizeChanged = geometry.size != widget.deck.geometry.size;
       widget.deck.geometry = geometry;
+      if (sizeChanged && !geometry.isEmpty) {
+        _tileTransitions.clear();
+        _windowLocalRects = _computeWindowLocalRects(geometry.size);
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) => _update());
     }
   }
@@ -230,6 +243,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       _endRowDrag(null);
       _cancelPendingHold();
       _endDragSession(deferRelease: true);
+      _dropFlight = null;
     }
     if (cardsChanged || deckChanged) {
       _syncDeckState(notify: false);
@@ -252,8 +266,40 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     }
     _dragPointer.dispose();
     _dragTarget.dispose();
+    _activePreviewRect.dispose();
     _open.dispose();
     super.dispose();
+  }
+
+  static bool _rectNearlyEqual(Rect a, Rect b) =>
+      (a.left - b.left).abs() < 1.5 &&
+      (a.top - b.top).abs() < 1.5 &&
+      (a.right - b.right).abs() < 1.5 &&
+      (a.bottom - b.bottom).abs() < 1.5;
+
+  Map<int, Rect> _computeWindowLocalRects(Size viewSize) {
+    if (viewSize.isEmpty) return const <int, Rect>{};
+    final full = Offset.zero & viewSize;
+    final rects = <int, Rect>{};
+    for (final card in widget.cards) {
+      if (card.isSplit) {
+        rects.addAll(
+          localSplitTileRects(card.windows, widget.sceneOrigin, viewSize),
+        );
+      } else {
+        rects[card.primaryWindow.objectId] = full;
+      }
+    }
+    return rects;
+  }
+
+  DenialWindow? _findLiveWindow(int objectId) {
+    for (final card in widget.cards) {
+      for (final window in card.windows) {
+        if (window.objectId == objectId) return window;
+      }
+    }
+    return null;
   }
 
   void _indexCards() {
@@ -266,15 +312,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     if (_dragSession case final session?) {
       DenialWindow? liveWindow;
       if (session.detachedFromSplit) {
-        for (final card in widget.cards) {
-          for (final window in card.windows) {
-            if (window.objectId == session.draggedWindow.objectId) {
-              liveWindow = window;
-              break;
-            }
-          }
-          if (liveWindow != null) break;
-        }
+        liveWindow = _findLiveWindow(session.draggedWindow.objectId);
       } else {
         final source = _cards[session.sourceCard.id];
         if (source != null) {
@@ -291,6 +329,40 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       } else if (liveWindow != session.draggedWindow) {
         _dragSession = session.copyWith(draggedWindow: liveWindow);
       }
+    }
+    if (_dropFlight case final flight?) {
+      final liveWindow = _findLiveWindow(flight.window.objectId);
+      if (liveWindow == null) {
+        _dropFlight = null;
+      } else if (liveWindow != flight.window) {
+        _dropFlight = flight.copyWith(window: liveWindow);
+      }
+    }
+
+    final viewSize = widget.deck.geometry.size;
+    if (!viewSize.isEmpty) {
+      final nextLocalRects = _computeWindowLocalRects(viewSize);
+      final activeFlowIds = <int>{
+        ?_dragSession?.draggedWindow.objectId,
+        ?_dropFlight?.window.objectId,
+      };
+      for (final id in activeFlowIds) {
+        _tileTransitions.remove(id);
+      }
+      if (_windowLocalRects.isNotEmpty) {
+        for (final entry in nextLocalRects.entries) {
+          if (activeFlowIds.contains(entry.key)) continue;
+          final previous = _windowLocalRects[entry.key];
+          if (previous != null && !_rectNearlyEqual(previous, entry.value)) {
+            _tileTransitions[entry.key] = (
+              from: previous,
+              generation: ++_transitionGeneration,
+            );
+          }
+        }
+      }
+      _tileTransitions.removeWhere((id, _) => !nextLocalRects.containsKey(id));
+      _windowLocalRects = nextLocalRects;
     }
   }
 
@@ -504,7 +576,9 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     widget.onHoldActivated?.call();
     final geometry = widget.deck.geometry;
     final cardSize = geometry.card.size;
+    final cardPoseRect = _poses[card.id]?.value.rect ?? geometry.card;
     Size previewSize;
+    Rect startRect;
     if (card.isSplit && window.geometry != null) {
       final tileRect = window.geometry!.shift(-widget.sceneOrigin);
       final sx = cardSize.width / math.max(1.0, geometry.size.width);
@@ -513,19 +587,29 @@ class _AppDeckLayerState extends State<AppDeckLayer>
         (tileRect.width * sx).clamp(96.0, cardSize.width * 0.68),
         (tileRect.height * sy).clamp(96.0, cardSize.height * 0.68),
       );
+      startRect = projectScreenRectToCard(
+        tileRect,
+        cardPoseRect,
+        geometry.size,
+      );
     } else {
       previewSize = Size(cardSize.width * 0.60, cardSize.height * 0.60);
+      startRect = cardPoseRect;
     }
     final detachedFromSplit =
         card.isSplit && widget.onBeginLiftFromSplit != null;
     _dragPointer.value = _holdDownPosition;
     _dragTarget.value = const RecentsDropNone();
+    _activePreviewRect.value = startRect;
+    _tileTransitions.remove(window.objectId);
     setState(() {
+      _dropFlight = null;
       _pressingCardId = null;
       _dragSession = _RecentsDragSession(
         sourceCard: card,
         draggedWindow: window,
         previewSize: previewSize,
+        startRect: startRect,
         detachedFromSplit: detachedFromSplit,
       );
     });
@@ -647,7 +731,111 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   void _commitDragSession() {
     final session = _dragSession;
     final target = _dragTarget.value;
-    _endDragSession(committed: true);
+    final pointer = _dragPointer.value;
+    final geometry = widget.deck.geometry;
+    final fromRect = !_activePreviewRect.value.isEmpty
+        ? _activePreviewRect.value
+        : session == null
+        ? Rect.zero
+        : Rect.fromCenter(
+            center: pointer.translate(0.0, -16.0),
+            width: session.previewSize.width,
+            height: session.previewSize.height,
+          );
+    _RecentsDropFlight? flight;
+    if (session != null && !geometry.isEmpty && !fromRect.isEmpty) {
+      final startRadius = math.max(12.0, geometry.windowRadius * 0.78);
+      final cardSize = geometry.card.size;
+      switch (target) {
+        case RecentsDropJoinSplit(:final targetCard, :final highlightRect):
+          final targetCardRect = _poses[targetCard.id]?.value.rect;
+          Rect? normalizedInCard;
+          if (targetCardRect != null &&
+              targetCardRect.width > 0 &&
+              targetCardRect.height > 0) {
+            normalizedInCard = Rect.fromLTRB(
+              (highlightRect.left - targetCardRect.left) / targetCardRect.width,
+              (highlightRect.top - targetCardRect.top) / targetCardRect.height,
+              (highlightRect.right - targetCardRect.left) /
+                  targetCardRect.width,
+              (highlightRect.bottom - targetCardRect.top) /
+                  targetCardRect.height,
+            );
+          }
+          flight = _RecentsDropFlight(
+            id: ++_nextDropFlightId,
+            window: session.draggedWindow,
+            startRect: fromRect,
+            fallbackTargetRect: highlightRect,
+            targetCardId: targetCard.id,
+            normalizedInCard: normalizedInCard,
+            isSplitJoin: true,
+            startRadius: startRadius,
+            targetRadius: math.max(
+              8.0,
+              geometry.windowRadius *
+                  (cardSize.width / math.max(1.0, geometry.size.width)),
+            ),
+          );
+        case RecentsDropSeparate(
+          :final indicatorX,
+          :final indicatorTop,
+          :final indicatorHeight,
+        ):
+          final clampedX = indicatorX
+              .clamp(
+                cardSize.width / 2.0,
+                math.max(
+                  cardSize.width / 2.0,
+                  geometry.size.width - cardSize.width / 2.0,
+                ),
+              )
+              .toDouble();
+          flight = _RecentsDropFlight(
+            id: ++_nextDropFlightId,
+            window: session.draggedWindow,
+            startRect: fromRect,
+            fallbackTargetRect: Rect.fromCenter(
+              center: Offset(clampedX, indicatorTop + indicatorHeight / 2.0),
+              width: cardSize.width,
+              height: cardSize.height,
+            ),
+            targetCardId: session.draggedWindow.objectId,
+            isSplitJoin: false,
+            startRadius: startRadius,
+            targetRadius: geometry.windowRadius,
+          );
+        case RecentsDropReorder():
+          flight = _RecentsDropFlight(
+            id: ++_nextDropFlightId,
+            window: session.draggedWindow,
+            startRect: fromRect,
+            fallbackTargetRect:
+                _poses[session.sourceCard.id]?.value.rect ?? geometry.card,
+            targetCardId: session.sourceCard.id,
+            isSplitJoin: false,
+            startRadius: startRadius,
+            targetRadius: geometry.windowRadius,
+          );
+        case RecentsDropNone():
+          final targetId = session.detachedFromSplit
+              ? session.draggedWindow.objectId
+              : session.sourceCard.id;
+          flight = _RecentsDropFlight(
+            id: ++_nextDropFlightId,
+            window: session.draggedWindow,
+            startRect: fromRect,
+            fallbackTargetRect:
+                _poses[targetId]?.value.rect ?? session.startRect,
+            targetCardId: targetId,
+            isSplitJoin: false,
+            startRadius: startRadius,
+            targetRadius: geometry.windowRadius,
+          );
+      }
+      _tileTransitions.remove(session.draggedWindow.objectId);
+    }
+    _endDragSession(committed: true, nextFlight: flight);
     if (session == null) return;
     switch (target) {
       case RecentsDropJoinSplit(:final targetWindow, :final direction):
@@ -670,7 +858,49 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     }
   }
 
-  void _endDragSession({bool committed = false, bool deferRelease = false}) {
+  Rect _resolveDropFlightTargetRect(_RecentsDropFlight flight) {
+    final geometry = widget.deck.geometry;
+    if (flight.isSplitJoin) {
+      for (final card in _cards.values) {
+        if (card.isSplit && card.containsWindow(flight.window.objectId)) {
+          final pose = _poses[card.id]?.value;
+          final liveWindow =
+              card.windows
+                  .where((w) => w.objectId == flight.window.objectId)
+                  .firstOrNull ??
+              flight.window;
+          if (pose != null &&
+              !geometry.isEmpty &&
+              liveWindow.geometry != null) {
+            return projectScreenRectToCard(
+              liveWindow.geometry!.shift(-widget.sceneOrigin),
+              pose.rect,
+              geometry.size,
+            );
+          }
+        }
+      }
+      final targetPose = _poses[flight.targetCardId]?.value;
+      final normalized = flight.normalizedInCard;
+      if (targetPose != null && normalized != null) {
+        final r = targetPose.rect;
+        return Rect.fromLTRB(
+          r.left + normalized.left * r.width,
+          r.top + normalized.top * r.height,
+          r.left + normalized.right * r.width,
+          r.top + normalized.bottom * r.height,
+        );
+      }
+      return flight.fallbackTargetRect;
+    }
+    return _poses[flight.targetCardId]?.value.rect ?? flight.fallbackTargetRect;
+  }
+
+  void _endDragSession({
+    bool committed = false,
+    bool deferRelease = false,
+    _RecentsDropFlight? nextFlight,
+  }) {
     final abandoned = !committed ? _dragSession : null;
     _stopAutoScroll();
     _holdTimer?.cancel();
@@ -687,15 +917,21 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       );
     }
     _dragTarget.value = const RecentsDropNone();
-    if (_dragSession != null || _pressingCardId != null) {
+    if (_dragSession != null || _pressingCardId != null || nextFlight != null) {
       if (mounted) {
         setState(() {
           _dragSession = null;
           _pressingCardId = null;
+          if (nextFlight != null) {
+            _dropFlight = nextFlight;
+          }
         });
       } else {
         _dragSession = null;
         _pressingCardId = null;
+        if (nextFlight != null) {
+          _dropFlight = nextFlight;
+        }
       }
     }
     if (abandoned != null && abandoned.detachedFromSplit) {
@@ -807,6 +1043,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     final geometry = deck.geometry;
     final interactive = widget.recents;
     final dragSession = _dragSession;
+    final dropFlight = _dropFlight;
     return Positioned.fill(
       child: IgnorePointer(
         ignoring: !interactive,
@@ -874,17 +1111,36 @@ class _AppDeckLayerState extends State<AppDeckLayer>
                               !dragSession.detachedFromSplit &&
                               !card.isSplit &&
                               dragSession.sourceCard.id == id,
-                          liftedLocalFlutter:
-                              dragSession != null &&
-                              !dragSession.detachedFromSplit &&
+                          hiddenByDropFlight:
+                              dropFlight != null &&
+                              !dropFlight.isSplitJoin &&
                               !card.isSplit &&
-                              dragSession.sourceCard.id == id &&
-                              card.primaryWindow.isLocalFlutter,
+                              dropFlight.targetCardId == id,
+                          liftedLocalFlutter:
+                              !card.isSplit &&
+                              card.primaryWindow.isLocalFlutter &&
+                              ((dragSession != null &&
+                                      !dragSession.detachedFromSplit &&
+                                      dragSession.sourceCard.id == id) ||
+                                  (dropFlight != null &&
+                                      !dropFlight.isSplitJoin &&
+                                      dropFlight.targetCardId == id)),
                           hiddenTileWindowId:
                               dragSession != null &&
                                   card.isSplit &&
                                   dragSession.sourceCard.id == id
                               ? dragSession.draggedWindow.objectId
+                              : (dropFlight != null &&
+                                    dropFlight.isSplitJoin &&
+                                    card.isSplit &&
+                                    card.containsWindow(
+                                      dropFlight.window.objectId,
+                                    ))
+                              ? dropFlight.window.objectId
+                              : null,
+                          tileTransitions: _tileTransitions,
+                          standaloneTransition: !card.isSplit
+                              ? _tileTransitions[card.primaryWindow.objectId]
                               : null,
                           onOpen: widget.onOpenCard,
                           onLeaving: widget.onLeaveCard,
@@ -902,10 +1158,25 @@ class _AppDeckLayerState extends State<AppDeckLayer>
                     _RecentsDraggedPreview(
                       session: dragSession,
                       pointerListenable: _dragPointer,
+                      activeRectOut: _activePreviewRect,
                       windowsOver: widget.windowsOver,
                       radius: geometry.windowRadius,
                     ),
                   ],
+                  if (dropFlight != null)
+                    _RecentsDropFlightOverlay(
+                      key: ValueKey<int>(dropFlight.id),
+                      flight: dropFlight,
+                      deck: deck,
+                      windowsOver: widget.windowsOver,
+                      resolveTargetRect: () =>
+                          _resolveDropFlightTargetRect(dropFlight),
+                      onComplete: () {
+                        if (mounted && _dropFlight?.id == dropFlight.id) {
+                          setState(() => _dropFlight = null);
+                        }
+                      },
+                    ),
                 ],
               ),
             ),
@@ -921,12 +1192,14 @@ class _RecentsDragSession {
     required this.sourceCard,
     required this.draggedWindow,
     required this.previewSize,
+    required this.startRect,
     this.detachedFromSplit = false,
   });
 
   final MobileDeckCard sourceCard;
   final DenialWindow draggedWindow;
   final Size previewSize;
+  final Rect startRect;
   final bool detachedFromSplit;
 
   _RecentsDragSession copyWith({DenialWindow? draggedWindow}) =>
@@ -934,12 +1207,49 @@ class _RecentsDragSession {
         sourceCard: sourceCard,
         draggedWindow: draggedWindow ?? this.draggedWindow,
         previewSize: previewSize,
+        startRect: startRect,
         detachedFromSplit: detachedFromSplit,
       );
 }
 
-/// Visual highlight for split join zones and reorder/separate insertion bars.
-class _RecentsDropOverlay extends StatelessWidget {
+class _RecentsDropFlight {
+  const _RecentsDropFlight({
+    required this.id,
+    required this.window,
+    required this.startRect,
+    required this.fallbackTargetRect,
+    required this.targetCardId,
+    this.normalizedInCard,
+    required this.isSplitJoin,
+    required this.startRadius,
+    required this.targetRadius,
+  });
+
+  final int id;
+  final DenialWindow window;
+  final Rect startRect;
+  final Rect fallbackTargetRect;
+  final int targetCardId;
+  final Rect? normalizedInCard;
+  final bool isSplitJoin;
+  final double startRadius;
+  final double targetRadius;
+
+  _RecentsDropFlight copyWith({DenialWindow? window}) => _RecentsDropFlight(
+    id: id,
+    window: window ?? this.window,
+    startRect: startRect,
+    fallbackTargetRect: fallbackTargetRect,
+    targetCardId: targetCardId,
+    normalizedInCard: normalizedInCard,
+    isSplitJoin: isSplitJoin,
+    startRadius: startRadius,
+    targetRadius: targetRadius,
+  );
+}
+
+/// Animated visual highlight for split join zones and reorder/separate bars.
+class _RecentsDropOverlay extends StatefulWidget {
   const _RecentsDropOverlay({
     required this.targetListenable,
     required this.cardRadius,
@@ -949,26 +1259,141 @@ class _RecentsDropOverlay extends StatelessWidget {
   final double cardRadius;
 
   @override
+  State<_RecentsDropOverlay> createState() => _RecentsDropOverlayState();
+}
+
+class _RecentsDropOverlayState extends State<_RecentsDropOverlay>
+    with TickerProviderStateMixin {
+  late final motor.MotionController<Rect> _joinRect =
+      motor.MotionController<Rect>(
+        motion: ShellSprings.appStrip,
+        vsync: this,
+        converter: const RectCenterSizeConverter(),
+        initialValue: Rect.zero,
+      );
+  late final motor.SingleMotionController _joinFade =
+      motor.SingleMotionController(
+        motion: ShellSprings.contentFade,
+        vsync: this,
+        initialValue: 0.0,
+      );
+  late final motor.SingleMotionController _barX = motor.SingleMotionController(
+    motion: ShellSprings.appStrip,
+    vsync: this,
+    initialValue: 0.0,
+  );
+  late final motor.SingleMotionController _barFade =
+      motor.SingleMotionController(
+        motion: ShellSprings.contentFade,
+        vsync: this,
+        initialValue: 0.0,
+      );
+
+  bool _hasJoinRect = false;
+  DenialSplitDirection _joinDirection = DenialSplitDirection.right;
+  bool _hasBar = false;
+  double _barTop = 0.0;
+  double _barHeight = 64.0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.targetListenable.addListener(_onTargetChanged);
+    _onTargetChanged();
+  }
+
+  @override
+  void didUpdateWidget(covariant _RecentsDropOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.targetListenable != widget.targetListenable) {
+      oldWidget.targetListenable.removeListener(_onTargetChanged);
+      widget.targetListenable.addListener(_onTargetChanged);
+      _onTargetChanged();
+    }
+  }
+
+  void _onTargetChanged() {
+    final target = widget.targetListenable.value;
+    switch (target) {
+      case RecentsDropJoinSplit(:final highlightRect, :final direction):
+        _joinDirection = direction;
+        final deflated = highlightRect.deflate(4.0);
+        if (!_hasJoinRect || _joinFade.value <= 0.05) {
+          _hasJoinRect = true;
+          _joinRect.value = deflated;
+        } else {
+          _joinRect.animateTo(deflated);
+        }
+        _joinFade.animateTo(1.0);
+        _barFade.animateTo(0.0);
+      case RecentsDropSeparate(
+            :final indicatorX,
+            :final indicatorTop,
+            :final indicatorHeight,
+          ) ||
+          RecentsDropReorder(
+            :final indicatorX,
+            :final indicatorTop,
+            :final indicatorHeight,
+          ):
+        _barTop = indicatorTop;
+        _barHeight = indicatorHeight;
+        if (!_hasBar || _barFade.value <= 0.05) {
+          _hasBar = true;
+          _barX.value = indicatorX;
+        } else {
+          _barX.animateTo(indicatorX);
+        }
+        _barFade.animateTo(1.0);
+        _joinFade.animateTo(0.0);
+      case RecentsDropNone():
+        _joinFade.animateTo(0.0);
+        _barFade.animateTo(0.0);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.targetListenable.removeListener(_onTargetChanged);
+    _joinRect.dispose();
+    _joinFade.dispose();
+    _barX.dispose();
+    _barFade.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final accent = context.shellTheme.accent;
     final colors = context.shellColors;
+    final listenable = Listenable.merge([
+      _joinRect,
+      _joinFade,
+      _barX,
+      _barFade,
+    ]);
     return IgnorePointer(
-      child: ValueListenableBuilder<RecentsDropTarget>(
-        valueListenable: targetListenable,
-        builder: (context, target, _) {
-          return switch (target) {
-            RecentsDropNone() => const SizedBox.shrink(),
-            RecentsDropJoinSplit(:final highlightRect, :final direction) =>
-              Stack(
-                fit: StackFit.expand,
-                children: [
-                  Positioned.fromRect(
-                    rect: highlightRect.deflate(4.0),
+      child: AnimatedBuilder(
+        animation: listenable,
+        builder: (context, _) {
+          final joinAlpha = _joinFade.value.clamp(0.0, 1.0);
+          final barAlpha = _barFade.value.clamp(0.0, 1.0);
+          if (joinAlpha <= 0.005 && barAlpha <= 0.005) {
+            return const SizedBox.shrink();
+          }
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              if (joinAlpha > 0.005 && !_joinRect.value.isEmpty)
+                Positioned.fromRect(
+                  rect: _joinRect.value,
+                  child: Opacity(
+                    opacity: joinAlpha,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         color: accent.withValues(alpha: 0.24),
                         borderRadius: BorderRadius.circular(
-                          math.max(12.0, cardRadius * 0.72),
+                          math.max(12.0, widget.cardRadius * 0.72),
                         ),
                         border: Border.all(
                           color: accent.withValues(alpha: 0.92),
@@ -976,162 +1401,358 @@ class _RecentsDropOverlay extends StatelessWidget {
                         ),
                       ),
                       child: Center(
-                        child: Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: colors.surfaceContainerHigh.withValues(
-                              alpha: 0.88,
+                        child: Transform.scale(
+                          scale: lerpDouble(0.82, 1.0, joinAlpha)!,
+                          child: Container(
+                            width: 44,
+                            height: 44,
+                            decoration: BoxDecoration(
+                              color: colors.surfaceContainerHigh.withValues(
+                                alpha: 0.88,
+                              ),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: accent.withValues(alpha: 0.75),
+                                width: 1.5,
+                              ),
                             ),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: accent.withValues(alpha: 0.75),
-                              width: 1.5,
+                            child: Icon(
+                              _joinDirection == DenialSplitDirection.left ||
+                                      _joinDirection ==
+                                          DenialSplitDirection.right
+                                  ? Icons.vertical_split_rounded
+                                  : Icons.horizontal_split_rounded,
+                              size: 22,
+                              color: colors.textPrimary,
                             ),
-                          ),
-                          child: Icon(
-                            direction == DenialSplitDirection.left ||
-                                    direction == DenialSplitDirection.right
-                                ? Icons.vertical_split_rounded
-                                : Icons.horizontal_split_rounded,
-                            size: 22,
-                            color: colors.textPrimary,
                           ),
                         ),
                       ),
                     ),
                   ),
-                ],
-              ),
-            RecentsDropSeparate(
-              :final indicatorX,
-              :final indicatorTop,
-              :final indicatorHeight,
-            ) ||
-            RecentsDropReorder(
-              :final indicatorX,
-              :final indicatorTop,
-              :final indicatorHeight,
-            ) => Stack(
-              fit: StackFit.expand,
-              children: [
+                ),
+              if (barAlpha > 0.005)
                 Positioned(
-                  left: indicatorX - 3.0,
-                  top: indicatorTop + 16.0,
+                  left: _barX.value - 3.0,
+                  top: _barTop + 16.0,
                   width: 6.0,
-                  height: math.max(32.0, indicatorHeight - 32.0),
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: accent,
-                      borderRadius: BorderRadius.circular(3.0),
-                      boxShadow: [
-                        BoxShadow(
-                          color: accent.withValues(alpha: 0.65),
-                          blurRadius: 12.0,
-                          spreadRadius: 1.0,
-                        ),
-                      ],
+                  height: math.max(32.0, _barHeight - 32.0),
+                  child: Opacity(
+                    opacity: barAlpha,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: accent,
+                        borderRadius: BorderRadius.circular(3.0),
+                        boxShadow: [
+                          BoxShadow(
+                            color: accent.withValues(alpha: 0.65),
+                            blurRadius: 12.0,
+                            spreadRadius: 1.0,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ],
-            ),
-          };
+            ],
+          );
         },
       ),
     );
   }
 }
 
-/// Floating lifted preview that tracks the finger smoothly after the 500ms hold.
-class _RecentsDraggedPreview extends StatelessWidget {
+/// Floating lifted preview that springs smoothly off its card/tile on pickup
+/// and tracks the finger at 120 Hz.
+class _RecentsDraggedPreview extends StatefulWidget {
   const _RecentsDraggedPreview({
     required this.session,
     required this.pointerListenable,
+    required this.activeRectOut,
     required this.windowsOver,
     required this.radius,
   });
 
   final _RecentsDragSession session;
   final ValueListenable<Offset> pointerListenable;
+  final ValueNotifier<Rect> activeRectOut;
   final Map<int, List<DenialWindow>> windowsOver;
   final double radius;
+
+  @override
+  State<_RecentsDraggedPreview> createState() => _RecentsDraggedPreviewState();
+}
+
+class _RecentsDraggedPreviewState extends State<_RecentsDraggedPreview>
+    with SingleTickerProviderStateMixin {
+  late final motor.SingleMotionController _pickup =
+      motor.SingleMotionController(
+        motion: ShellSprings.appOpen,
+        vsync: this,
+        initialValue: 0.0,
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    _pickup.animateTo(1.0);
+  }
+
+  @override
+  void dispose() {
+    _pickup.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = context.shellTheme;
     final colors = context.shellColors;
-    final previewRadius = math.max(12.0, radius * 0.78);
-    final borderRadius = BorderRadius.circular(previewRadius);
-    final window = session.draggedWindow;
-    final over = windowsOver[window.objectId] ?? const <DenialWindow>[];
+    final startRadius = widget.radius;
+    final liftedRadius = math.max(12.0, widget.radius * 0.78);
+    final window = widget.session.draggedWindow;
+    final over = widget.windowsOver[window.objectId] ?? const <DenialWindow>[];
     final contentPadding = window.inSplitGroup
         ? EdgeInsets.zero
         : const EdgeInsets.only(top: ReferenceShellMetrics.statusBarHeight);
+    final size = widget.session.previewSize;
 
-    final preview = RepaintBoundary(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: borderRadius,
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x66000000),
-              blurRadius: 28.0,
-              spreadRadius: 2.0,
-              offset: Offset(0, 12),
-            ),
-          ],
-        ),
-        child: ClipRRect(
-          borderRadius: borderRadius,
-          child: Stack(
+    final listenable = Listenable.merge([widget.pointerListenable, _pickup]);
+    return IgnorePointer(
+      child: AnimatedBuilder(
+        animation: listenable,
+        builder: (context, _) {
+          final t = _pickup.value;
+          final clampedT = t.clamp(0.0, 1.0);
+          final pointer = widget.pointerListenable.value;
+          final targetRect = Rect.fromCenter(
+            center: pointer.translate(0.0, -16.0),
+            width: size.width,
+            height: size.height,
+          );
+          final rect = Rect.lerp(widget.session.startRect, targetRect, t)!;
+          widget.activeRectOut.value = rect;
+          final currentRadius = lerpDouble(
+            startRadius,
+            liftedRadius,
+            clampedT,
+          )!;
+          final borderRadius = BorderRadius.circular(currentRadius);
+          return Stack(
             fit: StackFit.expand,
             children: [
-              WindowContentRect(
-                window: window,
-                borderRadius: borderRadius,
-                contentPadding: contentPadding,
-              ),
-              for (final child in over)
-                WindowContentRect(
-                  window: child,
-                  borderRadius: borderRadius,
-                  applyBackdrop: false,
-                  contentPadding: contentPadding,
-                ),
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  borderRadius: borderRadius,
-                  border: Border.all(
-                    color: theme.accent.withValues(alpha: 0.72),
-                    width: 2.0,
+              Positioned.fromRect(
+                rect: rect,
+                child: RepaintBoundary(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: borderRadius,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Color.fromRGBO(0, 0, 0, 0.40 * clampedT),
+                          blurRadius: 28.0 * clampedT,
+                          spreadRadius: 2.0 * clampedT,
+                          offset: Offset(0, 12.0 * clampedT),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: borderRadius,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          WindowContentRect(
+                            window: window,
+                            borderRadius: borderRadius,
+                            contentPadding: contentPadding,
+                          ),
+                          for (final child in over)
+                            WindowContentRect(
+                              window: child,
+                              borderRadius: borderRadius,
+                              applyBackdrop: false,
+                              contentPadding: contentPadding,
+                            ),
+                          DecoratedBox(
+                            decoration: BoxDecoration(
+                              borderRadius: borderRadius,
+                              border: Border.all(
+                                color: theme.accent.withValues(
+                                  alpha: 0.72 * clampedT,
+                                ),
+                                width: 2.0,
+                              ),
+                              color: colors.surfaceContainerHigh.withValues(
+                                alpha: 0.04 * clampedT,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                  color: colors.surfaceContainerHigh.withValues(alpha: 0.04),
                 ),
               ),
             ],
-          ),
-        ),
+          );
+        },
       ),
     );
+  }
+}
 
-    final size = session.previewSize;
+/// Spring flight carrying a released Recents preview smoothly from under the
+/// finger into its landing split half or standalone card slot.
+class _RecentsDropFlightOverlay extends StatefulWidget {
+  const _RecentsDropFlightOverlay({
+    super.key,
+    required this.flight,
+    required this.deck,
+    required this.windowsOver,
+    required this.resolveTargetRect,
+    required this.onComplete,
+  });
+
+  final _RecentsDropFlight flight;
+  final AppDeck deck;
+  final Map<int, List<DenialWindow>> windowsOver;
+  final Rect Function() resolveTargetRect;
+  final VoidCallback onComplete;
+
+  @override
+  State<_RecentsDropFlightOverlay> createState() =>
+      _RecentsDropFlightOverlayState();
+}
+
+class _RecentsDropFlightOverlayState extends State<_RecentsDropFlightOverlay>
+    with SingleTickerProviderStateMixin {
+  late final motor.SingleMotionController _motion =
+      motor.SingleMotionController(
+        motion: ShellSprings.appStrip,
+        vsync: this,
+        initialValue: 0.0,
+      );
+  bool _completed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _motion.addStatusListener(_onStatus);
+    _motion.addListener(_checkDone);
+    _motion.animateTo(1.0);
+  }
+
+  void _onStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) {
+      _finish();
+    }
+  }
+
+  void _checkDone() {
+    if (!_completed && _motion.value >= 0.995 && !_motion.isAnimating) {
+      _finish();
+    }
+  }
+
+  void _finish() {
+    if (_completed) return;
+    _completed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onComplete();
+    });
+  }
+
+  @override
+  void dispose() {
+    _motion.removeStatusListener(_onStatus);
+    _motion.removeListener(_checkDone);
+    _motion.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.shellTheme;
+    final flight = widget.flight;
+    final window = flight.window;
+    final over = widget.windowsOver[window.objectId] ?? const <DenialWindow>[];
+    final contentPadding = window.inSplitGroup
+        ? EdgeInsets.zero
+        : const EdgeInsets.only(top: ReferenceShellMetrics.statusBarHeight);
+    final listenable = Listenable.merge([_motion, widget.deck]);
+
     return IgnorePointer(
-      child: ValueListenableBuilder<Offset>(
-        valueListenable: pointerListenable,
-        builder: (context, pointer, child) => Stack(
-          fit: StackFit.expand,
-          children: [
-            Positioned(
-              left: pointer.dx - size.width / 2.0,
-              top: pointer.dy - size.height / 2.0 - 16.0,
-              width: size.width,
-              height: size.height,
-              child: child!,
-            ),
-          ],
-        ),
-        child: preview,
+      child: AnimatedBuilder(
+        animation: listenable,
+        builder: (context, _) {
+          final t = _motion.value;
+          final clampedT = t.clamp(0.0, 1.0);
+          final targetRect = widget.resolveTargetRect();
+          final rect = Rect.lerp(flight.startRect, targetRect, t)!;
+          final currentRadius = lerpDouble(
+            flight.startRadius,
+            flight.targetRadius,
+            clampedT,
+          )!;
+          final borderRadius = BorderRadius.circular(currentRadius);
+          final chromeFade = (1.0 - clampedT).clamp(0.0, 1.0);
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned.fromRect(
+                rect: rect,
+                child: RepaintBoundary(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: borderRadius,
+                      boxShadow: [
+                        if (chromeFade > 0.01)
+                          BoxShadow(
+                            color: Color.fromRGBO(0, 0, 0, 0.40 * chromeFade),
+                            blurRadius: 28.0 * chromeFade,
+                            spreadRadius: 2.0 * chromeFade,
+                            offset: Offset(0, 12.0 * chromeFade),
+                          ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: borderRadius,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          WindowContentRect(
+                            window: window,
+                            borderRadius: borderRadius,
+                            contentPadding: contentPadding,
+                          ),
+                          for (final child in over)
+                            WindowContentRect(
+                              window: child,
+                              borderRadius: borderRadius,
+                              applyBackdrop: false,
+                              contentPadding: contentPadding,
+                            ),
+                          if (chromeFade > 0.01)
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                borderRadius: borderRadius,
+                                border: Border.all(
+                                  color: theme.accent.withValues(
+                                    alpha: 0.72 * chromeFade,
+                                  ),
+                                  width: 2.0,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1151,8 +1772,11 @@ class _DeckCard extends StatefulWidget {
     required this.dragActive,
     required this.pressing,
     required this.dimmedSource,
+    required this.hiddenByDropFlight,
     required this.liftedLocalFlutter,
     required this.hiddenTileWindowId,
+    required this.tileTransitions,
+    required this.standaloneTransition,
     required this.onOpen,
     required this.onLeaving,
     required this.onDismissed,
@@ -1171,8 +1795,11 @@ class _DeckCard extends StatefulWidget {
   final bool dragActive;
   final bool pressing;
   final bool dimmedSource;
+  final bool hiddenByDropFlight;
   final bool liftedLocalFlutter;
   final int? hiddenTileWindowId;
+  final Map<int, MobileSplitTileTransition> tileTransitions;
+  final MobileSplitTileTransition? standaloneTransition;
   final void Function(MobileDeckCard card, {DenialWindow? tappedWindow}) onOpen;
 
   /// The card was thrown away: the row may close over it at once.
@@ -1186,8 +1813,7 @@ class _DeckCard extends StatefulWidget {
   State<_DeckCard> createState() => _DeckCardState();
 }
 
-class _DeckCardState extends State<_DeckCard>
-    with SingleTickerProviderStateMixin {
+class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
   // Android 16 TaskViewDismissTouchController: half the off-screen travel,
   // 25dp undershoot, and BaseSwipeDetector's 1dp/ms release threshold.
   static const double _downwardRubberBandLimit = 25.0;
@@ -1200,7 +1826,10 @@ class _DeckCardState extends State<_DeckCard>
 
   /// How far the card is thrown up, in logical pixels, negative upward.
   late final motor.SingleMotionController _throw;
+  late final motor.SingleMotionController _expand;
   late final _CardPose _pose;
+  Rect? _expandFromRect;
+  int? _appliedStandaloneGeneration;
   double _drag = 0;
   double _exit = -double.maxFinite;
   bool _leaving = false;
@@ -1214,7 +1843,34 @@ class _DeckCardState extends State<_DeckCard>
       vsync: this,
       initialValue: 0,
     )..addListener(_checkGone);
+    _expand = motor.SingleMotionController(
+      motion: ShellSprings.appStrip,
+      vsync: this,
+      initialValue: 1.0,
+    )..addStatusListener(_onExpandStatus);
     _pose = _CardPose(widget.pose, _throw);
+    _maybeStartStandaloneExpand();
+  }
+
+  void _onExpandStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed &&
+        _expandFromRect != null &&
+        mounted) {
+      setState(() => _expandFromRect = null);
+    }
+  }
+
+  void _maybeStartStandaloneExpand() {
+    if (widget.card.isSplit || widget.hiddenByDropFlight) return;
+    final transition = widget.standaloneTransition;
+    if (transition == null ||
+        transition.generation == _appliedStandaloneGeneration) {
+      return;
+    }
+    _appliedStandaloneGeneration = transition.generation;
+    _expandFromRect = transition.from;
+    _expand.value = 0.0;
+    _expand.animateTo(1.0);
   }
 
   @override
@@ -1223,6 +1879,13 @@ class _DeckCardState extends State<_DeckCard>
     if (widget.pose != oldWidget.pose) _pose.base = widget.pose;
     if (widget.dragActive && !oldWidget.dragActive && !_leaving) {
       _settleBack();
+    }
+    if (widget.hiddenByDropFlight && _expandFromRect != null) {
+      _expandFromRect = null;
+      _expand.stop(canceled: true);
+      _expand.value = 1.0;
+    } else {
+      _maybeStartStandaloneExpand();
     }
   }
 
@@ -1235,6 +1898,8 @@ class _DeckCardState extends State<_DeckCard>
       WidgetsBinding.instance.addPostFrameCallback((_) => close(card));
     }
     _pose.dispose();
+    _expand.removeStatusListener(_onExpandStatus);
+    _expand.dispose();
     _throw.dispose();
     super.dispose();
   }
@@ -1335,9 +2000,13 @@ class _DeckCardState extends State<_DeckCard>
   Widget _buildCardContent() {
     final card = widget.card;
     if (widget.liftedLocalFlutter) {
-      return ColoredBox(
-        color: context.shellColors.surfaceContainerHigh.withValues(alpha: 0.25),
-      );
+      return widget.hiddenByDropFlight
+          ? const SizedBox.shrink()
+          : ColoredBox(
+              color: context.shellColors.surfaceContainerHigh.withValues(
+                alpha: 0.25,
+              ),
+            );
     }
     if (card.isSplit) {
       return MobileSplitCompositeSurface(
@@ -1347,17 +2016,14 @@ class _DeckCardState extends State<_DeckCard>
         sceneOrigin: widget.sceneOrigin,
         viewSize: widget.viewSize,
         hiddenWindowId: widget.hiddenTileWindowId,
+        animateLayout: true,
+        tileTransitions: widget.tileTransitions,
       );
     }
     final primary = card.primaryWindow;
     final over = widget.windowsOver[primary.objectId] ?? const <DenialWindow>[];
-    return over.isEmpty
-        ? WindowSurface(
-            window: primary,
-            contentPadding: const EdgeInsets.only(
-              top: ReferenceShellMetrics.statusBarHeight,
-            ),
-          )
+    Widget buildStandalone(EdgeInsets contentPadding) => over.isEmpty
+        ? WindowSurface(window: primary, contentPadding: contentPadding)
         : Stack(
             fit: StackFit.expand,
             children: [
@@ -1367,12 +2033,46 @@ class _DeckCardState extends State<_DeckCard>
                   window: window,
                   // Glass would hide the app beneath.
                   applyBackdrop: window == primary,
-                  contentPadding: const EdgeInsets.only(
-                    top: ReferenceShellMetrics.statusBarHeight,
-                  ),
+                  contentPadding: contentPadding,
                 ),
             ],
           );
+
+    final fromRect = _expandFromRect;
+    if (fromRect != null && !widget.viewSize.isEmpty) {
+      final full = Offset.zero & widget.viewSize;
+      final splitRadius = context.shellTheme.windowRadius;
+      return AnimatedBuilder(
+        animation: _expand,
+        builder: (context, _) {
+          final t = _expand.value;
+          final clampedT = t.clamp(0.0, 1.0);
+          final rect = Rect.lerp(fromRect, full, t)!;
+          final radius = lerpDouble(splitRadius, 0.0, clampedT)!;
+          final padding = EdgeInsets.only(
+            top: ReferenceShellMetrics.statusBarHeight * clampedT,
+          );
+          final surface = buildStandalone(padding);
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned.fromRect(
+                rect: rect,
+                child: radius > 0.5
+                    ? ClipRRect(
+                        borderRadius: BorderRadius.circular(radius),
+                        child: surface,
+                      )
+                    : surface,
+              ),
+            ],
+          );
+        },
+      );
+    }
+    return buildStandalone(
+      const EdgeInsets.only(top: ReferenceShellMetrics.statusBarHeight),
+    );
   }
 
   @override
@@ -1389,15 +2089,18 @@ class _DeckCardState extends State<_DeckCard>
         child: _buildCardContent(),
       ),
     );
+    final surfaceOpacity = widget.hiddenByDropFlight
+        ? 0.0
+        : (widget.dimmedSource ? 0.28 : 1.0);
     return Stack(
       fit: StackFit.expand,
       children: [
         IgnorePointer(
           child: WindowBackdropMotion(
             motion: _pose,
-            child: widget.dimmedSource
-                ? Opacity(opacity: 0.28, child: cardSurface)
-                : cardSurface,
+            child: surfaceOpacity >= 0.999
+                ? cardSurface
+                : Opacity(opacity: surfaceOpacity, child: cardSurface),
           ),
         ),
         if (labelOpacity != null)
@@ -1413,7 +2116,9 @@ class _DeckCardState extends State<_DeckCard>
                 child: FadeTransition(
                   opacity: labelOpacity,
                   child: Opacity(
-                    opacity: widget.dimmedSource ? 0.35 : 1.0,
+                    opacity: widget.hiddenByDropFlight
+                        ? 0.0
+                        : (widget.dimmedSource ? 0.35 : 1.0),
                     child: OverviewCardLabel(
                       window: card.primaryWindow,
                       splitWindows: card.isSplit

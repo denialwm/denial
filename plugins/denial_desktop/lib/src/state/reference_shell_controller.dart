@@ -130,6 +130,9 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   /// split card restores focus to the pane the user last interacted with.
   final Map<int, int> _lastFocusedInSplit = <int, int>{};
 
+  /// Returns the objectId of the pane the user last focused inside [groupId].
+  int? lastFocusedWindowInSplit(int groupId) => _lastFocusedInSplit[groupId];
+
   ({
     int targetCardId,
     int targetFallbackCardId,
@@ -886,7 +889,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   }
 
   /// Focuses an already-open application through the same coherent launcher
-  /// transition used for a newly-created application window.
+  /// transition used for a newly-created application window, including apps
+  /// living inside a mobile split group.
   int? activateAppFromLauncher({
     required DenialWindow window,
     required String appName,
@@ -895,12 +899,6 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     String? sourceItemId,
   }) {
     if (!window.isUserApp) {
-      return null;
-    }
-    // Split groups span multiple apps, so skip the single-icon launch flight
-    // and restore the split view directly.
-    if (window.inSplitGroup) {
-      focusWindow(window);
       return null;
     }
     return _beginLauncherTransition(
@@ -1083,32 +1081,10 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       );
       return;
     }
-    // The app in front flies into its icon from wherever the deck has it,
-    // with any window riding on its card; the rest of the deck settles away.
-    // A split group has no single home icon, so slide its card cleanly away.
+    // The app (or split group) in front flies into its icon from wherever the
+    // deck has it, with any window riding on its card; the rest of the deck
+    // settles away.
     final frontCardId = state.deckCardIdOf(state.foregroundObjectId);
-    if (frontCardId != null && frontCardId < 0) {
-      _deck.open.settle(
-        0.65,
-        ShellSprings.recentsClose,
-        velocity: rate > 0 ? rate : 0,
-      );
-      _deck.homeward.settle(1, ShellSprings.recentsClose);
-      state = state.copyWith(
-        homeTransitionActive: false,
-        overviewVisible: false,
-        gesture: GestureDragPhase.idle,
-        quickSettingsVisible: false,
-        quickSettingsDragged: false,
-        quickSettingsDragActive: false,
-        edgePanelVisible: false,
-        edgePanelDragged: false,
-        edgePanelDragActive: false,
-        edgePanelScrollActive: false,
-        clearForegroundObjectId: true,
-      );
-      return;
-    }
     if (frontCardId != null) _deck.sendHome(frontCardId, openRate: rate);
     _deck.open.settle(
       0,
@@ -1445,6 +1421,13 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         _splitDividerPreview.value = null;
       }
     });
+  }
+
+  /// Resets a split divider back to 50/50 without pinning a preview, so
+  /// [MobileSplitWindowStage] smoothly springs the panes to equal halves.
+  void resetSplitDividerRatio(int groupId, int path) {
+    cancelSplitDividerPreview();
+    _platform.resizeSplitDivider(groupId: groupId, path: path, ratio: 0.5);
   }
 
   void cancelSplitDividerPreview() {
