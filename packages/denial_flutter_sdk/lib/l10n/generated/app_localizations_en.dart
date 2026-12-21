@@ -1410,6 +1410,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get quickSettingsSettingsUnavailable => 'Settings are unavailable.';
 
   @override
+  String get quickSettingsNightLight => 'Night light';
+
+  @override
+  String get quickSettingsNightLightSun => 'Sunset to sunrise';
+
+  @override
   String get quickSettingsSilent => 'Silent';
 
   @override

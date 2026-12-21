@@ -587,6 +587,16 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  void setNightLight(bool value) {
+    _update(
+      state.copyWith(
+        display: state.display.copyWith(
+          nightLight: state.display.nightLight.copyWith(enabled: value),
+        ),
+      ),
+    );
+  }
+
   void setDoNotDisturb(bool value) {
     _update(
       state.copyWith(

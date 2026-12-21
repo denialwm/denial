@@ -130,6 +130,7 @@ pub(super) struct RuntimeState {
     pub(super) audio_activity: crate::system_controls::AudioActivity,
     pub(super) gamma_control: Arc<Mutex<gamma_control::GammaController>>,
     pub(super) gamma_reapply_requested: bool,
+    pub(super) night_light: night_light::NightLight,
     pub(super) vblank_events: u64,
     pub(super) flutter_events: Vec<flutter_runtime::RuntimeEvent>,
     pub(super) sampled_buffer_releases:

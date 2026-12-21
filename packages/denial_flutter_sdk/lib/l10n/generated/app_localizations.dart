@@ -2523,6 +2523,18 @@ abstract class AppLocalizations {
   /// **'Settings are unavailable.'**
   String get quickSettingsSettingsUnavailable;
 
+  /// Title of the quick settings tile that turns night light (a warmer screen at night) on and off.
+  ///
+  /// In en, this message translates to:
+  /// **'Night light'**
+  String get quickSettingsNightLight;
+
+  /// Night light tile subtitle while it is on and follows sunset and sunrise.
+  ///
+  /// In en, this message translates to:
+  /// **'Sunset to sunrise'**
+  String get quickSettingsNightLightSun;
+
   /// English UI text for quickSettingsSilent.
   ///
   /// In en, this message translates to:

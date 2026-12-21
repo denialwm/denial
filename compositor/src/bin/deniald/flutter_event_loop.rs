@@ -911,6 +911,7 @@ impl Session<'_, '_> {
                 .map(|confirmation| confirmation.deadline)
                 .into_iter()
                 .chain(self.flutter_launcher.ui_development_deadline(now))
+                .chain(self.events.night_light.deadline(now))
             {
                 dispatch_timeout = dispatch_timeout.min(deadline.saturating_duration_since(now));
             }

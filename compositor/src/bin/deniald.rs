@@ -74,6 +74,8 @@ mod local_windows;
 use denial_platform::loop_wake;
 #[path = "deniald/native_shortcut.rs"]
 mod native_shortcut;
+#[path = "deniald/night_light.rs"]
+mod night_light;
 #[path = "deniald/notification_server.rs"]
 mod notification_server;
 #[path = "deniald/options.rs"]

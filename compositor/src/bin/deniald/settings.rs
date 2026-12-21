@@ -1460,6 +1460,15 @@ impl SettingsManager {
             .unwrap_or(false)
     }
 
+    /// Night light (`display.nightLight`): off by default.
+    pub(super) fn night_light(&self) -> super::night_light::NightLightSettings {
+        super::night_light::NightLightSettings::from_document(
+            self.document
+                .get("display")
+                .and_then(|display| display.get("nightLight")),
+        )
+    }
+
     /// The desktop entry of the calls app, the one app whose call window may
     /// show over the lock screen while its call notification stands.
     pub(super) fn calls_app(&self) -> &str {

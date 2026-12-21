@@ -1999,6 +1999,14 @@
   "@quickSettingsSettingsUnavailable": {
     "description": "English UI text for quickSettingsSettingsUnavailable."
   },
+  "quickSettingsNightLight": "Night light",
+  "@quickSettingsNightLight": {
+    "description": "Title of the quick settings tile that turns night light (a warmer screen at night) on and off."
+  },
+  "quickSettingsNightLightSun": "Sunset to sunrise",
+  "@quickSettingsNightLightSun": {
+    "description": "Night light tile subtitle while it is on and follows sunset and sunrise."
+  },
   "quickSettingsSilent": "Silent",
   "@quickSettingsSilent": {
     "description": "English UI text for quickSettingsSilent."

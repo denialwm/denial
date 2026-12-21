@@ -346,6 +346,27 @@ impl Session<'_, '_> {
         let requests = flutter
             .drain_software_dimming_requests()
             .collect::<Vec<_>>();
+        let powered = scanouts.iter().any(|scanout| scanout.powered);
+        let night_changed = events
+            .wayland
+            .as_ref()
+            .and_then(|frontend| {
+                let settings = &frontend.settings;
+                events.night_light.service(
+                    settings.revision(),
+                    || settings.night_light(),
+                    powered,
+                    Instant::now(),
+                )
+            })
+            .inspect(|stage| {
+                events
+                    .gamma_control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_night(*stage);
+            })
+            .is_some();
         let topology_changed = gamma_topology_changed(
             known_topology.as_deref(),
             scanouts
@@ -355,7 +376,7 @@ impl Session<'_, '_> {
         let external_changes_pending = events.frontend().has_pending_gamma_changes();
         if !gamma_work_pending(
             topology_changed,
-            !requests.is_empty() || !events.control.software_dimming.is_empty(),
+            night_changed || !requests.is_empty() || !events.control.software_dimming.is_empty(),
             external_changes_pending,
             events.gamma_reapply_requested || events.scanout_rebased,
         ) {

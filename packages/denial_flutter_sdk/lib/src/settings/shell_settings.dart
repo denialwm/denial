@@ -135,23 +135,129 @@ class ShellWeatherSettings {
   int get hashCode => Object.hash(mode, country, city);
 }
 
-/// The display settings deniald acts on. The Settings app shows them on its
-/// Display page; the shade's display dialog changes them too.
+/// Night light (`display.nightLight`): a warmer white that deniald puts in
+/// each display's color stages. The Settings app sets when it shows and how
+/// warm it gets; the shade's tile turns it on and off.
 @immutable
-class ShellDisplaySettings {
-  const ShellDisplaySettings({this.automaticBrightness = false});
+class ShellNightLightSettings {
+  const ShellNightLightSettings({
+    this.enabled = false,
+    this.schedule = ShellNightLightSchedule.always,
+    this.from = '21:00',
+    this.to = '07:00',
+    this.warmth = 0.4,
+  });
 
-  /// The built-in panel's brightness follows the light around it.
-  final bool automaticBrightness;
+  /// The switch. With a schedule, night light shows only inside it; while a
+  /// gamma client such as wlsunset runs, it shows or hides that client's
+  /// tint instead.
+  final bool enabled;
+  final ShellNightLightSchedule schedule;
 
-  ShellDisplaySettings copyWith({bool? automaticBrightness}) {
-    return ShellDisplaySettings(
-      automaticBrightness: automaticBrightness ?? this.automaticBrightness,
+  /// `HH:MM`, for [ShellNightLightSchedule.times], and for
+  /// [ShellNightLightSchedule.sun] where the timezone has no place.
+  final String from;
+  final String to;
+
+  /// 0 (6500 K) to 1 (2000 K).
+  final double warmth;
+
+  ShellNightLightSettings copyWith({bool? enabled}) {
+    return ShellNightLightSettings(
+      enabled: enabled ?? this.enabled,
+      schedule: schedule,
+      from: from,
+      to: to,
+      warmth: warmth,
     );
   }
 
   Map<String, Object> toJson() {
-    return <String, Object>{'automaticBrightness': automaticBrightness};
+    return <String, Object>{
+      'enabled': enabled,
+      'schedule': schedule.name,
+      'from': from,
+      'to': to,
+      'warmth': warmth,
+    };
+  }
+
+  factory ShellNightLightSettings.fromJson(Object? raw) {
+    const defaults = ShellNightLightSettings();
+    final json = _map(raw);
+    final schedule = json['schedule'];
+    final warmth = json['warmth'];
+    return ShellNightLightSettings(
+      enabled: json['enabled'] is bool
+          ? json['enabled'] as bool
+          : defaults.enabled,
+      schedule: ShellNightLightSchedule.values.firstWhere(
+        (value) => value.name == schedule,
+        orElse: () => defaults.schedule,
+      ),
+      from: json['from'] is String ? json['from'] as String : defaults.from,
+      to: json['to'] is String ? json['to'] as String : defaults.to,
+      warmth: warmth is num && warmth.isFinite
+          ? warmth.toDouble().clamp(0.0, 1.0)
+          : defaults.warmth,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is ShellNightLightSettings &&
+        other.enabled == enabled &&
+        other.schedule == schedule &&
+        other.from == from &&
+        other.to == to &&
+        other.warmth == warmth;
+  }
+
+  @override
+  int get hashCode => Object.hash(enabled, schedule, from, to, warmth);
+}
+
+/// When night light shows while it is on.
+enum ShellNightLightSchedule {
+  /// Whenever it is on.
+  always,
+
+  /// From `from` to `to`.
+  times,
+
+  /// From sunset to sunrise where the timezone is.
+  sun,
+}
+
+/// The display settings deniald acts on. The Settings app shows them on its
+/// Display page; the shade's display dialog changes them too.
+@immutable
+class ShellDisplaySettings {
+  const ShellDisplaySettings({
+    this.automaticBrightness = false,
+    this.nightLight = const ShellNightLightSettings(),
+  });
+
+  /// The built-in panel's brightness follows the light around it.
+  final bool automaticBrightness;
+
+  final ShellNightLightSettings nightLight;
+
+  ShellDisplaySettings copyWith({
+    bool? automaticBrightness,
+    ShellNightLightSettings? nightLight,
+  }) {
+    return ShellDisplaySettings(
+      automaticBrightness: automaticBrightness ?? this.automaticBrightness,
+      nightLight: nightLight ?? this.nightLight,
+    );
+  }
+
+  Map<String, Object> toJson() {
+    return <String, Object>{
+      'automaticBrightness': automaticBrightness,
+      'nightLight': nightLight.toJson(),
+    };
   }
 
   factory ShellDisplaySettings.fromJson(Object? raw) {
@@ -161,17 +267,19 @@ class ShellDisplaySettings {
       automaticBrightness: json['automaticBrightness'] is bool
           ? json['automaticBrightness'] as bool
           : defaults.automaticBrightness,
+      nightLight: ShellNightLightSettings.fromJson(json['nightLight']),
     );
   }
 
   @override
   bool operator ==(Object other) {
     return other is ShellDisplaySettings &&
-        other.automaticBrightness == automaticBrightness;
+        other.automaticBrightness == automaticBrightness &&
+        other.nightLight == nightLight;
   }
 
   @override
-  int get hashCode => automaticBrightness.hashCode;
+  int get hashCode => Object.hash(automaticBrightness, nightLight);
 }
 
 @immutable
