@@ -1047,6 +1047,7 @@ fn project_from_bundle(
         // scenes from retaining more than a conservative desktop-sized budget.
         resource_cache_max_bytes_threshold: FLUTTER_RESOURCE_CACHE_MAX_BYTES_THRESHOLD,
         float_color: false,
+        persistent_cache_path: None,
     })
 }
 

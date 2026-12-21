@@ -122,3 +122,21 @@ fn key_event_reply_reads_handled() {
     assert!(!key_event_handled(br#"{"handled":false}"#));
     assert!(!key_event_handled(b""));
 }
+
+#[test]
+fn persistent_cache_path_cstring_converts_and_rejects_interior_nul() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let valid = path_cstring("persistent cache", Path::new("/var/cache/denial/impeller")).unwrap();
+    assert_eq!(valid.as_bytes(), b"/var/cache/denial/impeller");
+
+    let with_nul = Path::new(OsStr::from_bytes(b"/var/cache/\0denial"));
+    assert!(matches!(
+        path_cstring("persistent cache", with_nul),
+        Err(HostError::PathContainsNul {
+            field: "persistent cache",
+            ..
+        })
+    ));
+}
