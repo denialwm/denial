@@ -816,6 +816,7 @@ impl Session<'_, '_> {
                 &self.events,
                 &cursor_demand,
             );
+            self.compose_for_waiting_captures();
             frames::collect_flutter_output_damage_tracked(
                 self.flutter,
                 &mut self.frame_scheduler,

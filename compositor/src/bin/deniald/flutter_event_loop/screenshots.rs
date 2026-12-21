@@ -112,6 +112,29 @@ impl Session<'_, '_> {
         Ok(())
     }
 
+    /// Captures read composed frames, and a waiting one keeps new frames from
+    /// going direct (`plane_candidates::block`). A still screen draws none, so
+    /// an output resting on a direct frame is asked for one.
+    pub(super) fn compose_for_waiting_captures(&mut self) {
+        let screenshot_waiting = self
+            .screenshot_manager
+            .as_ref()
+            .is_some_and(|manager| manager.waiting_since().is_some());
+        let frontend = self.events.frontend();
+        if !screenshot_waiting && !frontend.has_pending_screencopies() {
+            return;
+        }
+        for output in self.scheduler.screen_outputs() {
+            if (screenshot_waiting || frontend.has_pending_screencopy_for_output(output))
+                && self.scheduler.rests_on_direct_frame(output)
+                && !self.frame_scheduler.output_dirty(output)
+            {
+                self.frame_scheduler.mark_output_dirty(output);
+                self.bypass_tracker.mark_shell_dirty(output);
+            }
+        }
+    }
+
     /// Takes the waiting screenshots once every output that is on shows a
     /// frame without cursor, the same check Wayland captures pass. Frames
     /// are composed into the atlas before another one can replace them.

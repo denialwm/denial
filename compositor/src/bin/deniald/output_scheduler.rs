@@ -4620,6 +4620,17 @@ impl OutputScheduler {
             })
     }
 
+    /// Whether `output` rests on a direct frame: its screen shows a client's
+    /// buffer, which no capture can read, and nothing newer is on its way.
+    pub(super) fn rests_on_direct_frame(&self, output: OutputId) -> bool {
+        self.pipelines.iter().any(|pipeline| {
+            pipeline.output_id == output
+                && !pipeline.powering_off
+                && pipeline.scanning_direct.is_some()
+                && !pipeline.frames.has_work()
+        })
+    }
+
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
         self.pipelines
             .iter()
