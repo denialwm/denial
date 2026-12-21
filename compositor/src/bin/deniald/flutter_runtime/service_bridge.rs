@@ -869,6 +869,22 @@ impl FlutterRuntime {
         Ok(())
     }
 
+    /// Tells the shell which turn the rotation lock keeps back, when it
+    /// changed. The shell counts from none.
+    pub(crate) fn publish_rotation_offer(&mut self, turns: u8) -> Result<(), Box<dyn Error>> {
+        if turns != self.published_rotation_offer {
+            self.host()
+                .engine()
+                .send_platform_message(crate::orientation_sensor::OFFER_CHANNEL, &[turns])?;
+            self.published_rotation_offer = turns;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_accepted_rotation_offer(&mut self) -> Option<u8> {
+        self.accepted_rotation_offer.take()
+    }
+
     pub(crate) fn publish_weather(
         &mut self,
         revision: u64,

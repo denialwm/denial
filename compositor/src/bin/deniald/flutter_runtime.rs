@@ -568,6 +568,8 @@ pub struct FlutterRuntime {
     clipboard: super::clipboard::ClipboardManager,
     published_clipboard_revision: u64,
     published_weather_revision: u64,
+    published_rotation_offer: u8,
+    accepted_rotation_offer: Option<u8>,
     system_commands: system_command::SystemCommandHandler,
     authentication: Arc<super::authentication::AuthenticationController>,
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,

@@ -1289,6 +1289,9 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get rotateScreen => '旋转屏幕';
+
+  @override
   String get quickSettingsAutoRotate => '自动旋转';
 
   @override

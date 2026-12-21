@@ -2379,6 +2379,12 @@ abstract class AppLocalizations {
   /// **'{watts} W'**
   String powerWattsDecimal(String watts);
 
+  /// Label of the button that appears when the phone is held another way while rotation is locked.
+  ///
+  /// In en, this message translates to:
+  /// **'Rotate the screen'**
+  String get rotateScreen;
+
   /// Quick Settings toggle that is on while the screen follows the orientation sensor.
   ///
   /// In en, this message translates to:

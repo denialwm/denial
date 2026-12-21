@@ -1334,6 +1334,9 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get rotateScreen => 'Rotate the screen';
+
+  @override
   String get quickSettingsAutoRotate => 'Auto-rotate';
 
   @override

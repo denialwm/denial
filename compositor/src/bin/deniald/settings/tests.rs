@@ -1187,6 +1187,31 @@ fn rotation_lock_captures_applied_orientation_and_survives_restart() {
 }
 
 #[test]
+fn a_locked_rotation_moves_without_unlocking() {
+    let directory = TemporaryDirectory::new("rotation-lock-moves");
+    let path = directory.settings_path();
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert_eq!(
+        manager.locked_sensor_rotation(),
+        Some(OutputTransform::Normal)
+    );
+    let prepared = manager
+        .prepare_locked_rotation(OutputTransform::Rotate90)
+        .unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(
+        manager.locked_sensor_rotation(),
+        Some(OutputTransform::Rotate90)
+    );
+    assert_eq!(
+        SettingsManager::load_path(path)
+            .unwrap()
+            .locked_sensor_rotation(),
+        Some(OutputTransform::Rotate90)
+    );
+}
+
+#[test]
 fn rotation_lock_invalid_settings_and_revision_conflicts_are_safe() {
     let directory = TemporaryDirectory::new("rotation-lock-invalid");
     let mut manager = SettingsManager::load_path(directory.settings_path()).unwrap();

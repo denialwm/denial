@@ -603,6 +603,7 @@ impl Session<'_, '_> {
             if self.acknowledge_render_events()? {
                 continue;
             }
+            self.synchronize_rotation_offer()?;
             self.apply_pending_sensor_orientation(iteration_now)?;
             self.events.fingerprint.synchronize_sensor_transform(
                 self.events.authentication.as_deref(),

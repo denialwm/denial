@@ -87,6 +87,11 @@ impl FlutterRuntime {
             self.host().respond(&mut message, &[])?;
             return Ok(());
         }
+        if message.channel == crate::orientation_sensor::ACCEPT_CHANNEL {
+            self.accepted_rotation_offer = message.data.first().copied();
+            self.host().respond(&mut message, &[])?;
+            return Ok(());
+        }
         if message.channel == "denial/animation" {
             crate::cpu_scheduling::note_animation(message.data.first() == Some(&1));
             self.host().respond(&mut message, &[])?;

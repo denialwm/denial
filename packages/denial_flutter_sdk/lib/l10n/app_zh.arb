@@ -380,6 +380,7 @@
   "powerSessionUnavailable": "系统电源控件不可用。锁定和注销仍由 Denial 本地处理。",
   "powerWatts": "{watts} W",
   "powerWattsDecimal": "{watts} W",
+  "rotateScreen": "旋转屏幕",
   "quickSettingsAutoRotate": "自动旋转",
   "quickSettingsScreenRecording": "屏幕录制",
   "quickSettingsRecording": "正在录制",

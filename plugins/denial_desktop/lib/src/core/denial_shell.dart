@@ -14,6 +14,7 @@ import 'package:denial_flutter_sdk/input.dart';
 import '../desktop/desktop_input_layout_publisher.dart';
 import '../diagnostics/desktop_benchmark_binding.dart';
 import '../desktop/desktop_pet_holds.dart';
+import '../features/mobile/mobile_rotate_button.dart';
 import '../features/mobile/mobile_selection_overlay_layer.dart';
 import '../features/mobile/mobile_system_overlay_layer.dart';
 import '../state/phone_desk.dart';
@@ -336,6 +337,7 @@ class _ProfileScene extends StatelessWidget {
                       scene.content,
                       ...scene.overlays,
                       const MobileSelectionOverlayLayer(),
+                      const MobileRotateButton(),
                     ],
                   ),
                 ),

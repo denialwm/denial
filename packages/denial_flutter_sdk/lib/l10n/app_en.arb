@@ -1893,6 +1893,10 @@
       }
     }
   },
+  "rotateScreen": "Rotate the screen",
+  "@rotateScreen": {
+    "description": "Label of the button that appears when the phone is held another way while rotation is locked."
+  },
   "quickSettingsAutoRotate": "Auto-rotate",
   "@quickSettingsAutoRotate": {
     "description": "Quick Settings toggle that is on while the screen follows the orientation sensor."

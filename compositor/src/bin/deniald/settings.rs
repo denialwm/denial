@@ -1768,6 +1768,29 @@ impl SettingsManager {
         )
     }
 
+    /// Moves the rotation lock to `rotation`, as the device is held now.
+    pub(super) fn prepare_locked_rotation(
+        &self,
+        rotation: OutputTransform,
+    ) -> Result<PreparedSettingsUpdate, SettingsError> {
+        let mut document = self.document.clone();
+        document.insert("revision".to_owned(), Value::from(self.next_revision()?));
+        document.insert(
+            "rotationLock".to_owned(),
+            serde_json::json!({
+                "enabled": true,
+                "orientation": rotation_degrees(rotation),
+            }),
+        );
+        self.prepare(
+            document,
+            TypedSettings {
+                locked_sensor_rotation: Some(rotation),
+                ..self.typed.clone()
+            },
+        )
+    }
+
     fn capture_rotation_lock(
         &self,
         document: &mut Map<String, Value>,

@@ -315,6 +315,8 @@ impl FlutterRuntime {
             clipboard,
             published_clipboard_revision: 0,
             published_weather_revision: 0,
+            published_rotation_offer: 0,
+            accepted_rotation_offer: None,
             system_commands: system_command::SystemCommandHandler::new(
                 wayland_display,
                 x11_display,
