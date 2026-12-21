@@ -19,7 +19,11 @@ import 'mobile_primary_window_stage.dart';
 
 /// Starting phone-local rectangle for a window morphing between standalone and
 /// tiled split geometry (or between split layouts) in Recents.
-typedef MobileSplitTileTransition = ({Rect from, int generation});
+typedef MobileSplitTileTransition = ({
+  Rect from,
+  int generation,
+  DateTime expiresAt,
+});
 
 bool _rectClose(Rect a, Rect b) =>
     (a.left - b.left).abs() < 1.0 &&
@@ -596,6 +600,7 @@ class _MobileSplitCompositeSurfaceState
       return;
     }
 
+    final now = DateTime.now();
     final seededFrom = <int, Rect>{};
     var hasSeed = false;
     for (final window in widget.windows) {
@@ -604,6 +609,7 @@ class _MobileSplitCompositeSurfaceState
       if (target == null) continue;
       final transition = widget.tileTransitions[id];
       if (transition != null &&
+          !now.isAfter(transition.expiresAt) &&
           id != widget.hiddenWindowId &&
           !_rectClose(transition.from, target)) {
         seededFrom[id] = transition.from;
@@ -660,10 +666,12 @@ class _MobileSplitCompositeSurfaceState
       return;
     }
 
+    final now = DateTime.now();
     var newTransition = false;
     for (final window in widget.windows) {
       final transition = widget.tileTransitions[window.objectId];
       if (transition != null &&
+          !now.isAfter(transition.expiresAt) &&
           _appliedGenerations[window.objectId] != transition.generation) {
         newTransition = true;
         break;
@@ -701,6 +709,7 @@ class _MobileSplitCompositeSurfaceState
       if (target == null) continue;
       final transition = widget.tileTransitions[id];
       if (transition != null &&
+          !now.isAfter(transition.expiresAt) &&
           _appliedGenerations[id] != transition.generation &&
           id != widget.hiddenWindowId) {
         _appliedGenerations[id] = transition.generation;

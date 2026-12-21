@@ -33,7 +33,9 @@ use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::wayland::compositor::{TraversalAction, with_surface_tree_upward};
+use smithay::utils::{Logical, Size};
+use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_upward};
+use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
 use tracing::{info, warn};
 
@@ -55,6 +57,25 @@ const THAW_REPORT: Duration = Duration::from_secs(1);
 
 /// How long Denial follows a restored window's surfaces before it reports.
 const RESTORE_WATCH: Duration = Duration::from_secs(3);
+
+/// Hard ceiling for briefly waking a minimized mobile window to paint a new
+/// split/standalone size for Recents before re-suspending it.
+const RESIZE_WAKE_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Short settle grace after a woken minimized window commits its resized frame,
+/// allowing subsurfaces or multi-layer clients to finish painting cleanly.
+const RESIZE_WAKE_SETTLE: Duration = Duration::from_millis(120);
+
+/// A minimized mobile window temporarily woken to render a new layout size in
+/// Recents without stealing focus or changing its minimized state.
+#[derive(Debug)]
+struct ResizeWake {
+    target_size: Size<i32, Logical>,
+    initial_size: Size<i32, Logical>,
+    deadline: Instant,
+    settle_at: Option<Instant>,
+    received_visual: bool,
+}
 
 /// What one surface of a restored window did since the restore.
 #[derive(Debug, Default)]
@@ -106,6 +127,8 @@ pub(super) struct MinimizedWindows {
     parked: HashSet<ObjectId>,
     /// Restored windows still showing their kept frame.
     thawing: HashMap<ObjectId, Thaw>,
+    /// Minimized mobile windows briefly woken to paint a new layout size.
+    resize_wakes: HashMap<ObjectId, ResizeWake>,
     /// The window restored last, while it is followed.
     watch: Option<RestoreWatch>,
     /// The textures of frozen windows in the scene last built: they keep
@@ -119,11 +142,111 @@ pub(super) struct MinimizedWindows {
 
 impl WaylandFrontend {
     fn frame_pace(&self, root: &ObjectId) -> FramePace {
-        if self.surface_is_minimized(root) && self.root_on_phone(root) {
+        if self.surface_is_minimized(root)
+            && self.root_on_phone(root)
+            && !self.minimized_windows.resize_wakes.contains_key(root)
+        {
             FramePace::Paused
         } else {
             FramePace::Output
         }
+    }
+
+    /// Whether the minimized window rooted at `root` is briefly woken to
+    /// repaint at a newly assigned layout size.
+    pub(super) fn resize_wake_active(&self, root: &ObjectId) -> bool {
+        self.minimized_windows.resize_wakes.contains_key(root)
+    }
+
+    /// Briefly wakes a minimized mobile window so it can process a new split
+    /// or standalone configure and commit a fresh preview frame for Recents,
+    /// without focusing it or altering its logical minimized state.
+    pub(super) fn wake_minimized_for_resize(
+        &mut self,
+        window: &Window,
+        target_size: Size<i32, Logical>,
+    ) {
+        if !self.mobile_shell || self.window_covered(window) {
+            return;
+        }
+        let Some(root_surface) = self.window_root_surface(window) else {
+            return;
+        };
+        let root = root_surface.id();
+        if !self.surface_is_minimized(&root) || !self.root_on_phone(&root) {
+            return;
+        }
+        let client_target = super::app_scale::client_size(&root_surface, target_size);
+        let initial_size = window.geometry().size;
+        let now = Instant::now();
+        self.minimized_windows.resize_wakes.insert(
+            root.clone(),
+            ResizeWake {
+                target_size: client_target,
+                initial_size,
+                deadline: now + RESIZE_WAKE_TIMEOUT,
+                settle_at: None,
+                received_visual: false,
+            },
+        );
+        if let Some(managed) = ManagedWindow::new(window) {
+            managed.prepare_suspended(false);
+        }
+        // Release any buffer held from while minimized so clients like
+        // Chromium are never blocked waiting on an old buffer release.
+        if self.publish_held_frames(&root)
+            && let Some(wake) = self.minimized_windows.resize_wakes.get_mut(&root)
+        {
+            wake.received_visual = true;
+        }
+        if self.minimized_windows.parked.remove(&root) {
+            self.pending_frame_callback_windows.insert(root);
+        }
+    }
+
+    /// Earliest instant at which a briefly woken minimized window should
+    /// return to suspended state.
+    pub(crate) fn resize_wake_deadline(&self) -> Option<Instant> {
+        self.minimized_windows
+            .resize_wakes
+            .values()
+            .map(|wake| wake.settle_at.unwrap_or(wake.deadline))
+            .min()
+    }
+
+    /// Re-suspends any minimized mobile windows whose brief resize wake has
+    /// settled or timed out, freezing their newly resized preview frames.
+    pub(crate) fn expire_resize_wakes(&mut self, now: Instant) -> bool {
+        if self.minimized_windows.resize_wakes.is_empty() {
+            return false;
+        }
+        let expired: Vec<ObjectId> = self
+            .minimized_windows
+            .resize_wakes
+            .iter()
+            .filter_map(|(root, wake)| {
+                let until = wake.settle_at.unwrap_or(wake.deadline);
+                (now >= until).then(|| root.clone())
+            })
+            .collect();
+        if expired.is_empty() {
+            return false;
+        }
+        for root in expired {
+            self.minimized_windows.resize_wakes.remove(&root);
+            if !self.surface_is_minimized(&root) || !self.root_on_phone(&root) {
+                continue;
+            }
+            if self.pending_frame_callback_windows.remove(&root) {
+                self.minimized_windows.parked.insert(root.clone());
+            }
+            if let Some(window) = self.window_for_object_id(&root)
+                && let Some(managed) = ManagedWindow::new(&window)
+            {
+                managed.prepare_suspended(true);
+            }
+        }
+        true
     }
 
     /// Whether the window rooted at `root` gets no frame callbacks until it
@@ -150,6 +273,7 @@ impl WaylandFrontend {
         if !self.root_on_phone(root) {
             return;
         }
+        self.minimized_windows.resize_wakes.remove(root);
         if minimized {
             if let Some(thaw) = self.minimized_windows.thawing.remove(root)
                 && !thaw.reported
@@ -297,6 +421,9 @@ impl WaylandFrontend {
         }
         self.minimized_windows.covered = covered;
         self.minimized_windows.over_lock = None;
+        if covered {
+            self.minimized_windows.resize_wakes.clear();
+        }
         self.charge_hold_dirty = true;
         for window in self.space.elements() {
             let Some(managed) = ManagedWindow::new(window) else {
@@ -323,8 +450,13 @@ impl WaylandFrontend {
     /// Whether the window rooted at `root` shows its kept frame instead of
     /// its committed buffers.
     pub(super) fn window_frozen(&self, root: &ObjectId) -> bool {
-        (self.surface_is_minimized(root) || self.minimized_windows.thawing.contains_key(root))
-            && self.root_on_phone(root)
+        if !self.root_on_phone(root) {
+            return false;
+        }
+        if let Some(wake) = self.minimized_windows.resize_wakes.get(root) {
+            return !wake.received_visual;
+        }
+        self.surface_is_minimized(root) || self.minimized_windows.thawing.contains_key(root)
     }
 
     /// A commit reached a surface, before any blocker holds it.
@@ -356,6 +488,52 @@ impl WaylandFrontend {
             .is_some_and(|watch| watch.since.elapsed() >= RESTORE_WATCH)
         {
             self.report_restore_watch();
+        }
+        if visual
+            && !self.minimized_windows.resize_wakes.is_empty()
+            && let Some(root_surface) = self.owning_toplevel_surface(surface)
+        {
+            let root = root_surface.id();
+            if self.minimized_windows.resize_wakes.contains_key(&root) {
+                let (committed_size, acked_target) = self
+                    .window_for_object_id(&root)
+                    .map(|window| {
+                        let size = window.geometry().size;
+                        let target = self
+                            .minimized_windows
+                            .resize_wakes
+                            .get(&root)
+                            .map(|wake| wake.target_size);
+                        let acked = window.toplevel().is_some_and(|toplevel| {
+                            target.is_some()
+                                && with_states(toplevel.wl_surface(), |states| {
+                                    states
+                                        .data_map
+                                        .get::<XdgToplevelSurfaceData>()
+                                        .is_some_and(|data| {
+                                            data.lock()
+                                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                                .last_acked
+                                                .as_ref()
+                                                .and_then(|configure| configure.state.size)
+                                                == target
+                                        })
+                                })
+                        });
+                        (size, acked)
+                    })
+                    .unwrap_or((Size::from((0, 0)), false));
+                if let Some(wake) = self.minimized_windows.resize_wakes.get_mut(&root) {
+                    wake.received_visual = true;
+                    let resized = committed_size != wake.initial_size
+                        || ((committed_size.w - wake.target_size.w).abs() <= 4
+                            && (committed_size.h - wake.target_size.h).abs() <= 4);
+                    if wake.settle_at.is_none() && (resized || acked_target) {
+                        let now = Instant::now();
+                        wake.settle_at = Some((now + RESIZE_WAKE_SETTLE).min(wake.deadline));
+                    }
+                }
+            }
         }
         if self.minimized_windows.thawing.is_empty() {
             return;
@@ -490,5 +668,6 @@ impl WaylandFrontend {
     pub(super) fn forget_minimized_window(&mut self, root: &ObjectId) {
         self.minimized_windows.parked.remove(root);
         self.minimized_windows.thawing.remove(root);
+        self.minimized_windows.resize_wakes.remove(root);
     }
 }

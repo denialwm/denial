@@ -510,6 +510,9 @@ impl Session<'_, '_> {
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
         }
+        if let Some(wake_deadline) = events.frontend().resize_wake_deadline() {
+            timeout = timeout.min(wake_deadline.saturating_duration_since(now));
+        }
         if let Some(expiry) = events
             .control
             .system_waits
@@ -871,6 +874,12 @@ impl Session<'_, '_> {
                 .is_some_and(|release| background_started >= release)
             {
                 frontend.release_idle_capture_snapshots(self.renderer, background_started)?;
+            }
+            if frontend
+                .resize_wake_deadline()
+                .is_some_and(|deadline| background_started >= deadline)
+            {
+                frontend.expire_resize_wakes(background_started);
             }
 
             if self.begin_pending_screenshot_selection()? {

@@ -320,6 +320,9 @@ impl WaylandFrontend {
                 && survivor != window_root
                 && let Some(window) = self.window_for_object_id(&survivor)
             {
+                if let Some(target) = self.mobile_window_geometry(&window) {
+                    self.wake_minimized_for_resize(&window, target.size);
+                }
                 self.configure_mobile_window(&window);
             }
         }
@@ -341,6 +344,9 @@ impl WaylandFrontend {
         if !self.remove_surface_from_mobile_splits(&root) {
             return false;
         }
+        if let Some(target) = self.mobile_window_geometry(&window) {
+            self.wake_minimized_for_resize(&window, target.size);
+        }
         self.configure_mobile_window(&window);
         self.send_system_insets();
         info!(window_id, "separated window from mobile split group");
@@ -356,6 +362,9 @@ impl WaylandFrontend {
         let dissolved_survivors = self.detach_root_from_mobile_splits(root);
         for survivor in dissolved_survivors {
             if let Some(window) = self.window_for_object_id(&survivor) {
+                if let Some(target) = self.mobile_window_geometry(&window) {
+                    self.wake_minimized_for_resize(&window, target.size);
+                }
                 self.configure_mobile_window(&window);
             }
         }
@@ -451,6 +460,9 @@ impl WaylandFrontend {
         }
         for survivor in dissolved_survivors {
             if let Some(window) = self.window_for_object_id(&survivor) {
+                if let Some(target) = self.mobile_window_geometry(&window) {
+                    self.wake_minimized_for_resize(&window, target.size);
+                }
                 self.configure_mobile_window(&window);
             }
         }
@@ -564,10 +576,21 @@ impl WaylandFrontend {
                     continue;
                 }
                 let target = placement.geometry;
+                let previous = self.window_geometry_target(&window);
+                let committed_mismatch = self
+                    .window_root_surface(&window)
+                    .is_some_and(|root_surface| {
+                        let expected = super::app_scale::client_size(&root_surface, target.size);
+                        let committed = window.geometry().size;
+                        (committed.w - expected.w).abs() > 4
+                            || (committed.h - expected.h).abs() > 4
+                    });
+                if previous.size != target.size || committed_mismatch {
+                    self.wake_minimized_for_resize(&window, target.size);
+                }
                 if let Some(toplevel) = window.toplevel() {
                     configure_mobile_toplevel(toplevel, target.size, false);
                 }
-                let previous = self.window_geometry_target(&window);
                 let authority_matches = self
                     .window_record_for_surface(&placement.window)
                     .and_then(|record| record.geometry_intent)
@@ -630,7 +653,7 @@ impl WaylandFrontend {
         survivors
     }
 
-    fn window_for_object_id(&self, root: &ObjectId) -> Option<Window> {
+    pub(super) fn window_for_object_id(&self, root: &ObjectId) -> Option<Window> {
         self.space.elements().find_map(|window| {
             (self.window_root_surface(window).map(|s| s.id()) == Some(root.clone()))
                 .then(|| window.clone())

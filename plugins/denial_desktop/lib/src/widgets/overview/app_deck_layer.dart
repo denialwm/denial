@@ -244,6 +244,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       _cancelPendingHold();
       _endDragSession(deferRelease: true);
       _dropFlight = null;
+      _tileTransitions.clear();
     }
     if (cardsChanged || deckChanged) {
       _syncDeckState(notify: false);
@@ -349,7 +350,8 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       for (final id in activeFlowIds) {
         _tileTransitions.remove(id);
       }
-      if (_windowLocalRects.isNotEmpty) {
+      if (widget.recents && _presenting && _windowLocalRects.isNotEmpty) {
+        final expiresAt = DateTime.now().add(const Duration(milliseconds: 120));
         for (final entry in nextLocalRects.entries) {
           if (activeFlowIds.contains(entry.key)) continue;
           final previous = _windowLocalRects[entry.key];
@@ -357,9 +359,12 @@ class _AppDeckLayerState extends State<AppDeckLayer>
             _tileTransitions[entry.key] = (
               from: previous,
               generation: ++_transitionGeneration,
+              expiresAt: expiresAt,
             );
           }
         }
+      } else {
+        _tileTransitions.clear();
       }
       _tileTransitions.removeWhere((id, _) => !nextLocalRects.containsKey(id));
       _windowLocalRects = nextLocalRects;
@@ -410,6 +415,9 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       }
     }
     final presentationChanged = presenting != _presenting;
+    if (!presenting) {
+      _tileTransitions.clear();
+    }
     if (presentationChanged) {
       if (notify) {
         widget.onPresentationChanged(presenting);
@@ -1864,6 +1872,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
     if (widget.card.isSplit || widget.hiddenByDropFlight) return;
     final transition = widget.standaloneTransition;
     if (transition == null ||
+        DateTime.now().isAfter(transition.expiresAt) ||
         transition.generation == _appliedStandaloneGeneration) {
       return;
     }
