@@ -255,7 +255,10 @@ impl FlutterGlHandler {
                 None => {
                     // Nothing to turn out: the output shows its new frames
                     // at once.
-                    debug!(view_id, "output rotation without a snapshot");
+                    warn!(
+                        view_id,
+                        "output rotation without a snapshot; showing the new layout"
+                    );
                     view.finished = true;
                     return None;
                 }

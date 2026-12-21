@@ -201,6 +201,8 @@ impl FlutterRuntime {
                     ?elapsed,
                     "output rotation did not finish; showing the outputs as they are"
                 );
+            } else {
+                info!(?elapsed, "output rotation finished");
             }
             self.end_output_rotation();
         } else if progress.holding

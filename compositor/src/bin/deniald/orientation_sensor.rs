@@ -161,6 +161,40 @@ impl WakeOrientation {
     }
 }
 
+/// How long a turn waits for a composed frame at most.
+const COMPOSE_BOUND: Duration = Duration::from_millis(150);
+
+/// A turn draws the old screen turning out, which takes a frame composed
+/// whole. An output that rests on a direct frame has none (its wallpaper or
+/// window is on a plane of its own), so the turn first asks for one and
+/// waits for it, at most COMPOSE_BOUND.
+#[derive(Debug, Default)]
+pub(super) struct TurnFrame {
+    until: Option<Instant>,
+}
+
+impl TurnFrame {
+    /// Whether the turn still waits, `direct` while an output that turns
+    /// rests on a direct frame.
+    pub(super) fn waits(&mut self, now: Instant, direct: bool) -> bool {
+        direct && now < *self.until.get_or_insert(now + COMPOSE_BOUND)
+    }
+
+    /// The turn began, or none is asked for any more. Whether one waited.
+    pub(super) fn end(&mut self) -> bool {
+        self.until.take().is_some()
+    }
+
+    pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
+        match self.until {
+            // Past the bound the turn waits for a frame in flight, whose
+            // flip wakes the loop.
+            Some(until) if now < until => timeout.min(until.duration_since(now)),
+            _ => timeout,
+        }
+    }
+}
+
 impl Reading for Orientation {
     const SENSOR: &'static str = "orientation";
     const PRESENT: &'static str = "HasOrientation";
@@ -185,6 +219,39 @@ impl Reading for Orientation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_waits_for_a_composed_frame_within_its_bound() {
+        let now = Instant::now();
+        let mut frame = TurnFrame::default();
+        // A composed frame shows: the turn begins at once.
+        assert!(!frame.waits(now, false));
+        assert!(!frame.end());
+
+        assert!(frame.waits(now, true));
+        let later = now + COMPOSE_BOUND / 2;
+        assert!(frame.waits(later, true));
+        assert_eq!(
+            frame.limit_dispatch_timeout(later, Duration::from_secs(1)),
+            COMPOSE_BOUND / 2
+        );
+        // The composed frame came.
+        assert!(!frame.waits(later, false));
+        assert!(frame.end());
+
+        // None came: the turn begins without it.
+        assert!(frame.waits(now, true));
+        assert!(!frame.waits(now + COMPOSE_BOUND, true));
+        assert_eq!(
+            frame.limit_dispatch_timeout(now + COMPOSE_BOUND, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert!(frame.end());
+        assert_eq!(
+            frame.limit_dispatch_timeout(now, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+    }
 
     #[test]
     fn rotation_lock_coalescing_keeps_valid_reading_before_service_loss() {

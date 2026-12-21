@@ -680,6 +680,7 @@ impl Session<'_, '_> {
         let Self {
             pending_sensor_rotation,
             taken_rotation,
+            turn_frame,
             output_configuration,
             scanouts,
             swapchain,
@@ -707,6 +708,13 @@ impl Session<'_, '_> {
                 // The wake frame was drawn the way the device is held.
                 events.wake_orientation.end();
             }
+            if turn_frame.end() && !flutter.output_rotation_animation_active() {
+                // The device turned back before the turn began.
+                denial_stagecraft::plane_candidates::block(
+                    denial_stagecraft::plane_candidates::Block::Rotation,
+                    false,
+                );
+            }
             return Ok(());
         }
         if wake_answered {
@@ -726,6 +734,30 @@ impl Session<'_, '_> {
         {
             return Ok(());
         }
+        let direct = scanouts
+            .iter()
+            .filter(|scanout| {
+                scanout.powered
+                    && output_topology::orientation_sensor_output(&scanout.output.name)
+                    && scheduler.shows_frames(scanout.output.id)
+                    && scheduler.rests_on_direct_frame(scanout.output.id)
+            })
+            .map(|scanout| scanout.output.id)
+            .collect::<Vec<_>>();
+        if turn_frame.waits(now, !direct.is_empty()) {
+            denial_stagecraft::plane_candidates::block(
+                denial_stagecraft::plane_candidates::Block::Rotation,
+                true,
+            );
+            for output in direct {
+                if !frame_scheduler.output_dirty(output) {
+                    frame_scheduler.mark_output_dirty(output);
+                    bypass_tracker.mark_shell_dirty(output);
+                }
+            }
+            return Ok(());
+        }
+        let waited = turn_frame.end();
         scheduler.prepare_reconfiguration(scanouts, events)?;
         apply_automatic_orientation(
             scanouts,
@@ -737,6 +769,12 @@ impl Session<'_, '_> {
             events,
             flutter,
         )?;
+        if waited && !flutter.output_rotation_animation_active() {
+            denial_stagecraft::plane_candidates::block(
+                denial_stagecraft::plane_candidates::Block::Rotation,
+                false,
+            );
+        }
         if wake_answered {
             events.wake_orientation.end();
         }
