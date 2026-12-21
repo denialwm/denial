@@ -41,11 +41,15 @@ impl SleepTransitionState {
             .collect()
     }
 
-    fn resume(&mut self) -> Vec<idle_policy::IdlePowerRequest> {
+    fn resume(&mut self, restore_displays: bool) -> Vec<idle_policy::IdlePowerRequest> {
         self.preparing = false;
         self.delay_release_pending = false;
         self.blanking_outputs.clear();
-        std::mem::take(&mut self.restore_outputs)
+        let restore_outputs = std::mem::take(&mut self.restore_outputs);
+        if !restore_displays {
+            return Vec::new();
+        }
+        restore_outputs
             .into_iter()
             .map(|output| idle_policy::IdlePowerRequest {
                 output,
@@ -114,9 +118,19 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
             // no toggle on resume.
             events.lid.request_reading();
             events.idle_policy.note_resume(Instant::now());
-            let requests = events.sleep_transition.resume();
-            events.queue_idle_power_requests(requests);
-            info!("queued display restoration after system sleep");
+            let mobile_shell = events
+                .wayland
+                .as_ref()
+                .is_some_and(wayland_frontend::WaylandFrontend::mobile_shell);
+            let requests = events.sleep_transition.resume(!mobile_shell);
+            if mobile_shell {
+                info!(
+                    "skipped display restoration after system sleep in mobile shell; user wake events power the panel on"
+                );
+            } else {
+                events.queue_idle_power_requests(requests);
+                info!("queued display restoration after system sleep");
+            }
         }
         system_controls::SleepTransition::ShuttingDown => {
             crate::session_end::begin(
@@ -204,7 +218,7 @@ mod tests {
             (output(4), false),
         ]));
         assert_eq!(
-            state.resume(),
+            state.resume(true),
             [
                 idle_policy::IdlePowerRequest {
                     output: output(1),
@@ -226,11 +240,43 @@ mod tests {
         assert!(state.take_delay_release_if_blanked([(output(1), false)]));
         assert!(!state.take_delay_release_if_blanked([(output(1), false)]));
         assert_eq!(
-            state.resume(),
+            state.resume(true),
             [idle_policy::IdlePowerRequest {
                 output: output(1),
                 powered: true,
             }]
         );
+    }
+
+    #[test]
+    fn resume_without_display_restoration_clears_state_and_keeps_outputs_dark() {
+        let mut state = SleepTransitionState::default();
+        assert_eq!(
+            state.prepare([(output(1), true, None), (output(2), false, Some(true))]),
+            [
+                idle_policy::IdlePowerRequest {
+                    output: output(1),
+                    powered: false,
+                },
+                idle_policy::IdlePowerRequest {
+                    output: output(2),
+                    powered: false,
+                },
+            ]
+        );
+        assert!(state.resume(false).is_empty());
+        assert!(!state.take_delay_release_if_blanked([(output(1), false), (output(2), false)]));
+        assert!(state.resume(true).is_empty());
+
+        // A subsequent sleep cycle prepares normally after dark resume.
+        assert_eq!(
+            state.prepare([(output(1), true, None)]),
+            [idle_policy::IdlePowerRequest {
+                output: output(1),
+                powered: false,
+            }]
+        );
+        assert!(state.take_delay_release_if_blanked([(output(1), false)]));
+        assert!(state.resume(false).is_empty());
     }
 }
