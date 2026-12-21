@@ -429,6 +429,7 @@ impl WaylandFrontend {
             ambient: Default::default(),
             mobile_shell: denial_core::environment::var("DENIAL_SHELL_PROFILE").as_deref()
                 == Ok("mobile"),
+            mobile_splits: Default::default(),
             last_press_output: None,
             idle_inhibitors,
             idle_inhibition_dirty: true,

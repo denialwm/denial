@@ -37,7 +37,7 @@ use protocol::server::denial_system_insets_v1::{self, DenialSystemInsetsV1};
 #[path = "insets/tests.rs"]
 mod tests;
 
-fn configure_mobile_toplevel(
+pub(super) fn configure_mobile_toplevel(
     toplevel: &ToplevelSurface,
     size: Size<i32, Logical>,
     fullscreen: bool,
@@ -122,7 +122,7 @@ pub(super) const MOBILE_STATUS_INSET: i32 = 48;
 
 /// The strip the home pill and its gesture take at the bottom of a phone
 /// window: twice the pill's centre line (`gesturePillCentre` in the shell).
-const MOBILE_HOME_INSET: u32 = 24;
+pub(super) const MOBILE_HOME_INSET: u32 = 24;
 
 struct SelfManagedInsets;
 
@@ -138,7 +138,7 @@ pub(super) fn self_managed(surface: &WlSurface) -> bool {
 #[derive(Debug, Default)]
 pub(super) struct KeyboardInsets {
     objects: Vec<KeyboardInset>,
-    height: u32,
+    pub(super) height: u32,
     resized: Option<WlSurface>,
 }
 
@@ -324,7 +324,7 @@ impl WaylandFrontend {
         let root = self
             .owning_toplevel_surface(surface)
             .unwrap_or_else(|| surface.clone());
-        if self.mobile_fullscreen(&root) {
+        if self.mobile_fullscreen(&root) || self.surface_in_mobile_split(&root.id()) {
             return (0, 0);
         }
         if let Some(window) = self.window_for_root_surface(&root)
@@ -391,7 +391,10 @@ impl WaylandFrontend {
     /// gives the height in logical pixels; the client gets its own.
     fn keyboard_inset_height(&self, surface: &WlSurface) -> u32 {
         if self.mobile_shell && self.surface_on_phone(surface) {
-            super::app_scale::client_length(surface, self.keyboard_insets.height)
+            let height = self
+                .mobile_split_keyboard_overlap(surface)
+                .unwrap_or(self.keyboard_insets.height);
+            super::app_scale::client_length(surface, height)
         } else {
             0
         }
@@ -471,6 +474,9 @@ impl WaylandFrontend {
             }
             self.send_window_system_insets(&root);
         }
+        if self.mobile_shell {
+            self.arrange_mobile_split_groups();
+        }
     }
 
     fn send_keyboard_insets(&mut self, duration: u32) {
@@ -524,8 +530,12 @@ impl WaylandFrontend {
             // surfaces retain their independent placement policy.
             let windows = windows
                 .into_iter()
-                .filter(|window| self.mobile_window_geometry(window).is_some())
+                .filter(|window| {
+                    self.mobile_window_geometry(window).is_some()
+                        || self.window_in_mobile_split(window)
+                })
                 .collect::<Vec<_>>();
+            self.clear_mobile_split_groups();
             self.mobile_shell = false;
             // A window keeps its full-screen wish (`mobile_fullscreen`) for
             // the way back: a client that asked once, when it mapped, does not
@@ -583,6 +593,7 @@ impl WaylandFrontend {
         window: &Window,
     ) -> Option<Rectangle<i32, Logical>> {
         if !self.mobile_shell
+            || self.window_in_mobile_split(window)
             || ManagedWindow::new(window).is_some_and(|window| window.facts().override_redirect)
         {
             return None;
@@ -636,7 +647,8 @@ impl WaylandFrontend {
     /// returns below the status bar. Elsewhere (Desktop view, a desk) the
     /// request is only kept for the phone, and the caller applies it.
     pub(super) fn set_mobile_fullscreen(&mut self, window: &Window, fullscreen: bool) -> bool {
-        if self.mobile_window_geometry(window).is_none() {
+        let in_split = self.window_in_mobile_split(window);
+        if self.mobile_window_geometry(window).is_none() && !in_split {
             if let Some(record) = self
                 .window_root_surface(window)
                 .and_then(|root| self.window_record_for_surface_mut(&root.id()))
@@ -655,7 +667,11 @@ impl WaylandFrontend {
         // Full screen gives back the room it took for the keyboard; leaving
         // it with the keyboard up takes that room.
         self.refresh_keyboard_resize();
-        self.configure_mobile_window(window);
+        if in_split {
+            self.arrange_mobile_split_groups();
+        } else {
+            self.configure_mobile_window(window);
+        }
         self.send_system_insets();
         true
     }

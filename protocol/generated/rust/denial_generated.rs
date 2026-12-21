@@ -397,10 +397,10 @@ impl flatbuffers::SimpleToVerifyInSlice for WindowOpacityClass {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_WINDOW_REQUEST_KIND: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_WINDOW_REQUEST_KIND: u8 = 16;
+pub const ENUM_MAX_WINDOW_REQUEST_KIND: u8 = 19;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_WINDOW_REQUEST_KIND: [WindowRequestKind; 17] = [
+pub const ENUM_VALUES_WINDOW_REQUEST_KIND: [WindowRequestKind; 20] = [
   WindowRequestKind::ListWindows,
   WindowRequestKind::GetDisplayLayout,
   WindowRequestKind::CloseWindow,
@@ -418,6 +418,9 @@ pub const ENUM_VALUES_WINDOW_REQUEST_KIND: [WindowRequestKind; 17] = [
   WindowRequestKind::BeginWindowMove,
   WindowRequestKind::BeginWindowResize,
   WindowRequestKind::ConfigureWindowFrame,
+  WindowRequestKind::JoinSplitGroup,
+  WindowRequestKind::LeaveSplitGroup,
+  WindowRequestKind::ResizeSplitDivider,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -442,9 +445,12 @@ impl WindowRequestKind {
   pub const BeginWindowMove: Self = Self(14);
   pub const BeginWindowResize: Self = Self(15);
   pub const ConfigureWindowFrame: Self = Self(16);
+  pub const JoinSplitGroup: Self = Self(17);
+  pub const LeaveSplitGroup: Self = Self(18);
+  pub const ResizeSplitDivider: Self = Self(19);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 16;
+  pub const ENUM_MAX: u8 = 19;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::ListWindows,
     Self::GetDisplayLayout,
@@ -463,6 +469,9 @@ impl WindowRequestKind {
     Self::BeginWindowMove,
     Self::BeginWindowResize,
     Self::ConfigureWindowFrame,
+    Self::JoinSplitGroup,
+    Self::LeaveSplitGroup,
+    Self::ResizeSplitDivider,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
@@ -484,6 +493,9 @@ impl WindowRequestKind {
       Self::BeginWindowMove => Some("BeginWindowMove"),
       Self::BeginWindowResize => Some("BeginWindowResize"),
       Self::ConfigureWindowFrame => Some("ConfigureWindowFrame"),
+      Self::JoinSplitGroup => Some("JoinSplitGroup"),
+      Self::LeaveSplitGroup => Some("LeaveSplitGroup"),
+      Self::ResizeSplitDivider => Some("ResizeSplitDivider"),
       _ => None,
     }
   }
@@ -5692,6 +5704,7 @@ impl<'a> Window<'a> {
   pub const VT_WANTS_ATTENTION: flatbuffers::VOffsetT = 112;
   pub const VT_AMBIENT: flatbuffers::VOffsetT = 114;
   pub const VT_AMBIENT_FRAME: flatbuffers::VOffsetT = 116;
+  pub const VT_SPLIT_GROUP_ID: flatbuffers::VOffsetT = 118;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -5703,6 +5716,7 @@ impl<'a> Window<'a> {
     args: &'args WindowArgs<'args>
   ) -> flatbuffers::WIPOffset<Window<'bldr>> {
     let mut builder = WindowBuilder::new(_fbb);
+    builder.add_split_group_id(args.split_group_id);
     builder.add_pet_anchor_y(args.pet_anchor_y);
     builder.add_pet_anchor_x(args.pet_anchor_x);
     builder.add_held_share(args.held_share);
@@ -6163,6 +6177,13 @@ impl<'a> Window<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<u32>(Window::VT_AMBIENT_FRAME, Some(0)).unwrap()}
   }
+  #[inline]
+  pub fn split_group_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(Window::VT_SPLIT_GROUP_ID, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for Window<'_> {
@@ -6229,6 +6250,7 @@ impl flatbuffers::Verifiable for Window<'_> {
      .visit_field::<bool>("wants_attention", Self::VT_WANTS_ATTENTION, false)?
      .visit_field::<bool>("ambient", Self::VT_AMBIENT, false)?
      .visit_field::<u32>("ambient_frame", Self::VT_AMBIENT_FRAME, false)?
+     .visit_field::<u64>("split_group_id", Self::VT_SPLIT_GROUP_ID, false)?
      .finish();
     Ok(())
   }
@@ -6291,6 +6313,7 @@ pub struct WindowArgs<'a> {
     pub wants_attention: bool,
     pub ambient: bool,
     pub ambient_frame: u32,
+    pub split_group_id: u64,
 }
 impl<'a> Default for WindowArgs<'a> {
   #[inline]
@@ -6353,6 +6376,7 @@ impl<'a> Default for WindowArgs<'a> {
       wants_attention: false,
       ambient: false,
       ambient_frame: 0,
+      split_group_id: 0,
     }
   }
 }
@@ -6591,6 +6615,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowBuilder<'a, 'b, A> {
     self.fbb_.push_slot::<u32>(Window::VT_AMBIENT_FRAME, ambient_frame, 0);
   }
   #[inline]
+  pub fn add_split_group_id(&mut self, split_group_id: u64) {
+    self.fbb_.push_slot::<u64>(Window::VT_SPLIT_GROUP_ID, split_group_id, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowBuilder {
@@ -6665,6 +6693,223 @@ impl core::fmt::Debug for Window<'_> {
       ds.field("wants_attention", &self.wants_attention());
       ds.field("ambient", &self.ambient());
       ds.field("ambient_frame", &self.ambient_frame());
+      ds.field("split_group_id", &self.split_group_id());
+      ds.finish()
+  }
+}
+pub enum SplitDividerOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct SplitDivider<'a> {
+  pub _tab: flatbuffers::Table<'a>,
+}
+
+impl<'a> flatbuffers::Follow<'a> for SplitDivider<'a> {
+  type Inner = SplitDivider<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> SplitDivider<'a> {
+  pub const VT_GROUP_ID: flatbuffers::VOffsetT = 4;
+  pub const VT_PATH: flatbuffers::VOffsetT = 6;
+  pub const VT_AXIS: flatbuffers::VOffsetT = 8;
+  pub const VT_RATIO: flatbuffers::VOffsetT = 10;
+  pub const VT_RECT: flatbuffers::VOffsetT = 12;
+  pub const VT_BOUNDS: flatbuffers::VOffsetT = 14;
+  pub const VT_FIRST_WINDOW_ID: flatbuffers::VOffsetT = 16;
+  pub const VT_SECOND_WINDOW_ID: flatbuffers::VOffsetT = 18;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
+    SplitDivider { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args SplitDividerArgs<'args>
+  ) -> flatbuffers::WIPOffset<SplitDivider<'bldr>> {
+    let mut builder = SplitDividerBuilder::new(_fbb);
+    builder.add_second_window_id(args.second_window_id);
+    builder.add_first_window_id(args.first_window_id);
+    builder.add_ratio(args.ratio);
+    builder.add_path(args.path);
+    builder.add_group_id(args.group_id);
+    if let Some(x) = args.bounds { builder.add_bounds(x); }
+    if let Some(x) = args.rect { builder.add_rect(x); }
+    builder.add_axis(args.axis);
+    builder.finish()
+  }
+
+
+  #[inline]
+  pub fn group_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(SplitDivider::VT_GROUP_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn path(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(SplitDivider::VT_PATH, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn axis(&self) -> u8 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u8>(SplitDivider::VT_AXIS, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn ratio(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(SplitDivider::VT_RATIO, Some(0.5)).unwrap()}
+  }
+  #[inline]
+  pub fn rect(&self) -> Option<&'a WireRect> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WireRect>(SplitDivider::VT_RECT, None)}
+  }
+  #[inline]
+  pub fn bounds(&self) -> Option<&'a WireRect> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<WireRect>(SplitDivider::VT_BOUNDS, None)}
+  }
+  #[inline]
+  pub fn first_window_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(SplitDivider::VT_FIRST_WINDOW_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn second_window_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(SplitDivider::VT_SECOND_WINDOW_ID, Some(0)).unwrap()}
+  }
+}
+
+impl flatbuffers::Verifiable for SplitDivider<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut flatbuffers::Verifier, pos: usize
+  ) -> Result<(), flatbuffers::InvalidFlatbuffer> {
+    use self::flatbuffers::Verifiable;
+    v.visit_table(pos)?
+     .visit_field::<u64>("group_id", Self::VT_GROUP_ID, false)?
+     .visit_field::<u64>("path", Self::VT_PATH, false)?
+     .visit_field::<u8>("axis", Self::VT_AXIS, false)?
+     .visit_field::<f64>("ratio", Self::VT_RATIO, false)?
+     .visit_field::<WireRect>("rect", Self::VT_RECT, false)?
+     .visit_field::<WireRect>("bounds", Self::VT_BOUNDS, false)?
+     .visit_field::<u64>("first_window_id", Self::VT_FIRST_WINDOW_ID, false)?
+     .visit_field::<u64>("second_window_id", Self::VT_SECOND_WINDOW_ID, false)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct SplitDividerArgs<'a> {
+    pub group_id: u64,
+    pub path: u64,
+    pub axis: u8,
+    pub ratio: f64,
+    pub rect: Option<&'a WireRect>,
+    pub bounds: Option<&'a WireRect>,
+    pub first_window_id: u64,
+    pub second_window_id: u64,
+}
+impl<'a> Default for SplitDividerArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    SplitDividerArgs {
+      group_id: 0,
+      path: 0,
+      axis: 0,
+      ratio: 0.5,
+      rect: None,
+      bounds: None,
+      first_window_id: 0,
+      second_window_id: 0,
+    }
+  }
+}
+
+pub struct SplitDividerBuilder<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: flatbuffers::WIPOffset<flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> SplitDividerBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_group_id(&mut self, group_id: u64) {
+    self.fbb_.push_slot::<u64>(SplitDivider::VT_GROUP_ID, group_id, 0);
+  }
+  #[inline]
+  pub fn add_path(&mut self, path: u64) {
+    self.fbb_.push_slot::<u64>(SplitDivider::VT_PATH, path, 0);
+  }
+  #[inline]
+  pub fn add_axis(&mut self, axis: u8) {
+    self.fbb_.push_slot::<u8>(SplitDivider::VT_AXIS, axis, 0);
+  }
+  #[inline]
+  pub fn add_ratio(&mut self, ratio: f64) {
+    self.fbb_.push_slot::<f64>(SplitDivider::VT_RATIO, ratio, 0.5);
+  }
+  #[inline]
+  pub fn add_rect(&mut self, rect: &WireRect) {
+    self.fbb_.push_slot_always::<&WireRect>(SplitDivider::VT_RECT, rect);
+  }
+  #[inline]
+  pub fn add_bounds(&mut self, bounds: &WireRect) {
+    self.fbb_.push_slot_always::<&WireRect>(SplitDivider::VT_BOUNDS, bounds);
+  }
+  #[inline]
+  pub fn add_first_window_id(&mut self, first_window_id: u64) {
+    self.fbb_.push_slot::<u64>(SplitDivider::VT_FIRST_WINDOW_ID, first_window_id, 0);
+  }
+  #[inline]
+  pub fn add_second_window_id(&mut self, second_window_id: u64) {
+    self.fbb_.push_slot::<u64>(SplitDivider::VT_SECOND_WINDOW_ID, second_window_id, 0);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> SplitDividerBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    SplitDividerBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> flatbuffers::WIPOffset<SplitDivider<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl core::fmt::Debug for SplitDivider<'_> {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    let mut ds = f.debug_struct("SplitDivider");
+      ds.field("group_id", &self.group_id());
+      ds.field("path", &self.path());
+      ds.field("axis", &self.axis());
+      ds.field("ratio", &self.ratio());
+      ds.field("rect", &self.rect());
+      ds.field("bounds", &self.bounds());
+      ds.field("first_window_id", &self.first_window_id());
+      ds.field("second_window_id", &self.second_window_id());
       ds.finish()
   }
 }
@@ -6690,6 +6935,8 @@ impl<'a> WindowSnapshot<'a> {
   pub const VT_WINDOW_ORDER: flatbuffers::VOffsetT = 10;
   pub const VT_WIDGETS: flatbuffers::VOffsetT = 12;
   pub const VT_WIDGETS_INCLUDED: flatbuffers::VOffsetT = 14;
+  pub const VT_SPLIT_DIVIDERS: flatbuffers::VOffsetT = 16;
+  pub const VT_SPLIT_DIVIDERS_INCLUDED: flatbuffers::VOffsetT = 18;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -6701,10 +6948,12 @@ impl<'a> WindowSnapshot<'a> {
     args: &'args WindowSnapshotArgs<'args>
   ) -> flatbuffers::WIPOffset<WindowSnapshot<'bldr>> {
     let mut builder = WindowSnapshotBuilder::new(_fbb);
+    if let Some(x) = args.split_dividers { builder.add_split_dividers(x); }
     if let Some(x) = args.widgets { builder.add_widgets(x); }
     if let Some(x) = args.window_order { builder.add_window_order(x); }
     if let Some(x) = args.restored_window_ids { builder.add_restored_window_ids(x); }
     if let Some(x) = args.windows { builder.add_windows(x); }
+    builder.add_split_dividers_included(args.split_dividers_included);
     builder.add_widgets_included(args.widgets_included);
     builder.add_delta(args.delta);
     builder.finish()
@@ -6753,6 +7002,20 @@ impl<'a> WindowSnapshot<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<bool>(WindowSnapshot::VT_WIDGETS_INCLUDED, Some(false)).unwrap()}
   }
+  #[inline]
+  pub fn split_dividers(&self) -> Option<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<SplitDivider<'a>>>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<SplitDivider>>>>(WindowSnapshot::VT_SPLIT_DIVIDERS, None)}
+  }
+  #[inline]
+  pub fn split_dividers_included(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(WindowSnapshot::VT_SPLIT_DIVIDERS_INCLUDED, Some(false)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for WindowSnapshot<'_> {
@@ -6768,6 +7031,8 @@ impl flatbuffers::Verifiable for WindowSnapshot<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, u64>>>("window_order", Self::VT_WINDOW_ORDER, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WidgetDescription>>>>("widgets", Self::VT_WIDGETS, false)?
      .visit_field::<bool>("widgets_included", Self::VT_WIDGETS_INCLUDED, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<SplitDivider>>>>("split_dividers", Self::VT_SPLIT_DIVIDERS, false)?
+     .visit_field::<bool>("split_dividers_included", Self::VT_SPLIT_DIVIDERS_INCLUDED, false)?
      .finish();
     Ok(())
   }
@@ -6779,6 +7044,8 @@ pub struct WindowSnapshotArgs<'a> {
     pub window_order: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u64>>>,
     pub widgets: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WidgetDescription<'a>>>>>,
     pub widgets_included: bool,
+    pub split_dividers: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<SplitDivider<'a>>>>>,
+    pub split_dividers_included: bool,
 }
 impl<'a> Default for WindowSnapshotArgs<'a> {
   #[inline]
@@ -6790,6 +7057,8 @@ impl<'a> Default for WindowSnapshotArgs<'a> {
       window_order: None,
       widgets: None,
       widgets_included: false,
+      split_dividers: None,
+      split_dividers_included: false,
     }
   }
 }
@@ -6824,6 +7093,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowSnapshotBuilder<'a, 'b, A
     self.fbb_.push_slot::<bool>(WindowSnapshot::VT_WIDGETS_INCLUDED, widgets_included, false);
   }
   #[inline]
+  pub fn add_split_dividers(&mut self, split_dividers: flatbuffers::WIPOffset<flatbuffers::Vector<'b , flatbuffers::ForwardsUOffset<SplitDivider<'b >>>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WindowSnapshot::VT_SPLIT_DIVIDERS, split_dividers);
+  }
+  #[inline]
+  pub fn add_split_dividers_included(&mut self, split_dividers_included: bool) {
+    self.fbb_.push_slot::<bool>(WindowSnapshot::VT_SPLIT_DIVIDERS_INCLUDED, split_dividers_included, false);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowSnapshotBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowSnapshotBuilder {
@@ -6847,6 +7124,8 @@ impl core::fmt::Debug for WindowSnapshot<'_> {
       ds.field("window_order", &self.window_order());
       ds.field("widgets", &self.widgets());
       ds.field("widgets_included", &self.widgets_included());
+      ds.field("split_dividers", &self.split_dividers());
+      ds.field("split_dividers_included", &self.split_dividers_included());
       ds.finish()
   }
 }
@@ -7533,6 +7812,10 @@ impl<'a> WindowRequest<'a> {
   pub const VT_MAXIMIZED_FRAME_MARGINS: flatbuffers::VOffsetT = 36;
   pub const VT_WORK_AREA_RESERVATIONS: flatbuffers::VOffsetT = 38;
   pub const VT_RESERVATION_THICKNESSES: flatbuffers::VOffsetT = 40;
+  pub const VT_TARGET_WINDOW_ID: flatbuffers::VOffsetT = 42;
+  pub const VT_SPLIT_GROUP_ID: flatbuffers::VOffsetT = 44;
+  pub const VT_SPLIT_PATH: flatbuffers::VOffsetT = 46;
+  pub const VT_SPLIT_RATIO: flatbuffers::VOffsetT = 48;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -7544,6 +7827,10 @@ impl<'a> WindowRequest<'a> {
     args: &'args WindowRequestArgs<'args>
   ) -> flatbuffers::WIPOffset<WindowRequest<'bldr>> {
     let mut builder = WindowRequestBuilder::new(_fbb);
+    builder.add_split_ratio(args.split_ratio);
+    builder.add_split_path(args.split_path);
+    builder.add_split_group_id(args.split_group_id);
+    builder.add_target_window_id(args.target_window_id);
     builder.add_maximize_padding(args.maximize_padding);
     builder.add_system_bar_thickness(args.system_bar_thickness);
     builder.add_monitor_id(args.monitor_id);
@@ -7700,6 +7987,34 @@ impl<'a> WindowRequest<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f64>>>(WindowRequest::VT_RESERVATION_THICKNESSES, None)}
   }
+  #[inline]
+  pub fn target_window_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WindowRequest::VT_TARGET_WINDOW_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn split_group_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WindowRequest::VT_SPLIT_GROUP_ID, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn split_path(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(WindowRequest::VT_SPLIT_PATH, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn split_ratio(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(WindowRequest::VT_SPLIT_RATIO, Some(0.5)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for WindowRequest<'_> {
@@ -7728,6 +8043,10 @@ impl flatbuffers::Verifiable for WindowRequest<'_> {
      .visit_field::<WireInsets>("maximized_frame_margins", Self::VT_MAXIMIZED_FRAME_MARGINS, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<WorkAreaReservation>>>>("work_area_reservations", Self::VT_WORK_AREA_RESERVATIONS, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("reservation_thicknesses", Self::VT_RESERVATION_THICKNESSES, false)?
+     .visit_field::<u64>("target_window_id", Self::VT_TARGET_WINDOW_ID, false)?
+     .visit_field::<u64>("split_group_id", Self::VT_SPLIT_GROUP_ID, false)?
+     .visit_field::<u64>("split_path", Self::VT_SPLIT_PATH, false)?
+     .visit_field::<f64>("split_ratio", Self::VT_SPLIT_RATIO, false)?
      .finish();
     Ok(())
   }
@@ -7752,6 +8071,10 @@ pub struct WindowRequestArgs<'a> {
     pub maximized_frame_margins: Option<&'a WireInsets>,
     pub work_area_reservations: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<WorkAreaReservation<'a>>>>>,
     pub reservation_thicknesses: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
+    pub target_window_id: u64,
+    pub split_group_id: u64,
+    pub split_path: u64,
+    pub split_ratio: f64,
 }
 impl<'a> Default for WindowRequestArgs<'a> {
   #[inline]
@@ -7776,6 +8099,10 @@ impl<'a> Default for WindowRequestArgs<'a> {
       maximized_frame_margins: None,
       work_area_reservations: None,
       reservation_thicknesses: None,
+      target_window_id: 0,
+      split_group_id: 0,
+      split_path: 0,
+      split_ratio: 0.5,
     }
   }
 }
@@ -7862,6 +8189,22 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowRequestBuilder<'a, 'b, A>
     self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(WindowRequest::VT_RESERVATION_THICKNESSES, reservation_thicknesses);
   }
   #[inline]
+  pub fn add_target_window_id(&mut self, target_window_id: u64) {
+    self.fbb_.push_slot::<u64>(WindowRequest::VT_TARGET_WINDOW_ID, target_window_id, 0);
+  }
+  #[inline]
+  pub fn add_split_group_id(&mut self, split_group_id: u64) {
+    self.fbb_.push_slot::<u64>(WindowRequest::VT_SPLIT_GROUP_ID, split_group_id, 0);
+  }
+  #[inline]
+  pub fn add_split_path(&mut self, split_path: u64) {
+    self.fbb_.push_slot::<u64>(WindowRequest::VT_SPLIT_PATH, split_path, 0);
+  }
+  #[inline]
+  pub fn add_split_ratio(&mut self, split_ratio: f64) {
+    self.fbb_.push_slot::<f64>(WindowRequest::VT_SPLIT_RATIO, split_ratio, 0.5);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowRequestBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowRequestBuilder {
@@ -7898,6 +8241,10 @@ impl core::fmt::Debug for WindowRequest<'_> {
       ds.field("maximized_frame_margins", &self.maximized_frame_margins());
       ds.field("work_area_reservations", &self.work_area_reservations());
       ds.field("reservation_thicknesses", &self.reservation_thicknesses());
+      ds.field("target_window_id", &self.target_window_id());
+      ds.field("split_group_id", &self.split_group_id());
+      ds.field("split_path", &self.split_path());
+      ds.field("split_ratio", &self.split_ratio());
       ds.finish()
   }
 }

@@ -174,7 +174,10 @@ enum WindowRequestKind {
   ResolveWindowPlace(13),
   BeginWindowMove(14),
   BeginWindowResize(15),
-  ConfigureWindowFrame(16);
+  ConfigureWindowFrame(16),
+  JoinSplitGroup(17),
+  LeaveSplitGroup(18),
+  ResizeSplitDivider(19);
 
   final int value;
   const WindowRequestKind(this.value);
@@ -198,6 +201,9 @@ enum WindowRequestKind {
       case 14: return WindowRequestKind.BeginWindowMove;
       case 15: return WindowRequestKind.BeginWindowResize;
       case 16: return WindowRequestKind.ConfigureWindowFrame;
+      case 17: return WindowRequestKind.JoinSplitGroup;
+      case 18: return WindowRequestKind.LeaveSplitGroup;
+      case 19: return WindowRequestKind.ResizeSplitDivider;
       default: throw StateError('Invalid value $value for bit flag enum');
     }
   }
@@ -206,7 +212,7 @@ enum WindowRequestKind {
       value == null ? null : WindowRequestKind.fromValue(value);
 
   static const int minValue = 0;
-  static const int maxValue = 16;
+  static const int maxValue = 19;
   static const fb.Reader<WindowRequestKind> reader = _WindowRequestKindReader();
 }
 
@@ -2629,10 +2635,11 @@ class Window {
   bool get wantsAttention => const fb.BoolReader().vTableGet(_bc, _bcOffset, 112, false);
   bool get ambient => const fb.BoolReader().vTableGet(_bc, _bcOffset, 114, false);
   int get ambientFrame => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 116, 0);
+  int get splitGroupId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 118, 0);
 
   @override
   String toString() {
-    return 'Window{objectId: ${objectId}, objectKind: ${objectKind}, surfaceId: ${surfaceId}, windowId: ${windowId}, textureId: ${textureId}, title: ${title}, appId: ${appId}, width: ${width}, height: ${height}, surfaceX: ${surfaceX}, surfaceY: ${surfaceY}, surfaceWidth: ${surfaceWidth}, surfaceHeight: ${surfaceHeight}, textureSourceX: ${textureSourceX}, textureSourceY: ${textureSourceY}, textureSourceWidth: ${textureSourceWidth}, textureSourceHeight: ${textureSourceHeight}, geometryX: ${geometryX}, geometryY: ${geometryY}, geometryWidth: ${geometryWidth}, geometryHeight: ${geometryHeight}, monitorId: ${monitorId}, transform: ${transform}, scale120: ${scale120}, statusColorArgb: ${statusColorArgb}, hasStatusColor: ${hasStatusColor}, contentX: ${contentX}, contentY: ${contentY}, contentWidth: ${contentWidth}, contentHeight: ${contentHeight}, surfaces: ${surfaces}, pinned: ${pinned}, suppressAnimations: ${suppressAnimations}, serverSideDecorated: ${serverSideDecorated}, opacity: ${opacity}, contentKind: ${contentKind}, opacityClass: ${opacityClass}, workspaceId: ${workspaceId}, minimized: ${minimized}, fullscreen: ${fullscreen}, maximized: ${maximized}, transientParentId: ${transientParentId}, heldByWindowId: ${heldByWindowId}, heldHold: ${heldHold}, heldShare: ${heldShare}, petAnchorX: ${petAnchorX}, petAnchorY: ${petAnchorY}, petBelow: ${petBelow}, pet: ${pet}, petHolds: ${petHolds}, petDragged: ${petDragged}, clientTexture: ${clientTexture}, keyboardInset: ${keyboardInset}, clientTitleBar: ${clientTitleBar}, wantsAttention: ${wantsAttention}, ambient: ${ambient}, ambientFrame: ${ambientFrame}}';
+    return 'Window{objectId: ${objectId}, objectKind: ${objectKind}, surfaceId: ${surfaceId}, windowId: ${windowId}, textureId: ${textureId}, title: ${title}, appId: ${appId}, width: ${width}, height: ${height}, surfaceX: ${surfaceX}, surfaceY: ${surfaceY}, surfaceWidth: ${surfaceWidth}, surfaceHeight: ${surfaceHeight}, textureSourceX: ${textureSourceX}, textureSourceY: ${textureSourceY}, textureSourceWidth: ${textureSourceWidth}, textureSourceHeight: ${textureSourceHeight}, geometryX: ${geometryX}, geometryY: ${geometryY}, geometryWidth: ${geometryWidth}, geometryHeight: ${geometryHeight}, monitorId: ${monitorId}, transform: ${transform}, scale120: ${scale120}, statusColorArgb: ${statusColorArgb}, hasStatusColor: ${hasStatusColor}, contentX: ${contentX}, contentY: ${contentY}, contentWidth: ${contentWidth}, contentHeight: ${contentHeight}, surfaces: ${surfaces}, pinned: ${pinned}, suppressAnimations: ${suppressAnimations}, serverSideDecorated: ${serverSideDecorated}, opacity: ${opacity}, contentKind: ${contentKind}, opacityClass: ${opacityClass}, workspaceId: ${workspaceId}, minimized: ${minimized}, fullscreen: ${fullscreen}, maximized: ${maximized}, transientParentId: ${transientParentId}, heldByWindowId: ${heldByWindowId}, heldHold: ${heldHold}, heldShare: ${heldShare}, petAnchorX: ${petAnchorX}, petAnchorY: ${petAnchorY}, petBelow: ${petBelow}, pet: ${pet}, petHolds: ${petHolds}, petDragged: ${petDragged}, clientTexture: ${clientTexture}, keyboardInset: ${keyboardInset}, clientTitleBar: ${clientTitleBar}, wantsAttention: ${wantsAttention}, ambient: ${ambient}, ambientFrame: ${ambientFrame}, splitGroupId: ${splitGroupId}}';
   }
 }
 
@@ -2650,7 +2657,7 @@ class WindowBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(57);
+    fbBuilder.startTable(58);
   }
 
   int addObjectId(int? objectId) {
@@ -2881,6 +2888,10 @@ class WindowBuilder {
     fbBuilder.addUint32(56, ambientFrame);
     return fbBuilder.offset;
   }
+  int addSplitGroupId(int? splitGroupId) {
+    fbBuilder.addUint64(57, splitGroupId);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -2945,6 +2956,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
   final bool? _wantsAttention;
   final bool? _ambient;
   final int? _ambientFrame;
+  final int? _splitGroupId;
 
   WindowObjectBuilder({
     int? objectId,
@@ -3004,6 +3016,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     bool? wantsAttention,
     bool? ambient,
     int? ambientFrame,
+    int? splitGroupId,
   })
       : _objectId = objectId,
         _objectKind = objectKind,
@@ -3061,7 +3074,8 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
         _clientTitleBar = clientTitleBar,
         _wantsAttention = wantsAttention,
         _ambient = ambient,
-        _ambientFrame = ambientFrame;
+        _ambientFrame = ambientFrame,
+        _splitGroupId = splitGroupId;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -3073,7 +3087,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     final int? surfacesOffset = _surfaces == null ? null
         : fbBuilder.writeList(_surfaces!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
     final int? clientTextureOffset = _clientTexture?.getOrCreateOffset(fbBuilder);
-    fbBuilder.startTable(57);
+    fbBuilder.startTable(58);
     fbBuilder.addUint64(0, _objectId);
     fbBuilder.addUint8(1, _objectKind?.value);
     fbBuilder.addUint64(2, _surfaceId);
@@ -3131,6 +3145,145 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addBool(54, _wantsAttention);
     fbBuilder.addBool(55, _ambient);
     fbBuilder.addUint32(56, _ambientFrame);
+    fbBuilder.addUint64(57, _splitGroupId);
+    return fbBuilder.endTable();
+  }
+
+  /// Convenience method to serialize to byte list.
+  @override
+  Uint8List toBytes([String? fileIdentifier]) {
+    final fbBuilder = fb.Builder(deduplicateTables: false);
+    fbBuilder.finish(finish(fbBuilder), fileIdentifier);
+    return fbBuilder.buffer;
+  }
+}
+class SplitDivider {
+  SplitDivider._(this._bc, this._bcOffset);
+  factory SplitDivider(List<int> bytes) {
+    final rootRef = fb.BufferContext.fromBytes(bytes);
+    return reader.read(rootRef, 0);
+  }
+
+  static const fb.Reader<SplitDivider> reader = _SplitDividerReader();
+
+  final fb.BufferContext _bc;
+  final int _bcOffset;
+
+  int get groupId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 4, 0);
+  int get path => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 6, 0);
+  int get axis => const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 8, 0);
+  double get ratio => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 10, 0.5);
+  WireRect? get rect => WireRect.reader.vTableGetNullable(_bc, _bcOffset, 12);
+  WireRect? get bounds => WireRect.reader.vTableGetNullable(_bc, _bcOffset, 14);
+  int get firstWindowId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 16, 0);
+  int get secondWindowId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 18, 0);
+
+  @override
+  String toString() {
+    return 'SplitDivider{groupId: ${groupId}, path: ${path}, axis: ${axis}, ratio: ${ratio}, rect: ${rect}, bounds: ${bounds}, firstWindowId: ${firstWindowId}, secondWindowId: ${secondWindowId}}';
+  }
+}
+
+class _SplitDividerReader extends fb.TableReader<SplitDivider> {
+  const _SplitDividerReader();
+
+  @override
+  SplitDivider createObject(fb.BufferContext bc, int offset) => 
+    SplitDivider._(bc, offset);
+}
+
+class SplitDividerBuilder {
+  SplitDividerBuilder(this.fbBuilder);
+
+  final fb.Builder fbBuilder;
+
+  void begin() {
+    fbBuilder.startTable(8);
+  }
+
+  int addGroupId(int? groupId) {
+    fbBuilder.addUint64(0, groupId);
+    return fbBuilder.offset;
+  }
+  int addPath(int? path) {
+    fbBuilder.addUint64(1, path);
+    return fbBuilder.offset;
+  }
+  int addAxis(int? axis) {
+    fbBuilder.addUint8(2, axis);
+    return fbBuilder.offset;
+  }
+  int addRatio(double? ratio) {
+    fbBuilder.addFloat64(3, ratio);
+    return fbBuilder.offset;
+  }
+  int addRect(int offset) {
+    fbBuilder.addStruct(4, offset);
+    return fbBuilder.offset;
+  }
+  int addBounds(int offset) {
+    fbBuilder.addStruct(5, offset);
+    return fbBuilder.offset;
+  }
+  int addFirstWindowId(int? firstWindowId) {
+    fbBuilder.addUint64(6, firstWindowId);
+    return fbBuilder.offset;
+  }
+  int addSecondWindowId(int? secondWindowId) {
+    fbBuilder.addUint64(7, secondWindowId);
+    return fbBuilder.offset;
+  }
+
+  int finish() {
+    return fbBuilder.endTable();
+  }
+}
+
+class SplitDividerObjectBuilder extends fb.ObjectBuilder {
+  final int? _groupId;
+  final int? _path;
+  final int? _axis;
+  final double? _ratio;
+  final WireRectObjectBuilder? _rect;
+  final WireRectObjectBuilder? _bounds;
+  final int? _firstWindowId;
+  final int? _secondWindowId;
+
+  SplitDividerObjectBuilder({
+    int? groupId,
+    int? path,
+    int? axis,
+    double? ratio,
+    WireRectObjectBuilder? rect,
+    WireRectObjectBuilder? bounds,
+    int? firstWindowId,
+    int? secondWindowId,
+  })
+      : _groupId = groupId,
+        _path = path,
+        _axis = axis,
+        _ratio = ratio,
+        _rect = rect,
+        _bounds = bounds,
+        _firstWindowId = firstWindowId,
+        _secondWindowId = secondWindowId;
+
+  /// Finish building, and store into the [fbBuilder].
+  @override
+  int finish(fb.Builder fbBuilder) {
+    fbBuilder.startTable(8);
+    fbBuilder.addUint64(0, _groupId);
+    fbBuilder.addUint64(1, _path);
+    fbBuilder.addUint8(2, _axis);
+    fbBuilder.addFloat64(3, _ratio);
+    if (_rect != null) {
+      fbBuilder.addStruct(4, _rect!.finish(fbBuilder));
+    }
+    if (_bounds != null) {
+      fbBuilder.addStruct(5, _bounds!.finish(fbBuilder));
+    }
+    fbBuilder.addUint64(6, _firstWindowId);
+    fbBuilder.addUint64(7, _secondWindowId);
     return fbBuilder.endTable();
   }
 
@@ -3160,10 +3313,12 @@ class WindowSnapshot {
   List<int>? get windowOrder => const fb.ListReader<int>(fb.Uint64Reader()).vTableGetNullable(_bc, _bcOffset, 10);
   List<WidgetDescription>? get widgets => const fb.ListReader<WidgetDescription>(WidgetDescription.reader).vTableGetNullable(_bc, _bcOffset, 12);
   bool get widgetsIncluded => const fb.BoolReader().vTableGet(_bc, _bcOffset, 14, false);
+  List<SplitDivider>? get splitDividers => const fb.ListReader<SplitDivider>(SplitDivider.reader).vTableGetNullable(_bc, _bcOffset, 16);
+  bool get splitDividersIncluded => const fb.BoolReader().vTableGet(_bc, _bcOffset, 18, false);
 
   @override
   String toString() {
-    return 'WindowSnapshot{windows: ${windows}, restoredWindowIds: ${restoredWindowIds}, delta: ${delta}, windowOrder: ${windowOrder}, widgets: ${widgets}, widgetsIncluded: ${widgetsIncluded}}';
+    return 'WindowSnapshot{windows: ${windows}, restoredWindowIds: ${restoredWindowIds}, delta: ${delta}, windowOrder: ${windowOrder}, widgets: ${widgets}, widgetsIncluded: ${widgetsIncluded}, splitDividers: ${splitDividers}, splitDividersIncluded: ${splitDividersIncluded}}';
   }
 }
 
@@ -3181,7 +3336,7 @@ class WindowSnapshotBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(6);
+    fbBuilder.startTable(8);
   }
 
   int addWindowsOffset(int? offset) {
@@ -3208,6 +3363,14 @@ class WindowSnapshotBuilder {
     fbBuilder.addBool(5, widgetsIncluded);
     return fbBuilder.offset;
   }
+  int addSplitDividersOffset(int? offset) {
+    fbBuilder.addOffset(6, offset);
+    return fbBuilder.offset;
+  }
+  int addSplitDividersIncluded(bool? splitDividersIncluded) {
+    fbBuilder.addBool(7, splitDividersIncluded);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -3221,6 +3384,8 @@ class WindowSnapshotObjectBuilder extends fb.ObjectBuilder {
   final List<int>? _windowOrder;
   final List<WidgetDescriptionObjectBuilder>? _widgets;
   final bool? _widgetsIncluded;
+  final List<SplitDividerObjectBuilder>? _splitDividers;
+  final bool? _splitDividersIncluded;
 
   WindowSnapshotObjectBuilder({
     List<WindowObjectBuilder>? windows,
@@ -3229,13 +3394,17 @@ class WindowSnapshotObjectBuilder extends fb.ObjectBuilder {
     List<int>? windowOrder,
     List<WidgetDescriptionObjectBuilder>? widgets,
     bool? widgetsIncluded,
+    List<SplitDividerObjectBuilder>? splitDividers,
+    bool? splitDividersIncluded,
   })
       : _windows = windows,
         _restoredWindowIds = restoredWindowIds,
         _delta = delta,
         _windowOrder = windowOrder,
         _widgets = widgets,
-        _widgetsIncluded = widgetsIncluded;
+        _widgetsIncluded = widgetsIncluded,
+        _splitDividers = splitDividers,
+        _splitDividersIncluded = splitDividersIncluded;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -3248,13 +3417,17 @@ class WindowSnapshotObjectBuilder extends fb.ObjectBuilder {
         : fbBuilder.writeListUint64(_windowOrder!);
     final int? widgetsOffset = _widgets == null ? null
         : fbBuilder.writeList(_widgets!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
-    fbBuilder.startTable(6);
+    final int? splitDividersOffset = _splitDividers == null ? null
+        : fbBuilder.writeList(_splitDividers!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
+    fbBuilder.startTable(8);
     fbBuilder.addOffset(0, windowsOffset);
     fbBuilder.addOffset(1, restoredWindowIdsOffset);
     fbBuilder.addBool(2, _delta);
     fbBuilder.addOffset(3, windowOrderOffset);
     fbBuilder.addOffset(4, widgetsOffset);
     fbBuilder.addBool(5, _widgetsIncluded);
+    fbBuilder.addOffset(6, splitDividersOffset);
+    fbBuilder.addBool(7, _splitDividersIncluded);
     return fbBuilder.endTable();
   }
 
@@ -3721,10 +3894,14 @@ class WindowRequest {
   WireInsets? get maximizedFrameMargins => WireInsets.reader.vTableGetNullable(_bc, _bcOffset, 36);
   List<WorkAreaReservation>? get workAreaReservations => const fb.ListReader<WorkAreaReservation>(WorkAreaReservation.reader).vTableGetNullable(_bc, _bcOffset, 38);
   List<double>? get reservationThicknesses => const fb.ListReader<double>(fb.Float64Reader()).vTableGetNullable(_bc, _bcOffset, 40);
+  int get targetWindowId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 42, 0);
+  int get splitGroupId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 44, 0);
+  int get splitPath => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 46, 0);
+  double get splitRatio => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 48, 0.5);
 
   @override
   String toString() {
-    return 'WindowRequest{kind: ${kind}, windowId: ${windowId}, geometry: ${geometry}, appId: ${appId}, title: ${title}, systemBarSide: ${systemBarSide}, systemBarMonitorIds: ${systemBarMonitorIds}, flags: ${flags}, monitorId: ${monitorId}, workspaceId: ${workspaceId}, systemBarThickness: ${systemBarThickness}, maximizePadding: ${maximizePadding}, windowDeltas: ${windowDeltas}, placeKind: ${placeKind}, placeShare: ${placeShare}, frameMargins: ${frameMargins}, maximizedFrameMargins: ${maximizedFrameMargins}, workAreaReservations: ${workAreaReservations}, reservationThicknesses: ${reservationThicknesses}}';
+    return 'WindowRequest{kind: ${kind}, windowId: ${windowId}, geometry: ${geometry}, appId: ${appId}, title: ${title}, systemBarSide: ${systemBarSide}, systemBarMonitorIds: ${systemBarMonitorIds}, flags: ${flags}, monitorId: ${monitorId}, workspaceId: ${workspaceId}, systemBarThickness: ${systemBarThickness}, maximizePadding: ${maximizePadding}, windowDeltas: ${windowDeltas}, placeKind: ${placeKind}, placeShare: ${placeShare}, frameMargins: ${frameMargins}, maximizedFrameMargins: ${maximizedFrameMargins}, workAreaReservations: ${workAreaReservations}, reservationThicknesses: ${reservationThicknesses}, targetWindowId: ${targetWindowId}, splitGroupId: ${splitGroupId}, splitPath: ${splitPath}, splitRatio: ${splitRatio}}';
   }
 }
 
@@ -3742,7 +3919,7 @@ class WindowRequestBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(19);
+    fbBuilder.startTable(23);
   }
 
   int addKind(WindowRequestKind? kind) {
@@ -3821,6 +3998,22 @@ class WindowRequestBuilder {
     fbBuilder.addOffset(18, offset);
     return fbBuilder.offset;
   }
+  int addTargetWindowId(int? targetWindowId) {
+    fbBuilder.addUint64(19, targetWindowId);
+    return fbBuilder.offset;
+  }
+  int addSplitGroupId(int? splitGroupId) {
+    fbBuilder.addUint64(20, splitGroupId);
+    return fbBuilder.offset;
+  }
+  int addSplitPath(int? splitPath) {
+    fbBuilder.addUint64(21, splitPath);
+    return fbBuilder.offset;
+  }
+  int addSplitRatio(double? splitRatio) {
+    fbBuilder.addFloat64(22, splitRatio);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -3847,6 +4040,10 @@ class WindowRequestObjectBuilder extends fb.ObjectBuilder {
   final WireInsetsObjectBuilder? _maximizedFrameMargins;
   final List<WorkAreaReservationObjectBuilder>? _workAreaReservations;
   final List<double>? _reservationThicknesses;
+  final int? _targetWindowId;
+  final int? _splitGroupId;
+  final int? _splitPath;
+  final double? _splitRatio;
 
   WindowRequestObjectBuilder({
     WindowRequestKind? kind,
@@ -3868,6 +4065,10 @@ class WindowRequestObjectBuilder extends fb.ObjectBuilder {
     WireInsetsObjectBuilder? maximizedFrameMargins,
     List<WorkAreaReservationObjectBuilder>? workAreaReservations,
     List<double>? reservationThicknesses,
+    int? targetWindowId,
+    int? splitGroupId,
+    int? splitPath,
+    double? splitRatio,
   })
       : _kind = kind,
         _windowId = windowId,
@@ -3887,7 +4088,11 @@ class WindowRequestObjectBuilder extends fb.ObjectBuilder {
         _frameMargins = frameMargins,
         _maximizedFrameMargins = maximizedFrameMargins,
         _workAreaReservations = workAreaReservations,
-        _reservationThicknesses = reservationThicknesses;
+        _reservationThicknesses = reservationThicknesses,
+        _targetWindowId = targetWindowId,
+        _splitGroupId = splitGroupId,
+        _splitPath = splitPath,
+        _splitRatio = splitRatio;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -3902,7 +4107,7 @@ class WindowRequestObjectBuilder extends fb.ObjectBuilder {
         : fbBuilder.writeList(_workAreaReservations!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
     final int? reservationThicknessesOffset = _reservationThicknesses == null ? null
         : fbBuilder.writeListFloat64(_reservationThicknesses!);
-    fbBuilder.startTable(19);
+    fbBuilder.startTable(23);
     fbBuilder.addUint8(0, _kind?.value);
     fbBuilder.addUint64(1, _windowId);
     if (_geometry != null) {
@@ -3930,6 +4135,10 @@ class WindowRequestObjectBuilder extends fb.ObjectBuilder {
     }
     fbBuilder.addOffset(17, workAreaReservationsOffset);
     fbBuilder.addOffset(18, reservationThicknessesOffset);
+    fbBuilder.addUint64(19, _targetWindowId);
+    fbBuilder.addUint64(20, _splitGroupId);
+    fbBuilder.addUint64(21, _splitPath);
+    fbBuilder.addFloat64(22, _splitRatio);
     return fbBuilder.endTable();
   }
 

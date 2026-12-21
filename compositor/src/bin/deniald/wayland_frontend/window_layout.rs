@@ -1143,18 +1143,20 @@ impl WaylandFrontend {
     }
 
     pub(super) fn arrange_layout_windows(&mut self) -> bool {
+        let mut mobile_changed = false;
         if self.mobile_shell {
+            mobile_changed |= self.arrange_mobile_split_groups();
             let windows = self.space.elements().cloned().collect::<Vec<_>>();
             for window in windows {
                 self.configure_mobile_window(&window);
             }
             // Desks arrange their own windows.
             if !self.phone_with_desk() {
-                return false;
+                return mobile_changed;
             }
         }
         if !self.window_layout.manages_geometry() {
-            return false;
+            return mobile_changed;
         }
         let ownership_changed = self.reconcile_layout_workspace_ownership();
         let constraints_changed = self.refresh_layout_size_constraints();

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/applications.dart'
@@ -15,6 +15,7 @@ import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 
 import 'app_deck.dart';
+import 'mobile_split_state.dart';
 import 'reference_shell_state.dart';
 import 'input_deck.dart';
 import 'left_app.dart';
@@ -70,6 +71,14 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   double get edgePanelProgress =>
       state.edgePanelVisible ? 1.0 : _edgePanelDrag.value;
 
+  /// Live visual divider drag/settle state for mobile split views. Moving a
+  /// split handle updates this notifier at 120 Hz and sends a single ratio
+  /// update to the compositor on release.
+  ValueListenable<MobileSplitDividerPreview?> get splitDividerPreview =>
+      _splitDividerPreview;
+  final _splitDividerPreview = ValueNotifier<MobileSplitDividerPreview?>(null);
+  Timer? _splitDividerSettleTimer;
+
   /// The open apps as the bottom gesture, switching and recents move them.
   AppDeck get deck => _deck;
   late AppDeck _deck;
@@ -80,7 +89,6 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   @override
   set state(ReferenceShellState value) {
     final previous = stateOrNull;
-    final previousForeground = previous?.foregroundObjectId;
     final mobile =
         ref.read(effectiveShellPresentationProvider) ==
         ReferenceShellProfile.mobile;
@@ -98,7 +106,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         _deck.homeward.settle(1, ShellSprings.appStrip);
       }
       _arrangeDeck();
-      _minimizeLeftApp(previousForeground, value);
+      _minimizeLeftApp(previous, value);
     }
     // However a transition ends the gesture, an idle phase has no drag. The
     // drag follows the state, as its moving layers expect.
@@ -113,33 +121,66 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     }
   }
 
-  /// Open apps from the one longest out of front to the one in front, or
-  /// last there.
+  /// Open deck cards from the one longest out of front to the one in front,
+  /// or last there. Positive IDs are standalone windows; negative IDs are
+  /// split groups (`-splitGroupId`).
   final List<int> _recent = <int>[];
 
+  /// Last focused window objectId inside each split group, so reopening a
+  /// split card restores focus to the pane the user last interacted with.
+  final Map<int, int> _lastFocusedInSplit = <int, int>{};
+
+  ({
+    int targetCardId,
+    int draggedCardId,
+    int targetWindowId,
+    int draggedWindowId,
+  })?
+  _pendingJoinAnchor;
+
+  ({int windowId, int insertIndex, int sourceGroupId})?
+  _pendingSeparatePlacement;
+
   void _noteRecent(ReferenceShellState next) {
-    final open = next.deckAppsByObjectId;
+    final open = next.deckCardsById;
     _recent.removeWhere((id) => !open.containsKey(id));
-    final front = next.deckAppOf(next.foregroundObjectId);
-    if (front != null &&
-        open.containsKey(front) &&
-        _recent.lastOrNull != front) {
+    final activeGroups = <int>{
+      for (final card in next.deckCards)
+        if (card.isSplit) card.splitGroupId,
+    };
+    _lastFocusedInSplit.removeWhere(
+      (groupId, objectId) =>
+          !activeGroups.contains(groupId) ||
+          !next.openAppWindowsByObjectId.containsKey(objectId),
+    );
+    final frontCardId = next.deckCardIdOf(next.foregroundObjectId);
+    if (frontCardId != null &&
+        frontCardId < 0 &&
+        next.foregroundObjectId != null) {
+      final groupId = splitGroupIdFromCardId(frontCardId);
+      if (groupId != null) {
+        _lastFocusedInSplit[groupId] = next.foregroundObjectId!;
+      }
+    }
+    if (frontCardId != null &&
+        open.containsKey(frontCardId) &&
+        _recent.lastOrNull != frontCardId) {
       _recent
-        ..remove(front)
-        ..add(front);
+        ..remove(frontCardId)
+        ..add(frontCardId);
     }
   }
 
-  /// The open apps from least to most recently in front. Apps never in
+  /// The open deck cards from least to most recently in front. Cards never in
   /// front come first, in the compositor's order.
   List<int> _recencyOrder() {
     final rank = {for (final (index, id) in _recent.indexed) id: index};
-    final apps = [for (final window in state.deckApps) window.objectId];
+    final cards = [for (final card in state.deckCards) card.id];
     return [
-      for (final id in apps)
+      for (final id in cards)
         if (!rank.containsKey(id)) id,
       for (final id in _recent)
-        if (state.deckAppsByObjectId.containsKey(id)) id,
+        if (state.deckCardsById.containsKey(id)) id,
     ];
   }
 
@@ -147,32 +188,70 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   /// dialog; see [leaveApps].
   Set<int> _heldBehind = const <int>{};
 
-  /// On the phone, an app the user left, by going home or for another app,
-  /// is minimized: Denial suspends it, stops its frames and keeps showing its
-  /// last one. Recents alone leaves the app in front, as does the lock
-  /// screen; focusing it again restores it. An app left for its own dialog
-  /// runs on until the dialog is no longer in front. A phone or tablet shown
-  /// as a desktop keeps its windows side by side, so nothing is minimized
-  /// there.
-  void _minimizeLeftApp(int? previous, ReferenceShellState next) {
+  /// On the phone, an app (or split group) the user left, by going home or for
+  /// another card, is minimized: Denial suspends it, stops its frames and keeps
+  /// showing its last one. Siblings inside the active split group stay live
+  /// together; leaving the split pauses every pane in it.
+  void _minimizeLeftApp(
+    ReferenceShellState? previous,
+    ReferenceShellState next,
+  ) {
     if (ref.read(effectiveShellPresentationProvider) !=
         ReferenceShellProfile.mobile) {
       _heldBehind = const <int>{};
       return;
     }
     final windows = next.openAppWindowsByObjectId;
-    final left = leaveApps(
-      previous: previous,
-      front: next.foregroundObjectId,
-      held: _heldBehind,
-      parentOf: (id) => windows[id]?.transientParentObjectId,
-    );
-    _heldBehind = left.held;
-    for (final id in left.minimize) {
+    final previousSplit =
+        previous?.activeSplitWindows ?? const <DenialWindow>[];
+    final nextSplit = next.activeSplitWindows;
+    if (previousSplit.isEmpty && nextSplit.isEmpty) {
+      final left = leaveApps(
+        previous: previous?.foregroundObjectId,
+        front: next.foregroundObjectId,
+        held: _heldBehind,
+        parentOf: (id) => windows[id]?.transientParentObjectId,
+      );
+      _heldBehind = left.held;
+      for (final id in left.minimize) {
+        final window = windows[id];
+        if (window == null || window.minimized) continue;
+        _bridge.minimizeWindow(window);
+      }
+      return;
+    }
+
+    final activeIds = <int>{
+      for (final window in nextSplit) window.objectId,
+      ?next.foregroundObjectId,
+    };
+    final ancestors = <int>{};
+    var parent = next.foregroundObjectId == null
+        ? null
+        : windows[next.foregroundObjectId]?.transientParentObjectId;
+    for (var depth = 0; parent != null && depth < 16; depth++) {
+      activeIds.add(parent);
+      ancestors.add(parent);
+      parent = windows[parent]?.transientParentObjectId;
+    }
+    final candidates = <int>{
+      for (final window in previousSplit) window.objectId,
+      ?previous?.foregroundObjectId,
+      ..._heldBehind,
+    };
+    final nextHeld = <int>{};
+    for (final id in candidates) {
+      if (activeIds.contains(id)) {
+        if (ancestors.contains(id) && id != next.foregroundObjectId) {
+          nextHeld.add(id);
+        }
+        continue;
+      }
       final window = windows[id];
       if (window == null || window.minimized) continue;
       _bridge.minimizeWindow(window);
     }
+    _heldBehind = nextHeld;
   }
 
   @override
@@ -228,6 +307,9 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       _appSwitchOrderTimer = null;
       _gesturePillsTuckTimer?.cancel();
       _gesturePillsTuckTimer = null;
+      _splitDividerSettleTimer?.cancel();
+      _splitDividerSettleTimer = null;
+      _splitDividerPreview.dispose();
       unawaited(_textInputStateSubscription?.cancel());
       _textInputStateSubscription = null;
     });
@@ -270,9 +352,23 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         )
         ? previousPhone.foregroundObjectId
         : null;
+    final phoneGroupIds = <int>{
+      for (final window in phoneWindows)
+        if (window.inSplitGroup) window.splitGroupId,
+    };
+    final phoneDividers = next.splitDividers.isEmpty
+        ? const <DenialSplitDivider>[]
+        : <DenialSplitDivider>[
+            for (final divider in next.splitDividers)
+              if (phoneGroupIds.contains(divider.groupId)) divider,
+          ];
     final phone = next.copyWith(
       windows: _sameWindows(previousPhone.windows, phoneWindows),
       layerSurfaces: _sameWindows(previousPhone.layerSurfaces, phoneLayers),
+      splitDividers: _sameSplitDividers(
+        previousPhone.splitDividers,
+        phoneDividers,
+      ),
       foregroundObjectId: foregroundOnDesk
           ? phoneForeground
           : next.foregroundObjectId,
@@ -285,9 +381,23 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     final desk = next.copyWith(
       windows: _sameWindows(previousDesk.windows, deskWindows),
       layerSurfaces: _sameWindows(previousDesk.layerSurfaces, deskLayers),
+      splitDividers: previousDesk.splitDividers.isEmpty
+          ? previousDesk.splitDividers
+          : const <DenialSplitDivider>[],
       clearForegroundObjectId: !foregroundOnDesk,
     );
     return (phone, desk);
+  }
+
+  static List<DenialSplitDivider> _sameSplitDividers(
+    List<DenialSplitDivider> previous,
+    List<DenialSplitDivider> next,
+  ) {
+    if (previous.length != next.length) return next;
+    for (var index = 0; index < next.length; index++) {
+      if (previous[index] != next[index]) return next;
+    }
+    return previous;
   }
 
   /// [next], or [previous] when it holds the same windows, so listeners
@@ -445,6 +555,12 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _liftCaught = false;
     _dismissedIds.clear();
     _recent.clear();
+    _lastFocusedInSplit.clear();
+    _pendingJoinAnchor = null;
+    _pendingSeparatePlacement = null;
+    _splitDividerSettleTimer?.cancel();
+    _splitDividerSettleTimer = null;
+    _splitDividerPreview.value = null;
     _heldBehind = const <int>{};
     _quickSettingsDragStartedOpen = false;
     _quickSettingsDragMoved = false;
@@ -576,6 +692,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _launchRequestTimer = null;
     _appSwitchOrderTimer?.cancel();
     _appSwitchOrderTimer = null;
+    cancelSplitDividerPreview();
 
     return current.copyWith(
       lockLayerVisible: true,
@@ -604,8 +721,10 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     );
     final windowsChanged =
         !identical(previous.windows, platform.windows) ||
-        !identical(previous.layerSurfaces, platform.layerSurfaces);
+        !identical(previous.layerSurfaces, platform.layerSurfaces) ||
+        !identical(previous.splitDividers, platform.splitDividers);
     var next = state.copyWith(platform: platform, desk: desk);
+    _reconcileSplitDividerPreview(platform.splitDividers);
     if (previous.locked != platform.locked) {
       next = _resetSecurePresentationState(next);
     }
@@ -630,8 +749,9 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   ) {
     var next = current;
     final open = next.openAppWindowsByObjectId;
+    final openCards = next.deckCardsById;
     _dismissedIds.removeWhere((id) {
-      if (open.containsKey(id)) return false;
+      if (open.containsKey(id) || openCards.containsKey(id)) return false;
       _deck.left(id);
       return true;
     });
@@ -727,6 +847,12 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     String? sourceItemId,
   }) {
     if (!window.isUserApp) {
+      return null;
+    }
+    // Split groups span multiple apps, so skip the single-icon launch flight
+    // and restore the split view directly.
+    if (window.inSplitGroup) {
+      focusWindow(window);
       return null;
     }
     return _beginLauncherTransition(
@@ -825,7 +951,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       final caught = _hold == _DeckHold.open
           ? _liftCaught
           : _deck.presenting.value;
-      final front = _deck.indexOf(state.deckAppOf(state.foregroundObjectId));
+      final front = _deck.indexOf(state.deckCardIdOf(state.foregroundObjectId));
       _endFingerGesture();
       if (front == null) _takeFromHome(lift: true);
       if (front == null && !_deck.presenting.value) _deck.enterFromHome();
@@ -910,8 +1036,31 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     }
     // The app in front flies into its icon from wherever the deck has it,
     // with any window riding on its card; the rest of the deck settles away.
-    final front = state.deckAppOf(state.foregroundObjectId);
-    if (front != null) _deck.sendHome(front, openRate: rate);
+    // A split group has no single home icon, so slide its card cleanly away.
+    final frontCardId = state.deckCardIdOf(state.foregroundObjectId);
+    if (frontCardId != null && frontCardId < 0) {
+      _deck.open.settle(
+        0.65,
+        ShellSprings.recentsClose,
+        velocity: rate > 0 ? rate : 0,
+      );
+      _deck.homeward.settle(1, ShellSprings.recentsClose);
+      state = state.copyWith(
+        homeTransitionActive: false,
+        overviewVisible: false,
+        gesture: GestureDragPhase.idle,
+        quickSettingsVisible: false,
+        quickSettingsDragged: false,
+        quickSettingsDragActive: false,
+        edgePanelVisible: false,
+        edgePanelDragged: false,
+        edgePanelDragActive: false,
+        edgePanelScrollActive: false,
+        clearForegroundObjectId: true,
+      );
+      return;
+    }
+    if (frontCardId != null) _deck.sendHome(frontCardId, openRate: rate);
     _deck.open.settle(
       0,
       ShellSprings.recentsClose,
@@ -1001,35 +1150,192 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
 
   /// A card thrown away in recents, still on its way out: the row closes
   /// its gap at once, so the next app comes to the centre while the card
-  /// leaves. [dismissFromRecents] follows once the card is gone.
-  void leaveRecents(DenialWindow window) {
-    _dismissedIds.add(window.objectId);
-    _deck.leave(window.objectId, ShellSprings.appStrip);
+  /// leaves. [dismissCardFromRecents] follows once the card is gone.
+  void leaveCardFromRecents(MobileDeckCard card) {
+    _dismissedIds.add(card.id);
+    for (final window in card.windows) {
+      _dismissedIds.add(window.objectId);
+    }
+    _deck.leave(card.id, ShellSprings.appStrip);
   }
 
-  /// A card swiped away in recents has left the screen: the app closes with
-  /// the windows riding on its card. Recents with no app left closes for
-  /// home.
-  void dismissFromRecents(DenialWindow window) {
-    final riding = state.deckWindowsOver(window.objectId);
-    _dismissedIds.add(window.objectId);
-    _deck.left(window.objectId);
+  /// A card swiped away in recents has left the screen: every app in the card
+  /// closes with any windows riding on it. Recents with no card left closes
+  /// for home.
+  void dismissCardFromRecents(MobileDeckCard card) {
+    _dismissedIds.add(card.id);
+    final riding = <DenialWindow>[];
+    for (final window in card.windows) {
+      _dismissedIds.add(window.objectId);
+      riding.addAll(state.deckWindowsOver(window.objectId));
+    }
+    _deck.left(card.id);
     _deck.reorder(_presentedOrder(), ShellSprings.appStrip);
     if (_deck.length == 0) closeOverview();
     for (final over in riding.reversed) {
       _platform.closeWindow(over);
     }
-    _platform.closeWindow(window);
+    for (final window in card.windows.reversed) {
+      _platform.closeWindow(window);
+    }
   }
 
   /// A card tapped in recents: recents closes around it as the row brings it
-  /// to the centre, each continuing whatever motion it has. A swipe up takes
-  /// it back.
-  void openFromRecents(DenialWindow window) {
-    final index = _deck.indexOf(window.objectId);
-    if (index == null || !window.isUserApp) return;
-    focusWindow(state.deckFocusOf(window.objectId) ?? window);
+  /// to the centre, each continuing whatever motion it has.
+  void openCardFromRecents(MobileDeckCard card, {DenialWindow? tappedWindow}) {
+    final index = _deck.indexOf(card.id);
+    if (index == null || card.windows.isEmpty) return;
+    final chosen = _focusTargetForCard(card, preferred: tappedWindow);
+    if (chosen == null || !chosen.isUserApp) return;
+    focusWindow(chosen);
   }
+
+  DenialWindow? _focusTargetForCard(
+    MobileDeckCard card, {
+    DenialWindow? preferred,
+  }) {
+    if (preferred != null && card.containsWindow(preferred.objectId)) {
+      return state.deckWindowsOver(preferred.objectId).lastOrNull ?? preferred;
+    }
+    if (card.isSplit) {
+      final rememberedId = _lastFocusedInSplit[card.splitGroupId];
+      if (rememberedId != null) {
+        final remembered = state.windowByObjectId(rememberedId);
+        if (remembered != null &&
+            remembered.isUserApp &&
+            card.containsWindow(state.deckAppOf(remembered.objectId) ?? -1)) {
+          return state.deckWindowsOver(remembered.objectId).lastOrNull ??
+              remembered;
+        }
+      }
+    }
+    return state.deckFocusOf(card.id);
+  }
+
+  /// Joins [window] into a mobile split group with [target].
+  void joinSplitGroup(
+    DenialWindow window,
+    DenialWindow target, {
+    DenialSplitDirection? direction,
+  }) {
+    if (!canJoinMobileSplitWindows(window, target)) return;
+    final targetCardId = state.deckCardIdOf(target.objectId);
+    final draggedCardId = state.deckCardIdOf(window.objectId);
+    if (targetCardId != null && draggedCardId != null) {
+      _pendingJoinAnchor = (
+        targetCardId: targetCardId,
+        draggedCardId: draggedCardId,
+        targetWindowId: target.objectId,
+        draggedWindowId: window.objectId,
+      );
+    }
+    _pendingSeparatePlacement = null;
+    _platform.joinSplitGroup(window, target, direction: direction);
+  }
+
+  /// Separates [window] out of its mobile split group, placing its resulting
+  /// standalone card at [insertIndex] in Recents when provided.
+  void leaveSplitGroup(DenialWindow window, {int? insertIndex}) {
+    if (!window.inSplitGroup) return;
+    if (insertIndex != null) {
+      _pendingSeparatePlacement = (
+        windowId: window.objectId,
+        insertIndex: insertIndex,
+        sourceGroupId: window.splitGroupId,
+      );
+    }
+    _pendingJoinAnchor = null;
+    _platform.leaveSplitGroup(window);
+  }
+
+  /// Reorders a card in Recents to [insertIndex] (index in the list with
+  /// [cardId] removed) and updates recency ordering so the move persists.
+  void reorderDeckCard(int cardId, int insertIndex) {
+    final current = List<int>.of(_deck.order);
+    final from = current.indexOf(cardId);
+    if (from < 0) return;
+    current.removeAt(from);
+    final target = insertIndex.clamp(0, current.length);
+    current.insert(target, cardId);
+    if (listEquals(current, _deck.order)) return;
+    _recent
+      ..clear()
+      ..addAll(current);
+    _deck.reorder(current, ShellSprings.appStrip);
+  }
+
+  /// Updates the local 120 Hz visual divider ratio while dragging a split handle.
+  void updateSplitDividerPreview(MobileSplitDividerPreview preview) {
+    _splitDividerSettleTimer?.cancel();
+    _splitDividerSettleTimer = null;
+    _splitDividerPreview.value = preview;
+  }
+
+  /// Commits a split divider resize once on finger-up, keeping the preview
+  /// pinned until the compositor publishes the matching divider ratio.
+  void commitSplitDividerResize(MobileSplitDividerPreview preview) {
+    final clamped = preview.ratio.clamp(
+      mobileSplitMinRatio,
+      mobileSplitMaxRatio,
+    );
+    final committed = preview.copyWith(
+      ratio: clamped,
+      dragging: false,
+      settling: true,
+    );
+    _splitDividerPreview.value = committed;
+    _platform.resizeSplitDivider(
+      groupId: committed.groupId,
+      path: committed.path,
+      ratio: clamped,
+    );
+    _splitDividerSettleTimer?.cancel();
+    final generation = _buildGeneration;
+    _splitDividerSettleTimer = Timer(const Duration(milliseconds: 350), () {
+      _splitDividerSettleTimer = null;
+      if (isBuildGenerationActive(generation) &&
+          _splitDividerPreview.value?.settling == true) {
+        _splitDividerPreview.value = null;
+      }
+    });
+  }
+
+  void cancelSplitDividerPreview() {
+    _splitDividerSettleTimer?.cancel();
+    _splitDividerSettleTimer = null;
+    if (_splitDividerPreview.value != null) {
+      _splitDividerPreview.value = null;
+    }
+  }
+
+  void _reconcileSplitDividerPreview(List<DenialSplitDivider> dividers) {
+    final preview = _splitDividerPreview.value;
+    if (preview == null || !preview.settling) return;
+    final matching = dividers
+        .where(
+          (divider) =>
+              divider.groupId == preview.groupId &&
+              divider.path == preview.path,
+        )
+        .firstOrNull;
+    if (matching == null || (matching.ratio - preview.ratio).abs() < 0.015) {
+      cancelSplitDividerPreview();
+    }
+  }
+
+  /// Compatibility single-window Recents entry points.
+  void leaveRecents(DenialWindow window) => leaveCardFromRecents(
+    state.deckCardOf(window.objectId) ?? MobileDeckCard.single(window),
+  );
+
+  void dismissFromRecents(DenialWindow window) => dismissCardFromRecents(
+    state.deckCardOf(window.objectId) ?? MobileDeckCard.single(window),
+  );
+
+  void openFromRecents(DenialWindow window) => openCardFromRecents(
+    state.deckCardOf(window.objectId) ?? MobileDeckCard.single(window),
+    tappedWindow: window,
+  );
 
   void focusWindow(DenialWindow window) {
     if (!window.isUserApp) {
@@ -1068,8 +1374,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     DenialWindow window,
   ) {
     _endFingerGesture();
-    // A deck in motion brings the app to fill the screen from where it is.
-    final index = _deck.indexOf(current.deckAppOf(window.objectId));
+    // A deck in motion brings the card to fill the screen from where it is.
+    final index = _deck.indexOf(current.deckCardIdOf(window.objectId));
     if (_deck.presenting.value && index != null) {
       _deck.row.settle(index.toDouble(), ShellSprings.appStrip);
       _deck.open.settle(0, ShellSprings.recentsClose);
@@ -1279,24 +1585,25 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     );
   }
 
-  /// The row heads for the app at [index], or home one past the newest app:
+  /// The row heads for the card at [index], or home one past the newest card:
   /// it comes to the front now, while the row is still on its way.
   void _showRowApp(int index) {
     final id = index >= 0 && index < _deck.length ? _deck.order[index] : null;
-    if (id == state.deckAppOf(state.foregroundObjectId)) return;
+    if (id == state.deckCardIdOf(state.foregroundObjectId)) return;
     if (id == null) {
       state = state.copyWith(clearForegroundObjectId: true);
       return;
     }
-    final window = state.deckFocusOf(id);
+    final card = state.deckCardsById[id];
+    final window = card == null ? null : _focusTargetForCard(card);
     if (window == null) return;
     _backgroundLaunchAppIds.remove(
       AppLaunchRequest.normalizeAppId(window.appId),
     );
     final order = _deck.order;
-    final open = state.deckAppsByObjectId;
+    final open = state.deckCardsById;
     state = state.copyWith(
-      // Raising each app the row reaches must not reorder the row.
+      // Raising each card the row reaches must not reorder the row.
       appSwitchOrder:
           order.length == open.length && order.every(open.containsKey)
           ? order
@@ -1309,8 +1616,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   }
 
   /// The deck at rest: the row is the frozen switch order while it lasts,
-  /// else the stacking order, and the screen is on the app in front, or on
-  /// home past the newest app.
+  /// else the stacking order, and the screen is on the card in front, or on
+  /// home past the newest card.
   void _arrangeDeck() {
     if (ref.read(effectiveShellPresentationProvider) !=
             ReferenceShellProfile.mobile ||
@@ -1318,7 +1625,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       return;
     }
     final current = state;
-    final open = current.deckAppsByObjectId;
+    final open = current.deckCardsById;
     final source =
         _appSwitchOrderMatchesOpenApps(current) &&
             current.appSwitchOrder.isNotEmpty
@@ -1329,27 +1636,107 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         if (open.containsKey(id) && !_dismissedIds.contains(id)) id,
     ];
     final front = order.indexOf(
-      current.deckAppOf(current.foregroundObjectId) ?? -1,
+      current.deckCardIdOf(current.foregroundObjectId) ?? -1,
     );
     _deck.arrange(order, rowAt: (front < 0 ? order.length : front).toDouble());
   }
 
-  /// The row while the deck presents: its own order, without the apps that
-  /// closed, and new apps at the end.
+  /// The row while the deck presents: its own order, without cards that
+  /// closed, anchoring newly created or separated split cards right where the
+  /// user dropped them, and appending brand-new apps at the end.
   List<int> _presentedOrder([ReferenceShellState? target]) {
     final current = target ?? state;
-    final open = current.deckAppsByObjectId;
-    final kept = [
-      for (final id in _deck.order)
-        if (open.containsKey(id) && !_dismissedIds.contains(id)) id,
-    ];
-    return [
-      ...kept,
-      for (final window in current.deckApps)
-        if (!kept.contains(window.objectId) &&
-            !_dismissedIds.contains(window.objectId))
-          window.objectId,
-    ];
+    final open = current.deckCardsById;
+    final previous = _deck.order;
+    final result = <int>[];
+
+    final join = _pendingJoinAnchor;
+    int? joinedCardId;
+    if (join != null) {
+      final candidate = current.deckCardOf(join.targetWindowId);
+      if (candidate != null &&
+          candidate.isSplit &&
+          candidate.containsWindow(join.draggedWindowId)) {
+        joinedCardId = candidate.id;
+        _pendingJoinAnchor = null;
+      }
+    }
+
+    final separate = _pendingSeparatePlacement;
+    int? separatedWindowId;
+    int? separatedInsertIndex;
+    int? dissolvedSourceCardId;
+    int? dissolvedSurvivorId;
+    if (separate != null) {
+      final detached = current.deckCardsById[separate.windowId];
+      if (detached != null && !detached.isSplit) {
+        separatedWindowId = separate.windowId;
+        separatedInsertIndex = separate.insertIndex;
+        final oldCardId = splitCardIdForGroup(separate.sourceGroupId);
+        if (!open.containsKey(oldCardId)) {
+          dissolvedSourceCardId = oldCardId;
+          // Find the remaining standalone window from the dissolved split.
+          for (final card in current.deckCards) {
+            if (!card.isSplit &&
+                card.id != separatedWindowId &&
+                !previous.contains(card.id) &&
+                !_dismissedIds.contains(card.id)) {
+              dissolvedSurvivorId = card.id;
+              break;
+            }
+          }
+        }
+        _pendingSeparatePlacement = null;
+      }
+    }
+
+    for (final id in previous) {
+      if (join != null &&
+          joinedCardId != null &&
+          id == join.targetCardId &&
+          !result.contains(joinedCardId) &&
+          open.containsKey(joinedCardId) &&
+          !_dismissedIds.contains(joinedCardId)) {
+        result.add(joinedCardId);
+        continue;
+      }
+      if (dissolvedSourceCardId != null &&
+          dissolvedSurvivorId != null &&
+          id == dissolvedSourceCardId &&
+          !result.contains(dissolvedSurvivorId) &&
+          open.containsKey(dissolvedSurvivorId)) {
+        result.add(dissolvedSurvivorId);
+        continue;
+      }
+      if (id == separatedWindowId) continue;
+      if (open.containsKey(id) &&
+          !_dismissedIds.contains(id) &&
+          !result.contains(id)) {
+        result.add(id);
+      }
+    }
+
+    if (separatedWindowId != null &&
+        separatedInsertIndex != null &&
+        open.containsKey(separatedWindowId) &&
+        !_dismissedIds.contains(separatedWindowId) &&
+        !result.contains(separatedWindowId)) {
+      final clamped = separatedInsertIndex.clamp(0, result.length);
+      result.insert(clamped, separatedWindowId);
+    }
+
+    for (final card in current.deckCards) {
+      if (!result.contains(card.id) && !_dismissedIds.contains(card.id)) {
+        result.add(card.id);
+      }
+    }
+
+    if (joinedCardId != null || separatedWindowId != null) {
+      _recent
+        ..clear()
+        ..addAll(result);
+    }
+    return result;
   }
 
   void _deckPresentingChanged() {
@@ -1388,7 +1775,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   bool _appSwitchOrderMatchesOpenApps([ReferenceShellState? target]) {
     final current = target ?? state;
     final order = current.appSwitchOrder;
-    final open = current.deckAppsByObjectId;
+    final open = current.deckCardsById;
     return order.length == open.length && order.every(open.containsKey);
   }
 

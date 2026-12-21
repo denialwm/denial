@@ -1696,6 +1696,7 @@ impl WaylandFrontend {
         (
             Vec<WindowDescription>,
             Vec<crate::wire::WidgetDescription>,
+            Vec<crate::wire::SplitDividerDescription>,
             Vec<ExternalTextureFrame>,
         ),
         Box<dyn Error>,
@@ -1775,6 +1776,19 @@ impl WaylandFrontend {
                     windows.push(previous.clone());
                 }
                 windows[window_count].minimized = self.surface_is_minimized(&surface.id());
+                let split_group_id = self.mobile_split_group_id_for_surface(&surface.id());
+                windows[window_count].split_group_id = split_group_id;
+                if split_group_id != 0 {
+                    let geometry = self.window_geometry_target(window);
+                    if geometry.size.w > 0 && geometry.size.h > 0 {
+                        windows[window_count].geometry_x =
+                            f64::from(geometry.loc.x) - self.atlas_origin.x;
+                        windows[window_count].geometry_y =
+                            f64::from(geometry.loc.y) - self.atlas_origin.y;
+                        windows[window_count].geometry_width = f64::from(geometry.size.w);
+                        windows[window_count].geometry_height = f64::from(geometry.size.h);
+                    }
+                }
                 window_count += 1;
                 continue;
             }
@@ -2079,6 +2093,7 @@ impl WaylandFrontend {
                     || self.resizes_above_keyboard(&surface),
                 client_title_bar: presentation.client_title_bar,
                 wants_attention: self.wants_attention(window),
+                split_group_id: self.mobile_split_group_id_for_surface(&surface.id()),
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -2195,6 +2210,7 @@ impl WaylandFrontend {
                 keyboard_inset: false,
                 client_title_bar: false,
                 wants_attention: false,
+                split_group_id: 0,
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -2364,6 +2380,7 @@ impl WaylandFrontend {
                     geometry_height: f64::from(layer_geometry.size.h),
                     monitor_id: i64::try_from(output.id.0).unwrap_or(-1),
                     workspace_id: -1,
+                    split_group_id: 0,
                     transient_parent_id: 0,
                     minimized: false,
                     fullscreen: false,
@@ -2523,6 +2540,7 @@ impl WaylandFrontend {
                     geometry_height: f64::from(geometry.size.h),
                     monitor_id,
                     workspace_id: 1,
+                    split_group_id: 0,
                     transient_parent_id: 0,
                     minimized: false,
                     fullscreen: false,
@@ -2560,6 +2578,7 @@ impl WaylandFrontend {
             &mut widget_surfaces,
             &mut textures,
         );
+        let split_dividers = self.mobile_split_dividers();
         self.scene_popups_scratch = popups;
         std::mem::swap(&mut self.scene_surface_windows, &mut surface_windows);
         self.scene_surface_windows_scratch = surface_windows;
@@ -2570,7 +2589,7 @@ impl WaylandFrontend {
         self.scene_layer_surface_roots_scratch = layer_surface_roots;
         std::mem::swap(&mut self.scene_surface_widgets, &mut widget_surfaces);
         self.scene_surface_widgets_scratch = widget_surfaces;
-        Ok((windows, widgets, textures))
+        Ok((windows, widgets, split_dividers, textures))
     }
 
     pub fn recycle_flutter_scene(

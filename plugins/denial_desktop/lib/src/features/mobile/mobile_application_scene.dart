@@ -205,7 +205,10 @@ class _MobileSceneWallpaperState extends ConsumerState<_MobileSceneWallpaper> {
   Widget build(BuildContext context) {
     final covered = ref.watch(
       referenceShellProvider.select((state) {
-        final window = state.primaryWindow;
+        if (state.inActiveSplit && state.activeSplitFullscreenWindow == null) {
+          return false;
+        }
+        final window = state.activeSplitFullscreenWindow ?? state.primaryWindow;
         return window != null &&
             window.isOpaque &&
             state.launchRequest == null &&

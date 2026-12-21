@@ -1,3 +1,4 @@
+import '../models/denial_split_divider.dart';
 import '../models/denial_window.dart';
 import 'shell_window_index.dart';
 
@@ -7,6 +8,7 @@ class ShellState {
   factory ShellState({
     required List<DenialWindow> windows,
     List<DenialWindow> layerSurfaces = const [],
+    List<DenialSplitDivider> splitDividers = const [],
     DenialWindow? ambientSurface,
     required int windowSnapshotSequence,
     required bool locked,
@@ -15,6 +17,7 @@ class ShellState {
   }) => ShellState._(
     windowIndex: ShellWindowIndex(windows),
     layerSurfaces: List.unmodifiable(layerSurfaces),
+    splitDividers: List.unmodifiable(splitDividers),
     ambientSurface: ambientSurface,
     windowSnapshotSequence: windowSnapshotSequence,
     locked: locked,
@@ -25,6 +28,7 @@ class ShellState {
   const ShellState._({
     required this._windowIndex,
     required this.layerSurfaces,
+    required this.splitDividers,
     required this.ambientSurface,
     required this.windowSnapshotSequence,
     required this.locked,
@@ -43,6 +47,7 @@ class ShellState {
   List<DenialWindow> get positionedPopupSurfaces =>
       _windowIndex.positionedPopupSurfaces;
   final List<DenialWindow> layerSurfaces;
+  final List<DenialSplitDivider> splitDividers;
 
   /// The always-on picture an app keeps (denial-ambient-v1), if any: a
   /// layer surface shown only on the always-on display, never as a layer.
@@ -57,6 +62,7 @@ class ShellState {
   ShellState copyWith({
     List<DenialWindow>? windows,
     List<DenialWindow>? layerSurfaces,
+    List<DenialSplitDivider>? splitDividers,
     DenialWindow? ambientSurface,
     bool clearAmbientSurface = false,
     int? windowSnapshotSequence,
@@ -72,6 +78,10 @@ class ShellState {
         layerSurfaces == null || identical(layerSurfaces, this.layerSurfaces)
         ? this.layerSurfaces
         : List.unmodifiable(layerSurfaces),
+    splitDividers:
+        splitDividers == null || identical(splitDividers, this.splitDividers)
+        ? this.splitDividers
+        : List.unmodifiable(splitDividers),
     ambientSurface: clearAmbientSurface
         ? null
         : ambientSurface ?? this.ambientSurface,
@@ -83,6 +93,12 @@ class ShellState {
         : foregroundObjectId ?? this.foregroundObjectId,
     activationRevision: activationRevision ?? this.activationRevision,
   );
+
+  List<DenialSplitDivider> splitDividersForGroup(int groupId) => groupId <= 0
+      ? const <DenialSplitDivider>[]
+      : splitDividers
+            .where((divider) => divider.groupId == groupId)
+            .toList(growable: false);
 
   DenialWindow? get foregroundWindow {
     final window = windowByObjectId(foregroundObjectId);

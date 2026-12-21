@@ -74,7 +74,17 @@ enum WindowRequestKind : ubyte {
   BeginWindowResize = 15,
   // Declares the frame the shell draws around the content of every window
   // it decorates (frame_margins, maximized_frame_margins).
-  ConfigureWindowFrame = 16
+  ConfigureWindowFrame = 16,
+  // Adds window_id to the mobile split group of target_window_id (creating a
+  // new group when target_window_id is standalone). flags encodes direction:
+  // 0=auto, 1=left, 2=right, 3=up, 4=down.
+  JoinSplitGroup = 17,
+  // Detaches window_id from its mobile split group, dissolving the group if
+  // fewer than two windows remain.
+  LeaveSplitGroup = 18,
+  // Updates the split ratio of one divider in a mobile split group
+  // (split_group_id, split_path, split_ratio).
+  ResizeSplitDivider = 19
 }
 
 enum WindowResponseKind : ubyte {
@@ -560,6 +570,23 @@ table Window {
   // before its first; a new one is a new picture.
   ambient:bool;
   ambient_frame:uint;
+  // Appended for compatibility. Non-zero when this mobile window belongs to
+  // a split group managed by the compositor's split tree.
+  split_group_id:ulong;
+}
+
+// One internal seam between two subtrees of a mobile split group.
+table SplitDivider {
+  group_id:ulong;
+  path:ulong;
+  // 0 = horizontal split (vertical bar between left and right),
+  // 1 = vertical split (horizontal bar between top and bottom).
+  axis:ubyte;
+  ratio:double = 0.5;
+  rect:WireRect;
+  bounds:WireRect;
+  first_window_id:ulong;
+  second_window_id:ulong;
 }
 
 table WindowSnapshot {
@@ -579,6 +606,11 @@ table WindowSnapshot {
   // When false on a window-only delta, receivers keep their previous widgets.
   widgets:[WidgetDescription];
   widgets_included:bool;
+  // Appended for wire compatibility. When split_dividers_included is true,
+  // split_dividers carries the complete list of mobile split dividers.
+  // When false on a window-only delta, receivers keep their previous dividers.
+  split_dividers:[SplitDivider];
+  split_dividers_included:bool;
 }
 
 table DisplayOutput {
@@ -677,6 +709,13 @@ table WindowRequest {
   // reservations on that output, in the same order, where the shell's scale
   // there makes it differ. Empty keeps their own thickness.
   reservation_thicknesses:[double];
+  // Mobile split groups: JoinSplitGroup names target_window_id (flags for
+  // direction); ResizeSplitDivider sets split_group_id, split_path, and
+  // split_ratio.
+  target_window_id:ulong;
+  split_group_id:ulong;
+  split_path:ulong;
+  split_ratio:double = 0.5;
 }
 
 table WindowResponse {

@@ -69,6 +69,10 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
           gesturePillsTucked: state.gesturePillsTucked,
           lockLayerVisible: state.lockLayerVisible,
           systemOverlay: state.systemOverlay,
+          activeSplitGroupId: state.activeSplitGroupId,
+          activeSplitWindows: state.activeSplitWindows,
+          activeSplitDividers: state.activeSplitDividers,
+          activeSplitFullscreen: state.activeSplitFullscreenWindow,
         ),
       ),
     );

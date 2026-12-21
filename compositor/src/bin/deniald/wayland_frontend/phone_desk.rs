@@ -163,8 +163,10 @@ impl WaylandFrontend {
         }
         let output_geometry = output.logical_geometry;
         let connector = output.connector.clone();
+        let smithay_output = output.output.clone();
         if to_desk {
-            let bounds = self.maximize_work_area(Some(&output.output), output_geometry);
+            self.remove_surface_from_mobile_splits(&root.id());
+            let bounds = self.maximize_work_area(Some(&smithay_output), output_geometry);
             let bounds = shell_content_geometry(bounds, self.frame_for(window));
             let saved = self
                 .window_record_for_surface_mut(&root.id())

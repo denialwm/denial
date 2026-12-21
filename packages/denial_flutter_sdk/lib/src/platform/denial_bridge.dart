@@ -7,6 +7,7 @@ import '../models/audio.dart';
 import '../models/denial_cursor_state.dart';
 import '../models/denial_drag_icon.dart';
 import '../models/denial_pet.dart';
+import '../models/denial_split_divider.dart';
 import '../models/denial_widget.dart';
 import '../models/denial_window.dart';
 import '../models/denial_window_event.dart';
@@ -494,6 +495,23 @@ class DenialBridge {
   void focusWindow(DenialWindow window) => _windows.focusWindow(window);
 
   void minimizeWindow(DenialWindow window) => _windows.minimizeWindow(window);
+
+  /// Joins [window] into a mobile split group with [target].
+  void joinSplitGroup(
+    DenialWindow window,
+    DenialWindow target, {
+    DenialSplitDirection? direction,
+  }) => _windows.joinSplitGroup(window, target, direction: direction);
+
+  /// Removes [window] from its mobile split group.
+  void leaveSplitGroup(DenialWindow window) => _windows.leaveSplitGroup(window);
+
+  /// Sets the split ratio for an internal mobile split divider.
+  void resizeSplitDivider({
+    required int groupId,
+    required int path,
+    required double ratio,
+  }) => _windows.resizeSplitDivider(groupId: groupId, path: path, ratio: ratio);
 
   void switchWorkspace({required int monitorId, required int workspaceId}) =>
       _windows.switchWorkspace(monitorId: monitorId, workspaceId: workspaceId);

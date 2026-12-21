@@ -2881,3 +2881,65 @@ fn a_configured_default_column_width_sizes_new_and_reset_columns() {
         MIN_SCROLLING_COLUMN_FRACTION
     );
 }
+
+#[test]
+fn split_tree_pair_adapts_axis_on_rotation_and_resizes_divider() {
+    let mut tree = SplitTree::new_pair(1_u64, 2_u64, Some(LayoutDirection::Right), true);
+    assert_eq!(tree.leaf_count(), 2);
+    assert_eq!(tree.window_ids(), vec![1, 2]);
+
+    let landscape = rect(10, 60, 1200, 700);
+    let (placements, dividers) = tree.arrange_with_dividers(landscape, 12);
+    assert_eq!(placements.len(), 2);
+    assert_eq!(dividers.len(), 1);
+    assert_eq!(dividers[0].axis, LayoutAxis::Horizontal);
+    assert_eq!(dividers[0].path, 0);
+    assert_eq!(dividers[0].geometry.size.w, 12);
+    assert_eq!(dividers[0].geometry.size.h, 700);
+    assert_eq!(dividers[0].bounds, landscape);
+
+    assert!(tree.set_divider_ratio(dividers[0].path, 0.3));
+    let (resized, resized_dividers) = tree.arrange_with_dividers(landscape, 12);
+    assert!(resized[0].geometry.size.w < resized[1].geometry.size.w);
+    assert!((resized_dividers[0].ratio - 0.3).abs() < 0.01);
+
+    // Rotating to portrait keeps the ratio and flips to a vertical split.
+    let portrait = rect(10, 60, 600, 1200);
+    let (portrait_placements, portrait_dividers) = tree.arrange_with_dividers(portrait, 12);
+    assert_eq!(portrait_dividers.len(), 1);
+    assert_eq!(portrait_dividers[0].axis, LayoutAxis::Vertical);
+    assert_eq!(portrait_dividers[0].geometry.size.h, 12);
+    assert!(portrait_placements[0].geometry.size.h < portrait_placements[1].geometry.size.h);
+}
+
+#[test]
+fn split_tree_nested_dwindle_emits_distinct_divider_paths_and_collapses() {
+    let mut tree = SplitTree::new_pair(1_u64, 2_u64, Some(LayoutDirection::Right), true);
+    assert!(tree.split_beside(&2, 3, Some(LayoutDirection::Down), true));
+    assert_eq!(tree.leaf_count(), 3);
+
+    let area = rect(0, 0, 1212, 812);
+    let (placements, dividers) = tree.arrange_with_dividers(area, 12);
+    assert_eq!(placements.len(), 3);
+    assert_eq!(dividers.len(), 2);
+    assert_ne!(dividers[0].path, dividers[1].path);
+
+    let child_divider = dividers
+        .iter()
+        .find(|d| d.axis == LayoutAxis::Vertical)
+        .expect("child vertical divider");
+    assert_eq!(child_divider.first_window, 2);
+    assert_eq!(child_divider.second_window, 3);
+
+    assert!(tree.set_divider_ratio(child_divider.path, 0.25));
+    let (after_resize, _) = tree.arrange_with_dividers(area, 12);
+    let two = after_resize.iter().find(|p| p.window == 2).unwrap().geometry;
+    let three = after_resize.iter().find(|p| p.window == 3).unwrap().geometry;
+    assert!(two.size.h < three.size.h);
+
+    assert!(tree.remove(&2));
+    assert_eq!(tree.leaf_count(), 2);
+    assert_eq!(tree.window_ids(), vec![1, 3]);
+    let (_, collapsed_dividers) = tree.arrange_with_dividers(area, 12);
+    assert_eq!(collapsed_dividers.len(), 1);
+}
