@@ -20,6 +20,9 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 
 const MAX_GAMMA_LUT_ENTRIES: u32 = 65_536;
+/// LUT blobs we replaced, kept a little while: a flip already queued may
+/// still name one (`OutputGamma::by_flip`).
+const RETIRED_BLOBS: usize = 4;
 const SOFTWARE_DIMMING_PACKET_BYTES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +109,18 @@ struct OutputGamma {
     grade: Option<color_grade::Grade>,
     /// Night light as this output shows it.
     night: NightStage,
+    /// The CRTC holds a LUT: ours or the inherited one.
+    lut_on_crtc: bool,
+    /// This pass hands the LUT to the output's flips instead of setting it
+    /// in a blocking ioctl: night light's fade steps, while the CRTC already
+    /// holds a LUT (so the change needs no new display resources).
+    by_flip: bool,
+    /// The blob the flips should carry, from a pass `by_flip`.
+    flip: Option<u64>,
+    /// The last pass set the LUT in a blocking ioctl.
+    set_now: bool,
+    /// Replaced blobs, oldest first (`RETIRED_BLOBS`).
+    retired: Vec<u64>,
     /// The driver refused the last LUT.
     failed: bool,
     dirty: bool,
@@ -134,6 +149,10 @@ pub(super) struct GammaController {
 pub(super) struct GammaApplyOutcome {
     pub(super) failed_external: Vec<OutputId>,
     pub(super) failed_outputs: BTreeSet<OutputId>,
+    /// LUTs for the outputs' flips to carry: `GAMMA_LUT` and the blob.
+    pub(super) flips: Vec<(OutputId, property::Handle, u64)>,
+    /// Outputs whose LUT was set at once: their flips stop carrying one.
+    pub(super) set_now: Vec<OutputId>,
 }
 
 impl GammaController {
@@ -241,19 +260,34 @@ impl GammaController {
         )
     }
 
+    /// Applies what changed. `flip`: the outputs whose LUT may change with
+    /// their flips this pass.
     pub(super) fn apply(
         &mut self,
         drm: &DrmDevice,
         external_changes: impl IntoIterator<Item = (OutputId, Option<Vec<u16>>)>,
         internal_requests: &[SoftwareDimmingRequest],
+        flip: impl Fn(OutputId) -> bool,
     ) -> GammaApplyOutcome {
         self.refresh_calibration(output_color::calibration);
         self.refresh_grade(output_color::crtc_grade);
         self.refresh_night(|output| output_color::hdr_output(output).is_some());
         let changed = self.unpublished || self.outputs.values().any(|state| state.dirty);
-        let outcome = self.apply_with(external_changes, internal_requests, |state, level| {
+        for (&output, state) in &mut self.outputs {
+            state.by_flip = state.lut_on_crtc && flip(output);
+        }
+        let mut outcome = self.apply_with(external_changes, internal_requests, |state, level| {
             apply_output(drm, state, level)
         });
+        for (&output, state) in &mut self.outputs {
+            state.by_flip = false;
+            if let Some(blob) = state.flip.take() {
+                outcome.flips.push((output, state.property, blob));
+            }
+            if std::mem::take(&mut state.set_now) {
+                outcome.set_now.push(output);
+            }
+        }
         self.apply_matrices(drm);
         if changed {
             self.publish();
@@ -413,6 +447,22 @@ impl GammaController {
         outcome
     }
 
+    /// Sets the LUT a flip could not carry (its output presents nothing)
+    /// at once.
+    pub(super) fn set_now(&mut self, drm: &DrmDevice, output: OutputId) {
+        let Some(state) = self.outputs.get_mut(&output) else {
+            return;
+        };
+        let blob = state.installed_blob.unwrap_or(0);
+        if let Err(error) = drm.set_property(
+            state.crtc,
+            state.property,
+            property::Value::Blob(blob).into(),
+        ) {
+            warn!(?output, %error, "could not set the gamma LUT a flip could not carry");
+        }
+    }
+
     pub(super) fn internal_level(&self, output: OutputId) -> f64 {
         self.internal_levels
             .get(&output)
@@ -523,13 +573,23 @@ impl GammaController {
     }
 }
 
+/// What a gamma pass leaves the caller: the dimmer states the shell asked
+/// for, LUTs for the outputs' flips to carry, and the outputs whose LUT was
+/// set at once.
+pub(super) struct GammaSync {
+    pub(super) states: Vec<SoftwareDimmingState>,
+    pub(super) flips: Vec<(OutputId, property::Handle, u64)>,
+    pub(super) set_now: Vec<OutputId>,
+}
+
 pub(super) fn synchronize_gamma_control(
     drm: &DrmDevice,
     scanouts: &[Scanout],
     events: &mut RuntimeState,
     internal_requests: &[SoftwareDimmingRequest],
     force_reapply: bool,
-) -> Vec<SoftwareDimmingState> {
+    flip: impl Fn(OutputId) -> bool,
+) -> GammaSync {
     let pending_controls = events
         .control
         .software_dimming
@@ -562,7 +622,7 @@ pub(super) fn synchronize_gamma_control(
             .gamma_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let outcome = controller.apply(drm, external_changes, &requests);
+        let outcome = controller.apply(drm, external_changes, &requests, flip);
         for scanout in scanouts.iter().filter(|scanout| !scanout.powered) {
             controller.prime_matrix(drm, scanout.output.id);
         }
@@ -617,7 +677,11 @@ pub(super) fn synchronize_gamma_control(
         }
     }
     states.truncate(internal_requests.len());
-    states
+    GammaSync {
+        states,
+        flips: outcome.flips,
+        set_now: outcome.set_now,
+    }
 }
 
 fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<dyn Error>> {
@@ -683,6 +747,11 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
         calibration: None,
         grade: None,
         night: NightStage::OFF,
+        lut_on_crtc: original_blob != 0,
+        by_flip: false,
+        flip: None,
+        set_now: false,
+        retired: Vec::new(),
         failed: false,
         dirty: replace_inherited,
     })
@@ -704,13 +773,35 @@ fn decode_drm_lut(bytes: &[u8], size: u32) -> Option<Vec<u16>> {
 
 fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<(), String> {
     state.dirty = false;
-    let Some(mut bytes) = output_lut(state, level)? else {
-        return install_blob(drm, state, 0, None);
+    let blob = match output_lut(state, level)? {
+        Some(mut bytes) => {
+            let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                .map_err(|error| format!("creating GAMMA_LUT blob failed: {error}"))?;
+            u64::from(blob.blob_id)
+        }
+        None => 0,
     };
-    let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
-        .map_err(|error| format!("creating GAMMA_LUT blob failed: {error}"))?;
-    let blob = u64::from(blob.blob_id);
-    install_blob(drm, state, blob, Some(blob))
+    let owned = (blob != 0).then_some(blob);
+    if state.by_flip {
+        let previous = std::mem::replace(&mut state.installed_blob, owned);
+        retire_blob(drm, state, previous);
+        state.flip = Some(blob);
+        state.lut_on_crtc = blob != 0;
+        return Ok(());
+    }
+    install_blob(drm, state, blob, owned)
+}
+
+/// Keeps `previous` until `RETIRED_BLOBS` newer ones replaced it, then
+/// lets the oldest go: the CRTC keeps its own reference to what it shows.
+fn retire_blob(drm: &DrmDevice, state: &mut OutputGamma, previous: Option<u64>) {
+    state.retired.extend(previous);
+    while state.retired.len() > RETIRED_BLOBS {
+        let blob = state.retired.remove(0);
+        if let Err(error) = drm.destroy_property_blob(blob) {
+            warn!(blob, %error, "could not destroy replaced gamma LUT blob");
+        }
+    }
 }
 
 /// A CRTC's `CTM`, where the desktop grade's matrix goes.
@@ -1002,11 +1093,11 @@ fn install_blob(
         state.dirty = true;
         return Err(format!("setting GAMMA_LUT failed: {error}"));
     }
-    if let Some(previous) = std::mem::replace(&mut state.installed_blob, owned_blob)
-        && let Err(error) = drm.destroy_property_blob(previous)
-    {
-        warn!(blob = previous, %error, "could not destroy replaced gamma LUT blob");
-    }
+    let previous = std::mem::replace(&mut state.installed_blob, owned_blob);
+    retire_blob(drm, state, previous);
+    state.lut_on_crtc = blob != 0;
+    state.flip = None;
+    state.set_now = true;
     Ok(())
 }
 
@@ -1016,12 +1107,18 @@ fn restore_output(drm: &DrmDevice, state: &mut OutputGamma) -> Result<(), String
     // The LUT found at start returns, not the calibration made over it.
     state.calibration_source = None;
     state.calibration = None;
+    state.by_flip = false;
     let result = apply_output(drm, state, 1.0);
     // The CRTC holds its own reference to whatever LUT it shows; ours would only leak.
-    if let Some(blob) = state.installed_blob.take()
-        && let Err(error) = drm.destroy_property_blob(blob)
+    for blob in state
+        .installed_blob
+        .take()
+        .into_iter()
+        .chain(state.retired.drain(..))
     {
-        warn!(blob, %error, "could not release the compositor gamma LUT blob");
+        if let Err(error) = drm.destroy_property_blob(blob) {
+            warn!(blob, %error, "could not release the compositor gamma LUT blob");
+        }
     }
     result
 }
@@ -1051,6 +1148,11 @@ mod tests {
                 calibration: None,
                 grade: None,
                 night: NightStage::OFF,
+                lut_on_crtc: false,
+                by_flip: false,
+                flip: None,
+                set_now: false,
+                retired: Vec::new(),
                 failed: false,
                 dirty: false,
             },
@@ -1093,6 +1195,11 @@ mod tests {
                 calibration: None,
                 grade: None,
                 night: NightStage::OFF,
+                lut_on_crtc: false,
+                by_flip: false,
+                flip: None,
+                set_now: false,
+                retired: Vec::new(),
                 failed: false,
                 dirty: false,
             },
@@ -1206,6 +1313,11 @@ mod tests {
             calibration: None,
             grade: None,
             night: NightStage::OFF,
+            lut_on_crtc: false,
+            by_flip: false,
+            flip: None,
+            set_now: false,
+            retired: Vec::new(),
             failed: false,
             dirty: false,
         };
@@ -1236,6 +1348,11 @@ mod tests {
             calibration,
             grade: None,
             night: NightStage::OFF,
+            lut_on_crtc: false,
+            by_flip: false,
+            flip: None,
+            set_now: false,
+            retired: Vec::new(),
             failed: false,
             dirty: false,
         }

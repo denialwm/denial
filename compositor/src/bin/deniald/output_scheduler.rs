@@ -903,6 +903,31 @@ struct OutputPipeline {
     vrr_retry_at: Option<Instant>,
     /// When KMS last showed a frame here: a presented frame or an idle refresh.
     last_scanout_at: Instant,
+    /// A gamma LUT the next flips carry (`CrtcLut`).
+    crtc_lut: CrtcLut,
+}
+
+/// A gamma LUT that changes with the flips instead of in a blocking ioctl of
+/// its own: night light's fade steps. Each flip carries the newest LUT until
+/// one that carries it reaches the screen. Never with a refresh switch: msm
+/// takes a color change with a new mode as a modeset.
+#[derive(Debug, Default)]
+struct CrtcLut {
+    /// `GAMMA_LUT` and the blob the CRTC should show.
+    wanted: Option<(smithay::reexports::drm::control::property::Handle, u64)>,
+    /// The blob the commit in flight carries.
+    in_flight: Option<u64>,
+}
+
+impl CrtcLut {
+    /// A flip carrying `wanted` reached the screen.
+    fn presented(&mut self) {
+        if let (Some(blob), Some((_, wanted))) = (self.in_flight.take(), self.wanted)
+            && blob == wanted
+        {
+            self.wanted = None;
+        }
+    }
 }
 
 /// Summary of a `Direct` frame's overlay contract for pipeline-level bypass
@@ -2301,6 +2326,7 @@ impl OutputScheduler {
                     vrr_hold: vrr_hold(scanout),
                     vrr_retry_at: None,
                     last_scanout_at: Instant::now(),
+                    crtc_lut: CrtcLut::default(),
                 })
             })
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
@@ -3052,6 +3078,7 @@ impl OutputScheduler {
                     let owns_output_slot = scheduled.frame.owns_output_slot;
                     let render_fence = scheduled.frame.render_fence.take();
                     drop(scheduled);
+                    p.crtc_lut.in_flight = None;
                     if let Some((_, switch)) = self
                         .refresh
                         .iter_mut()
@@ -3783,6 +3810,14 @@ impl OutputScheduler {
             } else {
                 submit_lead
             };
+            let lut = pipeline.crtc_lut.wanted.filter(|_| !switching);
+            if let Some((property, blob)) = lut {
+                request = Some(request.as_ref().unwrap_or(&base).with_crtc_property(
+                    scanout.output.crtc.into(),
+                    property,
+                    blob,
+                ));
+            }
             // A cover latched before its producer finished it, or a composed
             // frame whose GPU fence has not signaled yet: pass the fence on the
             // primary plane's IN_FENCE_FD so KMS waits right up to hardware latch.
@@ -3837,6 +3872,7 @@ impl OutputScheduler {
                 if switching && let Some(switch) = switch {
                     switch.queued();
                 }
+                pipeline.crtc_lut.in_flight = lut.map(|(_, blob)| blob);
                 let mut any_overlay_updated = false;
                 let mut any_overlay_on = false;
                 for (slot, next_on) in overlay_on_next.into_iter().enumerate() {
@@ -4007,6 +4043,7 @@ impl OutputScheduler {
             };
             events.pending.remove(&completion.crtc);
             let output_id = pipeline.output_id;
+            pipeline.crtc_lut.presented();
             let mut switched_blanking = None;
             if let Some(mode) = self
                 .refresh
@@ -4514,6 +4551,43 @@ impl OutputScheduler {
         Ok(())
     }
 
+    /// Shows `blob` in output `output`'s `GAMMA_LUT` with its next flips.
+    /// False when the output presents nothing to carry it.
+    pub(super) fn queue_crtc_lut(
+        &mut self,
+        output: OutputId,
+        property: smithay::reexports::drm::control::property::Handle,
+        blob: u64,
+    ) -> bool {
+        let Some(pipeline) = self
+            .pipelines
+            .iter_mut()
+            .find(|pipeline| pipeline.output_id == output && !pipeline.powering_off)
+        else {
+            return false;
+        };
+        pipeline.crtc_lut.wanted = Some((property, blob));
+        true
+    }
+
+    /// Whether output `output`'s flips still carry a LUT to the screen.
+    pub(super) fn crtc_lut_pending(&self, output: OutputId) -> bool {
+        self.pipelines
+            .iter()
+            .any(|pipeline| pipeline.output_id == output && pipeline.crtc_lut.wanted.is_some())
+    }
+
+    /// The LUT went in by other means: the flips stop carrying one.
+    pub(super) fn clear_crtc_lut(&mut self, output: OutputId) {
+        for pipeline in self
+            .pipelines
+            .iter_mut()
+            .filter(|pipeline| pipeline.output_id == output)
+        {
+            pipeline.crtc_lut = CrtcLut::default();
+        }
+    }
+
     /// Outputs that are on, whose frames a capture can wait for.
     pub(super) fn screen_outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
         self.pipelines
@@ -4618,6 +4692,7 @@ impl OutputScheduler {
             vrr_hold: vrr_hold(output),
             vrr_retry_at: None,
             last_scanout_at: Instant::now(),
+            crtc_lut: CrtcLut::default(),
         });
         self.last_cursor_sync = None;
         let _ = runtime;

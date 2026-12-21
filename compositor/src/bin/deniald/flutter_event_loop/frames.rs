@@ -340,6 +340,8 @@ impl Session<'_, '_> {
             scanouts,
             events,
             flutter,
+            scheduler,
+            frame_scheduler,
             gamma_topology: known_topology,
             ..
         } = self;
@@ -392,14 +394,47 @@ impl Session<'_, '_> {
         }
         let gamma_reapply_requested = std::mem::take(&mut events.gamma_reapply_requested);
         let force_gamma_reapply = events.scanout_rebased || gamma_reapply_requested;
-        let states = gamma_control::synchronize_gamma_control(
+        // Night light's fade steps change the LUT with the flips: a blocking
+        // GAMMA_LUT ioctl per step held this thread a frame or two each time.
+        // Anything else that changes a LUT sets it at once, as always, unless
+        // the output's flips still carry one (they would undo it).
+        let night_only = night_changed
+            && !topology_changed
+            && !force_gamma_reapply
+            && requests.is_empty()
+            && events.control.software_dimming.is_empty()
+            && !external_changes_pending;
+        let presenting = scanouts
+            .iter()
+            .filter(|scanout| scanout.powered)
+            .map(|scanout| scanout.output.id)
+            .collect::<Vec<_>>();
+        let flip = |output: OutputId| {
+            presenting.contains(&output) && (night_only || scheduler.crtc_lut_pending(output))
+        };
+        let sync = gamma_control::synchronize_gamma_control(
             drm,
             scanouts,
             events,
             &requests,
             force_gamma_reapply,
+            flip,
         );
-        for state in states {
+        for output in sync.set_now {
+            scheduler.clear_crtc_lut(output);
+        }
+        for (output, property, blob) in sync.flips {
+            if scheduler.queue_crtc_lut(output, property, blob) {
+                frame_scheduler.force_output_present(output);
+            } else {
+                events
+                    .gamma_control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_now(drm, output);
+            }
+        }
+        for state in sync.states {
             flutter.send_software_dimming_state(state)?;
         }
         Ok(())

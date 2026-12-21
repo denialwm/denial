@@ -708,6 +708,15 @@ impl FrameScheduler {
         self.mark_app_dirty(output, std::iter::empty());
     }
 
+    /// Output `output` presents again even if its scene is unchanged: its
+    /// next flip carries something of the CRTC's own (a gamma LUT).
+    pub(super) fn force_output_present(&mut self, output: OutputId) {
+        let serial = self.allocate_dirty_serial();
+        let dirty = self.dirty_outputs.entry(output).or_default();
+        dirty.serial = serial;
+        dirty.force_present_serial = serial;
+    }
+
     pub(super) fn mark_all_dirty(&mut self) {
         for index in 0..self.outputs.timelines.len() {
             let output = self.outputs.timelines[index].source.output;
