@@ -339,6 +339,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       _appSwitchOrderTimer = null;
       _gesturePillsTuckTimer?.cancel();
       _gesturePillsTuckTimer = null;
+      _statusBarTuckTimer?.cancel();
+      _statusBarTuckTimer = null;
       _splitDividerSettleTimer?.cancel();
       _splitDividerSettleTimer = null;
       _splitDividerPreview.dispose();
@@ -567,10 +569,11 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   Timer? _automaticSoftwareKeyboardCloseTimer;
   StreamSubscription<DenialTextInputState>? _textInputStateSubscription;
 
-  /// How long gesture pills brought back over a full-screen app wait,
-  /// untouched, before they step aside again.
-  static const Duration _gesturePillsRevealTime = Duration(seconds: 3);
+  /// How long gesture pills or a status bar brought back over a full-screen
+  /// app wait, untouched, before they step aside again.
+  static const Duration _fullscreenRevealTime = Duration(seconds: 3);
   Timer? _gesturePillsTuckTimer;
+  Timer? _statusBarTuckTimer;
 
   void _resetBuildFields() {
     _lastTextInput = null;
@@ -609,6 +612,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _appSwitchOrderTimer = null;
     _gesturePillsTuckTimer?.cancel();
     _gesturePillsTuckTimer = null;
+    _statusBarTuckTimer?.cancel();
+    _statusBarTuckTimer = null;
     _legacyTextInputAppIds.clear();
     _backgroundLaunchAppIds.clear();
   }
@@ -2310,12 +2315,43 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
 
   void _scheduleGesturePillsTuck() {
     _gesturePillsTuckTimer?.cancel();
-    _gesturePillsTuckTimer = Timer(_gesturePillsRevealTime, () {
+    _gesturePillsTuckTimer = Timer(_fullscreenRevealTime, () {
       _gesturePillsTuckTimer = null;
       if (state.gesturePillsRevealed) {
         state = state.copyWith(gesturePillsRevealed: false);
       }
     });
+  }
+
+  /// A swipe from the top edge over a full-screen app brings the status bar
+  /// back without opening the shade; it steps aside again unless a finger
+  /// takes it in time.
+  void revealStatusBar() {
+    if (!state.statusBarTucked) return;
+    state = state.copyWith(statusBarRevealed: true);
+    _scheduleStatusBarTuck();
+  }
+
+  /// A finger on the revealed bar keeps it; lifting it starts the wait again.
+  void holdStatusBar(bool held) {
+    if (!state.statusBarRevealed) return;
+    _statusBarTuckTimer?.cancel();
+    _statusBarTuckTimer = null;
+    if (!held) _scheduleStatusBarTuck();
+  }
+
+  /// A swipe up on the revealed bar sends it away at once.
+  void tuckStatusBar() {
+    _statusBarTuckTimer?.cancel();
+    _statusBarTuckTimer = null;
+    if (state.statusBarRevealed) {
+      state = state.copyWith(statusBarRevealed: false);
+    }
+  }
+
+  void _scheduleStatusBarTuck() {
+    _statusBarTuckTimer?.cancel();
+    _statusBarTuckTimer = Timer(_fullscreenRevealTime, tuckStatusBar);
   }
 
   void setOskShortcuts(bool shown) {

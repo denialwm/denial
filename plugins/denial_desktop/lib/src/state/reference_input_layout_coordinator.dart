@@ -198,9 +198,9 @@ class ReferenceInputLayoutCoordinator {
         homeWidgetRegions.interactiveRegions.isNotEmpty;
     final scrollStripVisible = state.keyboardScrollStripVisible;
     // Over a full-screen app the status strip lets touches through and
-    // claims only a pull down from the top edge; the tucked gesture pills'
-    // strip only a swipe up from the bottom edge, which brings them back.
-    final statusEdge = state.statusBarHidden;
+    // claims only a pull down from the top edge, the tucked gesture pills'
+    // strip only a swipe up from the bottom edge: they bring them back.
+    final statusEdge = state.statusBarTucked;
     final pillsEdge = state.gesturePillsTucked;
     final splitInputClip = Rect.fromLTRB(0, 0, viewSize.width, inputBottom);
     final shellRegions = <Rect>[

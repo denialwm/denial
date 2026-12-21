@@ -156,7 +156,8 @@ Color _statusColorAt(Color foreground, Color panelText, double progress) {
 /// While the shade is open, the shade draws the whole row beneath its
 /// notifications through [ShadeHeaderStatusLayer]; the bar keeps only its
 /// drag surface. Over a full-screen app the row slides up out of sight and
-/// comes back down when the app leaves full screen.
+/// comes back down when the app leaves full screen, or for a while at a
+/// first swipe down; the next one opens the shade.
 class ShadeStatusBar extends ConsumerStatefulWidget {
   const ShadeStatusBar({
     super.key,
@@ -181,6 +182,13 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
   double _closedHitHeight = 0;
   bool _covered = false;
   bool _shadeActive = false;
+
+  /// The swipe started while the bar was tucked away for a full-screen app:
+  /// it only brings the bar back.
+  bool _revealing = false;
+
+  /// How far the finger moved on the bar, down positive.
+  double _travel = 0;
 
   bool _isShadeActive() => (widget.shadeProgress?.value ?? 0) > 0;
 
@@ -235,7 +243,7 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
     _covered = _isCovered();
     _shadeActive = _isShadeActive();
     final hidden = ref.watch(
-      referenceShellProvider.select((state) => state.statusBarHidden),
+      referenceShellProvider.select((state) => state.statusBarTucked),
     );
     final locked = ref.watch(
       referenceShellProvider.select((state) => state.lockLayerVisible),
@@ -270,12 +278,23 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onVerticalDragStart: (details) {
+          _travel = 0;
+          _revealing =
+              !_isShadeActive() &&
+              ref.read(referenceShellProvider).statusBarTucked;
+          if (_revealing) {
+            controller.revealStatusBar();
+            return;
+          }
+          controller.holdStatusBar(true);
           widget.onDragStart?.call(details.localPosition);
           controller.startQuickSettingsDrag(
             progress: widget.shadeProgress?.value,
           );
         },
         onVerticalDragUpdate: (details) {
+          if (_revealing) return;
+          _travel += details.delta.dy;
           controller.updateQuickSettingsDrag(
             Offset(
               0.0,
@@ -287,9 +306,26 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
           );
         },
         onVerticalDragEnd: (details) {
+          if (_revealing) {
+            _revealing = false;
+            return;
+          }
+          final pushedAway = _travel < 0 && !_isShadeActive();
           controller.endQuickSettingsDrag(details.primaryVelocity ?? 0.0);
+          if (pushedAway) {
+            controller.tuckStatusBar();
+          } else {
+            controller.holdStatusBar(false);
+          }
         },
-        onVerticalDragCancel: () => controller.endQuickSettingsDrag(0.0),
+        onVerticalDragCancel: () {
+          if (_revealing) {
+            _revealing = false;
+            return;
+          }
+          controller.endQuickSettingsDrag(0.0);
+          controller.holdStatusBar(false);
+        },
         // A clock or battery change repaints only the status bar; sharing a
         // picture with the rest of the chrome would damage everything down
         // to the home pill. The backdrop probes sit outside the slide and

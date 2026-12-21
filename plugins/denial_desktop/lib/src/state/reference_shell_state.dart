@@ -49,6 +49,7 @@ class ReferenceShellState {
     required this.edgePanelScrollActive,
     required this.oskShortcuts,
     required this.gesturePillsRevealed,
+    required this.statusBarRevealed,
     required this.lockLayerVisible,
     required this.foregroundObjectId,
     required this.launchingObjectId,
@@ -74,6 +75,7 @@ class ReferenceShellState {
       edgePanelScrollActive: false,
       oskShortcuts: false,
       gesturePillsRevealed: false,
+      statusBarRevealed: false,
       lockLayerVisible: platform.locked,
       foregroundObjectId: platform.foregroundObjectId,
       launchingObjectId: null,
@@ -159,6 +161,10 @@ class ReferenceShellState {
   /// A swipe from the bottom edge brought the gesture pills back over a
   /// full-screen app, for a while: see [gesturePillsTucked].
   final bool gesturePillsRevealed;
+
+  /// A swipe from the top edge brought the status bar back over a
+  /// full-screen app, for a while: see [statusBarTucked].
+  final bool statusBarRevealed;
   final bool lockLayerVisible;
   final int? foregroundObjectId;
   final int? launchingObjectId;
@@ -193,6 +199,7 @@ class ReferenceShellState {
     bool? edgePanelScrollActive,
     bool? oskShortcuts,
     bool? gesturePillsRevealed,
+    bool? statusBarRevealed,
     bool? lockLayerVisible,
     int? foregroundObjectId,
     bool clearForegroundObjectId = false,
@@ -233,6 +240,7 @@ class ReferenceShellState {
           edgePanelScrollActive ?? this.edgePanelScrollActive,
       oskShortcuts: oskShortcuts ?? this.oskShortcuts,
       gesturePillsRevealed: gesturePillsRevealed ?? this.gesturePillsRevealed,
+      statusBarRevealed: statusBarRevealed ?? this.statusBarRevealed,
       lockLayerVisible: lockLayerVisible ?? this.lockLayerVisible,
       foregroundObjectId: nextForegroundObjectId,
       launchingObjectId: clearLaunchingObjectId
@@ -314,10 +322,15 @@ class ReferenceShellState {
     return primaryWindow;
   }
 
-  /// The app on screen asked for full screen: the status bar steps aside,
-  /// and its strip only pulls the shade down from the top edge.
+  /// The app on screen asked for full screen: the status bar and the gesture
+  /// pills step aside.
   bool get statusBarHidden =>
       (activeSplitFullscreenWindow ?? inputWindow)?.fullscreen ?? false;
+
+  /// The status bar is out of sight over a full-screen app: touches at the
+  /// top go to the app, and a swipe down from the edge only brings the bar
+  /// back ([statusBarRevealed]). A swipe on it then pulls the shade down.
+  bool get statusBarTucked => statusBarHidden && !statusBarRevealed;
 
   /// Over a full-screen app the gesture pills step aside with the status
   /// bar, as Android's immersive mode: touches at the bottom go to the app,
