@@ -372,7 +372,11 @@ class _NameField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Theme(
-      data: context.shellTheme.toMaterialTheme(),
+      // Use touch-platform selection handles so Flutter draws the two
+      // draggable selection pins in Denial's accent color on mobile Linux.
+      data: context.shellTheme.toMaterialTheme().copyWith(
+        platform: TargetPlatform.android,
+      ),
       child: Material(
         type: MaterialType.transparency,
         child: Semantics(
@@ -385,8 +389,10 @@ class _NameField extends StatelessWidget {
               controller: controller,
               focusNode: focusNode,
               // Denial's mobile selection overlay handles Copy/Cut/Paste/Select
-              // All system-wide; suppress Flutter's Material toolbar popup.
+              // All system-wide; suppress Flutter's Material toolbar popup and
+              // white Android magnifier bubble.
               contextMenuBuilder: null,
+              magnifierConfiguration: TextMagnifierConfiguration.disabled,
               textAlign: TextAlign.center,
               maxLength: 40,
               maxLines: 1,

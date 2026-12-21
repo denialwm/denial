@@ -425,6 +425,17 @@ pub(super) fn process_flutter_input_event(
                     false
                 }
                 InputTarget::Client(mut route) => {
+                    if state
+                        .wayland
+                        .as_ref()
+                        .and_then(|frontend| frontend.input_layout.as_ref())
+                        .is_some_and(InputLayoutSnapshot::observes_client_pointer_presses)
+                    {
+                        state.queue_shell_action(
+                            super::super::super::wire::ShellAction::ClientPointerPressed,
+                            None,
+                        );
+                    }
                     let touch = state
                         .frontend()
                         .seat

@@ -271,6 +271,7 @@ class ReferenceInputLayoutCoordinator {
       edgeSwipeRegions: edgeSwipeRegions,
       keyboardCapture: quickSettingsActive || interactions.capturesKeyboard,
       exclusiveShellMode: interactions.compositorExclusive,
+      observeClientPointerPresses: interactions.observesClientPointerPresses,
     );
   }
 
@@ -390,6 +391,7 @@ class ReferenceInputLayoutCoordinator {
         const <InputEdgeSwipeRegion>[],
     bool keyboardCapture = false,
     bool exclusiveShellMode = false,
+    bool observeClientPointerPresses = false,
   }) {
     if (viewSize.width <= 0 || viewSize.height <= 0) {
       return;
@@ -415,6 +417,7 @@ class ReferenceInputLayoutCoordinator {
       visibleSurfaceIds: visibleSurfaceIds.toList(growable: false),
       keyboardCapture: keyboardCapture,
       exclusiveShellMode: exclusiveShellMode,
+      observeClientPointerPresses: observeClientPointerPresses,
       mobilePresentation: true,
     );
     if (_lastInputLayoutSnapshot?.hasSameRoutingAs(snapshot) ?? false) {

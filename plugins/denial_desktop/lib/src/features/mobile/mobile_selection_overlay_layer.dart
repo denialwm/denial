@@ -9,6 +9,7 @@ import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/theme.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
@@ -49,8 +50,9 @@ class _MobileSelectionOverlayVisibleNotifier extends Notifier<bool> {
 /// selected text whenever Flutter's `EditableTextState` or Wayland's
 /// `text-input-v3` cursor rectangle gives us its coordinates, and falls back to
 /// riding above the on-screen keyboard or bottom gesture bar when a client only
-/// exposes primary selection without geometry. Mounted inside the mobile scene
-/// below the status-bar shade so pulling down quick settings always covers it.
+/// exposes primary selection without geometry. Tapping anywhere outside closes
+/// the pill; dragging a Flutter selection handle hides it while dragging and
+/// reopens it over the updated selection on release.
 class MobileSelectionOverlayLayer extends ConsumerStatefulWidget {
   const MobileSelectionOverlayLayer({super.key});
 
@@ -83,6 +85,12 @@ class _MobileSelectionOverlayLayerState
   bool _shadeActive = false;
   bool _targetVisible = false;
   bool _mountedPill = false;
+
+  // Tracks a pointer pressed outside the pill while a Flutter selection was
+  // active: if the user drags a selection pin so the selection changes before
+  // lifting their finger, reopen the pill over the updated range.
+  bool _watchingHandleDrag = false;
+  TextSelection? _selectionAtOutsidePress;
 
   @override
   void initState() {
@@ -121,6 +129,7 @@ class _MobileSelectionOverlayLayerState
 
   @override
   void dispose() {
+    _stopWatchingHandleDrag();
     FocusManager.instance.removeListener(_onFocusChanged);
     _attachedEditableController?.removeListener(_onEditableControllerChanged);
     _attachedEditableController = null;
@@ -131,6 +140,47 @@ class _MobileSelectionOverlayLayerState
       ..removeListener(_onAnimationTick)
       ..dispose();
     super.dispose();
+  }
+
+  void _startWatchingHandleDrag(TextSelection? initialSelection) {
+    _selectionAtOutsidePress = initialSelection;
+    if (_watchingHandleDrag) {
+      return;
+    }
+    _watchingHandleDrag = true;
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_handleDragRelease);
+  }
+
+  void _stopWatchingHandleDrag() {
+    _selectionAtOutsidePress = null;
+    if (!_watchingHandleDrag) {
+      return;
+    }
+    _watchingHandleDrag = false;
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(_handleDragRelease);
+  }
+
+  void _handleDragRelease(PointerEvent event) {
+    if (event is! PointerUpEvent && event is! PointerCancelEvent) {
+      return;
+    }
+    final initial = _selectionAtOutsidePress;
+    _stopWatchingHandleDrag();
+    if (!mounted || initial == null) {
+      return;
+    }
+    final editable = _focusedEditableState();
+    if (editable == null || editable.widget.obscureText) {
+      return;
+    }
+    final current = editable.textEditingValue.selection;
+    if (!current.isCollapsed &&
+        current != initial &&
+        (_textInput?.selectionSerial ?? 0) != 0) {
+      setState(() {
+        _dismissedSerial = 0;
+      });
+    }
   }
 
   EditableTextState? _focusedEditableState() {
@@ -193,6 +243,7 @@ class _MobileSelectionOverlayLayerState
     _syncAttachedEditableController();
     if (next.selectionSerial == 0) {
       _dismissedSerial = 0;
+      _stopWatchingHandleDrag();
     }
     if (changed && mounted) {
       setState(() {});
@@ -204,6 +255,20 @@ class _MobileSelectionOverlayLayerState
     setState(() {
       _dismissedSerial = serial;
     });
+  }
+
+  void _handleOutsidePress(int serial) {
+    final editable = _focusedEditableState();
+    final selection =
+        editable != null &&
+            !editable.widget.obscureText &&
+            !editable.textEditingValue.selection.isCollapsed
+        ? editable.textEditingValue.selection
+        : null;
+    if (selection != null) {
+      _startWatchingHandleDrag(selection);
+    }
+    _dismiss(serial);
   }
 
   void _syncVisibility(bool visible, {required bool disableAnimations}) {
@@ -406,40 +471,43 @@ class _MobileSelectionOverlayLayerState
                             child: child,
                           );
                   },
-                  child: TextFieldTapRegion(
-                    child: ShellInputRegion(
-                      debugLabel: 'Mobile selection overlay',
-                      active: visible,
-                      keepEditorFocus: true,
-                      child: _SelectionOverlayPill(
-                        fade: _fade,
-                        editable: editable,
-                        canPaste: canPaste,
-                        copyLabel: l10n.selectionActionCopy,
-                        cutLabel: l10n.selectionActionCut,
-                        pasteLabel: l10n.selectionActionPaste,
-                        selectAllLabel: l10n.selectionActionSelectAll,
-                        dismissLabel: l10n.selectionActionDismiss,
-                        onCopy: () {
-                          haptics.tick();
-                          bridge.sendKeyboardCopy();
-                          _dismiss(serial);
-                        },
-                        onCut: () {
-                          haptics.tick();
-                          bridge.sendKeyboardCut();
-                          _dismiss(serial);
-                        },
-                        onPaste: () {
-                          haptics.tick();
-                          bridge.sendKeyboardPaste();
-                          _dismiss(serial);
-                        },
-                        onSelectAll: () {
-                          haptics.tick();
-                          bridge.sendKeyboardSelectAll();
-                        },
-                        onDismiss: () => _dismiss(serial),
+                  child: ShellOutsidePressScope(
+                    debugLabel: 'Mobile selection overlay',
+                    active: visible,
+                    onOutsidePress: () => _handleOutsidePress(serial),
+                    child: TextFieldTapRegion(
+                      child: ShellInputRegion(
+                        debugLabel: 'Mobile selection overlay',
+                        active: visible,
+                        keepEditorFocus: true,
+                        child: _SelectionOverlayPill(
+                          fade: _fade,
+                          editable: editable,
+                          canPaste: canPaste,
+                          copyLabel: l10n.selectionActionCopy,
+                          cutLabel: l10n.selectionActionCut,
+                          pasteLabel: l10n.selectionActionPaste,
+                          selectAllLabel: l10n.selectionActionSelectAll,
+                          onCopy: () {
+                            haptics.tick();
+                            bridge.sendKeyboardCopy();
+                            _dismiss(serial);
+                          },
+                          onCut: () {
+                            haptics.tick();
+                            bridge.sendKeyboardCut();
+                            _dismiss(serial);
+                          },
+                          onPaste: () {
+                            haptics.tick();
+                            bridge.sendKeyboardPaste();
+                            _dismiss(serial);
+                          },
+                          onSelectAll: () {
+                            haptics.tick();
+                            bridge.sendKeyboardSelectAll();
+                          },
+                        ),
                       ),
                     ),
                   ),
@@ -530,12 +598,10 @@ class _SelectionOverlayPill extends StatelessWidget {
     required this.cutLabel,
     required this.pasteLabel,
     required this.selectAllLabel,
-    required this.dismissLabel,
     required this.onCopy,
     required this.onCut,
     required this.onPaste,
     required this.onSelectAll,
-    required this.onDismiss,
   });
 
   final Animation<double> fade;
@@ -545,12 +611,10 @@ class _SelectionOverlayPill extends StatelessWidget {
   final String cutLabel;
   final String pasteLabel;
   final String selectAllLabel;
-  final String dismissLabel;
   final VoidCallback onCopy;
   final VoidCallback onCut;
   final VoidCallback onPaste;
   final VoidCallback onSelectAll;
-  final VoidCallback onDismiss;
 
   @override
   Widget build(BuildContext context) {
@@ -634,11 +698,6 @@ class _SelectionOverlayPill extends StatelessWidget {
                       if (index > 0) divider,
                       buttons[index],
                     ],
-                    divider,
-                    _OverlayDismissButton(
-                      label: dismissLabel,
-                      onTap: onDismiss,
-                    ),
                   ],
                 ),
               ),
@@ -716,62 +775,6 @@ class _OverlayActionButtonState extends State<_OverlayActionButton> {
                     ),
                   ),
                 ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _OverlayDismissButton extends StatefulWidget {
-  const _OverlayDismissButton({required this.label, required this.onTap});
-
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  State<_OverlayDismissButton> createState() => _OverlayDismissButtonState();
-}
-
-class _OverlayDismissButtonState extends State<_OverlayDismissButton> {
-  bool _pressed = false;
-
-  void _setPressed(bool pressed) {
-    if (_pressed != pressed) {
-      setState(() => _pressed = pressed);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = ShellTheme.of(context);
-    final colors = context.shellColors;
-    final buttonRadius = BorderRadius.circular(
-      (theme.panelRadius - 6).clamp(10.0, 28.0),
-    );
-    return Semantics(
-      button: true,
-      label: widget.label,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTapDown: (_) => _setPressed(true),
-        onTapCancel: () => _setPressed(false),
-        onTapUp: (_) => _setPressed(false),
-        onTap: widget.onTap,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: buttonRadius,
-            color: _pressed ? colors.panelHighlight : null,
-          ),
-          child: SizedBox.square(
-            dimension: 48,
-            child: Center(
-              child: Icon(
-                Icons.close_rounded,
-                size: 22,
-                color: colors.textSecondary,
               ),
             ),
           ),
