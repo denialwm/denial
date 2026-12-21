@@ -527,6 +527,9 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       unawaited(_candidateSubscription?.cancel());
       _listenCandidates();
     }
+    // An automatic Shift must not open the other letters of a script without
+    // capitals.
+    if (oldWidget.layout != widget.layout) _updateAutoShift();
   }
 
   void _listenPredictions() {
@@ -684,7 +687,10 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _strip.value = const _StripSuggestions.empty();
     _layer = _isNumericEditor ? _OskLayer.numbers : _OskLayer.letters;
     _shiftAutomatic = false;
-    _shift = active && input.contentHint & _ContentType.hintUppercase != 0
+    _shift =
+        active &&
+            _layout.hasCapitals &&
+            input.contentHint & _ContentType.hintUppercase != 0
         ? _Shift.locked
         : _Shift.off;
     _updateAutoShift();
@@ -693,7 +699,10 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   _AutoCapitals get _autoCapitals {
     final input = _input;
     // An input method composes what the keys spell; a capital changes it.
-    if (input == null || !input.active || input.inputMethod) {
+    if (input == null ||
+        !input.active ||
+        input.inputMethod ||
+        !_layout.hasCapitals) {
       return _AutoCapitals.none;
     }
     final hint = input.contentHint;
@@ -1321,11 +1330,12 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       widget.onKey?.call(ShellOskKeyIntent.replace(' ', text));
       _update(() {
         _replaceTyped(' ', text);
+        _releaseShift(spec);
       });
       return;
     }
     if (text.isNotEmpty && _separators.contains(text)) {
-      _sendSeparator(ShellOskKeyIntent.text(text), text);
+      _sendSeparator(ShellOskKeyIntent.text(text), text, key: spec);
       return;
     }
     _noteOskEdit();
@@ -1340,11 +1350,15 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         );
       }
       _remember(text);
-      if (_shift == _Shift.once && spec.isLetter) {
-        _shift = _Shift.off;
-        _shiftAutomatic = false;
-      }
+      _releaseShift(spec);
     });
+  }
+
+  /// A Shift for one key ends with the key it changed.
+  void _releaseShift(_OskKeySpec spec) {
+    if (_shift != _Shift.once || !spec.hasShift) return;
+    _shift = _Shift.off;
+    _shiftAutomatic = false;
   }
 
   /// A space, newline or punctuation mark, after correcting the word
@@ -1353,9 +1367,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     ShellOskKeyIntent intent,
     String text, {
     _OskLayer? nextLayer,
+    _OskKeySpec? key,
   }) {
     _noteOskEdit();
     _update(() {
+      if (key != null) _releaseShift(key);
       final correction = _correctWord(text);
       if (correction == null) {
         widget.onKey?.call(intent);
@@ -2391,7 +2407,9 @@ class _OskGeometry {
         : math.min(sides.keys, inner - leftBlock - block - keyGap * 4);
     final keysLeft = sides == null
         ? padding.left
-        : padding.left + leftBlock + (inner - keysWidth - leftBlock - block) / 2;
+        : padding.left +
+              leftBlock +
+              (inner - keysWidth - leftBlock - block) / 2;
     // A touch between a side block and the rows goes to the nearer.
     final leftEdge = sides == null
         ? 0.0
@@ -2432,9 +2450,11 @@ class _OskGeometry {
           size.width,
           hitBottom,
         );
-        final leftKeys = switch (index) {
-          0 => const [_tabKey],
-          1 => const [_ctrlKey],
+        // Four letter rows give the blocks one row more.
+        final leftKeys = switch (count - index) {
+          > 4 => const [_tabKey],
+          4 => count > 4 ? const [_sideShiftKey] : const [_tabKey],
+          3 => const [_ctrlKey],
           2 => const [_altKey],
           _ => const [_superKey],
         };
@@ -2450,9 +2470,12 @@ class _OskGeometry {
             hit: leftHit,
           ),
         );
-        final (rightKeys, rightInset) = switch (index) {
-          0 => (const [_homeKey, _endKey], 0.0),
-          1 => (const [_pageUpKey, _pageDownKey], 0.0),
+        final (rightKeys, rightInset) = switch (count - index) {
+          > 4 => (const [_homeKey, _endKey], 0.0),
+          4 when count > 4 => (const [_pageUpKey], 0.0),
+          3 when count > 4 => (const [_pageDownKey], 0.0),
+          4 => (const [_homeKey, _endKey], 0.0),
+          3 => (const [_pageUpKey, _pageDownKey], 0.0),
           2 => (const [_upKey], sides.side + keyGap),
           _ => (const [_leftKey, _downKey, _rightKey], 0.0),
         };
@@ -2965,7 +2988,7 @@ class _KeyPopup extends StatelessWidget {
     final choices = bubble.choices;
     String shown(String text) => capital ? text.toUpperCase() : text;
     final labels = choices == null
-        ? [bubble.placed.spec.outputText(capital: capital)]
+        ? [bubble.placed.spec.shownText(capital: capital)]
         : [for (final choice in choices) shown(choice)];
     final style = ShellText.cardTitle.copyWith(
       color: context.shellColors.panelText,
@@ -3766,7 +3789,7 @@ class _OskKeySpec {
   /// number pad: each copy lights alone under its finger.
   final int part;
 
-  /// The capital where it is not the letter's `toUpperCase`.
+  /// What Shift types where that is not the letter's `toUpperCase`.
   final String? capital;
 
   /// A letter of a script with capitals.
@@ -3776,6 +3799,9 @@ class _OskKeySpec {
         text.length == 1 &&
         text.toUpperCase() != text.toLowerCase();
   }
+
+  /// Types something else with Shift.
+  bool get hasShift => capital != null || isLetter;
 
   bool get showsPopup => control == null;
 
@@ -3815,8 +3841,17 @@ class _OskKeySpec {
 
   String outputText({required bool capital}) {
     final text = value ?? '';
-    return capital && isLetter ? this.capital ?? text.toUpperCase() : text;
+    return capital && hasShift ? this.capital ?? text.toUpperCase() : text;
   }
+
+  /// [outputText] as the key shows it: a vowel or tone mark that sits on
+  /// another letter stands on a dotted circle.
+  String shownText({required bool capital}) {
+    final text = outputText(capital: capital);
+    return _mark.hasMatch(text) ? '\u25CC$text' : text;
+  }
+
+  static final _mark = RegExp(r'^\p{Mn}', unicode: true);
 
   String labelText({
     required bool capital,
@@ -3861,7 +3896,7 @@ class _OskKeySpec {
       default:
         break;
     }
-    return outputText(capital: capital);
+    return shownText(capital: capital);
   }
 
   String semanticLabel({
@@ -3924,14 +3959,9 @@ class _OskKeySpec {
       };
     }
 
-    final text = value;
-    if (text == null || text.isEmpty) {
-      return null;
-    }
-    if (isLetter) {
-      // A capital is the letter with Shift.
-      return outputText(capital: capital);
-    }
+    // A capital is the letter with Shift.
+    final text = outputText(capital: capital);
+    if (text.isEmpty) return null;
     return switch (text) {
       ',' => 'comma',
       '.' => 'period',
@@ -3944,7 +3974,7 @@ class _OskKeySpec {
       ':' => 'colon',
       '[' => 'bracketleft',
       ']' => 'bracketright',
-      _ => capital ? outputText(capital: true) : text,
+      _ => text,
     };
   }
 
@@ -3980,7 +4010,7 @@ class _OskKeySpec {
   int get hashCode => Object.hash(value, control, icon, flex, capital, part);
 }
 
-/// The letters layer: [layout]'s three rows, every letter as wide as in
+/// The letters layer: [layout]'s rows, every letter as wide as in
 /// its longest row, and the bottom row, with the language key when
 /// [languageKey].
 List<_OskRowData> _buildLetterRows(
@@ -3988,29 +4018,31 @@ List<_OskRowData> _buildLetterRows(
   required bool languageKey,
 }) {
   final rows = layout.keys;
-  final third = rows[2].length;
+  final last = rows.length - 1;
   // Shift and Backspace take at least a letter's width each.
-  final columns = math.max(math.max(rows[0].length, rows[1].length), third + 2);
-  List<_OskKeySpec> letters(List<String> keys) => [
-    for (final key in keys)
-      _OskKeySpec.text(key, capital: layout.capitals[key]),
+  var columns = rows[last].length + 2;
+  for (final row in rows) {
+    columns = math.max(columns, row.length);
+  }
+  List<_OskKeySpec> letters(int row) => [
+    for (var column = 0; column < rows[row].length; column++)
+      _OskKeySpec.text(rows[row][column], capital: layout.shiftOf(row, column)),
   ];
-  _OskRowData row(List<String> keys) => _OskRowData(
-    letters(keys),
-    sideKeys: (columns - keys.length) / 2,
-    columns: columns,
-  );
-  final edge = (columns - third) * 5;
+  final edge = (columns - rows[last].length) * 5;
   return [
-    row(rows[0]),
-    row(rows[1]),
+    for (var row = 0; row < last; row++)
+      _OskRowData(
+        letters(row),
+        sideKeys: (columns - rows[row].length) / 2,
+        columns: columns,
+      ),
     _OskRowData([
       _OskKeySpec.control(
         _OskControl.shift,
         icon: Icons.keyboard_arrow_up_rounded,
         flex: edge,
       ),
-      ...letters(rows[2]),
+      ...letters(last),
       _OskKeySpec.control(
         _OskControl.backspace,
         icon: Icons.backspace_rounded,
@@ -4160,6 +4192,13 @@ const _extraSymbolRows = [
 
 const _escapeKey = _OskKeySpec.control(_OskControl.escape, flex: 10);
 const _tabKey = _OskKeySpec.control(_OskControl.tab, flex: 10);
+
+/// Beside four rows of letters; its width tells it from the one in the rows.
+const _sideShiftKey = _OskKeySpec.control(
+  _OskControl.shift,
+  icon: Icons.keyboard_arrow_up_rounded,
+  flex: 11,
+);
 const _ctrlKey = _OskKeySpec.control(_OskControl.ctrl, flex: 10);
 const _altKey = _OskKeySpec.control(_OskControl.alt, flex: 10);
 const _superKey = _OskKeySpec.control(
