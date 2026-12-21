@@ -106,6 +106,15 @@ let
         preConfigure = (oldAttrs.preConfigure or "") + ''
           substituteInPlace src/build/config/compiler/BUILD.gn \
             --replace-fail '"--unwindlib=libunwind"' '"--unwindlib=libgcc"'
+          # Dart 3.14 snapshots programs whose main file is generated (dart2js),
+          # and names it to its kernel compiler as a path under the source root.
+          # nixpkgs builds into $out, outside that root, so the compiler
+          # searches the whole filesystem after it (#490).
+          for snapshot in aot_snapshot application_snapshot; do
+            substituteInPlace src/flutter/third_party/dart/utils/$snapshot.gni \
+              --replace-fail '"--filesystem-root=" + rebase_path("//", root_build_dir),' \
+                '"--filesystem-root=" + rebase_path("//", root_build_dir), "--filesystem-root=/",'
+          done
         '';
         nativeBuildInputs = (oldAttrs.nativeBuildInputs or [ ]) ++ [ engineCcache ];
         preBuild = (oldAttrs.preBuild or "") + engineCcacheSetup;
