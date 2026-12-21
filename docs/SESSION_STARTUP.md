@@ -275,6 +275,23 @@ user = "alice"
 The regular, authenticated greeter path should continue to launch
 `denial-session` without `--start-locked`.
 
+A session started this way gave no password to a display manager, so a keyring
+that opens with the login password stays closed. Unlocking with the password
+runs the authentication step of the `login` PAM service: a keyring module in
+that stack, such as `pam_gnome_keyring.so`, opens the keyring then. Denial
+checks a PIN itself, outside PAM. To open a keyring with the PIN, set the
+keyring's password to the PIN and add the service `denial-pin`:
+
+```text
+# /etc/pam.d/denial-pin
+auth optional pam_gnome_keyring.so
+```
+
+Where this service exists, Denial runs its authentication step with every PIN
+that unlocked the session, after the lock screen opened. Its result does not
+affect the unlock. A keyring opened this way is only as strong as the PIN.
+Fingerprints open no keyring.
+
 Denial handles logind and elogind session `Lock` requests, including
 `loginctl lock-session` and `loginctl lock-sessions`, through the same native
 security gate as an explicit shell lock. It resolves its own session by PID,

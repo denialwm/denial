@@ -25,6 +25,7 @@ use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::io::{self, BufRead};
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -329,6 +330,13 @@ trait AuthenticationBackend: Send {
         conversation: &mut dyn FnMut(PromptStyle, &str) -> Option<SecureString>,
         cancelled: &dyn Fn() -> bool,
     ) -> BackendResult;
+    /// Whether [`Self::pass_on_pin`] has anyone to pass a PIN to.
+    fn takes_pins(&self) -> bool {
+        false
+    }
+    /// Gives a PIN that unlocked the session to the PAM modules set up for
+    /// it, such as a keyring's. Their answer changes nothing here.
+    fn pass_on_pin(&self, _username: &str, _pin: &SecureString) {}
 }
 
 struct UnavailableBackend {
@@ -434,6 +442,12 @@ struct PamBackend {
     service: CString,
 }
 
+/// The PAM service that gets the PIN once it unlocked the session. PINs are
+/// checked outside PAM, so a module that opens the user's keyring with what
+/// they typed never sees one otherwise. Denial ships no such service: an
+/// administrator adds it.
+const PIN_SERVICE: &CStr = c"denial-pin";
+
 impl PamBackend {
     fn load() -> Result<Self, String> {
         let service = configured_pam_service();
@@ -441,6 +455,40 @@ impl PamBackend {
             api: PamApi::load()?,
             service: CString::new(service).expect("validated PAM service contains no NUL"),
         })
+    }
+
+    /// Runs `service`'s authentication, then its account policy if asked.
+    /// None where PAM could not start.
+    fn run_authentication(
+        &self,
+        service: &CStr,
+        username: &CStr,
+        account_policy: bool,
+        context: &mut PamConversationContext<'_>,
+    ) -> Option<c_int> {
+        let adapter = PamConversation {
+            conv: Some(pam_conversation),
+            appdata_ptr: (context as *mut PamConversationContext<'_>).cast(),
+        };
+        let mut handle = ptr::null_mut();
+        // SAFETY: service, username, adapter and handle out-pointer remain live for pam_start.
+        let mut result =
+            unsafe { (self.api.start)(service.as_ptr(), username.as_ptr(), &adapter, &mut handle) };
+        if result != PAM_SUCCESS || handle.is_null() {
+            return None;
+        }
+        // SAFETY: handle is live until pam_end, which balances the successful
+        // pam_start exactly once.
+        unsafe {
+            (self.api.fail_delay)(handle, 0);
+            (self.api.set_item)(handle, PAM_TTY, c"denial".as_ptr().cast());
+            result = (self.api.authenticate)(handle, PAM_DISALLOW_NULL_AUTHTOK);
+            if account_policy && result == PAM_SUCCESS {
+                result = (self.api.account_management)(handle, PAM_SILENT);
+            }
+            (self.api.end)(handle, result);
+        }
+        Some(result)
     }
 }
 
@@ -672,40 +720,15 @@ impl AuthenticationBackend for PamBackend {
             conversation,
             cancelled,
         };
-        let adapter = PamConversation {
-            conv: Some(pam_conversation),
-            appdata_ptr: (&mut context as *mut PamConversationContext<'_>).cast(),
-        };
-        let mut handle = ptr::null_mut();
-        // SAFETY: service, username, adapter and handle out-pointer remain live for pam_start.
-        let mut result = unsafe {
-            (self.api.start)(
-                self.service.as_ptr(),
-                username.as_ptr(),
-                &adapter,
-                &mut handle,
-            )
-        };
-        if result != PAM_SUCCESS || handle.is_null() {
-            return if cancelled() {
+        let result = self.run_authentication(&self.service, &username, true, &mut context);
+        let was_cancelled = cancelled();
+        let Some(result) = result else {
+            return if was_cancelled {
                 BackendResult::Cancelled
             } else {
                 BackendResult::Error
             };
-        }
-
-        // SAFETY: handle is live until the balanced pam_end below.
-        unsafe {
-            (self.api.fail_delay)(handle, 0);
-            (self.api.set_item)(handle, PAM_TTY, c"denial".as_ptr().cast());
-            result = (self.api.authenticate)(handle, PAM_DISALLOW_NULL_AUTHTOK);
-            if result == PAM_SUCCESS {
-                result = (self.api.account_management)(handle, PAM_SILENT);
-            }
-        }
-        let was_cancelled = cancelled();
-        // SAFETY: balances the successful pam_start exactly once.
-        unsafe { (self.api.end)(handle, result) };
+        };
 
         if was_cancelled {
             BackendResult::Cancelled
@@ -722,6 +745,34 @@ impl AuthenticationBackend for PamBackend {
             BackendResult::Failure
         } else {
             BackendResult::Error
+        }
+    }
+
+    fn takes_pins(&self) -> bool {
+        // PAM answers an unknown service with its `other` one.
+        ["/etc/pam.d", "/usr/lib/pam.d"].iter().any(|directory| {
+            Path::new(directory)
+                .join(PIN_SERVICE.to_str().expect("an ASCII name"))
+                .exists()
+        })
+    }
+
+    fn pass_on_pin(&self, username: &str, pin: &SecureString) {
+        let Ok(username) = CString::new(username) else {
+            return;
+        };
+        let mut conversation = |style: PromptStyle, _message: &str| match style {
+            PromptStyle::EchoOff => Some(SecureString::new(pin.as_bytes())),
+            PromptStyle::Info | PromptStyle::Error => Some(SecureString::new(&[])),
+            _ => None,
+        };
+        let mut context = PamConversationContext {
+            conversation: &mut conversation,
+            cancelled: &|| false,
+        };
+        let result = self.run_authentication(PIN_SERVICE, &username, false, &mut context);
+        if result != Some(PAM_SUCCESS) {
+            warn!(?result, "the denial-pin PAM service did not take the PIN");
         }
     }
 }
@@ -1587,8 +1638,16 @@ fn run_authentication_worker(
         };
 
         let conversation_shared = Arc::clone(shared);
-        let mut conversation = move |style: PromptStyle, message: &str| {
-            converse(&conversation_shared, work, style, message)
+        let keeps_pin = !work.password_only && backend.takes_pins();
+        let mut typed_pin = None;
+        let mut conversation = |style: PromptStyle, message: &str| {
+            let response = converse(&conversation_shared, work, style, message);
+            if keeps_pin && style == PromptStyle::Pin {
+                typed_pin = response
+                    .as_ref()
+                    .map(|pin| SecureString::new(pin.as_bytes()));
+            }
+            response
         };
         let cancellation_shared = Arc::clone(shared);
         let cancelled = move || authentication_cancelled(&cancellation_shared, work.generation);
@@ -1614,7 +1673,7 @@ fn run_authentication_worker(
             }
         };
 
-        {
+        let success = {
             let mut state = lock_unpoisoned(&shared.state);
             let current = !state.stopping
                 && work.attempt_id == state.active_attempt_id
@@ -1668,6 +1727,11 @@ fn run_authentication_worker(
             if first_typed {
                 shared.push_event(credential_event(shared, &state));
             }
+            success
+        };
+        // Last: the session is open already, however long a keyring takes.
+        if let Some(pin) = typed_pin.filter(|_| success) {
+            backend.pass_on_pin(username, &pin);
         }
     }
 }
