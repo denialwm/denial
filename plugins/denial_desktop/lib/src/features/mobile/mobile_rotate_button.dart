@@ -6,6 +6,7 @@ import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/theme.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
@@ -86,10 +87,20 @@ class _MobileRotateButtonState extends ConsumerState<MobileRotateButton>
     _controller.reverse();
   }
 
-  void _accept() {
+  /// The button leaves at once and the screen turns when a frame without it
+  /// is out: the picture that turns has no button in it, and no fade of the
+  /// button holds the turn back.
+  Future<void> _accept() async {
+    final bridge = ref.read(denialBridgeProvider);
+    final turns = _turns;
     ref.read(hapticsServiceProvider).tick();
-    ref.read(denialBridgeProvider).acceptRotationOffer(_turns);
-    _hide();
+    _timer?.cancel();
+    _timer = null;
+    _controller.value = 0;
+    setState(() => _visible = false);
+    await SchedulerBinding.instance.endOfFrame;
+    await SchedulerBinding.instance.endOfFrame;
+    bridge.acceptRotationOffer(turns);
   }
 
   @override

@@ -334,6 +334,8 @@ struct Session<'a, 'event_loop> {
     pending_output_confirmation_success: VecDeque<PendingOutputConfirmation>,
     active_output_confirmation: Option<ActiveOutputConfirmation>,
     pending_sensor_rotation: OutputTransform,
+    /// The turn the user took while rotation is locked, until the lock holds it.
+    taken_rotation: Option<OutputTransform>,
     sensors: services::Sensors,
     outputs_disconnected: bool,
     deadline: Option<Instant>,
@@ -1313,6 +1315,7 @@ pub(super) fn run_flutter_event_loop(
         pending_output_confirmation_success: VecDeque::new(),
         active_output_confirmation: None,
         pending_sensor_rotation,
+        taken_rotation: None,
         sensors,
         outputs_disconnected: false,
         deadline,

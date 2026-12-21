@@ -637,35 +637,39 @@ impl Session<'_, '_> {
     }
 
     /// With rotation locked, offers the shell the turn to the way the device
-    /// is held, and moves the lock there when the user takes it.
+    /// is held, and moves the lock there when the user takes it. The screen
+    /// turns first, as an automatic turn does: saving the lock and telling
+    /// the shell of it wait until it has turned.
     pub(super) fn synchronize_rotation_offer(&mut self) -> Result<(), Box<dyn Error>> {
         let applied = self.output_configuration.sensor_rotation;
         let held = self.pending_sensor_rotation;
         let accepted = self.flutter.take_accepted_rotation_offer();
         let locked_session = self.events.secure_session_locked();
         let settings = &mut self.events.frontend_mut().settings;
-        let offer = |locked: Option<OutputTransform>| {
-            // A lock that moved is applied before anything else is offered.
-            let locked = locked.is_some_and(|rotation| rotation == applied);
-            orientation_sensor::offered_turns(applied, held, locked)
+        let Some(locked) = settings.locked_sensor_rotation() else {
+            self.taken_rotation = None;
+            return self.flutter.publish_rotation_offer(0);
         };
-        // The device may have turned on since the shell drew the button.
-        if let Some(turns) = accepted
-            && turns != 0
-            && turns == offer(settings.locked_sensor_rotation())
-            && !locked_session
-        {
-            match settings
-                .prepare_locked_rotation(held)
-                .and_then(|prepared| settings.commit(prepared))
-            {
-                Ok(()) => {
-                    info!(rotation = ?held, "the rotation lock moved to the way the device is held")
+        if let Some(rotation) = self.taken_rotation {
+            if rotation == applied && !self.flutter.output_rotation_animation_active() {
+                self.taken_rotation = None;
+                match settings
+                    .prepare_locked_rotation(rotation)
+                    .and_then(|prepared| settings.commit(prepared))
+                {
+                    Ok(()) => info!(?rotation, "the rotation lock moved to the turn taken"),
+                    Err(error) => warn!(%error, "could not move the rotation lock"),
                 }
-                Err(error) => warn!(%error, "could not move the rotation lock"),
             }
+            return Ok(());
         }
-        let turns = offer(settings.locked_sensor_rotation());
+        // A lock that moved is applied before anything else is offered.
+        let turns = orientation_sensor::offered_turns(applied, held, locked == applied);
+        // The device may have turned on since the shell drew the button.
+        if accepted == Some(turns) && turns != 0 && !locked_session {
+            self.taken_rotation = Some(held);
+            return self.flutter.publish_rotation_offer(0);
+        }
         self.flutter.publish_rotation_offer(turns)
     }
 
@@ -675,6 +679,7 @@ impl Session<'_, '_> {
     ) -> Result<(), Box<dyn Error>> {
         let Self {
             pending_sensor_rotation,
+            taken_rotation,
             output_configuration,
             scanouts,
             swapchain,
@@ -690,7 +695,11 @@ impl Session<'_, '_> {
         let pending_sensor_rotation = *pending_sensor_rotation;
         let requested_rotation = orientation_sensor::select_rotation(
             pending_sensor_rotation,
-            events.frontend().settings.locked_sensor_rotation(),
+            events
+                .frontend()
+                .settings
+                .locked_sensor_rotation()
+                .map(|locked| taken_rotation.unwrap_or(locked)),
         );
         let wake_answered = events.wake_orientation.answered();
         if requested_rotation == output_configuration.sensor_rotation {

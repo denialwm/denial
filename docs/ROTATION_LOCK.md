@@ -28,8 +28,9 @@ on `denial/rotation_offer`, the quarter turns from the applied rotation to the w
 the device is held, 0 for none. The phone shows them as a small button for five
 seconds; it leaves with a turn back, another app or the lock screen. A tap answers
 with the same byte on `denial/rotation_accept`. The owner compares it with the turn
-on offer then, refuses it on a locked session, and saves the held rotation as the
-locked one. Rotation stays locked.
+on offer then and refuses it on a locked session. The screen turns first, with the
+animation of an automatic turn; the owner saves the held rotation as the locked one
+once it has turned. Rotation stays locked.
 
 The frozen offset applies to the existing internal-panel sensor targets (DSI,
 eDP, LVDS), including panels reconnected while locked. External displays are not
