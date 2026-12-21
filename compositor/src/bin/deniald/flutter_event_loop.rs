@@ -582,6 +582,7 @@ impl Session<'_, '_> {
                     || ui_development_due
                     || interactive_service_work_pending(&self.events, iteration_now),
             );
+            self.events.update_sleep_hold();
             let background_maintenance_due = self.background.maintenance.turn(
                 iteration_now,
                 self.events

@@ -545,11 +545,21 @@ impl RuntimeState {
         self.update_sleep_hold();
     }
 
-    /// Sleep waits while an app asked for it or while sound plays or
-    /// records: it would stop what the user hears.
-    fn update_sleep_hold(&mut self) {
-        self.idle_policy
-            .set_suspend_inhibited(self.portal_suspend_hold || self.audio_activity.holds_sleep());
+    fn logind_sleep_block_inhibited(&self) -> bool {
+        self.system_controls
+            .as_ref()
+            .is_some_and(system_controls::SystemControls::sleep_block_inhibited)
+    }
+
+    /// Sleep waits while an app asked for it, while a logind sleep block
+    /// inhibitor is active, or while sound plays or records: it would stop
+    /// what the user hears or interrupt an inhibited task.
+    pub(super) fn update_sleep_hold(&mut self) {
+        self.idle_policy.set_suspend_inhibited(
+            self.portal_suspend_hold
+                || self.audio_activity.holds_sleep()
+                || self.logind_sleep_block_inhibited(),
+        );
     }
 
     /// What keeps the system awake without keeping the screen on.
@@ -576,6 +586,13 @@ impl RuntimeState {
         if self.portal_suspend_hold {
             report.push(wayland_frontend::SleepHoldReport {
                 why: "dbus",
+                app: None,
+                pid: None,
+            });
+        }
+        if self.logind_sleep_block_inhibited() {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "logind",
                 app: None,
                 pid: None,
             });

@@ -23,7 +23,7 @@ pub(crate) struct WindowsReport {
 pub(crate) struct SleepHoldReport {
     /// `sound` for a stream that plays, `recording` for one that records
     /// from a microphone, `dbus` for an app that asked through the inhibit
-    /// portal.
+    /// portal, `logind` for a systemd-logind sleep block inhibitor.
     pub(crate) why: &'static str,
     pub(crate) app: Option<String>,
     pub(crate) pid: Option<i32>,

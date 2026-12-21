@@ -522,8 +522,9 @@ windows, built when asked: nothing is kept or counted per frame for it.
   is `active` only while its window is shown and not minimized.
 - `sleep_holds` lists what keeps the system awake while the screen still goes
   dark and locks: `sound` for each stream that plays to the user, `recording`
-  for each that records from a microphone, with its app and process, and
-  `dbus` for apps that hold suspend through the inhibit portal.
+  for each that records from a microphone, with its app and process, `dbus`
+  for apps that hold suspend through the inhibit portal, and `logind` while a
+  systemd-logind `sleep` block inhibitor is active.
 - `game` is the focused fullscreen window the CPU floors treat as a game, or
   null. `floors` are the `sched_util_min` and `sched_util_max` its threads
   have now; empty while the CPU hints are off or have set none.

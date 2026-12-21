@@ -49,6 +49,7 @@ pub(super) async fn run_sleep_monitor(shared: Arc<SleepMonitorShared>) {
         {
             warn!(%error, "logind sleep monitoring is unavailable; retrying");
         }
+        shared.set_sleep_block_inhibited(false);
         shared.release_delay_inhibitor();
         shared.release_shutdown_delay_inhibitor();
         shared.release_power_key_inhibitor();
@@ -72,6 +73,22 @@ async fn monitor_sleep_transitions(shared: &Arc<SleepMonitorShared>) -> Result<(
         .build()
         .await
         .map_err(|error| format!("could not open the logind manager: {error}"))?;
+    let properties = zbus::fdo::PropertiesProxy::builder(&connection)
+        .destination("org.freedesktop.login1")
+        .and_then(|builder| builder.path("/org/freedesktop/login1"))
+        .map_err(|error| format!("could not open logind properties: {error}"))?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|error| format!("could not open logind properties: {error}"))?;
+    let mut property_changes = properties
+        .receive_properties_changed()
+        .await
+        .map_err(|error| format!("could not subscribe to logind PropertiesChanged: {error}"))?;
+    match read_sleep_block_inhibited(&manager).await {
+        Ok(inhibited) => shared.set_sleep_block_inhibited(inhibited),
+        Err(error) => warn!(%error, "could not read initial logind BlockInhibited state"),
+    }
     if let Err(error) = acquire_power_key_inhibitor(&manager, shared).await {
         warn!(%error, "could not acquire the logind power-key inhibitor");
     }
@@ -98,10 +115,13 @@ async fn monitor_sleep_transitions(shared: &Arc<SleepMonitorShared>) -> Result<(
             async { Some(LogindSignal::Sleep(signals.next().await)) },
             future::race(
                 async { Some(LogindSignal::Shutdown(shutdown_signals.next().await)) },
-                async {
-                    shared.stopped().await;
-                    None
-                },
+                future::race(
+                    async { Some(LogindSignal::PropertiesChanged(property_changes.next().await)) },
+                    async {
+                        shared.stopped().await;
+                        None
+                    },
+                ),
             ),
         )
         .await;
@@ -122,6 +142,12 @@ async fn monitor_sleep_transitions(shared: &Arc<SleepMonitorShared>) -> Result<(
                     // A cancelled shutdown: be ready for the next one.
                     warn!(%error, "could not reacquire the logind shutdown delay inhibitor");
                 }
+                continue;
+            }
+            Some(LogindSignal::PropertiesChanged(signal)) => {
+                let signal =
+                    signal.ok_or_else(|| "logind PropertiesChanged stream ended".to_owned())?;
+                handle_manager_properties_changed(&manager, shared, signal).await;
                 continue;
             }
         };
@@ -169,6 +195,57 @@ async fn acquire_sleep_delay(
 enum LogindSignal {
     Sleep(Option<zbus::Message>),
     Shutdown(Option<zbus::Message>),
+    PropertiesChanged(Option<zbus::fdo::PropertiesChanged>),
+}
+
+fn block_inhibited_holds_sleep(inhibited: &str) -> bool {
+    inhibited.split(':').any(|token| token == "sleep")
+}
+
+async fn read_sleep_block_inhibited(manager: &zbus::Proxy<'_>) -> Result<bool, String> {
+    let inhibited: String = manager
+        .get_property("BlockInhibited")
+        .await
+        .map_err(|error| format!("could not read logind BlockInhibited: {error}"))?;
+    Ok(block_inhibited_holds_sleep(&inhibited))
+}
+
+async fn handle_manager_properties_changed(
+    manager: &zbus::Proxy<'_>,
+    shared: &SleepMonitorShared,
+    signal: zbus::fdo::PropertiesChanged,
+) {
+    let args = match signal.args() {
+        Ok(args) => args,
+        Err(error) => {
+            warn!(%error, "could not decode logind PropertiesChanged");
+            return;
+        }
+    };
+    if args.interface_name.as_str() != "org.freedesktop.login1.Manager" {
+        return;
+    }
+    if let Some(value) = args.changed_properties.get("BlockInhibited") {
+        match value.downcast_ref::<&str>() {
+            Ok(inhibited) => {
+                shared.set_sleep_block_inhibited(block_inhibited_holds_sleep(inhibited));
+            }
+            Err(error) => {
+                warn!(%error, "could not decode logind BlockInhibited value");
+            }
+        }
+        return;
+    }
+    if args
+        .invalidated_properties
+        .iter()
+        .any(|name| *name == "BlockInhibited")
+    {
+        match read_sleep_block_inhibited(manager).await {
+            Ok(inhibited) => shared.set_sleep_block_inhibited(inhibited),
+            Err(error) => warn!(%error, "could not refresh invalidated logind BlockInhibited"),
+        }
+    }
 }
 
 async fn acquire_shutdown_delay(
@@ -435,5 +512,16 @@ mod tests {
             .unwrap();
         assert!(!marker.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn block_inhibited_tokens_match_sleep_exactly() {
+        assert!(!block_inhibited_holds_sleep(""));
+        assert!(!block_inhibited_holds_sleep("handle-power-key"));
+        assert!(!block_inhibited_holds_sleep("handle-suspend-key"));
+        assert!(!block_inhibited_holds_sleep("shutdown:idle:sleep-mode"));
+        assert!(block_inhibited_holds_sleep("sleep"));
+        assert!(block_inhibited_holds_sleep("shutdown:sleep:idle"));
+        assert!(block_inhibited_holds_sleep("handle-power-key:sleep"));
     }
 }

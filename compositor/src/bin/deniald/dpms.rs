@@ -330,6 +330,7 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     // A moving full-screen window holds only while it keeps drawing.
     let motion_lapses = events.frontend().shown_motion(now).map(|(_, until)| until);
     events.idle_policy.inhibition_lapses_at(motion_lapses);
+    events.update_sleep_hold();
     let idle_policy::IdlePolicyActions {
         power_requests,
         lock,
