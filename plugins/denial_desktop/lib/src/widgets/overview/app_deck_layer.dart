@@ -51,6 +51,7 @@ class AppDeckLayer extends StatefulWidget {
     required this.onDismissCard,
     required this.onOpenCard,
     this.onMoveWindowToDesk,
+    this.onBeginLiftFromSplit,
     this.onJoinSplit,
     this.onLeaveSplit,
     this.onReorderCard,
@@ -96,6 +97,10 @@ class AppDeckLayer extends StatefulWidget {
   /// Moves a standalone app to the monitor beside the phone; none without a monitor.
   final ValueChanged<DenialWindow>? onMoveWindowToDesk;
 
+  /// Immediately detaches [window] from its split group when lifted in Recents
+  /// so the remaining split preview updates live while the user still holds it.
+  final ValueChanged<DenialWindow>? onBeginLiftFromSplit;
+
   /// Joins [dragged] into a mobile split group with [target] on [direction].
   final void Function(
     DenialWindow dragged,
@@ -105,7 +110,7 @@ class AppDeckLayer extends StatefulWidget {
   onJoinSplit;
 
   /// Separates [window] out of its split group into standalone slot [insertIndex].
-  final void Function(DenialWindow window, int insertIndex)? onLeaveSplit;
+  final void Function(DenialWindow window, int? insertIndex)? onLeaveSplit;
 
   /// Reorders [cardId] to [insertIndex] in the Recents row.
   final void Function(int cardId, int insertIndex)? onReorderCard;
@@ -171,7 +176,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   /// A touch stopped the recents row where it was.
   bool _rowCaught = false;
 
-  // 1-second hold-to-drag state -----------------------------------------------
+  // 500ms hold-to-drag state --------------------------------------------------
   int? _holdPointer;
   Offset _holdDownPosition = Offset.zero;
   MobileDeckCard? _holdCard;
@@ -224,7 +229,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     if (!widget.recents) {
       _endRowDrag(null);
       _cancelPendingHold();
-      _endDragSession();
+      _endDragSession(deferRelease: true);
     }
     if (cardsChanged || deckChanged) {
       _syncDeckState(notify: false);
@@ -259,11 +264,32 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       return true;
     });
     if (_dragSession case final session?) {
-      final stillThere = _cards[session.sourceCard.id]?.containsWindow(
-        session.draggedWindow.objectId,
-      );
-      if (stillThere != true) {
-        _endDragSession();
+      DenialWindow? liveWindow;
+      if (session.detachedFromSplit) {
+        for (final card in widget.cards) {
+          for (final window in card.windows) {
+            if (window.objectId == session.draggedWindow.objectId) {
+              liveWindow = window;
+              break;
+            }
+          }
+          if (liveWindow != null) break;
+        }
+      } else {
+        final source = _cards[session.sourceCard.id];
+        if (source != null) {
+          for (final window in source.windows) {
+            if (window.objectId == session.draggedWindow.objectId) {
+              liveWindow = window;
+              break;
+            }
+          }
+        }
+      }
+      if (liveWindow == null) {
+        _endDragSession(deferRelease: true);
+      } else if (liveWindow != session.draggedWindow) {
+        _dragSession = session.copyWith(draggedWindow: liveWindow);
       }
     }
   }
@@ -490,6 +516,8 @@ class _AppDeckLayerState extends State<AppDeckLayer>
     } else {
       previewSize = Size(cardSize.width * 0.60, cardSize.height * 0.60);
     }
+    final detachedFromSplit =
+        card.isSplit && widget.onBeginLiftFromSplit != null;
     _dragPointer.value = _holdDownPosition;
     _dragTarget.value = const RecentsDropNone();
     setState(() {
@@ -498,8 +526,12 @@ class _AppDeckLayerState extends State<AppDeckLayer>
         sourceCard: card,
         draggedWindow: window,
         previewSize: previewSize,
+        detachedFromSplit: detachedFromSplit,
       );
     });
+    if (detachedFromSplit) {
+      widget.onBeginLiftFromSplit?.call(window);
+    }
     _recomputeDropTarget();
   }
 
@@ -523,6 +555,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       viewSize: geometry.size,
       sceneOrigin: widget.sceneOrigin,
       ltr: geometry.ltr,
+      detachedFromSplit: session.detachedFromSplit,
     );
     if (next != _dragTarget.value) {
       final previous = _dragTarget.value;
@@ -614,7 +647,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   void _commitDragSession() {
     final session = _dragSession;
     final target = _dragTarget.value;
-    _endDragSession();
+    _endDragSession(committed: true);
     if (session == null) return;
     switch (target) {
       case RecentsDropJoinSplit(:final targetWindow, :final direction):
@@ -631,11 +664,14 @@ class _AppDeckLayerState extends State<AppDeckLayer>
         widget.onDropTargetTick?.call();
         widget.onReorderCard?.call(session.sourceCard.id, insertIndex);
       case RecentsDropNone():
-        break;
+        if (session.detachedFromSplit) {
+          widget.onLeaveSplit?.call(session.draggedWindow, null);
+        }
     }
   }
 
-  void _endDragSession() {
+  void _endDragSession({bool committed = false, bool deferRelease = false}) {
+    final abandoned = !committed ? _dragSession : null;
     _stopAutoScroll();
     _holdTimer?.cancel();
     _holdTimer = null;
@@ -660,6 +696,18 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       } else {
         _dragSession = null;
         _pressingCardId = null;
+      }
+    }
+    if (abandoned != null && abandoned.detachedFromSplit) {
+      final release = widget.onLeaveSplit;
+      if (release != null) {
+        if (deferRelease) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) release(abandoned.draggedWindow, null);
+          });
+        } else {
+          release(abandoned.draggedWindow, null);
+        }
       }
     }
   }
@@ -817,17 +865,18 @@ class _AppDeckLayerState extends State<AppDeckLayer>
                           sceneOrigin: widget.sceneOrigin,
                           viewSize: geometry.size,
                           pose: pose,
-                          openProgress: _open,
                           labelWidth: geometry.card.width,
                           labelOpacity: _labelOpacity,
                           dragActive: dragSession != null,
                           pressing: _pressingCardId == id,
                           dimmedSource:
                               dragSession != null &&
+                              !dragSession.detachedFromSplit &&
                               !card.isSplit &&
                               dragSession.sourceCard.id == id,
                           liftedLocalFlutter:
                               dragSession != null &&
+                              !dragSession.detachedFromSplit &&
                               !card.isSplit &&
                               dragSession.sourceCard.id == id &&
                               card.primaryWindow.isLocalFlutter,
@@ -872,11 +921,21 @@ class _RecentsDragSession {
     required this.sourceCard,
     required this.draggedWindow,
     required this.previewSize,
+    this.detachedFromSplit = false,
   });
 
   final MobileDeckCard sourceCard;
   final DenialWindow draggedWindow;
   final Size previewSize;
+  final bool detachedFromSplit;
+
+  _RecentsDragSession copyWith({DenialWindow? draggedWindow}) =>
+      _RecentsDragSession(
+        sourceCard: sourceCard,
+        draggedWindow: draggedWindow ?? this.draggedWindow,
+        previewSize: previewSize,
+        detachedFromSplit: detachedFromSplit,
+      );
 }
 
 /// Visual highlight for split join zones and reorder/separate insertion bars.
@@ -1087,7 +1146,6 @@ class _DeckCard extends StatefulWidget {
     required this.sceneOrigin,
     required this.viewSize,
     required this.pose,
-    required this.openProgress,
     required this.labelWidth,
     required this.labelOpacity,
     required this.dragActive,
@@ -1106,7 +1164,6 @@ class _DeckCard extends StatefulWidget {
   final Offset sceneOrigin;
   final Size viewSize;
   final ValueListenable<WindowPose> pose;
-  final ValueListenable<double> openProgress;
   final double labelWidth;
 
   /// The card's icon and name above it; none without it.
@@ -1289,7 +1346,6 @@ class _DeckCardState extends State<_DeckCard>
         windowsOver: widget.windowsOver,
         sceneOrigin: widget.sceneOrigin,
         viewSize: widget.viewSize,
-        cardBackingOpacity: widget.openProgress,
         hiddenWindowId: widget.hiddenTileWindowId,
       );
     }

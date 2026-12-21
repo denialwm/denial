@@ -158,6 +158,7 @@ class MobileAppDeckLayer extends ConsumerWidget {
       onDismissCard: controller.dismissCardFromRecents,
       onOpenCard: controller.openCardFromRecents,
       onMoveWindowToDesk: deskBeside ? controller.moveToDesk : null,
+      onBeginLiftFromSplit: controller.beginLiftFromSplit,
       onJoinSplit: (dragged, target, direction) =>
           controller.joinSplitGroup(dragged, target, direction: direction),
       onLeaveSplit: (window, insertIndex) =>

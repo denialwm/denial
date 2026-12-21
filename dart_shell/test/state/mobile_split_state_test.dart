@@ -332,7 +332,8 @@ void main() {
       expect(separate, isA<RecentsDropSeparate>());
       expect((separate as RecentsDropSeparate).insertIndex, 0);
 
-      // Releasing w1 back inside its own splitCard cancels separation.
+      // Releasing w1 back inside its own splitCard cancels separation when
+      // not live-detached.
       final stay = resolveRecentsDropTarget(
         pointer: const Offset(400, 400),
         sourceCard: splitCard,
@@ -347,6 +348,138 @@ void main() {
       );
       expect(stay, isA<RecentsDropNone>());
     });
+
+    test(
+      'rearranges tiles inside a split card once live-detached while held',
+      () {
+        const tabletLandscape = Size(1280, 800);
+        final w1 = _window(1, geometry: const Rect.fromLTWH(0, 0, 1280, 800));
+        final w2 = _window(2, geometry: const Rect.fromLTWH(0, 0, 1280, 800));
+        final oldSplitCard = MobileDeckCard.split(
+          groupId: 9,
+          windows: [
+            _window(
+              1,
+              splitGroupId: 9,
+              geometry: const Rect.fromLTWH(8, 56, 626, 712),
+            ),
+            _window(
+              2,
+              splitGroupId: 9,
+              geometry: const Rect.fromLTWH(646, 56, 626, 712),
+            ),
+          ],
+          dividers: const [],
+        );
+        // After picking up w1, w2 is now a standalone card in place while w1 is
+        // held under the finger and hidden from deckOrder.
+        final survivorCard = MobileDeckCard.single(w2);
+        final liftedCard = MobileDeckCard.single(w1);
+        final cardsById = {
+          survivorCard.id: survivorCard,
+          liftedCard.id: liftedCard,
+        };
+        final rects = {
+          survivorCard.id: const Rect.fromLTWH(240, 150, 800, 500),
+        };
+
+        // Dropping w1 onto the right edge of survivor w2 swaps their order.
+        final swapRight = resolveRecentsDropTarget(
+          pointer: const Offset(900, 400),
+          sourceCard: oldSplitCard,
+          draggedWindow: w1,
+          deckOrder: [survivorCard.id],
+          drawnOrder: [survivorCard.id],
+          cardsById: cardsById,
+          cardRects: rects,
+          viewSize: tabletLandscape,
+          sceneOrigin: Offset.zero,
+          ltr: true,
+          detachedFromSplit: true,
+        );
+        expect(swapRight, isA<RecentsDropJoinSplit>());
+        final joinRight = swapRight as RecentsDropJoinSplit;
+        expect(joinRight.targetWindow.objectId, 2);
+        expect(joinRight.direction, DenialSplitDirection.right);
+
+        // Dropping w1 onto the top edge of w2 rotates the split vertically.
+        final rotateTop = resolveRecentsDropTarget(
+          pointer: const Offset(640, 190),
+          sourceCard: oldSplitCard,
+          draggedWindow: w1,
+          deckOrder: [survivorCard.id],
+          drawnOrder: [survivorCard.id],
+          cardsById: cardsById,
+          cardRects: rects,
+          viewSize: tabletLandscape,
+          sceneOrigin: Offset.zero,
+          ltr: true,
+          detachedFromSplit: true,
+        );
+        expect(rotateTop, isA<RecentsDropJoinSplit>());
+        expect(
+          (rotateTop as RecentsDropJoinSplit).direction,
+          DenialSplitDirection.up,
+        );
+
+        // Dropping w1 outside the card separates it into a standalone slot.
+        final separate = resolveRecentsDropTarget(
+          pointer: const Offset(80, 400),
+          sourceCard: oldSplitCard,
+          draggedWindow: w1,
+          deckOrder: [survivorCard.id],
+          drawnOrder: [survivorCard.id],
+          cardsById: cardsById,
+          cardRects: rects,
+          viewSize: tabletLandscape,
+          sceneOrigin: Offset.zero,
+          ltr: true,
+          detachedFromSplit: true,
+        );
+        expect(separate, isA<RecentsDropSeparate>());
+        expect((separate as RecentsDropSeparate).insertIndex, 0);
+
+        // In a 3-pane split where picking up w1 leaves 2-pane [w2, w3] in the
+        // SAME card id (-9), dropping w1 back onto w3 rearranges inside -9.
+        final w2Reflow = _window(
+          2,
+          splitGroupId: 9,
+          geometry: const Rect.fromLTWH(8, 56, 626, 712),
+        );
+        final w3Reflow = _window(
+          3,
+          splitGroupId: 9,
+          geometry: const Rect.fromLTWH(646, 56, 626, 712),
+        );
+        final reflowedSplit = MobileDeckCard.split(
+          groupId: 9,
+          windows: [w2Reflow, w3Reflow],
+          dividers: const [],
+        );
+        final rejoinSameGroup = resolveRecentsDropTarget(
+          pointer: const Offset(760, 620),
+          sourceCard: oldSplitCard,
+          draggedWindow: w1,
+          deckOrder: [reflowedSplit.id],
+          drawnOrder: [reflowedSplit.id],
+          cardsById: {
+            reflowedSplit.id: reflowedSplit,
+            liftedCard.id: liftedCard,
+          },
+          cardRects: {
+            reflowedSplit.id: const Rect.fromLTWH(240, 150, 800, 500),
+          },
+          viewSize: tabletLandscape,
+          sceneOrigin: Offset.zero,
+          ltr: true,
+          detachedFromSplit: true,
+        );
+        expect(rejoinSameGroup, isA<RecentsDropJoinSplit>());
+        final rejoin = rejoinSameGroup as RecentsDropJoinSplit;
+        expect(rejoin.targetWindow.objectId, 3);
+        expect(rejoin.direction, DenialSplitDirection.down);
+      },
+    );
   });
 
   group('ReferenceShellState split deck cards', () {

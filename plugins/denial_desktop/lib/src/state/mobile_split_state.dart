@@ -523,7 +523,7 @@ DenialSplitDirection splitDirectionForDrop({
   return DenialSplitDirection.down;
 }
 
-/// Drop target resolved during a 1-second hold-drag gesture in Recents.
+/// Drop target resolved during a 500ms hold-drag gesture in Recents.
 sealed class RecentsDropTarget {
   const RecentsDropTarget();
 }
@@ -612,8 +612,9 @@ class RecentsDropReorder extends RecentsDropTarget {
 }
 
 /// Resolves what releasing a held preview at [pointer] in Recents will do:
-/// join a split, add a Dwindle pane on landscape tablets, separate a tile from
-/// its split group, or reorder cards in the row.
+/// join a split, add a Dwindle pane on landscape tablets, rearrange a lifted
+/// tile back into its split card, separate a tile into its own card, or
+/// reorder cards in the row.
 RecentsDropTarget resolveRecentsDropTarget({
   required Offset pointer,
   required MobileDeckCard sourceCard,
@@ -625,18 +626,31 @@ RecentsDropTarget resolveRecentsDropTarget({
   required Size viewSize,
   required Offset sceneOrigin,
   required bool ltr,
+  bool detachedFromSplit = false,
 }) {
   final multiSplit = mobileAllowsMultiSplit(viewSize);
   final sourceRect = cardRects[sourceCard.id];
+  final stillInSourceSplit =
+      detachedFromSplit &&
+      cardsById.values.any(
+        (card) => card.isSplit && card.containsWindow(draggedWindow.objectId),
+      );
 
-  // 1. Check whether the finger hovers over another card's interior join zone.
+  // 1. Check whether the finger hovers over a card's interior join zone.
   for (final id in drawnOrder.reversed) {
-    if (id == sourceCard.id) continue;
+    if (!detachedFromSplit && id == sourceCard.id) continue;
     final targetCard = cardsById[id];
     final targetRect = cardRects[id];
     if (targetCard == null || targetRect == null) continue;
+    // Wait out the brief frame before the compositor finishes detaching the
+    // lifted tile so we never target the pre-detach card containing itself.
+    if (detachedFromSplit &&
+        targetCard.containsWindow(draggedWindow.objectId)) {
+      continue;
+    }
     // Leave a slim outer horizontal seam (~11%) for dropping between cards to
-    // reorder, while keeping the bulk of the card an effortless split target.
+    // reorder or separate, while keeping the bulk of the card an effortless
+    // split target.
     final edgeInset = math.min(24.0, targetRect.width * 0.11);
     final joinZone = Rect.fromLTRB(
       targetRect.left + edgeInset,
@@ -706,10 +720,12 @@ RecentsDropTarget resolveRecentsDropTarget({
     );
   }
 
-  // 2. If dragging a tile out of a split card: releasing outside the source
-  // split card separates it into its own standalone card.
-  if (sourceCard.isSplit) {
-    if (sourceRect != null && sourceRect.inflate(8.0).contains(pointer)) {
+  // 2. If dragging a tile picked up out of a split card: releasing outside any
+  // join zone places it as its own standalone card in the nearest slot.
+  if (detachedFromSplit || sourceCard.isSplit) {
+    if ((!detachedFromSplit || stillInSourceSplit) &&
+        sourceRect != null &&
+        sourceRect.inflate(8.0).contains(pointer)) {
       return const RecentsDropNone();
     }
     final slot = _nearestInsertionSlot(

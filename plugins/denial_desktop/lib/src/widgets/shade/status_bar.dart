@@ -4,6 +4,7 @@ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:motor/motor.dart' as motor;
@@ -17,6 +18,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../burn_in_shift.dart';
+import '../sampled_ink.dart';
 import 'shade_expansion_motion.dart';
 import 'shade_live_scope.dart';
 import 'plugin_status_marks.dart';
@@ -89,27 +91,6 @@ class _StatusGeometry {
     );
   }
 
-  /// The closed status bar's row, in screen coordinates.
-  List<Widget> collapsedForeground(Color foreground) => [
-    Positioned(
-      top: collapsedTop,
-      left: collapsedHorizontalInset,
-      right: collapsedHorizontalInset,
-      height: collapsedHeight,
-      child: Row(
-        children: [
-          const Spacer(),
-          _StatusCluster(color: foreground),
-        ],
-      ),
-    ),
-    PositionedDirectional(
-      start: collapsedHorizontalInset,
-      top: clockStartTop,
-      child: _StatusClock(color: foreground),
-    ),
-  ];
-
   @override
   bool operator ==(Object other) =>
       other is _StatusGeometry &&
@@ -120,7 +101,25 @@ class _StatusGeometry {
   int get hashCode => Object.hash(topPadding, referenceScale);
 }
 
-/// The status foreground over the current app, or white over a dark scene.
+typedef _StatusSampledInks = ({Color? clock, Color? cluster});
+
+/// Latest backdrop-sampled inks for the status bar's start (clock) and end
+/// (status cluster) sections, shared with [ShadeHeaderStatusLayer] so opening
+/// the shade continues from the live status bar ink without flashing.
+final _statusSampledInksProvider = Provider<ValueNotifier<_StatusSampledInks>>((
+  ref,
+) {
+  final notifier = ValueNotifier<_StatusSampledInks>((
+    clock: null,
+    cluster: null,
+  ));
+  ref.onDispose(notifier.dispose);
+  return notifier;
+});
+
+/// The status foreground over the current app, or white over a dark scene,
+/// used before the first backdrop sample arrives and on backends without
+/// backdrop sampling.
 Color _statusForeground(BuildContext context, WidgetRef ref) {
   final statusColorArgb = ref.watch(
     referenceShellProvider.select(
@@ -181,6 +180,9 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
   double _screenHeight = 0;
   double _closedHitHeight = 0;
   bool _covered = false;
+  bool _shadeActive = false;
+
+  bool _isShadeActive() => (widget.shadeProgress?.value ?? 0) > 0;
 
   bool _isCovered() {
     final progress = widget.shadeProgress?.value ?? 0;
@@ -191,7 +193,13 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
 
   void _onProgress() {
     final covered = _isCovered();
-    if (covered != _covered && mounted) setState(() => _covered = covered);
+    final shadeActive = _isShadeActive();
+    if ((covered != _covered || shadeActive != _shadeActive) && mounted) {
+      setState(() {
+        _covered = covered;
+        _shadeActive = shadeActive;
+      });
+    }
   }
 
   @override
@@ -218,18 +226,41 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
   @override
   Widget build(BuildContext context) {
     final controller = ref.read(referenceShellProvider.notifier);
-    final foreground = _statusForeground(context, ref);
+    final fallback = _statusForeground(context, ref);
+    final sampledInks = ref.read(_statusSampledInksProvider);
     final geometry = _StatusGeometry.of(context);
-    _screenHeight = MediaQuery.sizeOf(context).height;
+    final screenSize = MediaQuery.sizeOf(context);
+    _screenHeight = screenSize.height;
     _closedHitHeight = geometry.closedHitHeight;
     _covered = _isCovered();
+    _shadeActive = _isShadeActive();
     final hidden = ref.watch(
       referenceShellProvider.select((state) => state.statusBarHidden),
+    );
+    final locked = ref.watch(
+      referenceShellProvider.select((state) => state.lockLayerVisible),
     );
     // A closed shade's strip ends with the bar, above home's first row.
     final open = ref.watch(
       referenceShellProvider.select((state) => state.quickSettingsEngaged),
     );
+
+    final textScale = MediaQuery.textScalerOf(context)
+        .scale(1.0)
+        .clamp(1.0, 1.5);
+    final sampleInset = math.max(
+      0.0,
+      _StatusGeometry.collapsedHorizontalInset - 6.0,
+    );
+    final clockSampleWidth = math.min(
+      104.0 * textScale,
+      math.max(1.0, screenSize.width * 0.36 - sampleInset),
+    );
+    final clusterSampleWidth = math.min(
+      192.0 * textScale,
+      math.max(1.0, screenSize.width * 0.54 - sampleInset),
+    );
+    final sampling = !hidden && !_shadeActive && !locked;
 
     return Positioned(
       left: 0,
@@ -261,22 +292,181 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
         onVerticalDragCancel: () => controller.endQuickSettingsDrag(0.0),
         // A clock or battery change repaints only the status bar; sharing a
         // picture with the rest of the chrome would damage everything down
-        // to the home pill.
-        child: _StatusBarSlide(
-          hidden: hidden,
-          distance: geometry.closedHitHeight,
-          builder: (context, gone) => BurnInShift(
-            child: RepaintBoundary(
-              child: gone || _covered
-                  ? const SizedBox.expand()
-                  : Stack(
-                      fit: StackFit.expand,
-                      clipBehavior: Clip.none,
-                      children: geometry.collapsedForeground(foreground),
-                    ),
+        // to the home pill. The backdrop probes sit outside the slide and
+        // burn-in layers so their sampled rectangles stay stationary.
+        child: Stack(
+          fit: StackFit.expand,
+          clipBehavior: Clip.none,
+          children: [
+            _StatusBarSlide(
+              hidden: hidden,
+              distance: geometry.closedHitHeight,
+              builder: (context, gone) => BurnInShift(
+                child: RepaintBoundary(
+                  child: gone || _covered
+                      ? const SizedBox.expand()
+                      : _SampledStatusRow(
+                          geometry: geometry,
+                          fallback: fallback,
+                          sampledInks: sampledInks,
+                        ),
+                ),
+              ),
+            ),
+            if (sampling) ...[
+              PositionedDirectional(
+                start: sampleInset,
+                top: geometry.topPadding,
+                width: clockSampleWidth,
+                height: ReferenceShellMetrics.statusBarHeight,
+                child: IgnorePointer(
+                  child: _StatusInkProbe(
+                    columns: 2,
+                    initialInk: sampledInks.value.clock,
+                    onInkChanged: (ink) {
+                      final current = sampledInks.value;
+                      if (current.clock != ink) {
+                        sampledInks.value = (
+                          clock: ink,
+                          cluster: current.cluster,
+                        );
+                      }
+                    },
+                  ),
+                ),
+              ),
+              PositionedDirectional(
+                end: sampleInset,
+                top: geometry.topPadding,
+                width: clusterSampleWidth,
+                height: ReferenceShellMetrics.statusBarHeight,
+                child: IgnorePointer(
+                  child: _StatusInkProbe(
+                    columns: 3,
+                    initialInk: sampledInks.value.cluster,
+                    onInkChanged: (ink) {
+                      final current = sampledInks.value;
+                      if (current.cluster != ink) {
+                        sampledInks.value = (
+                          clock: current.clock,
+                          cluster: ink,
+                        );
+                      }
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Samples what Denial composites behind one stationary section of the status
+/// bar and reports the resulting [SampledInk] (`light` or `dark`).
+class _StatusInkProbe extends StatefulWidget {
+  const _StatusInkProbe({
+    required this.columns,
+    required this.initialInk,
+    required this.onInkChanged,
+  });
+
+  final int columns;
+  final Color? initialInk;
+  final ValueChanged<Color?> onInkChanged;
+
+  @override
+  State<_StatusInkProbe> createState() => _StatusInkProbeState();
+}
+
+class _StatusInkProbeState extends State<_StatusInkProbe> {
+  late Color? _ink = widget.initialInk;
+  Color? _published;
+  bool _hasPublished = false;
+
+  void _publish(Color? ink) {
+    if (_hasPublished && _published == ink) return;
+    _hasPublished = true;
+    _published = ink;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.onInkChanged(ink);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return BackdropSampler(
+      columns: widget.columns,
+      rows: 1,
+      child: const SizedBox.expand(),
+      builder: (context, sample, child) {
+        if (sample != null) {
+          final ink = sample.inkFor(
+            light: SampledInk.light,
+            dark: SampledInk.dark,
+            current: _ink,
+          );
+          _ink = ink;
+          _publish(ink);
+        }
+        return child!;
+      },
+    );
+  }
+}
+
+/// Draws the collapsed status row, easing the clock and icon cluster smoothly
+/// into the ink of whatever Denial composites behind each side.
+class _SampledStatusRow extends StatelessWidget {
+  const _SampledStatusRow({
+    required this.geometry,
+    required this.fallback,
+    required this.sampledInks,
+  });
+
+  final _StatusGeometry geometry;
+  final Color fallback;
+  final ValueListenable<_StatusSampledInks> sampledInks;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<_StatusSampledInks>(
+      valueListenable: sampledInks,
+      builder: (context, sampled, _) => Stack(
+        fit: StackFit.expand,
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            top: geometry.collapsedTop,
+            left: _StatusGeometry.collapsedHorizontalInset,
+            right: _StatusGeometry.collapsedHorizontalInset,
+            height: _StatusGeometry.collapsedHeight,
+            child: Row(
+              children: [
+                const Spacer(),
+                TweenAnimationBuilder<Color?>(
+                  tween: ColorTween(end: sampled.cluster ?? fallback),
+                  duration: Motion.scaled(const Duration(milliseconds: 220)),
+                  curve: Curves.easeOut,
+                  builder: (context, ink, _) => _StatusCluster(color: ink!),
+                ),
+              ],
             ),
           ),
-        ),
+          PositionedDirectional(
+            start: _StatusGeometry.collapsedHorizontalInset,
+            top: geometry.clockStartTop,
+            child: TweenAnimationBuilder<Color?>(
+              tween: ColorTween(end: sampled.clock ?? fallback),
+              duration: Motion.scaled(const Duration(milliseconds: 220)),
+              curve: Curves.easeOut,
+              builder: (context, ink, _) => _StatusClock(color: ink!),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -440,7 +630,8 @@ class _ShadeHeaderStatusLayerState
     if (!ShadeLiveScope.of(context)) {
       return _frozen ?? const SizedBox.shrink();
     }
-    final foreground = _statusForeground(context, ref);
+    final fallback = _statusForeground(context, ref);
+    final sampledInks = ref.read(_statusSampledInksProvider);
     final panelText = context.shellColors.panelText;
     final dateColor = context.shellColors.textSecondary;
     final geometry = _StatusGeometry.of(context);
@@ -454,80 +645,89 @@ class _ShadeHeaderStatusLayerState
       child: RepaintBoundary(
         child: !_shown
             ? const SizedBox.expand()
-            : Stack(
-                fit: StackFit.expand,
-                clipBehavior: Clip.none,
-                children: [
-                  Positioned(
-                    top: geometry.collapsedTop,
-                    left: _StatusGeometry.collapsedHorizontalInset,
-                    right: _StatusGeometry.collapsedHorizontalInset,
-                    height: _StatusGeometry.collapsedHeight,
-                    child: CompositedTranslation(
-                      translation: _clusterOffset,
-                      child: Row(
-                        children: [
-                          const Spacer(),
-                          _AnimatedStatusColor(
-                            progress: widget.progress,
-                            from: foreground,
-                            to: panelText,
-                            builder: (_, color) => _StatusCluster(color: color),
+            : ValueListenableBuilder<_StatusSampledInks>(
+                valueListenable: sampledInks,
+                builder: (context, sampled, _) {
+                  final clockFrom = sampled.clock ?? fallback;
+                  final clusterFrom = sampled.cluster ?? fallback;
+                  return Stack(
+                    fit: StackFit.expand,
+                    clipBehavior: Clip.none,
+                    children: [
+                      Positioned(
+                        top: geometry.collapsedTop,
+                        left: _StatusGeometry.collapsedHorizontalInset,
+                        right: _StatusGeometry.collapsedHorizontalInset,
+                        height: _StatusGeometry.collapsedHeight,
+                        child: CompositedTranslation(
+                          translation: _clusterOffset,
+                          child: Row(
+                            children: [
+                              const Spacer(),
+                              _AnimatedStatusColor(
+                                progress: widget.progress,
+                                from: clusterFrom,
+                                to: panelText,
+                                builder: (_, color) =>
+                                    _StatusCluster(color: color),
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  PositionedDirectional(
-                    start: _StatusGeometry.collapsedHorizontalInset,
-                    top: geometry.clockStartTop,
-                    child: CompositedTranslation(
-                      translation: _clockOffset,
-                      child: AnimatedBuilder(
-                        animation: widget.progress,
-                        child: _AnimatedStatusColor(
-                          progress: widget.progress,
-                          from: foreground,
-                          to: panelText,
-                          builder: (_, color) => _StatusClock(color: color),
                         ),
-                        builder: (context, child) {
-                          final fraction =
-                              ColorOsShadeMotion.translationFraction(
-                                widget.progress.value,
+                      ),
+                      PositionedDirectional(
+                        start: _StatusGeometry.collapsedHorizontalInset,
+                        top: geometry.clockStartTop,
+                        child: CompositedTranslation(
+                          translation: _clockOffset,
+                          child: AnimatedBuilder(
+                            animation: widget.progress,
+                            child: _AnimatedStatusColor(
+                              progress: widget.progress,
+                              from: clockFrom,
+                              to: panelText,
+                              builder: (_, color) => _StatusClock(color: color),
+                            ),
+                            builder: (context, child) {
+                              final fraction =
+                                  ColorOsShadeMotion.translationFraction(
+                                    widget.progress.value,
+                                  );
+                              return Transform.scale(
+                                scale:
+                                    1 +
+                                    (ShadeHeaderClock.expandedScale - 1) *
+                                        fraction,
+                                alignment: AlignmentDirectional.topStart,
+                                child: child,
                               );
-                          return Transform.scale(
-                            scale:
-                                1 +
-                                (ShadeHeaderClock.expandedScale - 1) * fraction,
-                            alignment: AlignmentDirectional.topStart,
-                            child: child,
-                          );
-                        },
+                            },
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  PositionedDirectional(
-                    start: _StatusGeometry.collapsedHorizontalInset,
-                    top: geometry.dateStartTop,
-                    child: CompositedTranslation(
-                      translation: _dateOffset,
-                      child: ValueListenableBuilder<double>(
-                        valueListenable: _dateOpacity,
-                        builder: (context, alpha, _) {
-                          if (alpha <= 0) return const SizedBox.shrink();
-                          return _StatusDate(
-                            color: alpha >= 1
-                                ? dateColor
-                                : dateColor.withValues(
-                                    alpha: dateColor.a * alpha,
-                                  ),
-                          );
-                        },
+                      PositionedDirectional(
+                        start: _StatusGeometry.collapsedHorizontalInset,
+                        top: geometry.dateStartTop,
+                        child: CompositedTranslation(
+                          translation: _dateOffset,
+                          child: ValueListenableBuilder<double>(
+                            valueListenable: _dateOpacity,
+                            builder: (context, alpha, _) {
+                              if (alpha <= 0) return const SizedBox.shrink();
+                              return _StatusDate(
+                                color: alpha >= 1
+                                    ? dateColor
+                                    : dateColor.withValues(
+                                        alpha: dateColor.a * alpha,
+                                      ),
+                              );
+                            },
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                ],
+                    ],
+                  );
+                },
               ),
       ),
     );

@@ -132,11 +132,30 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
 
   ({
     int targetCardId,
+    int targetFallbackCardId,
     int draggedCardId,
     int targetWindowId,
     int draggedWindowId,
+    bool hideDraggedWhilePending,
+    int? liftedSourceGroupId,
+    int? liftedSurvivorId,
   })?
   _pendingJoinAnchor;
+
+  Timer? _pendingJoinTimeout;
+
+  /// Tile picked up out of a split card in Recents and detached live so the
+  /// remaining card preview updates under the finger while held.
+  ({int windowId, int sourceGroupId, int? survivorWindowId})? _liftedSplit;
+
+  void _clearLiftedSplit() {
+    _liftedSplit = null;
+    if (_pendingJoinAnchor?.hideDraggedWhilePending == true) {
+      _pendingJoinAnchor = null;
+      _pendingJoinTimeout?.cancel();
+      _pendingJoinTimeout = null;
+    }
+  }
 
   ({int windowId, int insertIndex, int sourceGroupId})?
   _pendingSeparatePlacement;
@@ -205,6 +224,16 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     final previousSplit =
         previous?.activeSplitWindows ?? const <DenialWindow>[];
     final nextSplit = next.activeSplitWindows;
+    if (_liftedSplit != null ||
+        _pendingJoinAnchor?.hideDraggedWhilePending == true) {
+      if (previousSplit.isNotEmpty) {
+        _heldBehind = <int>{
+          ..._heldBehind,
+          for (final window in previousSplit) window.objectId,
+        };
+      }
+      return;
+    }
     if (previousSplit.isEmpty && nextSplit.isEmpty) {
       final left = leaveApps(
         previous: previous?.foregroundObjectId,
@@ -557,6 +586,9 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _recent.clear();
     _lastFocusedInSplit.clear();
     _pendingJoinAnchor = null;
+    _pendingJoinTimeout?.cancel();
+    _pendingJoinTimeout = null;
+    _liftedSplit = null;
     _pendingSeparatePlacement = null;
     _splitDividerSettleTimer?.cancel();
     _splitDividerSettleTimer = null;
@@ -692,6 +724,11 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _launchRequestTimer = null;
     _appSwitchOrderTimer?.cancel();
     _appSwitchOrderTimer = null;
+    _pendingJoinTimeout?.cancel();
+    _pendingJoinTimeout = null;
+    _pendingJoinAnchor = null;
+    _liftedSplit = null;
+    _pendingSeparatePlacement = null;
     cancelSplitDividerPreview();
 
     return current.copyWith(
@@ -750,6 +787,10 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     var next = current;
     final open = next.openAppWindowsByObjectId;
     final openCards = next.deckCardsById;
+    if (_liftedSplit case final lifted?
+        when !open.containsKey(lifted.windowId)) {
+      _liftedSplit = null;
+    }
     _dismissedIds.removeWhere((id) {
       if (open.containsKey(id) || openCards.containsKey(id)) return false;
       _deck.left(id);
@@ -923,6 +964,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       homeTransitionActive: false,
     );
     if (targetWindow != null) {
+      _clearLiftedSplit();
       _backgroundLaunchAppIds.remove(
         AppLaunchRequest.normalizeAppId(targetWindow.appId),
       );
@@ -1099,6 +1141,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
 
   /// Closes recents for home: the cards slide out beside the screen.
   void closeOverview() {
+    _clearLiftedSplit();
     if (state.overviewVisible) {
       _endFingerGesture();
       _deck.homeward.settle(1, ShellSprings.appStrip);
@@ -1219,6 +1262,34 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     return state.deckFocusOf(card.id);
   }
 
+  /// Immediately detaches [window] from its mobile split group when picked up
+  /// in Recents so the remaining card preview updates live under the finger,
+  /// while keeping [window] out of the deck row until dropped.
+  void beginLiftFromSplit(DenialWindow window) {
+    if (!window.inSplitGroup) return;
+    final sourceGroupId = window.splitGroupId;
+    final sourceCard = state.deckCardsById[splitCardIdForGroup(sourceGroupId)];
+    int? survivorWindowId;
+    if (sourceCard != null && sourceCard.windows.length == 2) {
+      for (final tile in sourceCard.windows) {
+        if (tile.objectId != window.objectId) {
+          survivorWindowId = tile.objectId;
+          break;
+        }
+      }
+    }
+    _liftedSplit = (
+      windowId: window.objectId,
+      sourceGroupId: sourceGroupId,
+      survivorWindowId: survivorWindowId,
+    );
+    _pendingJoinAnchor = null;
+    _pendingJoinTimeout?.cancel();
+    _pendingJoinTimeout = null;
+    _pendingSeparatePlacement = null;
+    _platform.leaveSplitGroup(window);
+  }
+
   /// Joins [window] into a mobile split group with [target].
   void joinSplitGroup(
     DenialWindow window,
@@ -1226,33 +1297,102 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     DenialSplitDirection? direction,
   }) {
     if (!canJoinMobileSplitWindows(window, target)) return;
-    final targetCardId = state.deckCardIdOf(target.objectId);
-    final draggedCardId = state.deckCardIdOf(window.objectId);
+    final wasLifted = _liftedSplit?.windowId == window.objectId;
+    final liftedSourceGroupId = wasLifted ? _liftedSplit?.sourceGroupId : null;
+    final liftedSurvivorId = wasLifted ? _liftedSplit?.survivorWindowId : null;
+    if (wasLifted) {
+      _liftedSplit = null;
+    }
+    final latestWindow = state.windowByObjectId(window.objectId) ?? window;
+    final latestTarget = state.windowByObjectId(target.objectId) ?? target;
+    final targetCardId = state.deckCardIdOf(latestTarget.objectId);
+    final draggedCardId = state.deckCardIdOf(latestWindow.objectId);
+    _pendingJoinTimeout?.cancel();
+    _pendingJoinTimeout = null;
     if (targetCardId != null && draggedCardId != null) {
       _pendingJoinAnchor = (
         targetCardId: targetCardId,
+        targetFallbackCardId: latestTarget.objectId,
         draggedCardId: draggedCardId,
-        targetWindowId: target.objectId,
-        draggedWindowId: window.objectId,
+        targetWindowId: latestTarget.objectId,
+        draggedWindowId: latestWindow.objectId,
+        hideDraggedWhilePending: wasLifted,
+        liftedSourceGroupId: liftedSourceGroupId,
+        liftedSurvivorId: liftedSurvivorId,
       );
+      if (wasLifted) {
+        final generation = _buildGeneration;
+        _pendingJoinTimeout = Timer(const Duration(milliseconds: 450), () {
+          _pendingJoinTimeout = null;
+          if (!isBuildGenerationActive(generation)) return;
+          if (_pendingJoinAnchor?.hideDraggedWhilePending == true) {
+            _pendingJoinAnchor = null;
+            if (_deck.presenting.value) {
+              _deck.reorder(_presentedOrder(), ShellSprings.appStrip);
+            }
+          }
+        });
+      }
     }
     _pendingSeparatePlacement = null;
-    _platform.joinSplitGroup(window, target, direction: direction);
+    _platform.joinSplitGroup(latestWindow, latestTarget, direction: direction);
   }
 
   /// Separates [window] out of its mobile split group, placing its resulting
   /// standalone card at [insertIndex] in Recents when provided.
   void leaveSplitGroup(DenialWindow window, {int? insertIndex}) {
-    if (!window.inSplitGroup) return;
-    if (insertIndex != null) {
-      _pendingSeparatePlacement = (
-        windowId: window.objectId,
-        insertIndex: insertIndex,
-        sourceGroupId: window.splitGroupId,
-      );
+    final wasLifted = _liftedSplit?.windowId == window.objectId;
+    final liftedSourceGroupId = wasLifted ? _liftedSplit?.sourceGroupId : null;
+    if (wasLifted) {
+      _liftedSplit = null;
     }
+    final latest = state.windowByObjectId(window.objectId) ?? window;
+    if (latest.inSplitGroup) {
+      if (insertIndex != null) {
+        _pendingSeparatePlacement = (
+          windowId: latest.objectId,
+          insertIndex: insertIndex,
+          sourceGroupId: latest.splitGroupId,
+        );
+      } else if (wasLifted) {
+        final anchorIdx = _deck.indexOf(
+          splitCardIdForGroup(liftedSourceGroupId ?? latest.splitGroupId),
+        );
+        _pendingSeparatePlacement = (
+          windowId: latest.objectId,
+          insertIndex: (anchorIdx ?? _deck.length) + 1,
+          sourceGroupId: latest.splitGroupId,
+        );
+      }
+      _pendingJoinAnchor = null;
+      _pendingJoinTimeout?.cancel();
+      _pendingJoinTimeout = null;
+      if (!wasLifted) {
+        _platform.leaveSplitGroup(latest);
+      }
+      return;
+    }
+    if (!wasLifted) return;
+    // Already detached live by beginLiftFromSplit: insert the standalone card
+    // into the Recents row right where the user released it.
     _pendingJoinAnchor = null;
-    _platform.leaveSplitGroup(window);
+    _pendingJoinTimeout?.cancel();
+    _pendingJoinTimeout = null;
+    _pendingSeparatePlacement = null;
+    if (!state.deckCardsById.containsKey(latest.objectId) ||
+        _dismissedIds.contains(latest.objectId)) {
+      return;
+    }
+    final current = List<int>.of(_deck.order)..remove(latest.objectId);
+    final target = (insertIndex ?? current.length).clamp(0, current.length);
+    current.insert(target, latest.objectId);
+    _recent
+      ..clear()
+      ..addAll(current);
+    _deck.reorder(current, ShellSprings.appStrip);
+    if (!_deck.row.held) {
+      _deck.row.settle(target.toDouble(), ShellSprings.appStrip);
+    }
   }
 
   /// Reorders a card in Recents to [insertIndex] (index in the list with
@@ -1354,6 +1494,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       return;
     }
 
+    _clearLiftedSplit();
     _backgroundLaunchAppIds.remove(
       AppLaunchRequest.normalizeAppId(window.appId),
     );
@@ -1604,6 +1745,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     final card = state.deckCardsById[id];
     final window = card == null ? null : _focusTargetForCard(card);
     if (window == null) return;
+    _clearLiftedSplit();
     _backgroundLaunchAppIds.remove(
       AppLaunchRequest.normalizeAppId(window.appId),
     );
@@ -1682,6 +1824,49 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
           }
         }
         _pendingJoinAnchor = null;
+        _pendingJoinTimeout?.cancel();
+        _pendingJoinTimeout = null;
+      }
+    }
+
+    final lifted = _liftedSplit;
+    final int? hiddenLiftedWindowId = lifted != null
+        ? lifted.windowId
+        : (join != null && joinedCardId == null && join.hideDraggedWhilePending)
+        ? join.draggedWindowId
+        : null;
+    final int? activeLiftSourceGroupId = lifted != null
+        ? lifted.sourceGroupId
+        : (join != null && joinedCardId == null && join.hideDraggedWhilePending)
+        ? join.liftedSourceGroupId
+        : null;
+    final int? activeLiftSurvivorHint = lifted != null
+        ? lifted.survivorWindowId
+        : (join != null && joinedCardId == null && join.hideDraggedWhilePending)
+        ? join.liftedSurvivorId
+        : null;
+    int? dissolvedLiftSourceCardId;
+    int? dissolvedLiftSurvivorId;
+    if (activeLiftSourceGroupId != null) {
+      final oldCardId = splitCardIdForGroup(activeLiftSourceGroupId);
+      if (!open.containsKey(oldCardId) && previous.contains(oldCardId)) {
+        dissolvedLiftSourceCardId = oldCardId;
+        if (activeLiftSurvivorHint != null &&
+            activeLiftSurvivorHint != hiddenLiftedWindowId &&
+            open.containsKey(activeLiftSurvivorHint) &&
+            !_dismissedIds.contains(activeLiftSurvivorHint)) {
+          dissolvedLiftSurvivorId = activeLiftSurvivorHint;
+        } else {
+          for (final card in current.deckCards) {
+            if (!card.isSplit &&
+                card.id != hiddenLiftedWindowId &&
+                !previous.contains(card.id) &&
+                !_dismissedIds.contains(card.id)) {
+              dissolvedLiftSurvivorId = card.id;
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -1716,7 +1901,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     for (final id in previous) {
       if (join != null &&
           joinedCardId != null &&
-          id == join.targetCardId &&
+          (id == join.targetCardId || id == join.targetFallbackCardId) &&
           !result.contains(joinedCardId) &&
           open.containsKey(joinedCardId) &&
           !_dismissedIds.contains(joinedCardId)) {
@@ -1731,6 +1916,14 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         result.add(dissolvedJoinSurvivorId);
         continue;
       }
+      if (dissolvedLiftSourceCardId != null &&
+          dissolvedLiftSurvivorId != null &&
+          id == dissolvedLiftSourceCardId &&
+          !result.contains(dissolvedLiftSurvivorId) &&
+          open.containsKey(dissolvedLiftSurvivorId)) {
+        result.add(dissolvedLiftSurvivorId);
+        continue;
+      }
       if (dissolvedSourceCardId != null &&
           dissolvedSurvivorId != null &&
           id == dissolvedSourceCardId &&
@@ -1739,7 +1932,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         result.add(dissolvedSurvivorId);
         continue;
       }
-      if (id == separatedWindowId) continue;
+      if (id == separatedWindowId || id == hiddenLiftedWindowId) continue;
       if (open.containsKey(id) &&
           !_dismissedIds.contains(id) &&
           !result.contains(id)) {
@@ -1757,12 +1950,16 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     }
 
     for (final card in current.deckCards) {
-      if (!result.contains(card.id) && !_dismissedIds.contains(card.id)) {
+      if (card.id != hiddenLiftedWindowId &&
+          !result.contains(card.id) &&
+          !_dismissedIds.contains(card.id)) {
         result.add(card.id);
       }
     }
 
-    if (joinedCardId != null || separatedWindowId != null) {
+    if (joinedCardId != null ||
+        separatedWindowId != null ||
+        dissolvedLiftSurvivorId != null) {
       _recent
         ..clear()
         ..addAll(result);

@@ -365,7 +365,6 @@ class MobileSplitCompositeSurface extends StatelessWidget {
     required this.windowsOver,
     required this.sceneOrigin,
     required this.viewSize,
-    this.cardBackingOpacity,
     this.hiddenWindowId,
   });
 
@@ -375,12 +374,8 @@ class MobileSplitCompositeSurface extends StatelessWidget {
   final Offset sceneOrigin;
   final Size viewSize;
 
-  /// Optional 0..1 progress used to fade a subtle composite-card backdrop in as
-  /// the split view shrinks into Recents, avoiding any flash at gesture start.
-  final ValueListenable<double>? cardBackingOpacity;
-
-  /// When a single tile is being lifted out of this split card in Recents,
-  /// dim its slot in-place so the remaining tiles stay anchored.
+  /// When a single tile was just picked up out of this split card in Recents,
+  /// hide its slot immediately while the compositor snapshot detaches it.
   final int? hiddenWindowId;
 
   @override
@@ -390,7 +385,7 @@ class MobileSplitCompositeSurface extends StatelessWidget {
     final borderRadius = BorderRadius.circular(theme.windowRadius);
     final tileRects = localSplitTileRects(windows, sceneOrigin, viewSize);
     final localDividers = localSplitDividers(dividers, sceneOrigin);
-    final content = Stack(
+    return Stack(
       fit: StackFit.expand,
       children: [
         for (final window in windows)
@@ -399,7 +394,7 @@ class MobileSplitCompositeSurface extends StatelessWidget {
               key: ValueKey<int>(window.objectId),
               rect: rect,
               child: Opacity(
-                opacity: window.objectId == hiddenWindowId ? 0.18 : 1.0,
+                opacity: window.objectId == hiddenWindowId ? 0.0 : 1.0,
                 child: _SplitTileFrame(
                   window: window,
                   over: windowsOver[window.objectId] ?? const <DenialWindow>[],
@@ -435,22 +430,6 @@ class MobileSplitCompositeSurface extends StatelessWidget {
             ),
           ),
       ],
-    );
-
-    final backing = cardBackingOpacity;
-    if (backing == null) {
-      return ColoredBox(
-        color: colors.background.withValues(alpha: 0.24),
-        child: content,
-      );
-    }
-    return ValueListenableBuilder<double>(
-      valueListenable: backing,
-      builder: (context, open, child) => ColoredBox(
-        color: colors.background.withValues(alpha: 0.26 * open.clamp(0.0, 1.0)),
-        child: child,
-      ),
-      child: content,
     );
   }
 }
