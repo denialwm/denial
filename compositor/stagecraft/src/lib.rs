@@ -86,6 +86,9 @@ impl Grade {
 
 #[path = "backdrop_sample.rs"]
 pub mod backdrop_sample;
+#[path = "batch_direct.rs"]
+mod batch_direct;
+pub use batch_direct::bench_support as batch_direct_bench;
 #[path = "convert.rs"]
 mod convert;
 #[path = "device.rs"]
@@ -1097,6 +1100,7 @@ struct StageScratch {
     kept_steps: Vec<Step>,
     runs: Vec<(u32, u32)>,
     split: RectSplitScratch,
+    batch_direct: batch_direct::BatchDirectScratch,
 }
 
 impl StageScratch {
@@ -1105,6 +1109,7 @@ impl StageScratch {
         self.merge_keys.clear();
         self.direct.wrapped_imgs.clear();
         self.kept_steps.clear();
+        self.batch_direct.clear_handles();
     }
 }
 
@@ -7719,7 +7724,11 @@ impl SceneComposer {
                 }
             }
             cull_with_scratch(&mut staged, (width, height), &mut stage_scratch);
-            batch_direct_steps(&mut staged, self.gpu.bindless_slots() > 0);
+            batch_direct::batch_direct_steps_with_scratch(
+                &mut staged,
+                self.gpu.bindless_slots() > 0,
+                &mut stage_scratch.batch_direct,
+            );
             if observing {
                 if staged.full_cover.is_none() {
                     plane_candidates::split_leading_fullscreen_steps(&mut staged, (width, height));
@@ -9224,368 +9233,9 @@ fn tex_batch_bucket(
 /// within each `(layer, bucket)`) collapses alternating grids into a handful
 /// of instanced draw calls while keeping every overlapping pixel pair in exact
 /// original paint order.
+#[cfg(test)]
 fn batch_direct_steps(staged: &mut Staged, has_bindless: bool) {
-    if staged.steps.len() < 2 && staged.shapes.len() < 2 && staged.tex_quads.len() < 2 {
-        return;
-    }
-    let has_direct = staged
-        .steps
-        .iter()
-        .any(|s| matches!(s, Step::Shapes { .. } | Step::TexQuads { .. }));
-    if !has_direct {
-        return;
-    }
-
-    #[derive(Clone, Copy)]
-    enum ItemRef {
-        Shape(u32),
-        TexQuad { idx: u32, step_idx: usize },
-    }
-    struct DirectItem {
-        item: ItemRef,
-        rect: [f32; 4],
-        bucket: (u8, u64),
-        orig: u32,
-        layer: u32,
-    }
-    struct BatchLayer {
-        union: [f32; 4],
-        members: Vec<usize>,
-    }
-
-    const MAX_CHUNK: usize = 512;
-
-    // Identify contiguous direct-step runs and plan any profitable reorders.
-    enum RunPlan {
-        Passthrough(usize, usize),
-        Reordered(Vec<ItemRef>),
-    }
-
-    let mut run_plans: Vec<RunPlan> = Vec::new();
-    let mut any_reordered = false;
-    let mut items: Vec<DirectItem> = Vec::new();
-    let mut layers: Vec<BatchLayer> = Vec::new();
-    let mut order: Vec<usize> = Vec::new();
-
-    let mut cursor = 0usize;
-    while cursor < staged.steps.len() {
-        if !matches!(
-            staged.steps[cursor],
-            Step::Shapes { .. } | Step::TexQuads { .. }
-        ) {
-            let start = cursor;
-            cursor += 1;
-            while cursor < staged.steps.len()
-                && !matches!(
-                    staged.steps[cursor],
-                    Step::Shapes { .. } | Step::TexQuads { .. }
-                )
-            {
-                cursor += 1;
-            }
-            run_plans.push(RunPlan::Passthrough(start, cursor));
-            continue;
-        }
-        let run_start = cursor;
-        while cursor < staged.steps.len()
-            && matches!(
-                staged.steps[cursor],
-                Step::Shapes { .. } | Step::TexQuads { .. }
-            )
-        {
-            cursor += 1;
-        }
-        let run_end = cursor;
-
-        items.clear();
-        for (offset, step) in staged.steps[run_start..run_end].iter().enumerate() {
-            let step_idx = run_start + offset;
-            match step {
-                Step::Shapes { first, count } => {
-                    for idx in *first..*first + *count {
-                        let s = &staged.shapes[idx as usize];
-                        if s.quad == [0.0; 4] {
-                            continue;
-                        }
-                        let orig = items.len() as u32;
-                        items.push(DirectItem {
-                            item: ItemRef::Shape(idx),
-                            rect: pad_direct_quad(s.quad),
-                            bucket: shape_batch_bucket(s, &staged.clips),
-                            orig,
-                            layer: 0,
-                        });
-                    }
-                }
-                Step::TexQuads {
-                    image,
-                    nearest,
-                    first,
-                    count,
-                    ..
-                } => {
-                    for idx in *first..*first + *count {
-                        let tq = &staged.tex_quads[idx as usize];
-                        if tq.quad == [0.0; 4] {
-                            continue;
-                        }
-                        let orig = items.len() as u32;
-                        items.push(DirectItem {
-                            item: ItemRef::TexQuad { idx, step_idx },
-                            rect: pad_direct_quad(tq.quad),
-                            bucket: tex_batch_bucket(tq, image.view, *nearest, has_bindless),
-                            orig,
-                            layer: 0,
-                        });
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        if items.len() < 2 {
-            run_plans.push(RunPlan::Passthrough(run_start, run_end));
-            continue;
-        }
-
-        let mut orig_runs = 1usize;
-        for w in items.windows(2) {
-            if w[0].bucket != w[1].bucket {
-                orig_runs += 1;
-            }
-        }
-        if orig_runs <= 2 && run_end - run_start <= 2 {
-            run_plans.push(RunPlan::Passthrough(run_start, run_end));
-            continue;
-        }
-
-        let mut reordered_refs: Vec<ItemRef> = Vec::with_capacity(items.len());
-        let mut new_runs = 0usize;
-        let mut last_bucket: Option<(u8, u64)> = None;
-
-        for chunk_start in (0..items.len()).step_by(MAX_CHUNK) {
-            let chunk_end = (chunk_start + MAX_CHUNK).min(items.len());
-            layers.clear();
-            for idx in chunk_start..chunk_end {
-                let rect = items[idx].rect;
-                let bucket = items[idx].bucket;
-                let mut target_layer = 0usize;
-                for l_idx in (0..layers.len()).rev() {
-                    if l_idx < target_layer {
-                        break;
-                    }
-                    if !rects_overlap_f32(rect, layers[l_idx].union) {
-                        continue;
-                    }
-                    let mut diff_hit = false;
-                    let mut same_hit = false;
-                    for &member in &layers[l_idx].members {
-                        if rects_overlap_f32(rect, items[member].rect) {
-                            if items[member].bucket != bucket {
-                                diff_hit = true;
-                                break;
-                            }
-                            same_hit = true;
-                        }
-                    }
-                    if diff_hit {
-                        target_layer = l_idx + 1;
-                        break;
-                    }
-                    if same_hit {
-                        target_layer = target_layer.max(l_idx);
-                    }
-                }
-                items[idx].layer = target_layer as u32;
-                if target_layer == layers.len() {
-                    layers.push(BatchLayer {
-                        union: rect,
-                        members: vec![idx],
-                    });
-                } else {
-                    let u = &mut layers[target_layer].union;
-                    u[0] = u[0].min(rect[0]);
-                    u[1] = u[1].min(rect[1]);
-                    u[2] = u[2].max(rect[2]);
-                    u[3] = u[3].max(rect[3]);
-                    layers[target_layer].members.push(idx);
-                }
-            }
-
-            order.clear();
-            order.extend(chunk_start..chunk_end);
-            order.sort_unstable_by_key(|&i| (items[i].layer, items[i].bucket, items[i].orig));
-            for &i in &order {
-                let b = items[i].bucket;
-                if last_bucket != Some(b) {
-                    new_runs += 1;
-                    last_bucket = Some(b);
-                }
-                reordered_refs.push(items[i].item);
-            }
-        }
-
-        if new_runs < orig_runs {
-            any_reordered = true;
-            run_plans.push(RunPlan::Reordered(reordered_refs));
-        } else {
-            run_plans.push(RunPlan::Passthrough(run_start, run_end));
-        }
-    }
-
-    if !any_reordered {
-        return;
-    }
-
-    let old_steps = std::mem::take(&mut staged.steps);
-    let old_shapes = std::mem::take(&mut staged.shapes);
-    let old_tex_quads = std::mem::take(&mut staged.tex_quads);
-    staged.shapes.reserve(old_shapes.len());
-    staged.tex_quads.reserve(old_tex_quads.len());
-    staged.steps.reserve(old_steps.len());
-
-    let push_shape = |steps: &mut Vec<Step>, shapes: &mut Vec<record::Shape>, sh: record::Shape| {
-        let idx = shapes.len() as u32;
-        shapes.push(sh);
-        if let Some(Step::Shapes { first, count }) = steps.last_mut()
-            && *first + *count == idx
-        {
-            *count += 1;
-        } else {
-            steps.push(Step::Shapes {
-                first: idx,
-                count: 1,
-            });
-        }
-    };
-    let push_tex = |steps: &mut Vec<Step>,
-                    tex_quads: &mut Vec<record::TexQuad>,
-                    tq: record::TexQuad,
-                    image: &Arc<device::Image>,
-                    nearest: bool,
-                    content: u64| {
-        let idx = tex_quads.len() as u32;
-        tex_quads.push(tq);
-        if let Some(Step::TexQuads {
-            image: prev_img,
-            nearest: prev_nearest,
-            first,
-            count,
-            ..
-        }) = steps.last_mut()
-            && prev_img.view == image.view
-            && *prev_nearest == nearest
-            && *first + *count == idx
-        {
-            *count += 1;
-        } else {
-            steps.push(Step::TexQuads {
-                image: Arc::clone(image),
-                nearest,
-                first: idx,
-                count: 1,
-                content,
-            });
-        }
-    };
-
-    for plan in run_plans {
-        match plan {
-            RunPlan::Passthrough(start, end) => {
-                for step in &old_steps[start..end] {
-                    match step {
-                        Step::Shapes { first, count } => {
-                            let new_first = staged.shapes.len() as u32;
-                            let end_i = (*first + *count) as usize;
-                            staged
-                                .shapes
-                                .extend_from_slice(&old_shapes[*first as usize..end_i]);
-                            if *count > 0 {
-                                if let Some(Step::Shapes {
-                                    first: pf,
-                                    count: pc,
-                                }) = staged.steps.last_mut()
-                                    && *pf + *pc == new_first
-                                {
-                                    *pc += *count;
-                                } else {
-                                    staged.steps.push(Step::Shapes {
-                                        first: new_first,
-                                        count: *count,
-                                    });
-                                }
-                            }
-                        }
-                        Step::TexQuads {
-                            image,
-                            nearest,
-                            first,
-                            count,
-                            content,
-                        } => {
-                            let new_first = staged.tex_quads.len() as u32;
-                            let end_i = (*first + *count) as usize;
-                            staged
-                                .tex_quads
-                                .extend_from_slice(&old_tex_quads[*first as usize..end_i]);
-                            if *count > 0 {
-                                if let Some(Step::TexQuads {
-                                    image: pi,
-                                    nearest: pn,
-                                    first: pf,
-                                    count: pc,
-                                    ..
-                                }) = staged.steps.last_mut()
-                                    && pi.view == image.view
-                                    && *pn == *nearest
-                                    && *pf + *pc == new_first
-                                {
-                                    *pc += *count;
-                                } else {
-                                    staged.steps.push(Step::TexQuads {
-                                        image: Arc::clone(image),
-                                        nearest: *nearest,
-                                        first: new_first,
-                                        count: *count,
-                                        content: *content,
-                                    });
-                                }
-                            }
-                        }
-                        other => staged.steps.push(clone_step(other)),
-                    }
-                }
-            }
-            RunPlan::Reordered(refs) => {
-                for item in refs {
-                    match item {
-                        ItemRef::Shape(idx) => {
-                            push_shape(&mut staged.steps, &mut staged.shapes, old_shapes[idx as usize]);
-                        }
-                        ItemRef::TexQuad { idx, step_idx } => {
-                            let Step::TexQuads {
-                                image,
-                                nearest,
-                                content,
-                                ..
-                            } = &old_steps[step_idx]
-                            else {
-                                unreachable!("tex quad item references Step::TexQuads");
-                            };
-                            push_tex(
-                                &mut staged.steps,
-                                &mut staged.tex_quads,
-                                old_tex_quads[idx as usize],
-                                image,
-                                *nearest,
-                                *content,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
+    batch_direct::batch_direct_steps(staged, has_bindless);
 }
 
 #[cfg(test)]
