@@ -426,22 +426,26 @@ impl PlaneCommit {
     /// (or the commit carries none).
     fn in_fences_signaled(&self) -> bool {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        let mut fds = Vec::with_capacity(MAX_PLANES);
-        for (_, fence) in self.plane_in_fences.iter().flatten() {
-            fds.push(PollFd::new(fence, PollFlags::IN));
-        }
-        if fds.is_empty() {
+        let mut iter = self.plane_in_fences.iter().flatten();
+        let Some((_, first)) = iter.next() else {
             return true;
+        };
+        let mut fds = std::array::from_fn::<_, MAX_PLANES, _>(|_| PollFd::new(first, PollFlags::IN));
+        let mut count = 1usize;
+        for (_, fence) in iter {
+            fds[count] = PollFd::new(fence, PollFlags::IN);
+            count += 1;
         }
+        let active = &mut fds[..count];
         let zero = Timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let Ok(ready) = poll(&mut fds, Some(&zero)) else {
+        let Ok(ready) = poll(active, Some(&zero)) else {
             return false;
         };
-        ready == fds.len()
-            && fds.iter().all(|pfd| {
+        ready == count
+            && active.iter().all(|pfd| {
                 let revents = pfd.revents();
                 revents.contains(PollFlags::IN)
                     && !revents.intersects(PollFlags::ERR | PollFlags::NVAL)

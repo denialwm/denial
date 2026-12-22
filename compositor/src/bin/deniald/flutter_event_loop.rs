@@ -379,7 +379,7 @@ impl Session<'_, '_> {
 
     fn install_pending_ready_fence_watches(&mut self) -> Result<(), Box<dyn Error>> {
         for watch in self.scheduler.drain_ready_fence_watches() {
-            install_ready_fence_watch(self.event_loop, watch)?;
+            install_ready_fence_watch(self.event_loop, &mut self.events, watch)?;
         }
         Ok(())
     }
@@ -412,7 +412,7 @@ impl Session<'_, '_> {
             events,
         )?;
         for watch in scheduler.drain_ready_fence_watches() {
-            install_ready_fence_watch(event_loop, watch)?;
+            install_ready_fence_watch(event_loop, events, watch)?;
         }
         let now = Instant::now();
         let timeout = deadline.map_or(Duration::from_millis(50), |deadline| {
@@ -1079,7 +1079,7 @@ impl Session<'_, '_> {
                 return;
             }
             for watch in scheduler.drain_ready_fence_watches() {
-                if let Err(error) = install_ready_fence_watch(event_loop, watch) {
+                if let Err(error) = install_ready_fence_watch(event_loop, events, watch) {
                     warn!(%error, "could not install ready-fence watch during shutdown");
                     drm.pause();
                     return;
