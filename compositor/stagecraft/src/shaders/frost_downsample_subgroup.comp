@@ -38,13 +38,16 @@ layout(push_constant) uniform FrostDownsamplePass {
 pass;
 
 void main() {
-  // Derive quad index and lane directly from subgroup builtins so all 4 lanes
-  // of every hardware quad always share the exact same output texel coord
-  // regardless of 2D workgroup packing (valid for all power-of-2 subgroup sizes
-  // in 4..=256 dividing 256).
-  const uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+  // Derive quad index and lane from `gl_LocalInvocationIndex` (always 0..255
+  // for local_size_x=256). Do not compute `gl_SubgroupID * gl_SubgroupSize`:
+  // drivers without VK_EXT_subgroup_size_control (such as Adreno/Turnip when
+  // compiling to wave64 with subgroupSize=128) can stride gl_SubgroupID by
+  // the actual wave size while reporting the larger gl_SubgroupSize, leaving
+  // half of the tile unwritten. Every power-of-two subgroup size >= 4 aligns
+  // 4-lane quads cleanly on `gl_LocalInvocationIndex >> 2u`.
+  const uint tid = gl_LocalInvocationIndex;
   const uint quad_idx = tid >> 2u;
-  const uint lane = gl_SubgroupInvocationID & 3u;
+  const uint lane = tid & 3u;
   const uvec2 coord = gl_WorkGroupID.xy * 8u + uvec2(quad_idx & 7u, quad_idx >> 3u);
 
   // Quad-uniform bounds check: all 4 lanes of a quad share `coord`.

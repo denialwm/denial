@@ -799,13 +799,34 @@ fn main() {
                 .image_info(&dst_info),
         ];
 
-        // Warmup + transition dst -> GENERAL.
+        // Warmup + clear dst to a sentinel + transition dst -> GENERAL so
+        // unwritten texels can never inherit results from an earlier variant.
         submit_one_shot(&|cb| {
-            let init = [barrier(
+            let to_clear = [barrier(
                 dst.image,
                 vk::ImageLayout::UNDEFINED,
                 vk::PipelineStageFlags2::TOP_OF_PIPE,
                 vk::AccessFlags2::NONE,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::CLEAR,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            )];
+            let dep_clear = vk::DependencyInfo::default().image_memory_barriers(&to_clear);
+            let clear_range = [vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            }];
+            let sentinel = vk::ClearColorValue {
+                float32: [1.0, 0.0, 1.0, 0.0],
+            };
+            let init = [barrier(
+                dst.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::CLEAR,
+                vk::AccessFlags2::TRANSFER_WRITE,
                 vk::ImageLayout::GENERAL,
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
                 vk::AccessFlags2::SHADER_STORAGE_WRITE,
@@ -813,6 +834,14 @@ fn main() {
             let dep = vk::DependencyInfo::default().image_memory_barriers(&init);
             // SAFETY: `cb` is recording; handles are live.
             unsafe {
+                device.cmd_pipeline_barrier2(cb, &dep_clear);
+                device.cmd_clear_color_image(
+                    cb,
+                    dst.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &sentinel,
+                    &clear_range,
+                );
                 device.cmd_pipeline_barrier2(cb, &dep);
                 device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
                 push.cmd_push_descriptor_set(
@@ -920,7 +949,9 @@ fn main() {
             &mem_props,
             c.out_size[0],
             c.out_size[1],
-            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
         );
         let groups = (c.out_size[0].div_ceil(16), c.out_size[1].div_ceil(16));
         let ((b_med, b_p90), b_px) =
@@ -954,7 +985,10 @@ fn main() {
             &mem_props,
             c.out_size[0],
             c.out_size[1],
-            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
         );
         let groups = (c.out_size[0].div_ceil(8), c.out_size[1].div_ceil(8));
 
@@ -1014,7 +1048,9 @@ fn main() {
                 &mem_props,
                 c.out_size[0],
                 c.out_size[1],
-                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+                vk::ImageUsageFlags::STORAGE
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
             );
             let fc = staged_fused_constants(c.out_size[0], c.out_size[1], 4.0, 12);
             let fgroups = (fc.out_size[0].div_ceil(16), fc.out_size[1].div_ceil(16));
