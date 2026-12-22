@@ -5,7 +5,7 @@
 //! a previously synchronized Flutter frame is waiting for KMS, and clearing a
 //! dirty flag after that flip would lose the newer commit.
 
-use std::collections::{HashMap, HashSet};
+use denial_stagecraft::fast_map::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct SceneSyncState {
@@ -161,12 +161,12 @@ mod incremental_metadata_tests {
         state.mark_metadata_synchronized(0, 0);
         state.mark_window_dirty(10);
         state.mark_window_dirty(20);
-        assert_eq!(state.metadata_windows(), Some(&HashSet::from([10, 20])));
+        assert_eq!(state.metadata_windows(), Some(&HashSet::from_iter([10, 20])));
         state.mark_dirty();
         state.mark_window_dirty(30);
         assert!(state.metadata_windows().is_none());
         state.mark_metadata_synchronized(state.metadata_revision, 0);
-        assert_eq!(state.metadata_windows(), Some(&HashSet::new()));
+        assert_eq!(state.metadata_windows(), Some(&HashSet::default()));
         state.invalidate_runtime();
         assert!(state.metadata_windows().is_none());
     }

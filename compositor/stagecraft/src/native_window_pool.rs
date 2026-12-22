@@ -8,7 +8,7 @@ use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::gbm::{GbmBuffer, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Fourcc, Modifier};
 use smithay::backend::drm::DrmDeviceFd;
-use std::collections::HashSet;
+use crate::fast_map::FastHashSet;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -172,7 +172,7 @@ impl NativeWindowPool {
                 ));
             }
             let dmabuf = bo.export().map_err(io::Error::other)?;
-            let mut identities = HashSet::new();
+            let mut identities = FastHashSet::default();
             let mut bytes = 0usize;
             for ((fd, offset), stride) in
                 dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides())

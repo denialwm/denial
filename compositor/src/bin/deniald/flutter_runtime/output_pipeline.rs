@@ -145,9 +145,9 @@ impl OutputBufferBroker {
     pub(super) fn new<'a>(
         descriptors: impl IntoIterator<Item = OutputPoolDescriptor<'a>>,
     ) -> Result<Self, &'static str> {
-        let mut output_ids = HashSet::new();
-        let mut render_view_ids = HashSet::new();
-        let mut framebuffers = HashSet::new();
+        let mut output_ids = HashSet::default();
+        let mut render_view_ids = HashSet::default();
+        let mut framebuffers = HashSet::default();
         let mut pools = Vec::new();
         let mut generation = None;
         for descriptor in descriptors {

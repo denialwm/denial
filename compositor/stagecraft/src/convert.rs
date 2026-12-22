@@ -8,7 +8,7 @@
 //! `SPARES` earlier images that no frame reads any more are rewritten
 //! instead of allocated.
 
-use std::collections::HashMap;
+use super::fast_map::FastHashMap as HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

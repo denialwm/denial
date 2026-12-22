@@ -25,7 +25,9 @@
 //! which Vulkan synchronizes internally (it is not created
 //! `EXTERNALLY_SYNCHRONIZED`), so both threads use it without a merge.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use super::fast_map::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};

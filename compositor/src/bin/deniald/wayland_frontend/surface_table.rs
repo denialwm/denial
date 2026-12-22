@@ -5,7 +5,7 @@
 //! destruction removes every piece of surface metadata in one hash lookup.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use denial_stagecraft::fast_map::FastHashMap as HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
@@ -209,7 +209,7 @@ impl<K: Eq + Hash> Default for SurfaceTable<K> {
 impl<K: Eq + Hash> SurfaceTable<K> {
     pub(super) fn new() -> Self {
         Self {
-            records: HashMap::new(),
+            records: HashMap::default(),
         }
     }
 

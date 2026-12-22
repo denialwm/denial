@@ -129,7 +129,7 @@ impl InputQueue {
             pointer_buttons: 0,
             mouse_added: false,
             trackpad_pan: None,
-            touch_positions: HashMap::with_capacity(10),
+            touch_positions: map_with_capacity(10),
             events: VecDeque::with_capacity(64),
         }
     }

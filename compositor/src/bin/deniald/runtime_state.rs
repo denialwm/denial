@@ -1,7 +1,7 @@
 //! Shared calloop state and bounded cross-stage event queues.
 
 use super::*;
-use std::collections::HashMap;
+use denial_stagecraft::fast_map::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 /// Requests from the control socket, each waiting for its stage of the loop.
 #[derive(Default)]

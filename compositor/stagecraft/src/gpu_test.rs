@@ -3003,15 +3003,16 @@ fn slice_extent_caps_full_viewport_slices_without_breaking_growth_ladder() {
 #[test]
 fn retire_slices_reclaims_dropped_finished_slices_and_respects_lock_order() {
     use denial_flutter_engine::scene::SliceKey;
-    use std::collections::HashMap;
     use std::sync::Mutex;
+
+    use super::fast_map::FastHashMap;
 
     let key = |allocation| SliceKey {
         allocation,
         generation: 1,
     };
 
-    let state = Mutex::new(HashMap::from([
+    let state = Mutex::new(FastHashMap::from_iter([
         // Acquired and dropped without ever being submitted (last_serial == 0).
         (
             1u64,

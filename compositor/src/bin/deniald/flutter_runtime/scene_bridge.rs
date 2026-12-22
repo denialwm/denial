@@ -54,7 +54,7 @@ fn defer_native_texture_retirement(
 /// Every texture a window draws (its own, its client's, its surfaces and
 /// popups) under the window's app id, for app looks.
 fn texture_apps(windows: &[wire::WindowDescription]) -> HashMap<i64, Arc<str>> {
-    let mut apps = HashMap::new();
+    let mut apps = HashMap::default();
     for window in windows.iter().filter(|window| !window.app_id.is_empty()) {
         let app: Arc<str> = Arc::from(window.app_id.as_str());
         let textures = std::iter::once(window.texture_id)
@@ -401,14 +401,14 @@ mod tests {
 
     #[test]
     fn scene_texture_identifiers_reject_non_positive_and_duplicate_values() {
-        let mut desired = HashSet::new();
+        let mut desired = HashSet::default();
         assert!(!accept_scene_texture_identifier(-1, &mut desired));
         assert!(!accept_scene_texture_identifier(0, &mut desired));
         assert!(accept_scene_texture_identifier(37, &mut desired));
         assert!(accept_scene_texture_identifier(39, &mut desired));
         assert!(!accept_scene_texture_identifier(39, &mut desired));
         assert!(accept_scene_texture_identifier(41, &mut desired));
-        assert_eq!(desired, HashSet::from([37, 39, 41]));
+        assert_eq!(desired, HashSet::from_iter([37, 39, 41]));
     }
 
     #[test]
@@ -416,23 +416,23 @@ mod tests {
         const MERGED: i64 = (1 << 62) | 26;
         const SURFACE: i64 = 41;
         let start = Instant::now();
-        let mut retiring = HashMap::new();
+        let mut retiring = HashMap::default();
 
         // A surface texture leaves at once; the merged image waits.
         let mut removed = vec![SURFACE, MERGED];
-        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::new(), start);
+        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::default(), start);
         assert_eq!(removed, [SURFACE]);
         assert!(retiring.contains_key(&MERGED));
 
         // Later scene syncs inside the grace period keep it.
         let mut removed = vec![MERGED];
         let early = start + NATIVE_TEXTURE_RETIREMENT_GRACE / 2;
-        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::new(), early);
+        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::default(), early);
         assert!(removed.is_empty());
 
         let mut removed = vec![MERGED];
         let due = start + NATIVE_TEXTURE_RETIREMENT_GRACE;
-        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::new(), due);
+        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::default(), due);
         assert_eq!(removed, [MERGED]);
     }
 
@@ -440,20 +440,20 @@ mod tests {
     fn republishing_a_merged_native_image_cancels_its_retirement() {
         const MERGED: i64 = (1 << 62) | 26;
         let start = Instant::now();
-        let mut retiring = HashMap::new();
+        let mut retiring = HashMap::default();
         let mut removed = vec![MERGED];
-        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::new(), start);
+        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::default(), start);
         assert!(retiring.contains_key(&MERGED));
 
         let mut removed = Vec::new();
-        let desired = HashSet::from([MERGED]);
+        let desired = HashSet::from_iter([MERGED]);
         defer_native_texture_retirement(&mut removed, &mut retiring, &desired, start);
         assert!(retiring.is_empty());
 
         // Leaving again starts a new grace period.
         let later = start + NATIVE_TEXTURE_RETIREMENT_GRACE;
         let mut removed = vec![MERGED];
-        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::new(), later);
+        defer_native_texture_retirement(&mut removed, &mut retiring, &HashSet::default(), later);
         assert!(removed.is_empty());
     }
 
@@ -466,7 +466,7 @@ mod tests {
                 true,
             )
         };
-        let published = HashSet::from([10, 20, 30]);
+        let published = HashSet::from_iter([10, 20, 30]);
         let mut scratch = Vec::new();
 
         assert!(validate_buffer_update_texture_ids(

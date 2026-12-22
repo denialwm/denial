@@ -4,7 +4,7 @@
 //! when a buffer commit on an ordinary `wl_surface` is eligible to enter the
 //! existing scene and KMS pipeline.
 
-use std::collections::{HashMap, HashSet};
+use denial_stagecraft::fast_map::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, AtomicU64, Ordering},
@@ -272,13 +272,13 @@ impl FrameTimelineManager {
             _global: display.create_global::<RuntimeState, DenialFrameTimelineManagerV1, _>(4, ()),
             last_epoch: 0,
             next_sequence: 0,
-            subscriptions: HashMap::new(),
-            grants: HashMap::new(),
-            cadence: HashMap::new(),
-            epochs: HashMap::new(),
-            refresh_rates: HashMap::new(),
-            frame_rates: HashMap::new(),
-            cpu_floors: HashMap::new(),
+            subscriptions: HashMap::default(),
+            grants: HashMap::default(),
+            cadence: HashMap::default(),
+            epochs: HashMap::default(),
+            refresh_rates: HashMap::default(),
+            frame_rates: HashMap::default(),
+            cpu_floors: HashMap::default(),
             focused_root: None,
             focused_pid: None,
             cpu_floors_checked: None,
@@ -426,7 +426,7 @@ impl FrameTimelineManager {
                 output,
                 active: false,
                 announced_epoch: None,
-                grants: HashSet::new(),
+                grants: HashSet::default(),
             },
         );
     }
@@ -1150,7 +1150,7 @@ impl WaylandFrontend {
             remote,
             content: None,
             direct_subscription: None,
-            counts: HashMap::new(),
+            counts: HashMap::default(),
             counted_since: Instant::now(),
             refresh,
             rate,

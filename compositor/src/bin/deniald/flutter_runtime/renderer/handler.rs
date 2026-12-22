@@ -279,8 +279,8 @@ impl FlutterGlHandler {
         let mut depth_stencils = Vec::new();
         let mut targets = Vec::new();
         let mut broker_descriptors = Vec::new();
-        let mut transfers = HashMap::new();
-        let mut composer_view_info = HashMap::new();
+        let mut transfers = HashMap::default();
+        let mut composer_view_info = HashMap::default();
         let mut shader_blit = None;
         let gl_slot = std::sync::OnceLock::new();
         let mut gpu_timing = None;
@@ -900,13 +900,13 @@ impl FlutterGlHandler {
             shader_blit: Mutex::new(shader_blit),
             external_shader_blit: Mutex::new(None),
             convert_fbo: Mutex::new(0),
-            texture_apps: Mutex::new(HashMap::new()),
+            texture_apps: Mutex::new(HashMap::default()),
             window_grades: Mutex::new(WindowGrades::default()),
             depth_stencils: Mutex::new(depth_stencils),
             broker: Mutex::new(broker),
             pending_output_presentation: Mutex::new(None),
             gpu_deadline_hints: gpu_deadline::GpuDeadlineHints::default(),
-            external_texture_sources: Mutex::new(HashMap::new()),
+            external_texture_sources: Mutex::new(HashMap::default()),
             sampled_queued_textures: Mutex::new(Vec::new()),
             has_sampled_queued_textures: AtomicBool::new(false),
             native_clients: Mutex::new(native_clients),
@@ -923,13 +923,13 @@ impl FlutterGlHandler {
                 MAX_CACHED_DMABUF_BINDINGS_PER_TEXTURE,
             )),
             shm_texture_cache: Mutex::new(RecencyCache::new(MAX_CACHED_SHM_BINDINGS)),
-            failed_import_textures: Mutex::new(HashSet::new()),
+            failed_import_textures: Mutex::new(HashSet::default()),
             retired_external_bindings: Arc::new(RetiredExternalBindingQueue::new()),
             retired_external_binding_scratch: Mutex::new(Vec::new()),
             external_texture_lease_pool: Arc::new(Mutex::new(Vec::with_capacity(
                 MAX_CACHED_EXTERNAL_TEXTURE_LEASES,
             ))),
-            leased_buffers: Mutex::new(HashMap::new()),
+            leased_buffers: Mutex::new(HashMap::default()),
             prepared_external_texture: Mutex::new(None),
             external_texture_resource_budget: Arc::new(ExternalTextureResourceBudget::default()),
             pending_vsync_batons: Mutex::new(PendingVsyncBatons::default()),
@@ -950,9 +950,9 @@ impl FlutterGlHandler {
             scene_composer,
             composer_layered,
             composer_view_info,
-            composer_stage_slots: Mutex::new(HashMap::new()),
+            composer_stage_slots: Mutex::new(HashMap::default()),
             scene_changes: Mutex::new(Vec::new()),
-            retained_color_states: Mutex::new(HashMap::new()),
+            retained_color_states: Mutex::new(HashMap::default()),
             rotations: Mutex::default(),
             rotating: AtomicBool::new(false),
         }))
@@ -1242,7 +1242,7 @@ impl FlutterGlHandler {
             return damage;
         }
         // Per input texture: its unit rects and canvas size, None if whole.
-        let mut taken = HashMap::with_capacity(texture_ids.len());
+        let mut taken = map_with_capacity(texture_ids.len());
         let mut moved = Vec::new();
         for &texture_id in texture_ids {
             if let Some(slot) = sources.get_mut(&texture_id) {

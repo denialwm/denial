@@ -5,7 +5,9 @@
 //! Popup trees remain independent scene siblings. GPU storage, input revisions
 //! and fence ownership are supplied by the external-texture renderer.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+
+use denial_stagecraft::fast_map::FastHashMap as HashMap;
 use std::sync::Arc;
 
 use denial_flutter_engine::ExternalTexturePresentation;

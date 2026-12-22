@@ -40,6 +40,7 @@
 
 pub mod client_buffer;
 pub mod client_visibility;
+pub mod fast_map;
 mod gl_api;
 pub mod mapped_shm;
 pub mod native_window;
@@ -117,8 +118,11 @@ mod shell_queue;
 #[path = "slice_pool.rs"]
 mod slice_pool;
 
-use std::collections::HashMap;
+use fast_map::FastHashMap as HashMap;
 use std::hash::{Hash, Hasher};
+
+#[doc(hidden)]
+pub use device::BindlessTable;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -10572,7 +10576,7 @@ mod retained_scene_tests {
         };
         let slice_image = Arc::new(123u32);
         let retained_ref = Arc::clone(&slice_image);
-        let mut slices = HashMap::new();
+        let mut slices = HashMap::default();
         slices.insert(
             key.allocation,
             Slice {
@@ -10900,7 +10904,7 @@ mod retained_scene_tests {
 
     #[test]
     fn client_import_retention_tracks_submits_per_view() {
-        let mut view_serials = HashMap::new();
+        let mut view_serials = HashMap::default();
         view_serials.insert(1, 10);
         // Many composed frames on another output must not evict view 1's imports
         // while view 1 is in direct scanout.
