@@ -1,5 +1,7 @@
 //! Flutter-session adapters for fences, screenshots, reload, and shutdown.
 
+use std::os::fd::AsFd;
+
 use super::kms_render::{physical_rect, smithay_output_transform};
 use super::*;
 
@@ -22,6 +24,12 @@ pub(super) fn install_sampled_buffer_releases(
             drop(batch);
             continue;
         };
+        if denial_core::volition::sync_fence_signaled(fence.as_fd()) {
+            // Fence already signaled on the GPU: release immediately on the
+            // compositor thread without registering a calloop source.
+            drop(batch);
+            continue;
+        }
         let mut batch = Some(batch);
         event_loop.handle().insert_source(
             Generic::new(fence, Interest::READ, PollMode::Level),
@@ -38,9 +46,17 @@ pub(super) fn install_sampled_buffer_releases(
 
 pub(super) fn install_ready_fence_watch(
     event_loop: &mut EventLoop<'_, RuntimeState>,
+    events: &mut RuntimeState,
     watch: output_scheduler::ReadyFenceWatch,
 ) -> Result<(), Box<dyn Error>> {
     let (fence, signal) = watch.into_parts();
+    if denial_core::volition::sync_fence_signaled(fence.as_fd()) {
+        // Already signaled: record immediately and wake the next dispatch turn
+        // without allocating or registering a transient calloop source.
+        events.ready_fence_signals.push(signal);
+        event_loop.get_signal().wakeup();
+        return Ok(());
+    }
     event_loop.handle().insert_source(
         Generic::new(fence, Interest::READ, PollMode::Level),
         move |_, _, state: &mut RuntimeState| {
