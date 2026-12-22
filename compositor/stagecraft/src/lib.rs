@@ -90,6 +90,8 @@ pub mod backdrop_sample;
 mod convert;
 #[path = "device.rs"]
 mod device;
+#[path = "fast_hasher.rs"]
+mod fast_hasher;
 #[path = "material.rs"]
 mod material;
 #[path = "memory_ledger.rs"]
@@ -134,6 +136,8 @@ use device::{
 };
 use material::Frost;
 pub use record::Placement;
+#[doc(hidden)]
+pub use record::bench_support;
 pub use rotation::RotationLayer;
 use record::{ClipRecord, ClipSpan, Draw, FrostPlan, Glass};
 pub use shell_queue::instance_proc as shell_instance_proc;
@@ -5503,6 +5507,168 @@ fn record_drawn_step(
     clip_cache: &mut record::ClipHashCache,
     drawn: &mut Vec<DrawnEntry>,
 ) {
+    if fast_hasher::hw_aes_enabled() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "aes")]
+            #[allow(clippy::too_many_arguments)]
+            unsafe fn run_aes(
+                step: &Step,
+                output_from_scene: &Matrix3,
+                axis_aligned: bool,
+                scene_from_target: Option<[[f32; 4]; 3]>,
+                draws: &[Draw],
+                clips: &[ClipRecord],
+                edges: &[[f32; 4]],
+                shapes: &[record::Shape],
+                grad_stops: &[record::GradStop],
+                tex_quads: &[record::TexQuad],
+                size: (u32, u32),
+                from: u32,
+                above: &mut bool,
+                clip_cache: &mut record::ClipHashCache,
+                drawn: &mut Vec<DrawnEntry>,
+            ) {
+                record_drawn_step_inner(
+                    step,
+                    output_from_scene,
+                    axis_aligned,
+                    scene_from_target,
+                    draws,
+                    clips,
+                    edges,
+                    shapes,
+                    grad_stops,
+                    tex_quads,
+                    size,
+                    from,
+                    above,
+                    clip_cache,
+                    drawn,
+                );
+            }
+            // SAFETY: `fast_hasher::hw_aes_enabled()` verified AArch64 `aes`.
+            unsafe {
+                run_aes(
+                    step,
+                    output_from_scene,
+                    axis_aligned,
+                    scene_from_target,
+                    draws,
+                    clips,
+                    edges,
+                    shapes,
+                    grad_stops,
+                    tex_quads,
+                    size,
+                    from,
+                    above,
+                    clip_cache,
+                    drawn,
+                );
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "aes,sse4.1")]
+            #[allow(clippy::too_many_arguments)]
+            unsafe fn run_aes(
+                step: &Step,
+                output_from_scene: &Matrix3,
+                axis_aligned: bool,
+                scene_from_target: Option<[[f32; 4]; 3]>,
+                draws: &[Draw],
+                clips: &[ClipRecord],
+                edges: &[[f32; 4]],
+                shapes: &[record::Shape],
+                grad_stops: &[record::GradStop],
+                tex_quads: &[record::TexQuad],
+                size: (u32, u32),
+                from: u32,
+                above: &mut bool,
+                clip_cache: &mut record::ClipHashCache,
+                drawn: &mut Vec<DrawnEntry>,
+            ) {
+                record_drawn_step_inner(
+                    step,
+                    output_from_scene,
+                    axis_aligned,
+                    scene_from_target,
+                    draws,
+                    clips,
+                    edges,
+                    shapes,
+                    grad_stops,
+                    tex_quads,
+                    size,
+                    from,
+                    above,
+                    clip_cache,
+                    drawn,
+                );
+            }
+            // SAFETY: `fast_hasher::hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
+            unsafe {
+                run_aes(
+                    step,
+                    output_from_scene,
+                    axis_aligned,
+                    scene_from_target,
+                    draws,
+                    clips,
+                    edges,
+                    shapes,
+                    grad_stops,
+                    tex_quads,
+                    size,
+                    from,
+                    above,
+                    clip_cache,
+                    drawn,
+                );
+            }
+            return;
+        }
+    }
+    record_drawn_step_inner(
+        step,
+        output_from_scene,
+        axis_aligned,
+        scene_from_target,
+        draws,
+        clips,
+        edges,
+        shapes,
+        grad_stops,
+        tex_quads,
+        size,
+        from,
+        above,
+        clip_cache,
+        drawn,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn record_drawn_step_inner(
+    step: &Step,
+    output_from_scene: &Matrix3,
+    axis_aligned: bool,
+    scene_from_target: Option<[[f32; 4]; 3]>,
+    draws: &[Draw],
+    clips: &[ClipRecord],
+    edges: &[[f32; 4]],
+    shapes: &[record::Shape],
+    grad_stops: &[record::GradStop],
+    tex_quads: &[record::TexQuad],
+    size: (u32, u32),
+    from: u32,
+    above: &mut bool,
+    clip_cache: &mut record::ClipHashCache,
+    drawn: &mut Vec<DrawnEntry>,
+) {
     match step {
         Step::Draws(batch) => {
             *above |= batch.first + batch.count >= from;
@@ -5607,9 +5773,7 @@ fn record_drawn_step(
                     if clip_ok && !record::pixels_empty(rect) {
                         let mut inner = record::FastHasher::new();
                         inner.write_u8(3);
-                        for c in sh.color {
-                            inner.write_u32(c.to_bits());
-                        }
+                        record::hash_f32_slice(&sh.color, &mut inner);
                         inner.write_u32(sh.params0[3].to_bits());
                         let opaque = from == 0 && sh.effective_alpha() >= 1.0 - 1e-4;
                         Some((rect, inner.finish(), opaque))
