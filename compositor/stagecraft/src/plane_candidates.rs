@@ -1758,9 +1758,7 @@ pub(crate) fn combine_band_keys(
         };
         let key = key?;
         active += 1;
-        for v in rect {
-            hasher.write_i32(v);
-        }
+        crate::record::hash_i32_slice(&rect, &mut hasher);
         hasher.write_u64(key);
     }
     (active > 0).then(|| hasher.finish())
@@ -1802,10 +1800,50 @@ pub(crate) fn overlay_key_in_band(
     region: [i32; 4],
     size: (u32, u32),
 ) -> Option<u64> {
+    if crate::fast_hasher::hw_aes_enabled() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "aes")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                from: u32,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_in_band_inner(staged, from, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified AArch64 `aes`.
+            return unsafe { run_aes(staged, from, region, size) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "aes,sse4.1")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                from: u32,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_in_band_inner(staged, from, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
+            return unsafe { run_aes(staged, from, region, size) };
+        }
+    }
+    overlay_key_in_band_inner(staged, from, region, size)
+}
+
+#[inline(always)]
+fn overlay_key_in_band_inner(
+    staged: &Staged,
+    from: u32,
+    region: [i32; 4],
+    size: (u32, u32),
+) -> Option<u64> {
     let output = [0, 0, size.0 as i32, size.1 as i32];
     let mut key = crate::record::FastHasher::new();
     let mut clip_cache = crate::record::ClipHashCache::default();
-    region.iter().for_each(|&value| key.write_i32(value));
+    crate::record::hash_i32_slice(&region, &mut key);
     let mut reached = from == 0;
     for step in &staged.steps {
         let batch = match step {
@@ -2208,38 +2246,58 @@ struct UnderlayCandidate {
 }
 
 fn hash_frost_plan(plan: &crate::record::FrostPlan, key: &mut crate::record::FastHasher) {
-    for v in plan.region {
-        key.write_i32(v);
-    }
-    key.write_u32(plan.halvings);
-    for v in plan.sigma {
-        key.write_u32(v.to_bits());
-    }
-    for v in plan.radius {
-        key.write_u32(v.to_bits());
-    }
+    let words = [
+        plan.region[0] as u32,
+        plan.region[1] as u32,
+        plan.region[2] as u32,
+        plan.region[3] as u32,
+        plan.halvings,
+        plan.sigma[0].to_bits(),
+        plan.sigma[1].to_bits(),
+        plan.radius[0].to_bits(),
+        plan.radius[1].to_bits(),
+    ];
+    crate::record::hash_u32_slice(&words, key);
 }
 
 /// Deterministic content hash of `staged.steps[0..end_step]`, returning `None`
 /// if any step in the prefix is not self-contained (for example a Wayland
 /// client surface, a merged multi-layer window, or a window glass material).
 fn hash_steps_prefix(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
+    if crate::fast_hasher::hw_aes_enabled() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "aes")]
+            unsafe fn run_aes(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
+                hash_steps_prefix_inner(staged, end_step, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified AArch64 `aes`.
+            return unsafe { run_aes(staged, end_step, size) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "aes,sse4.1")]
+            unsafe fn run_aes(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
+                hash_steps_prefix_inner(staged, end_step, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
+            return unsafe { run_aes(staged, end_step, size) };
+        }
+    }
+    hash_steps_prefix_inner(staged, end_step, size)
+}
+
+#[inline(always)]
+fn hash_steps_prefix_inner(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
     if end_step == 0 || end_step > staged.steps.len() {
         return None;
     }
     let mut key = crate::record::FastHasher::new();
     let mut clip_cache = crate::record::ClipHashCache::default();
-    key.write_u32(size.0);
-    key.write_u32(size.1);
+    key.write_u64(u64::from(size.0) | (u64::from(size.1) << 32));
     key.write_usize(end_step);
-    for v in staged.output_from_scene.0 {
-        key.write_u32(v.to_bits());
-    }
-    for row in staged.direct_ndc {
-        for v in row {
-            key.write_u32(v.to_bits());
-        }
-    }
+    crate::record::hash_f32_slice(&staged.output_from_scene.0, &mut key);
+    crate::record::hash_f32_4_slice(&staged.direct_ndc, &mut key);
     for step in &staged.steps[..end_step] {
         match step {
             Step::Shapes { first, count } => {
@@ -2321,11 +2379,51 @@ fn overlay_key_from_step(
     region: [i32; 4],
     size: (u32, u32),
 ) -> Option<u64> {
+    if crate::fast_hasher::hw_aes_enabled() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "aes")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                split_step: usize,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_from_step_inner(staged, split_step, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified AArch64 `aes`.
+            return unsafe { run_aes(staged, split_step, region, size) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "aes,sse4.1")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                split_step: usize,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_from_step_inner(staged, split_step, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
+            return unsafe { run_aes(staged, split_step, region, size) };
+        }
+    }
+    overlay_key_from_step_inner(staged, split_step, region, size)
+}
+
+#[inline(always)]
+fn overlay_key_from_step_inner(
+    staged: &Staged,
+    split_step: usize,
+    region: [i32; 4],
+    size: (u32, u32),
+) -> Option<u64> {
     let output = [0, 0, size.0 as i32, size.1 as i32];
     let mut key = crate::record::FastHasher::new();
     let mut clip_cache = crate::record::ClipHashCache::default();
     key.write_usize(split_step);
-    region.iter().for_each(|&value| key.write_i32(value));
+    crate::record::hash_i32_slice(&region, &mut key);
     for step in staged.steps.get(split_step..)? {
         match step {
             Step::Material(material) => {
