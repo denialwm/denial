@@ -96,6 +96,8 @@ mod fast_hasher;
 mod material;
 #[path = "memory_ledger.rs"]
 mod memory_ledger;
+#[path = "path_simd.rs"]
+mod path_simd;
 #[path = "pipeline_store.rs"]
 mod pipeline_store;
 #[path = "plane_candidates.rs"]
