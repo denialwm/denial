@@ -2161,7 +2161,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, 0, &mut uploads, &sampled, &mut copy)
+        .client_image(&mut state, 0, &mut uploads, &sampled, false, &mut copy)
         .expect("not declined");
     assert!(
         matches!(&resolved, super::Resolved::Copied(image) if Arc::ptr_eq(image, &composer.placeholder))
@@ -2173,7 +2173,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, 0, &mut uploads, &sampled, &mut unreadable)
+        .client_image(&mut state, 0, &mut uploads, &sampled, false, &mut unreadable)
         .expect("not declined");
     assert!(matches!(resolved, super::Resolved::Unreadable));
 }
@@ -8819,6 +8819,7 @@ fn chained_group_anchor_survives_the_cull() {
 fn video_dmabuf(
     gbm: &GbmDevice<DrmDeviceFd>,
     fourcc: Fourcc,
+    filled: bool,
     color: impl Fn(u32, u32) -> [u8; 3],
 ) -> smithay::backend::allocator::dmabuf::Dmabuf {
     use smithay::backend::allocator::Buffer;
@@ -8838,12 +8839,14 @@ fn video_dmabuf(
         .map_mut(0, 0, W * bytes, rows, |mapping| {
             let stride = mapping.stride() as usize;
             let out = mapping.buffer_mut();
-            // P010 keeps its samples in the high bits.
+            // P010 keeps its samples in the high bits. `filled` repeats them
+            // in the low ones: Mesa's conversion reads all 16 bits as the
+            // whole range, a thousandth low of what ten bits mean without.
             let mut put = |row: u32, sample: u32, value: u8| {
                 let at = row as usize * stride + (sample * bytes + bytes - 1) as usize;
                 out[at] = value;
                 if bytes == 2 {
-                    out[at - 1] = 0;
+                    out[at - 1] = if filled { value >> 2 } else { 0 };
                 }
             };
             for y in 0..H {
@@ -8997,12 +9000,12 @@ fn video_layers_draw_without_a_copy() {
             ycbcr: Some((matrix, 2)),
         }))
     };
-    let video = |texture_id: i64, fourcc, color| super::SampledClient {
+    let video = |texture_id: i64, fourcc, filled, color| super::SampledClient {
         texture_id,
         generation: 1,
         source: crate::ExternalTextureSource::Dmabuf {
             // Luma and chroma ramps within the limited range.
-            dmabuf: video_dmabuf(&gbm, fourcc, |x, y| {
+            dmabuf: video_dmabuf(&gbm, fourcc, filled, |x, y| {
                 [(16 + (x + y) / 2) as u8, (64 + y) as u8, (64 + x / 2) as u8]
             }),
             buffer_guard: None,
@@ -9074,9 +9077,9 @@ fn video_layers_draw_without_a_copy() {
     let page = surface(2, &|x, y| pattern(x, y));
     let clear = surface(6, &|_, _| [0; 4]);
     let videos = [
-        ("SDR", video(3, Fourcc::Nv12, color(None, 1))),
-        ("HLG", video(4, Fourcc::P010, color(Some(tf::HLG), 9))),
-        ("PQ", video(5, Fourcc::P010, color(Some(tf::ST2084_PQ), 9))),
+        ("SDR", video(3, Fourcc::Nv12, false, color(None, 2))),
+        ("HLG", video(4, Fourcc::P010, true, color(Some(tf::HLG), 6))),
+        ("PQ", video(5, Fourcc::P010, true, color(Some(tf::ST2084_PQ), 6))),
     ];
     let references: Vec<_> = videos.iter().map(|(_, video)| alone(video)).collect();
     assert_ne!(references[1], references[2], "the grades differ");
@@ -9127,6 +9130,59 @@ fn video_layers_draw_without_a_copy() {
             },
         );
     }
+    // A GPU without a conversion for P010 samples its planes: the same
+    // pixels, in one draw. Chroma that jumps between texels shows where it
+    // is sampled; without a grade nothing hides a wrong matrix.
+    let sharp = |texture_id: i64, filled: bool, matrix: (u32, u32)| super::SampledClient {
+        texture_id,
+        generation: 1,
+        source: crate::ExternalTextureSource::Dmabuf {
+            dmabuf: video_dmabuf(&gbm, Fourcc::P010, filled, |x, y| {
+                let chroma = |by: u32| (88 + (x / 2 * by + y / 2 * 29) % 80) as u8;
+                [(60 + (x * 7 + y * 3) % 120) as u8, chroma(37), chroma(53)]
+            }),
+            buffer_guard: None,
+            revision: 1,
+            feedback: None,
+            color: Some(Arc::new(SurfaceColor {
+                description: None,
+                alpha: AlphaMode::PremultipliedElectrical,
+                ycbcr: Some(matrix),
+            })),
+            opaque: false,
+        },
+    };
+    let matrices = [(4, 2), (2, 2), (6, 2), (2, 1)];
+    let sharp_references = matrices.map(|matrix| alone(&sharp(9, true, matrix)));
+    composer.gpu.0.force_planes.store(true, std::sync::atomic::Ordering::Relaxed);
+    let planes = [
+        ("HLG planes", video(7, Fourcc::P010, false, color(Some(tf::HLG), 6))),
+        ("PQ planes", video(8, Fourcc::P010, false, color(Some(tf::ST2084_PQ), 6))),
+    ];
+    for ((name, video), reference) in planes.iter().zip(&references[1..]) {
+        check(
+            &format!("{name} under the window"),
+            &|| vec![layer(video, 0.0), layer(&ui, 0.0)],
+            &|x, row| at(reference, x, row),
+        );
+        check(
+            &format!("{name} between two surfaces"),
+            &|| vec![layer(&page, 0.0), layer(video, W as f32 / 2.0), layer(&ui, 0.0)],
+            &|x, row| match x < W / 2 {
+                true => pattern(x, H - 1 - row),
+                false => at(reference, x, row),
+            },
+        );
+    }
+    for (index, (matrix, reference)) in matrices.iter().zip(&sharp_references).enumerate() {
+        let video = sharp(10 + index as i64, false, *matrix);
+        check(
+            &format!("sharp planes, matrix {matrix:?}"),
+            &|| vec![layer(&video, 0.0), layer(&ui, 0.0)],
+            &|x, row| at(reference, x, row),
+        );
+    }
+    composer.gpu.0.force_planes.store(false, std::sync::atomic::Ordering::Relaxed);
     let [sdr, hlg, pq] = &videos;
     check(
         "three videos",

@@ -280,6 +280,13 @@ video's sampler at the video's place in the stack; with further layers of
 YCbCr above the lowest one, every sampler of their binding is immutable and
 each such stack has its own layout (`GpuInner::layered_layout`).
 
+A GPU without a conversion for P010 (Turnip has none) samples such a layer
+as two plain textures, its 16-bit luma and chroma planes
+(`Gpu::import_planes`). The chroma takes the next of the draw's four layer
+places and the shader makes RGB of the two (`FEATURE_LAYER_PLANES`), so a
+window with such a video fits one draw with at most three surfaces. Only a
+layered draw does this: elsewhere GLES still copies the buffer.
+
 The pipelines a GPU drew with, unspecialized and specialized, are listed
 beside the pipeline cache in
 `~/.cache/denial/stagecraft-pipelines-VENDOR-DEVICE.txt` (this session's

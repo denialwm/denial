@@ -45,7 +45,8 @@ struct Draw {
   // that hold its further layers. Each gives a layer's uv_x, uv_y, limits,
   // coverage and, in params, x grade mode (as this draw's params.w) and z
   // opacity; the first one's params.y and params.w are the grade mode and the
-  // opacity of this draw's own layer, the lowest.
+  // opacity of this draw's own layer, the lowest. Opacity -1.0: the chroma of
+  // the layer before it, which params.x says the matrix of (planesToRgb).
   uint layers_first;
 };
 

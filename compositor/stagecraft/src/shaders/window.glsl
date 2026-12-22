@@ -245,14 +245,36 @@ bool inCoverage(vec2 uv) {
 // not have has no opacity; its binding holds a stand-in.
 layout(set = 1, binding = 3) uniform sampler2D layer_textures[3];
 
+// A 10-bit sample's luma and chroma, read as 16 bits with the ten at the
+// top, as RGB. `matrix` is twice 0 for BT.601, 1 for BT.709 or 2 for BT.2020,
+// plus one for full range (`device::Chroma`).
+vec3 planesToRgb(float luma, vec2 chroma, uint matrix) {
+  const vec3 code = vec3(luma, chroma) * (65535.0 / 64.0);
+  const vec3 ycc = (matrix & 1u) != 0u ? (code - vec3(0.0, 512.0, 512.0)) / 1023.0
+                                       : (code - vec3(64.0, 512.0, 512.0)) / vec3(876.0, 896.0, 896.0);
+  const uint encoding = matrix >> 1;
+  const vec2 k = encoding == 0u   ? vec2(0.299, 0.114)
+                 : encoding == 1u ? vec2(0.2126, 0.0722)
+                                  : vec2(0.2627, 0.0593);
+  const float r = ycc.x + 2.0 * (1.0 - k.x) * ycc.z;
+  const float b = ycc.x + 2.0 * (1.0 - k.y) * ycc.y;
+  return vec3(r, (ycc.x - k.x * r - k.y * b) / (1.0 - k.x - k.y), b);
+}
+
 // One layer where it covers: its buffer within its limits through its own
 // grade (0.0: none), times its opacity; transparent elsewhere, as a quad of
-// its own would leave it.
+// its own would leave it. With a `next_opacity` of -1.0 the next layer is its
+// chroma and `next_grade` their matrix.
 mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, mediump float opacity,
-                        float grade) {
+                        float grade, sampler2D next, vec2 next_uv, vec4 next_limits,
+                        mediump float next_opacity, float next_grade) {
   if (opacity > 0.0 && all(greaterThanEqual(uv, coverage.xy)) &&
       all(lessThanEqual(uv, coverage.zw))) {
-    const vec4 color = textureLod(image, clamp(uv, limits.xy, limits.zw), 0.0);
+    vec4 color = textureLod(image, clamp(uv, limits.xy, limits.zw), 0.0);
+    if (WHEN_FEATURE(FEATURE_LAYER_PLANES, next_opacity < 0.0)) {
+      const vec2 chroma = textureLod(next, clamp(next_uv, next_limits.xy, next_limits.zw), 0.0).rg;
+      color = vec4(planesToRgb(color.r, chroma, uint(next_grade)), 1.0);
+    }
     if (WHEN_FEATURE(FEATURE_LAYER_GRADE, grade != 0.0)) {
       return gradedAs(color, grade) * opacity;
     }
@@ -270,15 +292,20 @@ mediump vec4 layeredClientAt(vec2 uv0, vec2 uv1, vec2 uv2, vec2 uv3) {
   const mediump vec4 opacities = WIN_LAYER_OPACITY;
   const vec4 grades = WIN_LAYER_GRADES;
   mediump vec4 color =
-      layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x, grades.x);
+      layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x, grades.x,
+                 layer_textures[0], uv1, WIN_LAYER_LIMITS(0), opacities.y, grades.y);
   mediump vec4 above = layerColor(layer_textures[0], uv1, WIN_LAYER_LIMITS(0),
-                                  WIN_LAYER_COVERAGE(0), opacities.y, grades.y);
+                                  WIN_LAYER_COVERAGE(0), opacities.y, grades.y,
+                                  layer_textures[1], uv2, WIN_LAYER_LIMITS(1), opacities.z,
+                                  grades.z);
   color = above + color * (1.0 - above.a);
   above = layerColor(layer_textures[1], uv2, WIN_LAYER_LIMITS(1),
-                     WIN_LAYER_COVERAGE(1), opacities.z, grades.z);
+                     WIN_LAYER_COVERAGE(1), opacities.z, grades.z,
+                     layer_textures[2], uv3, WIN_LAYER_LIMITS(2), opacities.w, grades.w);
   color = above + color * (1.0 - above.a);
   above = layerColor(layer_textures[2], uv3, WIN_LAYER_LIMITS(2),
-                     WIN_LAYER_COVERAGE(2), opacities.w, grades.w);
+                     WIN_LAYER_COVERAGE(2), opacities.w, grades.w,
+                     layer_textures[2], uv3, WIN_LAYER_LIMITS(2), 0.0, 0.0);
   return above + color * (1.0 - above.a);
 }
 

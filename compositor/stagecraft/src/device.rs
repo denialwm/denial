@@ -246,12 +246,16 @@ impl Program {
                     | FEATURE_STRIP
                     | FEATURE_FRAME
             }
-            Self::ComposeLayered => Self::ComposeSingle.feature_mask() | FEATURE_LAYER_GRADE,
+            Self::ComposeLayered => {
+                Self::ComposeSingle.feature_mask() | FEATURE_LAYER_GRADE | FEATURE_LAYER_PLANES
+            }
             Self::Glass => CLIPS | GLASS | FEATURE_SHAPED | FEATURE_OVERLAY,
             Self::WindowGlass | Self::WindowGlassOpaque => {
                 CLIPS | FEATURE_GRADE | FEATURE_STRIP | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
             }
-            Self::WindowGlassLayered => Self::WindowGlass.feature_mask() | FEATURE_LAYER_GRADE,
+            Self::WindowGlassLayered => {
+                Self::WindowGlass.feature_mask() | FEATURE_LAYER_GRADE | FEATURE_LAYER_PLANES
+            }
             _ => 0,
         }
     }
@@ -725,6 +729,10 @@ pub(super) fn ycbcr_format(fourcc: Fourcc) -> Option<vk::Format> {
         _ => None,
     }
 }
+
+/// How P010's planes are read apart: its ten bits lie at the top of each
+/// sample.
+const PLANE_FORMATS: [vk::Format; 2] = [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM];
 
 /// Whether `fourcc` stores Cr before Cb so the YCbCr conversion must swap
 /// chroma channels (`Yvu420`, `Nv21`).
@@ -1435,6 +1443,9 @@ pub(super) struct GpuInner {
     pipelines: PipelineStore,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
+    /// Samples P010 as its planes though it has a conversion for it.
+    #[cfg(test)]
+    pub(super) force_planes: std::sync::atomic::AtomicBool,
     /// Conversions made so far, kept for the device's life.
     ycbcr: Mutex<Vec<(YcbcrKey, Ycbcr)>>,
     /// Made on first use; as few as there are ways windows stack videos.
@@ -1948,6 +1959,8 @@ impl Gpu {
             pipeline_cache_path: pipeline_cache_path(&properties),
             pipelines: PipelineStore::new(),
             ycbcr_conversion,
+            #[cfg(test)]
+            force_planes: Default::default(),
             ycbcr: Mutex::new(Vec::new()),
             layered_layouts: Mutex::new(Vec::new()),
             modifiers: Mutex::new(FastHashMap::default()),
@@ -2960,6 +2973,10 @@ pub struct Image {
     pub(super) opaque: bool,
     /// The conversion a YCbCr image is sampled through.
     pub(super) ycbcr: Option<Ycbcr>,
+    /// This image is a YCbCr buffer's luma alone, for a GPU without a
+    /// conversion for the buffer: a layered draw samples its chroma beside
+    /// it and converts them itself.
+    pub(super) chroma: Option<Chroma>,
     /// Present when this image is borrowed zero-copy from Impeller's Vulkan
     /// context on the same device.
     borrowed_release: Option<BorrowedRelease>,
@@ -2969,6 +2986,15 @@ pub struct Image {
     /// Latest graphics timeline semaphore value referencing this image so the
     /// async upload queue waits for prior fragment reads before overwriting it.
     last_graphics_timeline: AtomicU64,
+}
+
+/// The chroma of a buffer sampled as its two planes (`Gpu::import_planes`).
+#[derive(Clone)]
+pub(super) struct Chroma {
+    pub(super) image: Arc<Image>,
+    /// The buffer's matrix and range, as window.glsl's `planesToRgb` reads
+    /// them.
+    pub(super) matrix: u32,
 }
 
 impl Image {
@@ -2993,6 +3019,7 @@ impl Image {
             copyable: false,
             opaque: false,
             ycbcr: None,
+            chroma: None,
             borrowed_release: None,
             last_shm_revision: AtomicU64::new(0),
             last_graphics_timeline: AtomicU64::new(0),
@@ -3119,9 +3146,101 @@ impl Gpu {
         usage: Usage,
         matrix: Option<(u32, u32)>,
     ) -> Result<Arc<Image>> {
+        self.import_as(dmabuf, usage, matrix, vulkan_format(dmabuf.format().code))
+            .map(Arc::new)
+    }
+
+    /// Whether this GPU samples `dmabuf` only as its two planes: a linear
+    /// P010 buffer, which it has no YCbCr conversion for (Turnip).
+    pub(super) fn samples_planes(&self, dmabuf: &Dmabuf) -> bool {
+        let format = dmabuf.format();
+        if format.code != Fourcc::P010
+            || format.modifier != Modifier::Linear
+            || dmabuf.num_planes() != 2
+        {
+            return false;
+        }
+        let gpu = &self.0;
+        let modifier = u64::from(format.modifier);
+        let sampled = |format, planes, needed| {
+            gpu.modifier_support(format, modifier)
+                .is_some_and(|(own, features)| own == planes && features.contains(needed))
+        };
+        #[cfg(test)]
+        let forced = gpu.force_planes.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let forced = false;
+        let converts = !forced
+            && gpu.ycbcr_conversion
+            && ycbcr_format(format.code)
+                .is_some_and(|format| sampled(format, 2, vk::FormatFeatureFlags::SAMPLED_IMAGE));
+        !converts
+            && PLANE_FORMATS
+                .iter()
+                .all(|&format| sampled(format, 1, Usage::Sampled.features()))
+    }
+
+    /// Imports a buffer `samples_planes` accepts: its luma, with its chroma
+    /// beside it. `matrix` as for `import`.
+    pub(super) fn import_planes(
+        &self,
+        dmabuf: &Dmabuf,
+        matrix: Option<(u32, u32)>,
+    ) -> Result<Arc<Image>> {
+        use smithay::backend::allocator::dmabuf::DmabufFlags;
+        let (width, height) = (dmabuf.width(), dmabuf.height());
+        let mut planes = dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides());
+        let mut plane = |size: (u32, u32), format: vk::Format| {
+            let ((handle, offset), stride) = planes.next().ok_or("Stagecraft misses a plane")?;
+            let handle = handle
+                .try_clone_to_owned()
+                .map_err(|error| format!("plane descriptor: {error}"))?;
+            // `format` says how it is read; its fourcc only names one plane.
+            let mut one = Dmabuf::builder(
+                (size.0 as i32, size.1 as i32),
+                Fourcc::R16,
+                Modifier::Linear,
+                DmabufFlags::empty(),
+            );
+            one.add_plane(handle, offset, stride);
+            let one = one.build().ok_or("Stagecraft could not split a buffer")?;
+            self.import_as(&one, Usage::Sampled, None, Some((format, false)))
+        };
+        let mut luma = plane((width, height), PLANE_FORMATS[0])?;
+        let chroma = plane((width.div_ceil(2), height.div_ceil(2)), PLANE_FORMATS[1])?;
+        let ycbcr = crate::plane_candidates::Ycbcr::of((width, height), matrix);
+        let encoding = match ycbcr.encoding {
+            crate::plane_candidates::Encoding::Bt601 => 0,
+            crate::plane_candidates::Encoding::Bt709 => 1,
+            crate::plane_candidates::Encoding::Bt2020 => 2,
+        };
+        luma.opaque = true;
+        luma.chroma = Some(Chroma {
+            image: Arc::new(chroma),
+            matrix: encoding * 2 + u32::from(ycbcr.full_range),
+        });
+        static NOTED: std::sync::Once = std::sync::Once::new();
+        NOTED.call_once(|| {
+            tracing::info!(
+                format = ?dmabuf.format(),
+                "Stagecraft samples the planes of client buffers it has no conversion for"
+            );
+        });
+        Ok(Arc::new(luma))
+    }
+
+    /// `import`, reading the buffer as `rgb`, a format and whether it has no
+    /// alpha, or as its own YCbCr format when None.
+    fn import_as(
+        &self,
+        dmabuf: &Dmabuf,
+        usage: Usage,
+        matrix: Option<(u32, u32)>,
+        rgb: Option<(vk::Format, bool)>,
+    ) -> Result<Image> {
         let gpu = &self.0;
         let format = dmabuf.format();
-        let yuv = match vulkan_format(format.code) {
+        let yuv = match rgb {
             Some(rgb) => Err(rgb),
             None if usage == Usage::Sampled && gpu.ycbcr_conversion => {
                 Ok(ycbcr_format(format.code)
@@ -3409,7 +3528,7 @@ impl Gpu {
         // SAFETY: a view of the bound image (with conversion when YCbCr).
         imported.view =
             unsafe { d.create_image_view(&view, None) }.map_err(|e| vk_error("image view", e))?;
-        Ok(Arc::new(imported))
+        Ok(imported)
     }
 
     /// A device-local `FROST_FORMAT` image with `levels` mip levels; its view
@@ -8279,6 +8398,11 @@ impl<'a> PassRecorder<'a> {
             self.invalidate_descriptors();
             self.bound_layout = layout;
         }
+        // Chroma has half the luma's texels: it always filters, as a
+        // conversion does. A texel's centre reads the same either way.
+        let nearest = nearest
+            && image.chroma.is_none()
+            && layers.is_none_or(|layers| layers.iter().all(|layer| layer.chroma.is_none()));
         let b0_key = (image.view, nearest, layout);
         let need_b0 = self.bound_binding0 != Some(b0_key);
         let need_frost = frost.is_some_and(|f| self.bound_frost != Some(f.view));

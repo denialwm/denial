@@ -47,6 +47,7 @@ pub(super) const FEATURE_OVERLAY: u32 = 0x2000;
 pub(super) const FEATURE_BOUNDS: u32 = 0x4000;
 /// A colour grade of a layered window's own layer.
 pub(super) const FEATURE_LAYER_GRADE: u32 = 0x8000;
+pub(super) const FEATURE_LAYER_PLANES: u32 = 0x1_0000;
 /// Every case: the program as built, without specialization.
 pub(super) const FEATURES_ALL: u32 = u32::MAX;
 
@@ -2345,6 +2346,31 @@ impl Layer {
         )
     }
 
+    /// Where the 4:2:0 chroma of this layer, whose luma has `luma` texels,
+    /// is sampled: chroma sited left and between rows, as `ycbcr_key` sites
+    /// it.
+    pub(super) fn chroma(&self, luma: (u32, u32)) -> Self {
+        // Luma coordinates to chroma ones, per axis: half the texels, and
+        // the first column's centre on the luma's.
+        let [x, y] = [(luma.0, 0.25), (luma.1, 0.0)].map(|(texels, site)| {
+            let chroma = texels.div_ceil(2) as f32;
+            (texels as f32 / 2.0 / chroma, site / chroma, 0.5 / chroma)
+        });
+        // The limits lie half a luma texel within the crop; the chroma's
+        // half a chroma texel.
+        let limits = |(scale, _, half): (f32, f32, f32), low: f32, high: f32| {
+            let (low, high) = (low * scale + half / 2.0, high * scale - half / 2.0);
+            if low <= high { (low, high) } else { ((low + high) / 2.0, (low + high) / 2.0) }
+        };
+        let [left, top, right, bottom] = self.limits;
+        let ((left, right), (top, bottom)) = (limits(x, left, right), limits(y, top, bottom));
+        Self {
+            uv: self.uv.map(|[u, v]| [u * x.0 + x.1, v * y.0 + y.1]),
+            limits: [left, top, right, bottom],
+            ..*self
+        }
+    }
+
     fn area(&self) -> bool {
         let [left, top, right, bottom] = self.quad;
         right - left > 0.0 && bottom - top > 0.0
@@ -2500,10 +2526,32 @@ impl Draw {
     pub(super) fn layered_features(&self, draws: &[Self], clips: &[ClipRecord]) -> u32 {
         let first = self.layers_first as usize;
         let further = &draws[first..first + DRAW_LAYERS - 1];
-        let graded =
-            further[0].params[1] != GRADE_NONE || further.iter().any(|r| r.params[0] != GRADE_NONE);
-        self.features(clips) | if graded { FEATURE_LAYER_GRADE } else { 0 }
+        let chroma = |record: &Self| record.params[2] == OPACITY_CHROMA;
+        let graded = further[0].params[1] != GRADE_NONE
+            || further
+                .iter()
+                .any(|r| r.params[0] != GRADE_NONE && !chroma(r));
+        self.features(clips)
+            | if graded { FEATURE_LAYER_GRADE } else { 0 }
+            | if further.iter().any(chroma) {
+                FEATURE_LAYER_PLANES
+            } else {
+                0
+            }
     }
+}
+
+/// The opacity of a slot that holds the chroma of the layer in the slot
+/// below it, which is drawn from both (window.glsl).
+const OPACITY_CHROMA: f32 = -1.0;
+
+/// Makes `slot`, above 0, the chroma of the layer below it, which `matrix`
+/// (`device::Chroma`) converts, in the `further` records `layered` returned
+/// for the draw.
+pub(super) fn chroma_layer(further: &mut [Draw; DRAW_LAYERS - 1], slot: usize, matrix: u32) {
+    let record = &mut further[slot - 1];
+    record.params[0] = matrix as f32;
+    record.params[2] = OPACITY_CHROMA;
 }
 
 /// Grades the layer a layered draw samples in `slot`, 0 the lowest, in the
@@ -6394,6 +6442,47 @@ pub(super) mod tests {
                 0
             );
         }
+    }
+
+    /// The chroma of a layer sampled as its planes: its first column lies on
+    /// the luma's, its rows between two of the luma's, and it is no grade.
+    #[test]
+    fn a_layers_chroma_is_sited_left_and_between_rows() {
+        let luma = (200u32, 100u32);
+        let video = Layer {
+            limits: [0.5 / 200.0, 0.5 / 100.0, 1.0 - 0.5 / 200.0, 1.0 - 0.5 / 100.0],
+            ..layer(
+                [0.0, 0.0, 200.0, 100.0],
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                1.0,
+            )
+        };
+        let chroma = video.chroma(luma);
+        // Texel coordinates in the 100x50 chroma of a point of the luma.
+        let at = |x: f32, y: f32| {
+            [
+                (chroma.uv[0][0] + x / 200.0 * (chroma.uv[1][0] - chroma.uv[0][0])) * 100.0,
+                (chroma.uv[0][1] + y / 100.0 * (chroma.uv[2][1] - chroma.uv[0][1])) * 50.0,
+            ]
+        };
+        let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(near(at(0.5, 1.0), [0.5, 0.5]));
+        assert!(near(at(2.5, 3.0), [1.5, 1.5]));
+        let [left, top, right, bottom] = chroma.limits;
+        assert!(near([left * 100.0, top * 50.0], [0.5, 0.5]));
+        assert!(near([right * 100.0, bottom * 50.0], [99.5, 49.5]));
+
+        let mut draw = Draw::default();
+        let (mut further, kept) = layered(&mut draw, luma, &[video, chroma], None).unwrap();
+        assert_eq!(kept, [true, true, false, false]);
+        chroma_layer(&mut further, 1, 4);
+        assert_eq!((further[0].params[0], further[0].params[2]), (4.0, OPACITY_CHROMA));
+        draw.set_layers(1);
+        let features = draw.layered_features(&[vec![draw], further.to_vec()].concat(), &[]);
+        assert_eq!(
+            features & (FEATURE_LAYER_GRADE | FEATURE_LAYER_PLANES),
+            FEATURE_LAYER_PLANES
+        );
     }
 
     /// Where the records of its further layers sit in the frame is not

@@ -376,6 +376,8 @@ struct TrackedLayerSpec {
     size: (u32, u32),
     opaque: bool,
     ycbcr: bool,
+    /// The matrix of a layer sampled as its planes (`device::Chroma`).
+    planes: Option<u32>,
     generation: u64,
     backing: Backing,
 }
@@ -425,6 +427,7 @@ struct RetainedLayerState {
     size: (u32, u32),
     opaque: bool,
     ycbcr: bool,
+    planes: Option<u32>,
     last_generation: u64,
     last_backing: Backing,
 }
@@ -2909,6 +2912,7 @@ impl SceneComposer {
                                 size: layer.size,
                                 opaque: layer.opaque,
                                 ycbcr: layer.ycbcr,
+                                planes: layer.planes,
                                 last_generation: layer.generation,
                                 last_backing: layer.backing.clone(),
                             })
@@ -3450,7 +3454,12 @@ impl SceneComposer {
                                 Ok(Arc::clone(&import.image))
                             } else {
                                 let matrix = sampled.source.color().and_then(|color| color.ycbcr);
-                                match self.gpu.import(dmabuf, Usage::Sampled, matrix) {
+                                let imported = if self.gpu.samples_planes(dmabuf) {
+                                    self.gpu.import_planes(dmabuf, matrix)
+                                } else {
+                                    self.gpu.import(dmabuf, Usage::Sampled, matrix)
+                                };
+                                match imported {
                                     Ok(image) => {
                                         clients.insert(
                                             weak,
@@ -3509,6 +3518,7 @@ impl SceneComposer {
                         if image.size != client.size
                             || (image.opaque || declared_opaque) != *opaque
                             || image.ycbcr.is_some() != *ycbcr
+                            || image.chroma.is_some()
                         {
                             fallback = true;
                             break;
@@ -3561,7 +3571,7 @@ impl SceneComposer {
                             ..
                         },
                     ) => {
-                        let mut imported_layers = Vec::with_capacity(layers.len());
+                        let mut imported_layers = Vec::with_capacity(record::DRAW_LAYERS);
                         let mut layer_updates = Vec::with_capacity(layers.len());
                         let mut layer_ok = layers.len() == expected_layers.len();
                         if layer_ok {
@@ -3582,6 +3592,8 @@ impl SceneComposer {
                                 if image.size != exp.size
                                     || (image.opaque || layer.declared_opaque) != exp.opaque
                                     || image.ycbcr.is_some() != exp.ycbcr
+                                    || image.chroma.as_ref().map(|chroma| chroma.matrix)
+                                        != exp.planes
                                 {
                                     layer_ok = false;
                                     break;
@@ -3592,7 +3604,7 @@ impl SceneComposer {
                                     layer.backing,
                                 ));
                                 staged.clients.push(layer.sampled);
-                                imported_layers.push(image);
+                                push_layer(&mut imported_layers, image);
                             }
                         }
                         let mut unseen_textures = Vec::with_capacity(entry.unseen.len());
@@ -6296,6 +6308,14 @@ struct ResolvedClient {
     layers: Option<ResolvedLayers>,
 }
 
+/// Adds one layer's images to those a layered draw samples in turn: its own
+/// and, for one sampled as its planes, its chroma's.
+fn push_layer(images: &mut Vec<Arc<Image>>, image: Arc<Image>) {
+    let chroma = image.chroma.as_ref().map(|chroma| Arc::clone(&chroma.image));
+    images.push(image);
+    images.extend(chroma);
+}
+
 impl ResolvedClient {
     /// Makes `draw`, which samples the client whole, sample a layered
     /// client's layers: stores the records of its further layers in `draws`,
@@ -6322,20 +6342,39 @@ impl ResolvedClient {
             (None, _) => None,
         };
         let total_layers = layers.len();
-        let (mut further, kept) =
-            record::layered(draw, self.size, &layers, strip).ok_or("layered window")?;
+        let mut slots = Vec::with_capacity(record::DRAW_LAYERS);
+        for (image, layer) in images.iter().zip(&layers) {
+            slots.push(*layer);
+            if image.chroma.is_some() {
+                slots.push(layer.chroma(image.size));
+            }
+        }
+        let (mut further, kept_slots) =
+            record::layered(draw, self.size, &slots, strip).ok_or("layered window")?;
+        let mut kept_slots = kept_slots.into_iter();
+        let mut kept = [false; record::DRAW_LAYERS];
         let mut tracked_layers = Vec::with_capacity(total_layers);
-        let mut kept_images = Vec::with_capacity(total_layers);
-        for (((image, placed), track), is_kept) in images
+        let mut kept_images = Vec::with_capacity(slots.len());
+        for (index, ((image, placed), track)) in images
             .into_iter()
             .zip(layers)
             .zip(track_inputs)
-            .zip(kept)
+            .enumerate()
         {
+            let is_kept = kept_slots.next().unwrap_or(false);
+            // The chroma lies where the luma does.
+            if image.chroma.is_some() && kept_slots.next() != Some(is_kept) {
+                return Err("layered chroma");
+            }
             if !is_kept {
                 continue;
             }
+            kept[index] = true;
             record::grade_layer(&mut further, kept_images.len(), track.grade, grades);
+            let planes = image.chroma.as_ref().map(|chroma| chroma.matrix);
+            if let Some(matrix) = planes {
+                record::chroma_layer(&mut further, kept_images.len() + 1, matrix);
+            }
             tracked_layers.push(TrackedLayerSpec {
                 sampled_texture_id: track.sampled_texture_id,
                 quad: placed.quad,
@@ -6346,10 +6385,11 @@ impl ResolvedClient {
                 size: image.size,
                 opaque: track.opaque,
                 ycbcr: image.ycbcr.is_some(),
+                planes,
                 generation: track.generation,
                 backing: track.backing,
             });
-            kept_images.push(image);
+            push_layer(&mut kept_images, image);
         }
         let mut kept_iter = kept_images.into_iter();
         // The placeholder stands in, with no opacity, for layers the window
@@ -6373,14 +6413,21 @@ impl ResolvedClient {
 }
 
 impl MergedClient {
-    /// One draw can sample the layers themselves: they are few enough,
-    /// each lies in the window as a rectangle of its buffer, and
-    /// `placement` shows the window's image whole, with or without an inset
-    /// backing strip.
-    fn layerable(&self, placement: &Placement) -> bool {
+    /// One draw can sample the layers themselves: they are few enough, one
+    /// that `gpu` samples as its planes counting twice, each lies in the
+    /// window as a rectangle of its buffer, and `placement` shows the
+    /// window's image whole, with or without an inset backing strip.
+    fn layerable(&self, gpu: &Gpu, placement: &Placement) -> bool {
         let whole = [0.0, 0.0, self.size.0 as f32, self.size.1 as f32];
+        let slots = |layer: &MergedLayer| match &layer.sampled.source {
+            crate::ExternalTextureSource::Dmabuf { dmabuf, .. } => {
+                1 + usize::from(gpu.samples_planes(dmabuf))
+            }
+            crate::ExternalTextureSource::Shm(_) => 1,
+        };
         placement.source == whole
             && self.layers.len() <= record::DRAW_LAYERS
+            && self.layers.iter().map(slots).sum::<usize>() <= record::DRAW_LAYERS
             && self.layers.iter().all(|layer| {
                 record::Layer {
                     quad: layer.quad,
@@ -6632,13 +6679,15 @@ impl SceneComposer {
     /// The image showing a client's pixels: its DMA-BUF imported, or its
     /// SHM pixels copied into an image of the texture's own (queued in
     /// `uploads` unless the image holds them already). A YCbCr buffer's
-    /// image samples through its conversion.
+    /// image samples through its conversion; for a layered draw, `planes`,
+    /// one without a conversion samples as its planes.
     fn client_image(
         &self,
         state: &mut State,
         view_id: i64,
         uploads: &mut Vec<Upload>,
         sampled: &SampledClient,
+        planes: bool,
         resolve: &mut dyn Resolve,
     ) -> Result<Resolved, Decline> {
         let dmabuf = match &sampled.source {
@@ -6658,11 +6707,19 @@ impl SceneComposer {
         };
         let weak = dmabuf.weak();
         if let Some(import) = state.clients.get(&weak) {
+            if import.image.chroma.is_some() && !planes {
+                return Self::copied(resolve, sampled);
+            }
             return Ok(Resolved::Read(Arc::clone(&import.image)));
         }
         // A buffer keeps the matrix of its first import.
         let matrix = sampled.source.color().and_then(|color| color.ycbcr);
-        let image = match self.gpu.import(dmabuf, Usage::Sampled, matrix) {
+        let imported = if planes && self.gpu.samples_planes(dmabuf) {
+            self.gpu.import_planes(dmabuf, matrix)
+        } else {
+            self.gpu.import(dmabuf, Usage::Sampled, matrix)
+        };
+        let image = match imported {
             Ok(image) => image,
             Err(error) => {
                 tracing::debug!(%error, "client buffer copied by GLES for Stagecraft");
@@ -6782,6 +6839,7 @@ impl SceneComposer {
                     staged.view_id,
                     &mut staged.uploads,
                     &sampled,
+                    false,
                     resolve,
                 )? {
                     Resolved::Read(image) => {
@@ -6832,7 +6890,7 @@ impl SceneComposer {
                 merged,
                 look,
             } => {
-                if allow_layered && self.gpu.layered() && merged.layerable(&placement) {
+                if allow_layered && self.gpu.layered() && merged.layerable(&self.gpu, &placement) {
                     return self
                         .layered_client(state, staged, merged, placement, look, grade, resolve)
                         .map(Some);
@@ -6844,12 +6902,13 @@ impl SceneComposer {
     }
 
     /// Resolves one native window layer's buffer, crediting it to `staged`,
-    /// and returns `(image, opaque)`.
+    /// and returns `(image, opaque)`. `planes` as for `client_image`.
     fn resolve_layer_image(
         &self,
         state: &mut State,
         staged: &mut Staged,
         sampled: SampledClient,
+        planes: bool,
         resolve: &mut dyn Resolve,
     ) -> Result<(Arc<Image>, bool), Decline> {
         resolved_once(staged, &sampled)?;
@@ -6858,6 +6917,7 @@ impl SceneComposer {
             staged.view_id,
             &mut staged.uploads,
             &sampled,
+            planes,
             resolve,
         )? {
                 Resolved::Read(image) => (image, false),
@@ -6916,7 +6976,7 @@ impl SceneComposer {
             let backing = Backing::of(&layer.sampled.source);
             let grade = layer.color_grade();
             let (image, layer_opaque) =
-                self.resolve_layer_image(state, staged, layer.sampled, resolve)?;
+                self.resolve_layer_image(state, staged, layer.sampled, true, resolve)?;
             let placed = record::Layer {
                 quad: layer.quad,
                 uv: layer.uv,
@@ -7047,7 +7107,7 @@ impl SceneComposer {
         );
         let mut batches: Vec<Batch> = Vec::with_capacity(merged.layers.len());
         for layer in merged.layers {
-            let (input, _) = self.resolve_layer_image(state, staged, layer.sampled, resolve)?;
+            let (input, _) = self.resolve_layer_image(state, staged, layer.sampled, false, resolve)?;
             let draw = record::merged_layer(
                 merged.size,
                 layer.quad,
@@ -10660,6 +10720,7 @@ mod retained_scene_tests {
                         size: (2, 2),
                         opaque: false,
                         ycbcr: false,
+                        planes: None,
                         last_generation: 2,
                         last_backing: Backing::of(&sampled.source),
                     },
@@ -10673,6 +10734,7 @@ mod retained_scene_tests {
                         size: (2, 2),
                         opaque: false,
                         ycbcr: false,
+                        planes: None,
                         last_generation: 3,
                         last_backing: Backing::of(&child.source),
                     },
