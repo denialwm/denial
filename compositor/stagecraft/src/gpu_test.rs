@@ -5308,6 +5308,7 @@ fn shm_solid_client(
             source: crate::ExternalTextureSource::Shm(frame),
         },
         look,
+        unseen: Vec::new(),
     }
 }
 

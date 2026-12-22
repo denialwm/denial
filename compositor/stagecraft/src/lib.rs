@@ -347,6 +347,7 @@ pub enum ReplayOutcome {
     Submitted {
         submitted: Submitted,
         clients: Vec<SampledClient>,
+        credits: Vec<SampledClient>,
         frame_damage: Vec<sys::FlutterRect>,
         buffer_damage: Vec<sys::FlutterRect>,
         shows_cursor: bool,
@@ -354,7 +355,10 @@ pub enum ReplayOutcome {
     },
     /// Every tracked client buffer matched the previously presented scene and
     /// no fresh frosts were required (`must_present` was false).
-    Unchanged { clients: Vec<SampledClient> },
+    Unchanged {
+        clients: Vec<SampledClient>,
+        credits: Vec<SampledClient>,
+    },
     /// No compatible retained scene exists (missing, invalidated, client
     /// geometry/grade/type changed, or a GLES wait is owed). Caller falls back
     /// to Flutter.
@@ -405,6 +409,7 @@ struct TrackedClientSpec {
     placement: Placement,
     grade: record::ClientGrade,
     look: Option<Weak<Lut>>,
+    unseen_textures: Vec<i64>,
     kind: TrackedClientKind,
 }
 
@@ -448,6 +453,7 @@ struct RetainedClient {
     placement: Placement,
     grade: record::ClientGrade,
     look: Option<Weak<Lut>>,
+    unseen_textures: Vec<i64>,
     kind: RetainedClientKind,
 }
 
@@ -455,6 +461,7 @@ impl RetainedClient {
     fn tracks_texture(&self, texture_id: i64) -> bool {
         if self.scene_texture_id == texture_id
             || crate::native_window::surface_texture(self.scene_texture_id) == texture_id
+            || self.unseen_textures.contains(&texture_id)
         {
             return true;
         }
@@ -586,6 +593,11 @@ impl RetainedScene {
     /// Checks whether `staged` satisfies the structural invariants required
     /// for safe zero-Flutter scene retention.
     fn is_eligible(staged: &Staged) -> bool {
+        let tracked_unseen: usize = staged
+            .tracked_clients
+            .iter()
+            .map(|spec| spec.unseen_textures.len())
+            .sum();
         staged
             .direct
             .as_ref()
@@ -595,7 +607,7 @@ impl RetainedScene {
             && staged.merges.is_empty()
             && staged.merged_windows.is_empty()
             && staged.omitted.is_empty()
-            && staged.credits.is_empty()
+            && staged.credits.len() == tracked_unseen
             && !staged.clients.is_empty()
             && !staged.tracked_clients.is_empty()
     }
@@ -1160,8 +1172,8 @@ impl SubmitScratch {
 }
 
 enum ReplayClientUpdate {
-    Single(i64, u64, Backing),
-    Layered(Vec<(i64, u64, Backing)>),
+    Single(i64, u64, Backing, Vec<i64>),
+    Layered(Vec<(i64, u64, Backing)>, Vec<i64>),
 }
 
 fn apply_replay_updates(
@@ -1177,21 +1189,23 @@ fn apply_replay_updates(
                     last_backing,
                     ..
                 },
-                ReplayClientUpdate::Single(id, generation, backing),
+                ReplayClientUpdate::Single(id, generation, backing, unseen_textures),
             ) => {
                 *sampled_texture_id = id;
                 *last_generation = generation;
                 *last_backing = backing;
+                client.unseen_textures = unseen_textures;
             }
             (
                 RetainedClientKind::Layered { layers, .. },
-                ReplayClientUpdate::Layered(layer_updates),
+                ReplayClientUpdate::Layered(layer_updates, unseen_textures),
             ) => {
                 for (layer, (id, generation, backing)) in layers.iter_mut().zip(layer_updates) {
                     layer.sampled_texture_id = id;
                     layer.last_generation = generation;
                     layer.last_backing = backing;
                 }
+                client.unseen_textures = unseen_textures;
             }
             _ => {}
         }
@@ -1219,6 +1233,7 @@ struct ResolvedReplayClient {
     look: Option<Arc<Lut>>,
     content: u64,
     changed: bool,
+    unseen: Vec<SampledClient>,
     kind: ResolvedReplayKind,
 }
 
@@ -2806,6 +2821,11 @@ impl SceneComposer {
         size: (u32, u32),
     ) -> Option<RetainedScene> {
         if !RetainedScene::is_eligible(staged) {
+            let tracked_unseen: usize = staged
+                .tracked_clients
+                .iter()
+                .map(|spec| spec.unseen_textures.len())
+                .sum();
             state.retained_reject = Some(if staged.direct.is_some() {
                 "cap_direct"
             } else if staged.scene_revision & ENGINE_COMPOSED != 0 {
@@ -2818,7 +2838,7 @@ impl SceneComposer {
                 "cap_merged_windows"
             } else if !staged.omitted.is_empty() {
                 "cap_omitted"
-            } else if !staged.credits.is_empty() {
+            } else if staged.credits.len() != tracked_unseen {
                 "cap_credits"
             } else if staged.clients.is_empty() {
                 "cap_no_clients"
@@ -2901,6 +2921,7 @@ impl SceneComposer {
                     placement: spec.placement,
                     grade: spec.grade,
                     look: spec.look.clone(),
+                    unseen_textures: spec.unseen_textures.clone(),
                     kind,
                 });
             }
@@ -3193,6 +3214,7 @@ impl SceneComposer {
                         placement,
                         sampled,
                         look,
+                        unseen,
                     } = client
                     else {
                         return Ok(ReplayOutcome::Fallback);
@@ -3221,6 +3243,7 @@ impl SceneComposer {
                         look,
                         content,
                         changed,
+                        unseen,
                         kind: ResolvedReplayKind::Single {
                             sampled,
                             declared_opaque,
@@ -3241,8 +3264,7 @@ impl SceneComposer {
                     else {
                         return Ok(ReplayOutcome::Fallback);
                     };
-                    if !merged.unseen.is_empty()
-                        || placement != spec.placement
+                    if placement != spec.placement
                         || merged.size != spec.size
                         || grade != spec.grade
                         || merged.layers.len() != *total_layers
@@ -3295,6 +3317,7 @@ impl SceneComposer {
                         look,
                         content,
                         changed,
+                        unseen: merged.unseen,
                         kind: ResolvedReplayKind::Layered {
                             layers: kept_layers,
                         },
@@ -3498,10 +3521,27 @@ impl SceneComposer {
                             }
                             replay_scratch.frame_damage.push(rect);
                         }
+                        let mut unseen_textures = Vec::with_capacity(entry.unseen.len());
+                        let mut unseen_ok = true;
+                        staged.clients.push(sampled);
+                        for hidden in entry.unseen {
+                            if resolved_once(&staged, &hidden).is_err() {
+                                unseen_ok = false;
+                                break;
+                            }
+                            unseen_textures.push(hidden.texture_id);
+                            staged.credits.push(hidden);
+                        }
+                        if !unseen_ok {
+                            fallback = true;
+                            break;
+                        }
+                        let sampled = staged.clients.last().expect("pushed sampled client");
                         replay_scratch.updates.push(ReplayClientUpdate::Single(
                             sampled.texture_id,
                             sampled.generation,
                             backing,
+                            unseen_textures,
                         ));
                         replay_scratch.client_images.push((
                             image,
@@ -3509,7 +3549,6 @@ impl SceneComposer {
                             look_image,
                             entry.content,
                         ));
-                        staged.clients.push(sampled);
                     }
                     (
                         ResolvedReplayKind::Layered { layers },
@@ -3552,6 +3591,17 @@ impl SceneComposer {
                                 imported_layers.push(image);
                             }
                         }
+                        let mut unseen_textures = Vec::with_capacity(entry.unseen.len());
+                        if layer_ok {
+                            for hidden in entry.unseen {
+                                if resolved_once(&staged, &hidden).is_err() {
+                                    layer_ok = false;
+                                    break;
+                                }
+                                unseen_textures.push(hidden.texture_id);
+                                staged.credits.push(hidden);
+                            }
+                        }
                         if !layer_ok || imported_layers.is_empty() {
                             fallback = true;
                             break;
@@ -3574,7 +3624,7 @@ impl SceneComposer {
                             std::array::from_fn(|_| iter.next().unwrap_or_else(|| Arc::clone(&lowest)));
                         replay_scratch
                             .updates
-                            .push(ReplayClientUpdate::Layered(layer_updates));
+                            .push(ReplayClientUpdate::Layered(layer_updates, unseen_textures));
                         replay_scratch.client_images.push((
                             lowest,
                             Some(Arc::new(further)),
@@ -3651,7 +3701,13 @@ impl SceneComposer {
         }
 
         let mut frosts_resolved = false;
+        let any_pending_feedback = staged
+            .clients
+            .iter()
+            .chain(&staged.credits)
+            .any(|client| client.source.feedback().is_some_and(|token| token.pending()));
         if !must_present
+            && !any_pending_feedback
             && staged.direct.is_none()
             && replay_scratch.frame_damage.is_empty()
             && staged.uploads.is_empty()
@@ -3689,13 +3745,14 @@ impl SceneComposer {
                     apply_replay_updates(&mut retained.clients, replay_scratch.updates.drain(..));
                 }
                 let clients = std::mem::take(&mut staged.clients);
+                let credits = std::mem::take(&mut staged.credits);
                 replay_scratch.clear_handles();
                 state.replay_scratch = replay_scratch;
                 staged.clear();
                 state.staged_scratch = Some(staged);
                 drop(state);
                 self.reap_vulkan();
-                return Ok(ReplayOutcome::Unchanged { clients });
+                return Ok(ReplayOutcome::Unchanged { clients, credits });
             }
         }
 
@@ -3742,10 +3799,12 @@ impl SceneComposer {
                 }
                 let shows_cursor = staged.shows_cursor();
                 let clients = std::mem::take(&mut staged.clients);
+                let credits = std::mem::take(&mut staged.credits);
                 let direct = staged.direct.take();
                 Ok(ReplayOutcome::Submitted {
                     submitted,
                     clients,
+                    credits,
                     frame_damage,
                     buffer_damage,
                     shows_cursor,
@@ -6082,6 +6141,9 @@ pub enum Client {
         sampled: SampledClient,
         /// The app's look, graded as the client is sampled.
         look: Option<Arc<Lut>>,
+        /// Current buffers of covered subsurfaces under this window: not drawn,
+        /// still credited as shown.
+        unseen: Vec<SampledClient>,
     },
     /// A buffer neither the composer nor GLES can read: not drawn, as the
     /// GLES pass leaves it out, and still counted as shown so the texture
@@ -6192,7 +6254,6 @@ struct ResolvedLayers {
     images: Vec<Arc<Image>>,
     layers: Vec<record::Layer>,
     track_inputs: Vec<LayeredTrackInput>,
-    unseen_empty: bool,
 }
 
 /// What a texture or window entry samples.
@@ -6208,9 +6269,11 @@ struct ResolvedClient {
     grade: record::ClientGrade,
     /// Its pixels hide what lies under them.
     opaque: bool,
+    /// Texture IDs of covered or transparent subsurfaces credited alongside
+    /// this client.
+    unseen_textures: Vec<i64>,
     /// A native window drawn from its layers: their images, where each lies
-    /// in the window (lowest first), per-layer replay tracking inputs, and
-    /// whether no unseen layers were credited.
+    /// in the window (lowest first), and per-layer replay tracking inputs.
     layers: Option<ResolvedLayers>,
 }
 
@@ -6229,7 +6292,6 @@ impl ResolvedClient {
             images,
             layers,
             track_inputs,
-            unseen_empty,
         }) = self.layers.take()
         else {
             return Ok((None, None));
@@ -6253,20 +6315,18 @@ impl ResolvedClient {
             if !is_kept {
                 continue;
             }
-            if unseen_empty {
-                tracked_layers.push(TrackedLayerSpec {
-                    sampled_texture_id: track.sampled_texture_id,
-                    quad: placed.quad,
-                    uv: placed.uv,
-                    limits: placed.limits,
-                    opacity: placed.opacity,
-                    size: image.size,
-                    opaque: track.opaque,
-                    ycbcr: image.ycbcr.is_some(),
-                    generation: track.generation,
-                    backing: track.backing,
-                });
-            }
+            tracked_layers.push(TrackedLayerSpec {
+                sampled_texture_id: track.sampled_texture_id,
+                quad: placed.quad,
+                uv: placed.uv,
+                limits: placed.limits,
+                opacity: placed.opacity,
+                size: image.size,
+                opaque: track.opaque,
+                ycbcr: image.ycbcr.is_some(),
+                generation: track.generation,
+                backing: track.backing,
+            });
             kept_images.push(image);
         }
         let mut kept_iter = kept_images.into_iter();
@@ -6280,13 +6340,11 @@ impl ResolvedClient {
             std::array::from_fn(|_| kept_iter.next().unwrap_or_else(|| Arc::clone(stand_in)));
         draw.set_layers(draws.len() as u32);
         draws.extend(further);
-        let tracked = (unseen_empty && !tracked_layers.is_empty()).then_some(
-            TrackedClientKind::Layered {
-                total_layers,
-                kept,
-                layers: tracked_layers,
-            },
-        );
+        let tracked = (!tracked_layers.is_empty()).then_some(TrackedClientKind::Layered {
+            total_layers,
+            kept,
+            layers: tracked_layers,
+        });
         Ok((Some(Arc::new(images)), tracked))
     }
 }
@@ -6687,7 +6745,7 @@ impl SceneComposer {
     ) -> Result<Option<ResolvedClient>, Decline> {
         let declared_opaque = client.declared_opaque();
         let grade = client.color_grade();
-        let whole = |image: Arc<Image>, placement, look, grade| {
+        let whole = |image: Arc<Image>, placement, look, grade, unseen_textures| {
             Some(ResolvedClient {
                 size: image.size,
                 opaque: image.opaque || declared_opaque,
@@ -6695,6 +6753,7 @@ impl SceneComposer {
                 placement,
                 look,
                 grade,
+                unseen_textures,
                 layers: None,
             })
         };
@@ -6704,8 +6763,12 @@ impl SceneComposer {
                 placement,
                 sampled,
                 look,
+                unseen,
             } => {
                 resolved_once(staged, &sampled)?;
+                for hidden in &unseen {
+                    resolved_once(staged, hidden)?;
+                }
                 match self.client_image(
                     state,
                     staged.view_id,
@@ -6715,18 +6778,23 @@ impl SceneComposer {
                     true,
                 )? {
                     Resolved::Read(image) => {
+                        let unseen_textures = unseen.iter().map(|c| c.texture_id).collect();
                         staged.clients.push(sampled);
-                        Ok(whole(image, placement, look, grade))
+                        staged.credits.extend(unseen);
+                        Ok(whole(image, placement, look, grade, unseen_textures))
                     }
                     // GLES read it; the pool holds the buffer until a
                     // present follows that read.
                     Resolved::Copied(image) => {
+                        let unseen_textures = unseen.iter().map(|c| c.texture_id).collect();
                         staged.converted += 1;
                         staged.credits.push(sampled);
-                        Ok(whole(image, placement, look, grade))
+                        staged.credits.extend(unseen);
+                        Ok(whole(image, placement, look, grade, unseen_textures))
                     }
                     Resolved::Unreadable => {
                         staged.omitted.push(sampled);
+                        staged.credits.extend(unseen);
                         Ok(None)
                     }
                 }
@@ -6744,7 +6812,13 @@ impl SceneComposer {
                 resolved_once(staged, &sampled)?;
                 staged.converted += 1;
                 staged.credits.push(sampled);
-                Ok(whole(image, placement, None, record::ClientGrade::None))
+                Ok(whole(
+                    image,
+                    placement,
+                    None,
+                    record::ClientGrade::None,
+                    Vec::new(),
+                ))
             }
             Client::Merged {
                 placement,
@@ -6757,7 +6831,7 @@ impl SceneComposer {
                         .map(Some);
                 }
                 let image = self.merged_image(state, staged, merge_keys, merged, resolve)?;
-                Ok(whole(image, placement, look, grade))
+                Ok(whole(image, placement, look, grade, Vec::new()))
             }
         }
     }
@@ -6852,7 +6926,10 @@ impl SceneComposer {
                 backing,
             });
         }
-        let unseen_empty = merged.unseen.is_empty();
+        for hidden in &merged.unseen {
+            resolved_once(staged, hidden)?;
+        }
+        let unseen_textures = merged.unseen.iter().map(|c| c.texture_id).collect();
         staged.credits.extend(merged.unseen);
         staged.layered += 1;
         Ok(ResolvedClient {
@@ -6863,11 +6940,11 @@ impl SceneComposer {
             look,
             grade,
             opaque,
+            unseen_textures,
             layers: Some(ResolvedLayers {
                 images,
                 layers,
                 track_inputs,
-                unseen_empty,
             }),
         })
     }
@@ -7263,6 +7340,7 @@ impl SceneComposer {
                         });
                         let (layers, layered_track) =
                             client.layer(&mut draw, &mut staged.draws, strip_local)?;
+                        let unseen_textures = std::mem::take(&mut client.unseen_textures);
                         let image = client.image;
                         let shown_local = [
                             client_placement.destination.left,
@@ -7325,6 +7403,7 @@ impl SceneComposer {
                                     placement: client_placement,
                                     grade: client_grade,
                                     look: client_look_weak,
+                                    unseen_textures,
                                     kind,
                                 });
                             } else if layers.is_none()
@@ -7340,6 +7419,7 @@ impl SceneComposer {
                                     placement: client_placement,
                                     grade: client_grade,
                                     look,
+                                    unseen_textures,
                                     kind: TrackedClientKind::Single {
                                         sampled_texture_id,
                                         image_ptr: Arc::as_ptr(&image) as usize,
@@ -7444,6 +7524,9 @@ impl SceneComposer {
                             }
                             None => (None, None),
                         };
+                        let unseen_textures = client
+                            .as_mut()
+                            .map_or_else(Vec::new, |client| std::mem::take(&mut client.unseen_textures));
                         let opaque = client.as_ref().is_some_and(|client| client.opaque);
                         let image = client.map(|client| (client.image, client.placement));
                         // A frame without a surface samples nothing; the
@@ -7555,6 +7638,7 @@ impl SceneComposer {
                                         placement: *placement,
                                         grade,
                                         look: look_weak,
+                                        unseen_textures,
                                         kind,
                                     });
                                 } else if layers.is_none()
@@ -7570,6 +7654,7 @@ impl SceneComposer {
                                         placement: *placement,
                                         grade,
                                         look,
+                                        unseen_textures,
                                         kind: TrackedClientKind::Single {
                                             sampled_texture_id,
                                             image_ptr: Arc::as_ptr(img) as usize,
@@ -10364,6 +10449,7 @@ mod retained_scene_tests {
             placement,
             grade: record::ClientGrade::None,
             look: None,
+            unseen_textures: Vec::new(),
             kind: TrackedClientKind::Single {
                 sampled_texture_id: 42,
                 image_ptr: 0x1000,
@@ -10433,6 +10519,16 @@ mod retained_scene_tests {
         credited.credits.push(sample_shm_client(99, 1));
         assert!(!RetainedScene::is_eligible(&credited));
 
+        // Unseen subsurfaces tracked on a client (such as a covered carrier or
+        // hidden placeholder surface) stay eligible once credited 1-to-1.
+        let mut unseen_tracked = eligible_staged_scene();
+        unseen_tracked.tracked_clients[0].unseen_textures.push(99);
+        unseen_tracked.credits.push(sample_shm_client(99, 1));
+        assert!(RetainedScene::is_eligible(&unseen_tracked));
+        // An additional untracked credit still disqualifies retention.
+        unseen_tracked.credits.push(sample_shm_client(100, 1));
+        assert!(!RetainedScene::is_eligible(&unseen_tracked));
+
         // Scenes with no client textures have nothing to replay.
         let mut no_clients = eligible_staged_scene();
         no_clients.clients.clear();
@@ -10466,6 +10562,7 @@ mod retained_scene_tests {
             placement: Placement::new(bounds, (2, 2), None).expect("placement"),
             grade: record::ClientGrade::None,
             look: None,
+            unseen_textures: Vec::new(),
             kind: RetainedClientKind::Single {
                 sampled_texture_id: 55,
                 opaque: true,
@@ -10531,6 +10628,7 @@ mod retained_scene_tests {
             placement: Placement::new(bounds, (2, 2), None).expect("placement"),
             grade: record::ClientGrade::None,
             look: None,
+            unseen_textures: vec![61, 62],
             kind: RetainedClientKind::Layered {
                 total_layers: 2,
                 kept: [true, true, false, false],
@@ -10565,6 +10663,8 @@ mod retained_scene_tests {
         assert!(layered_client.tracks_texture(merged_id));
         assert!(layered_client.tracks_texture(55));
         assert!(layered_client.tracks_texture(58));
+        assert!(layered_client.tracks_texture(61));
+        assert!(layered_client.tracks_texture(62));
         assert!(!layered_client.tracks_texture(99));
     }
 
@@ -10628,6 +10728,7 @@ mod retained_scene_tests {
             placement: Placement::new(bounds, (2, 2), None).expect("placement"),
             grade: record::ClientGrade::None,
             look: Some(Arc::downgrade(lut)),
+            unseen_textures: Vec::new(),
             kind: RetainedClientKind::Single {
                 sampled_texture_id: texture_id,
                 opaque: true,
@@ -10888,6 +10989,7 @@ mod retained_scene_tests {
             sampled.texture_id,
             sampled.generation,
             Backing::of(&sampled.source),
+            Vec::new(),
         ));
         let images_cap = scratch.client_images.capacity();
         let updates_cap = scratch.updates.capacity();

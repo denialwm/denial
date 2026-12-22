@@ -1006,6 +1006,7 @@ impl FlutterGlHandler {
                     placement,
                     sampled,
                     look: None,
+                    unseen: Vec::new(),
                 });
             }
             let color = sampled.source.color();
@@ -1074,6 +1075,7 @@ impl FlutterGlHandler {
                 placement,
                 sampled,
                 look: None,
+                unseen: Vec::new(),
             });
         }
         let plan = lock(&self.native_clients)
@@ -1121,11 +1123,19 @@ impl FlutterGlHandler {
         if drawn_count == 0 {
             return Err("replay native window has no layers");
         }
-        // If any covered subsurface also holds a current buffer, fall back to
-        // Flutter so its sample/feedback credit stays exact.
+        let mut unseen = Vec::new();
         for index in 0..count {
-            if !drawn[index] && slots[index].is_some() {
-                return Err("replay native window has covered subsurface");
+            if !drawn[index]
+                && let Some(slot) = slots[index]
+                && let Some(source) = slot.current.clone()
+            {
+                // A covered or transparent-placeholder subsurface waits for no
+                // sample: credit its buffer once the replayed frame presents.
+                unseen.push(SampledClient {
+                    texture_id: shown.layers[index].texture_id,
+                    generation: source.generation(),
+                    source,
+                });
             }
         }
         if drawn_count == 1
@@ -1162,6 +1172,7 @@ impl FlutterGlHandler {
                     generation: source.generation(),
                     source,
                 },
+                unseen,
             });
         }
         if !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT {
@@ -1252,7 +1263,7 @@ impl FlutterGlHandler {
                 app: self.texture_app(texture_id),
                 size,
                 layers,
-                unseen: Vec::new(),
+                unseen,
             },
             look: self.app_look(texture_id),
         })
@@ -1318,25 +1329,43 @@ impl FlutterGlHandler {
                 let source = source.clone();
                 let (width, height) = source.pixel_size();
                 let presentation = shown.presentation_for_buffer([width, height]);
-                let mut covered = Vec::new();
+                let mut unseen = Vec::new();
                 for index in 0..count {
                     if !drawn[index]
                         && let Some(slot) = slots[index]
-                        && let Some(covered_source) = slot.current.as_ref()
+                        && let Some(covered_source) = slot.current.clone()
                     {
-                        covered.push(NativeInputSample {
+                        unseen.push(SampledClient {
                             texture_id: shown.layers[index].texture_id,
                             generation: covered_source.generation(),
-                            feedback: covered_source.feedback(),
+                            source: covered_source,
                         });
                     }
                 }
                 drop(sources);
-                // Nothing reads the buffers it covers: they are shown as far as
-                // they can be.
-                self.finish_native_samples(covered);
                 let grade = self.composer_grade(texture_id, &source);
-                return self.composer_sampled(input, source, presentation.as_ref(), grade, bounds);
+                let mut client =
+                    self.composer_sampled(input, source, presentation.as_ref(), grade, bounds)?;
+                if let Client::Image {
+                    unseen: ref mut slot_unseen,
+                    ..
+                } = client
+                {
+                    *slot_unseen = unseen;
+                } else {
+                    let covered = unseen
+                        .into_iter()
+                        .map(|sample| NativeInputSample {
+                            texture_id: sample.texture_id,
+                            generation: sample.generation,
+                            feedback: sample.source.feedback(),
+                        })
+                        .collect();
+                    // Nothing reads the buffers it covers: they are shown as far as
+                    // they can be.
+                    self.finish_native_samples(covered);
+                }
+                return Ok(client);
             }
             let scene = crate::output_color::scene_encoding();
             let size = (shown.width, shown.height);
