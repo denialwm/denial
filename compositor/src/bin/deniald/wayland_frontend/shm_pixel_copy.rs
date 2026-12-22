@@ -4,13 +4,11 @@
 //! so it must never be borrowed as a Rust slice. No reads exceed one row.
 
 /// Copies at or above 256 KiB use non-temporal streaming loads/stores on
-/// AArch64 (`prfm pldl1strm` + `ldnp`/`stnp`) and x86-64 AVX2
-/// (`vmovdqu`/`vmovntdq` + `sfence`) to avoid evicting hot compositor L2/L3
-/// working sets during large SHM frame snapshots.
-#[cfg(all(
-    any(target_arch = "aarch64", target_arch = "x86_64"),
-    target_endian = "little"
-))]
+/// AArch64 (`prfm pldl1strm` + `ldnp`/`stnp`) to avoid evicting hot compositor
+/// L2/L3 working sets during large SHM frame snapshots. x86-64 uses the plain
+/// copy: streaming stores took twice as long there for a 13 MB frame that
+/// fits its L3 (`bench_shm_copy`), and no less for a 32 MB one.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 const STREAMING_COPY_THRESHOLD_BYTES: usize = 256 * 1024;
 
 /// AArch64 non-temporal streaming copy (64 bytes/iteration) using
@@ -108,79 +106,14 @@ unsafe fn copy_non_temporal_aarch64(mut src: *const u8, mut dst: *mut u8, mut le
     }
 }
 
-/// x86-64 AVX2 non-temporal streaming copy using `vmovdqu`, `vmovntdq`, and `sfence`.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")`. `src` must be
-/// readable and `dst` writable for `len` bytes with no overlap, and `len >= 64`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn copy_non_temporal_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
-    use std::arch::x86_64::{
-        _MM_HINT_NTA, _mm_prefetch, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256,
-    };
-
-    // `vmovntdq` requires 32-byte alignment on `dst`.
-    let align_rem = (32 - (dst as usize & 31)) & 31;
-    if align_rem > 0 {
-        // SAFETY: caller guarantees `len >= 64 > align_rem` and non-overlapping ranges.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src, dst, align_rem);
-            src = src.add(align_rem);
-            dst = dst.add(align_rem);
-        }
-        len -= align_rem;
-    }
-    debug_assert_eq!(dst as usize & 31, 0);
-
-    while len >= 128 {
-        // SAFETY: 128 bytes remain in both non-overlapping ranges; `dst` is 32-byte aligned.
-        unsafe {
-            if len >= 384 {
-                _mm_prefetch(src.add(256).cast(), _MM_HINT_NTA);
-                _mm_prefetch(src.add(320).cast(), _MM_HINT_NTA);
-            }
-            let v0 = _mm256_loadu_si256(src.cast());
-            let v1 = _mm256_loadu_si256(src.add(32).cast());
-            let v2 = _mm256_loadu_si256(src.add(64).cast());
-            let v3 = _mm256_loadu_si256(src.add(96).cast());
-            _mm256_stream_si256(dst.cast(), v0);
-            _mm256_stream_si256(dst.add(32).cast(), v1);
-            _mm256_stream_si256(dst.add(64).cast(), v2);
-            _mm256_stream_si256(dst.add(96).cast(), v3);
-            src = src.add(128);
-            dst = dst.add(128);
-        }
-        len -= 128;
-    }
-    while len >= 32 {
-        // SAFETY: 32 bytes remain in both non-overlapping ranges; `dst` is 32-byte aligned.
-        unsafe {
-            let v = _mm256_loadu_si256(src.cast());
-            _mm256_stream_si256(dst.cast(), v);
-            src = src.add(32);
-            dst = dst.add(32);
-        }
-        len -= 32;
-    }
-    // Order all non-temporal stores before returning or touching tail.
-    _mm_sfence();
-    if len > 0 {
-        // SAFETY: `len` tail bytes remain in both non-overlapping ranges.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src, dst, len);
-        }
-    }
-}
-
 /// Copy 4-byte-per-pixel native Wayland 8888 pixels without CPU channel
 /// swizzling or alpha rewriting.
 ///
 /// On little-endian hosts (x86_64, aarch64), Wayland `ARGB8888`/`XRGB8888`
 /// pixels are already laid out as `[B, G, R, A/X]` (`VK_FORMAT_B8G8R8A8_UNORM`)
 /// and `ABGR8888`/`XBGR8888` as `[R, G, B, A/X]` (`VK_FORMAT_R8G8B8A8_UNORM`).
-/// Small copies use `copy_nonoverlapping`; copies `>= 256 KiB` use non-temporal
-/// streaming instructions so large SHM frames do not thrash L2/L3 cache.
+/// Copies use `copy_nonoverlapping`, except those `>= 256 KiB` on AArch64, which
+/// stream so large SHM frames do not thrash L2/L3 cache.
 ///
 /// # Safety
 /// `source` must be readable and `destination` writable for `pixels * 4`
@@ -202,14 +135,6 @@ pub(super) unsafe fn copy_shm_native_8888(
             // SAFETY: caller validated non-overlapping `bytes >= 256 KiB` ranges.
             unsafe {
                 copy_non_temporal_aarch64(source, destination, bytes);
-            }
-            return;
-        }
-        #[cfg(target_arch = "x86_64")]
-        if bytes >= STREAMING_COPY_THRESHOLD_BYTES && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 checked at runtime; caller validated non-overlapping `bytes >= 256 KiB`.
-            unsafe {
-                copy_non_temporal_avx2(source, destination, bytes);
             }
             return;
         }

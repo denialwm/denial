@@ -106,7 +106,8 @@ unsafe fn copy_non_temporal(mut src: *const u8, mut dst: *mut u8, mut len: usize
     }
 }
 
-/// x86-64 AVX2 non-temporal streaming copy matching `shm_pixel_copy.rs`.
+/// x86-64 AVX2 non-temporal streaming copy. `shm_pixel_copy.rs` uses plain
+/// `memcpy` on x86-64 because this one measured slower.
 ///
 /// # Safety
 /// Caller verifies `is_x86_feature_detected!("avx2")`; `src` and `dst` cover `len >= 64` bytes.
