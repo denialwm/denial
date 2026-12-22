@@ -197,6 +197,7 @@ pub(super) struct ComputeWarmup {
     pub(super) slot: Arc<Mutex<vk::Pipeline>>,
     pub(super) layout: vk::PipelineLayout,
     pub(super) module: vk::ShaderModule,
+    pub(super) specialization_flags: Option<u32>,
     pub(super) label: &'static str,
 }
 
@@ -746,6 +747,7 @@ fn compile_thread(shared: &Shared, builder: &Builder) {
                         &task.slot,
                         task.layout,
                         task.module,
+                        task.specialization_flags,
                         task.label,
                     )
                 }))
@@ -1271,12 +1273,14 @@ mod tests {
                 slot: Arc::new(Mutex::new(vk::Pipeline::null())),
                 layout: vk::PipelineLayout::from_raw(10),
                 module: vk::ShaderModule::from_raw(11),
+                specialization_flags: Some(0),
                 label: "frost compute pipeline",
             },
             ComputeWarmup {
                 slot: Arc::new(Mutex::new(vk::Pipeline::null())),
                 layout: vk::PipelineLayout::from_raw(12),
                 module: vk::ShaderModule::from_raw(13),
+                specialization_flags: None,
                 label: "backdrop sample pipeline",
             },
         ];

@@ -6,8 +6,15 @@ precision highp int;
 // output + up to 12-texel apron on every side), runs the horizontal Gaussian blur
 // in LDS, then the vertical Gaussian blur and writes the final frost texels
 // directly to the storage image. Total LDS is ~9.4 KiB (< 16 KiB minimum).
+// Packed UNORM8 (4 bytes/texel) is kept over packHalf2x16 (8 bytes/texel) so
+// total LDS stays well below 16 KiB for maximum Adreno wave occupancy while
+// matching R8G8B8A8_UNORM frost storage precision.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Specialization constant 0: when != 0xffffffffu, locks pass.flags at pipeline
+// compile time so unused clamp/strip/opaque branches are dead-code eliminated.
+layout(constant_id = 0) const uint kFrostFlags = 0xffffffffu;
 
 layout(set = 0, binding = 0) uniform sampler2D source;
 layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dst;
@@ -49,120 +56,120 @@ shared uint tile_in[40][41];
 shared uint tile_h[40][17];
 shared float wx[13];
 shared float wy[13];
-
-mediump vec4 sampleDirect(vec2 uv) {
-  if ((pass.flags & 2u) != 0u &&
-      uv.x >= pass.strip.x && uv.y >= pass.strip.y &&
-      uv.x < pass.strip.z && uv.y < pass.strip.w) {
-    return textureLod(source, pass.strip_texel, 0.0);
-  }
-  if ((pass.flags & 1u) != 0u) {
-    uv = clamp(uv, pass.uv_limits.xy, pass.uv_limits.zw);
-  }
-  return textureLod(source, uv, 0.0);
-}
+shared float inv_wy_shared;
 
 mediump vec4 sampleDownsampled(ivec2 coord) {
+  const uint flags = (kFrostFlags == 0xffffffffu) ? pass.flags : kFrostFlags;
+  const bool do_clamp = (flags & 1u) != 0u;
+  const bool do_strip = (flags & 2u) != 0u;
+  const bool do_opaque = (flags & 4u) != 0u;
+
   const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
   const vec2 step = pass.tap_step;
-  if (pass.flags == 0u) {
+  const vec2 lo = pass.uv_limits.xy;
+  const vec2 hi = pass.uv_limits.zw;
+  mediump vec4 result;
+
+  if (!do_strip) {
     if (pass.taps.x == 1u && pass.taps.y == 1u) {
-      return textureLod(source, base, 0.0);
-    }
-    if (pass.taps.x == 2u && pass.taps.y == 2u) {
-      const float x1 = base.x + step.x;
-      const float y1 = base.y + step.y;
-      const mediump vec4 sum =
-          textureLod(source, base, 0.0) +
-          textureLod(source, vec2(x1, base.y), 0.0) +
-          textureLod(source, vec2(base.x, y1), 0.0) +
-          textureLod(source, vec2(x1, y1), 0.0);
-      return sum * 0.25;
-    }
-    if (pass.taps.x == 4u && pass.taps.y == 4u) {
-      const float x0 = base.x;
-      const float x1 = base.x + step.x;
-      const float x2 = base.x + step.x * 2.0;
-      const float x3 = base.x + step.x * 3.0;
-      const float y0 = base.y;
-      const float y1 = base.y + step.y;
-      const float y2 = base.y + step.y * 2.0;
-      const float y3 = base.y + step.y * 3.0;
+      const vec2 uv = do_clamp ? clamp(base, lo, hi) : base;
+      result = textureLod(source, uv, 0.0);
+    } else if (pass.taps.x == 2u && pass.taps.y == 2u) {
+      vec2 xs = vec2(base.x, base.x + step.x);
+      vec2 ys = vec2(base.y, base.y + step.y);
+      if (do_clamp) {
+        xs = clamp(xs, lo.xx, hi.xx);
+        ys = clamp(ys, lo.yy, hi.yy);
+      }
+      result = (textureLod(source, vec2(xs.x, ys.x), 0.0) +
+                textureLod(source, vec2(xs.y, ys.x), 0.0) +
+                textureLod(source, vec2(xs.x, ys.y), 0.0) +
+                textureLod(source, vec2(xs.y, ys.y), 0.0)) *
+               0.25;
+    } else if (pass.taps.x == 4u && pass.taps.y == 4u) {
+      vec4 xs = base.x + step.x * vec4(0.0, 1.0, 2.0, 3.0);
+      vec4 ys = base.y + step.y * vec4(0.0, 1.0, 2.0, 3.0);
+      if (do_clamp) {
+        xs = clamp(xs, vec4(lo.x), vec4(hi.x));
+        ys = clamp(ys, vec4(lo.y), vec4(hi.y));
+      }
       const mediump vec4 r0 =
-          textureLod(source, vec2(x0, y0), 0.0) +
-          textureLod(source, vec2(x1, y0), 0.0) +
-          textureLod(source, vec2(x2, y0), 0.0) +
-          textureLod(source, vec2(x3, y0), 0.0);
+          textureLod(source, vec2(xs.x, ys.x), 0.0) +
+          textureLod(source, vec2(xs.y, ys.x), 0.0) +
+          textureLod(source, vec2(xs.z, ys.x), 0.0) +
+          textureLod(source, vec2(xs.w, ys.x), 0.0);
       const mediump vec4 r1 =
-          textureLod(source, vec2(x0, y1), 0.0) +
-          textureLod(source, vec2(x1, y1), 0.0) +
-          textureLod(source, vec2(x2, y1), 0.0) +
-          textureLod(source, vec2(x3, y1), 0.0);
+          textureLod(source, vec2(xs.x, ys.y), 0.0) +
+          textureLod(source, vec2(xs.y, ys.y), 0.0) +
+          textureLod(source, vec2(xs.z, ys.y), 0.0) +
+          textureLod(source, vec2(xs.w, ys.y), 0.0);
       const mediump vec4 r2 =
-          textureLod(source, vec2(x0, y2), 0.0) +
-          textureLod(source, vec2(x1, y2), 0.0) +
-          textureLod(source, vec2(x2, y2), 0.0) +
-          textureLod(source, vec2(x3, y2), 0.0);
+          textureLod(source, vec2(xs.x, ys.z), 0.0) +
+          textureLod(source, vec2(xs.y, ys.z), 0.0) +
+          textureLod(source, vec2(xs.z, ys.z), 0.0) +
+          textureLod(source, vec2(xs.w, ys.z), 0.0);
       const mediump vec4 r3 =
-          textureLod(source, vec2(x0, y3), 0.0) +
-          textureLod(source, vec2(x1, y3), 0.0) +
-          textureLod(source, vec2(x2, y3), 0.0) +
-          textureLod(source, vec2(x3, y3), 0.0);
-      return (r0 + r1 + r2 + r3) * 0.0625;
+          textureLod(source, vec2(xs.x, ys.w), 0.0) +
+          textureLod(source, vec2(xs.y, ys.w), 0.0) +
+          textureLod(source, vec2(xs.z, ys.w), 0.0) +
+          textureLod(source, vec2(xs.w, ys.w), 0.0);
+      result = ((r0 + r1) + (r2 + r3)) * 0.0625;
+    } else {
+      mediump vec4 sum = vec4(0.0);
+      for (uint iy = 0u; iy < pass.taps.y; ++iy) {
+        float v = base.y + float(iy) * step.y;
+        if (do_clamp) {
+          v = clamp(v, lo.y, hi.y);
+        }
+        for (uint ix = 0u; ix < pass.taps.x; ++ix) {
+          float u = base.x + float(ix) * step.x;
+          if (do_clamp) {
+            u = clamp(u, lo.x, hi.x);
+          }
+          sum += textureLod(source, vec2(u, v), 0.0);
+        }
+      }
+      const mediump float inv_count = pass.inv_count;
+      result = sum * inv_count;
     }
+  } else {
     mediump vec4 sum = vec4(0.0);
     for (uint iy = 0u; iy < pass.taps.y; ++iy) {
       const float v = base.y + float(iy) * step.y;
+      const bool row_in_strip = (v >= pass.strip.y && v < pass.strip.w);
+      const float vc = do_clamp ? clamp(v, lo.y, hi.y) : v;
       for (uint ix = 0u; ix < pass.taps.x; ++ix) {
-        sum += textureLod(source, vec2(base.x + float(ix) * step.x, v), 0.0);
+        const float u = base.x + float(ix) * step.x;
+        if (row_in_strip && u >= pass.strip.x && u < pass.strip.z) {
+          sum += textureLod(source, pass.strip_texel, 0.0);
+        } else {
+          const float uc = do_clamp ? clamp(u, lo.x, hi.x) : u;
+          sum += textureLod(source, vec2(uc, vc), 0.0);
+        }
       }
     }
     const mediump float inv_count = pass.inv_count;
-    return sum * inv_count;
+    result = sum * inv_count;
   }
-  mediump vec4 sum = vec4(0.0);
-  for (uint iy = 0u; iy < pass.taps.y; ++iy) {
-    const float v = base.y + float(iy) * step.y;
-    for (uint ix = 0u; ix < pass.taps.x; ++ix) {
-      sum += sampleDirect(vec2(base.x + float(ix) * step.x, v));
-    }
-  }
-  const mediump float inv_count = pass.inv_count;
-  mediump vec4 result = sum * inv_count;
-  if ((pass.flags & 4u) != 0u) {
+
+  if (do_opaque) {
     result.a = 1.0;
   }
   return result;
 }
 
 void main() {
-  // Compute normalized discrete Gaussian weights once per workgroup (exact f32).
-  if (gl_LocalInvocationIndex == 0u) {
+  // Compute unnormalized discrete Gaussian weights in parallel across
+  // invocations 0..=rx (X) and 16..=16+ry (Y), eliminating two serial exp()
+  // loops without introducing an extra workgroup barrier.
+  const uint lid = gl_LocalInvocationIndex;
+  if (lid <= pass.rx) {
     const float falloff_x = -0.5 / (pass.sigma_x * pass.sigma_x);
-    float total_x = 1.0;
-    wx[0] = 1.0;
-    for (uint k = 1u; k <= pass.rx; ++k) {
-      const float w = exp(float(k * k) * falloff_x);
-      wx[k] = w;
-      total_x += 2.0 * w;
-    }
-    const float inv_x = 1.0 / total_x;
-    for (uint k = 0u; k <= pass.rx; ++k) {
-      wx[k] *= inv_x;
-    }
-  } else if (gl_LocalInvocationIndex == 1u) {
+    wx[lid] = (lid == 0u) ? 1.0 : exp(float(lid * lid) * falloff_x);
+  } else if (lid >= 16u && lid <= 16u + pass.ry) {
+    const uint k = lid - 16u;
     const float falloff_y = -0.5 / (pass.sigma_y * pass.sigma_y);
-    float total_y = 1.0;
-    wy[0] = 1.0;
-    for (uint k = 1u; k <= pass.ry; ++k) {
-      const float w = exp(float(k * k) * falloff_y);
-      wy[k] = w;
-      total_y += 2.0 * w;
-    }
-    const float inv_y = 1.0 / total_y;
-    for (uint k = 0u; k <= pass.ry; ++k) {
-      wy[k] *= inv_y;
-    }
+    wy[k] = (k == 0u) ? 1.0 : exp(float(k * k) * falloff_y);
   }
 
   const ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 16;
@@ -196,20 +203,34 @@ void main() {
   memoryBarrierShared();
   barrier();
 
+  // Compute Y normalization factor once during Stage 2 so it is ready after
+  // Stage 2's existing barrier with zero extra synchronization.
+  if (lid == 0u) {
+    float total_y = 1.0;
+    for (int k = 1; k <= ry; ++k) {
+      total_y += 2.0 * wy[k];
+    }
+    inv_wy_shared = 1.0 / total_y;
+  }
+
   // Stage 2: horizontal Gaussian blur into active rows of tile_h.
-  const mediump float wx0 = wx[0];
+  float total_x = 1.0;
+  for (int k = 1; k <= rx; ++k) {
+    total_x += 2.0 * wx[k];
+  }
+  const mediump float inv_wx = 1.0 / total_x;
   for (int oy = 0; oy < 40; oy += 16) {
     const int ty = ly + oy;
     if (ty < min_ty || ty >= max_ty) {
       continue;
     }
-    mediump vec4 acc = unpackUnorm4x8(tile_in[ty][lx + 12]) * wx0;
+    mediump vec4 acc = unpackUnorm4x8(tile_in[ty][lx + 12]);
     for (int k = 1; k <= rx; ++k) {
       const mediump float w = wx[k];
       acc += (unpackUnorm4x8(tile_in[ty][lx + 12 - k]) +
               unpackUnorm4x8(tile_in[ty][lx + 12 + k])) * w;
     }
-    tile_h[ty][lx] = packUnorm4x8(acc);
+    tile_h[ty][lx] = packUnorm4x8(acc * inv_wx);
   }
   memoryBarrierShared();
   barrier();
@@ -217,13 +238,13 @@ void main() {
   // Stage 3: vertical Gaussian blur and direct store to frost.tile.
   const ivec2 out_coord = wg_origin + ivec2(lx, ly);
   if (out_coord.x < int(pass.out_size.x) && out_coord.y < int(pass.out_size.y)) {
-    const mediump float wy0 = wy[0];
-    mediump vec4 acc = unpackUnorm4x8(tile_h[ly + 12][lx]) * wy0;
+    const mediump float inv_wy = inv_wy_shared;
+    mediump vec4 acc = unpackUnorm4x8(tile_h[ly + 12][lx]);
     for (int k = 1; k <= ry; ++k) {
       const mediump float w = wy[k];
       acc += (unpackUnorm4x8(tile_h[ly + 12 - k][lx]) +
               unpackUnorm4x8(tile_h[ly + 12 + k][lx])) * w;
     }
-    imageStore(dst, out_coord, acc);
+    imageStore(dst, out_coord, acc * inv_wy);
   }
 }

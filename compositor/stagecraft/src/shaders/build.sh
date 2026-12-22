@@ -22,9 +22,10 @@ glslc -O --target-env=vulkan1.3 -DSINGLE_DRAW -DLAYERED compose.frag -o compose_
 for shader in window_glass.vert window_glass.frag; do
   glslc -O --target-env=vulkan1.3 -DLAYERED "$shader" -o "${shader%.*}_layered.${shader##*.}.spv"
 done
-# Compute frost shaders (fused blur, zero-apron downsample, and stacked frost chaining).
+# Compute frost shaders (fused blur, zero-apron downsample, subgroup downsample, and stacked frost chaining).
 glslc -O --target-env=vulkan1.3 frost_fused.comp -o frost_fused.comp.spv
 glslc -O --target-env=vulkan1.3 frost_downsample.comp -o frost_downsample.comp.spv
+glslc -O --target-env=vulkan1.3 frost_downsample_subgroup.comp -o frost_downsample_subgroup.comp.spv
 glslc -O --target-env=vulkan1.3 frost_chain.comp -o frost_chain.comp.spv
 # Backdrop samples for the shell (`backdrop_sample.rs`).
 glslc -O --target-env=vulkan1.3 backdrop_sample.comp -o backdrop_sample.comp.spv
