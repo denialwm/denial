@@ -249,17 +249,24 @@ pub(super) fn path_inscribed_interior(
 /// clips live in their own buffer, and each draw or glass record names its
 /// run of them with a `ClipSpan`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ClipRecord {
-    m0: [f32; 4],
-    m1: [f32; 4],
-    m2: [f32; 4],
-    rect: [f32; 4],
-    radii_top: [f32; 4],
-    radii_bottom: [f32; 4],
+    pub(super) m0: [f32; 4],
+    pub(super) m1: [f32; 4],
+    pub(super) m2: [f32; 4],
+    pub(super) rect: [f32; 4],
+    pub(super) radii_top: [f32; 4],
+    pub(super) radii_bottom: [f32; 4],
     /// A path clip: its first edge, edge count, 1 for even-odd, 1 for a
     /// path. Zeros for a rectangle.
-    path: [u32; 4],
+    pub(super) path: [u32; 4],
+}
+
+impl PartialEq for ClipRecord {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        crate::quad_clip_simd::clip_record_eq(self, other)
+    }
 }
 
 /// Inverts an axis-aligned upright or quarter-turn 2x3 affine transform
@@ -422,24 +429,9 @@ impl ClipRecord {
 
     /// When this clip's transform is axis-aligned with positive scale, returns
     /// `(scene_rect, inv_sx, inv_sy)` mapping clip-space bounds to scene space.
+    #[inline(always)]
     fn axis_aligned_scene_space(&self) -> Option<([f32; 4], f32, f32)> {
-        if self.m2 != [0.0, 0.0, 1.0, 0.0]
-            || self.m0[1] != 0.0
-            || self.m1[0] != 0.0
-            || self.m0[0] <= 0.0
-            || self.m1[1] <= 0.0
-        {
-            return None;
-        }
-        let inv_sx = 1.0 / self.m0[0];
-        let inv_sy = 1.0 / self.m1[1];
-        let sr = [
-            (self.rect[0] - self.m0[2]) * inv_sx,
-            (self.rect[1] - self.m1[2]) * inv_sy,
-            (self.rect[2] - self.m0[2]) * inv_sx,
-            (self.rect[3] - self.m1[2]) * inv_sy,
-        ];
-        Some((sr, inv_sx, inv_sy))
+        crate::quad_clip_simd::clip_axis_aligned_scene_space(self)
     }
 
     /// Composes `self` with `scene_from_target` when the result is an affine
@@ -472,8 +464,9 @@ impl ClipRecord {
         Some(TargetClipTransform { r0, r1 })
     }
 
+    #[inline(always)]
     fn is_hard(&self) -> bool {
-        self.radii_top == [0.0; 4] && self.radii_bottom == [0.0; 4]
+        crate::quad_clip_simd::clip_radii_zero(&self.radii_top, &self.radii_bottom)
     }
 
     /// Maximum corner radius along each side: `[left, top, right, bottom]`.
@@ -526,6 +519,47 @@ impl ClipRecord {
         self.path[3] == 0 && self.axis_aligned_scene_space().is_some()
     }
 
+    /// Short-circuiting check whether `quad` lies strictly inside any of the
+    /// three corner-free inscribed bars of this rounded rectangle.
+    #[inline]
+    fn quad_inside_inscribed_bars(
+        &self,
+        quad: [f32; 4],
+        r: [f32; 4],
+        sx: f32,
+        sy: f32,
+        margin: f32,
+    ) -> bool {
+        let [left_r, top_r, right_r, bot_r] = self.side_radii();
+        let [ql, qt, qr, qb] = quad;
+        let contains = |l: f32, t: f32, ri: f32, b: f32| {
+            ri > l && b > t && ql >= l && qt >= t && qr <= ri && qb <= b
+        };
+        if contains(
+            r[0] + margin,
+            r[1] + top_r * sy + margin,
+            r[2] - margin,
+            r[3] - bot_r * sy - margin,
+        ) {
+            return true;
+        }
+        if contains(
+            r[0] + left_r * sx + margin,
+            r[1] + margin,
+            r[2] - right_r * sx - margin,
+            r[3] - margin,
+        ) {
+            return true;
+        }
+        const DIAG_INSET: f32 = 0.293;
+        contains(
+            r[0] + left_r * sx * DIAG_INSET + margin,
+            r[1] + top_r * sy * DIAG_INSET + margin,
+            r[2] - right_r * sx * DIAG_INSET - margin,
+            r[3] - bot_r * sy * DIAG_INSET - margin,
+        )
+    }
+
     /// True when this axis-aligned rect or rounded-rect clip strictly contains
     /// `scene_quad` (with a 2-unit AA/derivative margin), making the clip a
     /// guaranteed no-op (`clipCoverage == 1.0`) across the entire quad.
@@ -536,11 +570,8 @@ impl ClipRecord {
         let Some((sr, inv_sx, inv_sy)) = self.axis_aligned_scene_space() else {
             return false;
         };
-        let [ql, qt, qr, qb] = scene_quad;
         let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
-        self.inscribed_bars(sr, inv_sx, inv_sy, pad)
-            .into_iter()
-            .any(|bar| bar[2] > bar[0] && bar[3] > bar[1] && ql >= bar[0] && qt >= bar[1] && qr <= bar[2] && qb <= bar[3])
+        self.quad_inside_inscribed_bars(scene_quad, sr, inv_sx, inv_sy, pad)
     }
 
     /// Splits a large unrotated zero-radii solid `rect` clipped by this single
@@ -633,7 +664,7 @@ impl ClipRecord {
     pub(super) fn fold_quad_with_inscribed(
         &self,
         quad: &mut [f32; 4],
-        mut uv_rect: Option<&mut [f32; 4]>,
+        uv_rect: Option<&mut [f32; 4]>,
         edges: &[[f32; 4]],
         precomputed_inscribed: Option<Option<[f32; 4]>>,
     ) -> ClipFold {
@@ -681,26 +712,16 @@ impl ClipRecord {
         // either corner-free cross bar, else tighten quad bounds and keep.
         let eps = 2.0 * inv_sx.max(inv_sy);
         let padded = [sr[0] - eps, sr[1] - eps, sr[2] + eps, sr[3] + eps];
-        if intersect(*quad, padded).is_none() {
+        let Some(next) = intersect(*quad, padded) else {
             return ClipFold::Culled;
-        }
-        if self
-            .inscribed_bars(sr, inv_sx, inv_sy, eps)
-            .into_iter()
-            .any(|bar| {
-                bar[2] > bar[0]
-                    && bar[3] > bar[1]
-                    && quad[0] >= bar[0]
-                    && quad[1] >= bar[1]
-                    && quad[2] <= bar[2]
-                    && quad[3] <= bar[3]
-            })
-        {
+        };
+        if self.quad_inside_inscribed_bars(*quad, sr, inv_sx, inv_sy, eps) {
             return ClipFold::Drop;
         }
-        if !clamp_to(quad, uv_rect.as_deref_mut(), padded) {
-            return ClipFold::Culled;
+        if let Some(uv) = uv_rect {
+            *uv = remap_uv(*quad, *uv, next);
         }
+        *quad = next;
         ClipFold::Keep
     }
 }
@@ -766,7 +787,11 @@ pub(super) fn intern_clip_records(
         return ClipSpan::default();
     }
     let previous = last.first as usize..(last.first + last.count) as usize;
-    if last.count as usize == clips.len() && records.get(previous) == Some(clips) {
+    if last.count as usize == clips.len()
+        && records
+            .get(previous)
+            .is_some_and(|prev| crate::quad_clip_simd::clip_records_eq(prev, clips))
+    {
         return last;
     }
     let first = records.len() as u32;
@@ -791,7 +816,9 @@ pub(super) fn intern_clips(
     let first = records.len();
     records.extend(clips.iter().map(clip_record));
     let previous = last.first as usize..(last.first + last.count) as usize;
-    if last.count as usize == clips.len() && records[previous.clone()] == records[first..] {
+    if last.count as usize == clips.len()
+        && crate::quad_clip_simd::clip_records_eq(&records[previous], &records[first..])
+    {
         records.truncate(first);
         return last;
     }
@@ -2253,37 +2280,9 @@ pub(super) fn target_pixels(
 
 /// The bounds of `rect` (left, top, right, bottom) mapped through `m`; None
 /// when a corner lands behind the eye or at infinity.
+#[inline(always)]
 pub(super) fn map_bounds(m: &Matrix3, rect: [f64; 4]) -> Option<[f64; 4]> {
-    let m = m.0.map(f64::from);
-    let mut bounds = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    for (x, y) in [
-        (rect[0], rect[1]),
-        (rect[2], rect[1]),
-        (rect[2], rect[3]),
-        (rect[0], rect[3]),
-    ] {
-        let w = m[6] * x + m[7] * y + m[8];
-        if !(w > 0.0) {
-            return None;
-        }
-        let tx = (m[0] * x + m[1] * y + m[2]) / w;
-        let ty = (m[3] * x + m[4] * y + m[5]) / w;
-        bounds = [
-            bounds[0].min(tx),
-            bounds[1].min(ty),
-            bounds[2].max(tx),
-            bounds[3].max(ty),
-        ];
-    }
-    bounds
-        .iter()
-        .all(|value| value.is_finite())
-        .then_some(bounds)
+    crate::quad_clip_simd::map_bounds(m, rect)
 }
 
 /// Whether a pixel rectangle (left, top, right, bottom) holds no pixel.

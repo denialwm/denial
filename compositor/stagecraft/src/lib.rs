@@ -100,6 +100,9 @@ mod memory_ledger;
 mod pipeline_store;
 #[path = "plane_candidates.rs"]
 pub mod plane_candidates;
+#[doc(hidden)]
+#[path = "quad_clip_simd.rs"]
+pub mod quad_clip_simd;
 #[path = "record.rs"]
 mod record;
 #[path = "rotation.rs"]
@@ -5251,43 +5254,16 @@ fn is_axis_aligned(m: &Matrix3) -> bool {
 
 /// Maps a scene-space quad `[l, t, r, b]` through an affine `output_from_scene`
 /// matrix to target-pixel bounds `(float_bounds, rounded_out_int_bounds)`.
+#[inline(always)]
 fn scene_quad_to_target(m: &Matrix3, q: [f32; 4]) -> ([f32; 4], [i32; 4]) {
-    let m = m.0;
-    let pt = |x: f32, y: f32| (m[0] * x + m[1] * y + m[2], m[3] * x + m[4] * y + m[5]);
-    let c0 = pt(q[0], q[1]);
-    let c1 = pt(q[2], q[1]);
-    let c2 = pt(q[0], q[3]);
-    let c3 = pt(q[2], q[3]);
-    let bf = [
-        c0.0.min(c1.0).min(c2.0).min(c3.0),
-        c0.1.min(c1.1).min(c2.1).min(c3.1),
-        c0.0.max(c1.0).max(c2.0).max(c3.0),
-        c0.1.max(c1.1).max(c2.1).max(c3.1),
-    ];
-    let bi = [
-        bf[0].floor() as i32,
-        bf[1].floor() as i32,
-        bf[2].ceil() as i32,
-        bf[3].ceil() as i32,
-    ];
-    (bf, bi)
+    quad_clip_simd::scene_quad_to_target(m, q)
 }
 
 /// Target-pixel rectangle strictly covered by an axis-aligned scene-space rect
 /// (`ceil` inside left/top, `floor` inside right/bottom), clamped to `target`.
+#[inline(always)]
 fn scene_rect_inner_cover(m: &Matrix3, r: [f32; 4], target: [i32; 4]) -> [i32; 4] {
-    let m = m.0;
-    let r0 = (m[0] * r[0] + m[1] * r[1] + m[2], m[3] * r[0] + m[4] * r[1] + m[5]);
-    let r1 = (m[0] * r[2] + m[1] * r[3] + m[2], m[3] * r[2] + m[4] * r[3] + m[5]);
-    record::pixels_intersect(
-        [
-            r0.0.min(r1.0).ceil() as i32,
-            r0.1.min(r1.1).ceil() as i32,
-            r0.0.max(r1.0).floor() as i32,
-            r0.1.max(r1.1).floor() as i32,
-        ],
-        target,
-    )
+    quad_clip_simd::scene_rect_inner_cover(m, r, target)
 }
 
 /// What each step drew so far in `resolve_frosts`, in paint order: its
@@ -8334,7 +8310,7 @@ fn fold_clip_slice(
     mut uv_rect: Option<&mut [f32; 4]>,
     kept: &mut Vec<ClipRecord>,
 ) -> bool {
-    for (i, &cl) in clips.iter().enumerate() {
+    for (i, cl) in clips.iter().enumerate() {
         let fold = match inscribed {
             Some(pre) => cl.fold_quad_with_inscribed(
                 quad,
@@ -8347,7 +8323,7 @@ fn fold_clip_slice(
         match fold {
             record::ClipFold::Culled => return false,
             record::ClipFold::Drop => {}
-            record::ClipFold::Keep => kept.push(cl),
+            record::ClipFold::Keep => kept.push(*cl),
         }
     }
     true
