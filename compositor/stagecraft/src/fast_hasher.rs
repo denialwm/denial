@@ -634,9 +634,10 @@ mod aarch64_aes {
                 l3 = aes_round(l3, load16(tail.add(48)));
             }
 
-            let p0 = aes_round(l0, l1);
-            let p1 = aes_round(l2, veorq_u8(l3, vlen));
-            veorq_u8(p0, p1)
+            let p0 = aes_round(l0, k1);
+            let p1 = aes_round(veorq_u8(p0, l1), k2);
+            let p2 = aes_round(veorq_u8(p1, l2), veorq_u8(k3, vlen));
+            veorq_u8(p2, l3)
         }
     }
 
@@ -667,9 +668,10 @@ mod aarch64_aes {
             let l1 = aes_round(l1, load16(tail.add(16)));
             let l2 = aes_round(l2, load16(tail.add(32)));
             let l3 = aes_round(l3, veorq_u8(load16(tail.add(48)), vlen));
-            let p0 = aes_round(l0, l1);
-            let p1 = aes_round(l2, l3);
-            veorq_u8(p0, p1)
+            let p0 = aes_round(l0, k1);
+            let p1 = aes_round(veorq_u8(p0, l1), k2);
+            let p2 = aes_round(veorq_u8(p1, l2), k3);
+            veorq_u8(p2, l3)
         }
     }
 
@@ -696,17 +698,22 @@ mod aarch64_aes {
                 let l1 = aes_round(veorq_u8(v0, k1), load16(ptr.add(16)));
                 let l2 = aes_round(veorq_u8(v0, k2), load16(ptr.add(32)));
                 let l3 = aes_round(veorq_u8(v0, k3), veorq_u8(load16(ptr.add(len - 16)), vlen));
-                veorq_u8(veorq_u8(l0, l1), veorq_u8(l2, l3))
+                let p0 = aes_round(l0, k1);
+                let p1 = aes_round(veorq_u8(p0, l1), k2);
+                let p2 = aes_round(veorq_u8(p1, l2), k3);
+                veorq_u8(p2, l3)
             } else if len > 32 {
                 let k2 = load_key(&AES_K2);
                 let l0 = aes_round(v0, load16(ptr));
                 let l1 = aes_round(veorq_u8(v0, k1), load16(ptr.add(16)));
                 let l2 = aes_round(veorq_u8(v0, k2), veorq_u8(load16(ptr.add(len - 16)), vlen));
-                veorq_u8(veorq_u8(l0, l1), l2)
+                let p0 = aes_round(l0, k1);
+                let p1 = aes_round(veorq_u8(p0, l1), k2);
+                veorq_u8(p1, l2)
             } else {
                 let l0 = aes_round(v0, load16(ptr));
                 let l1 = aes_round(veorq_u8(v0, k1), veorq_u8(load16(ptr.add(16)), vlen));
-                veorq_u8(l0, l1)
+                veorq_u8(aes_round(l0, k1), l1)
             }
         }
     }
