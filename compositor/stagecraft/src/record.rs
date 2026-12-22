@@ -77,65 +77,9 @@ fn clip_features(clips: &[ClipRecord], first: u32, count: u32) -> u32 {
 
 /// Exact ray-crossing point-in-polygon test matching `clip_coverage.glsl`'s
 /// `pathCoverage` (half-open vertical span, nonzero or even-odd fill rule).
+#[cfg(test)]
 fn point_in_path(edges: &[[f32; 4]], even_odd: bool, px: f32, py: f32) -> bool {
-    let mut winding = 0i32;
-    for &[x0, y0, x1, y1] in edges {
-        if (y0 <= py) != (y1 <= py) {
-            let up = y1 > y0;
-            let lhs = (py - y0) * (x1 - x0);
-            let rhs = (px - x0) * (y1 - y0);
-            if if up { lhs > rhs } else { lhs < rhs } {
-                winding += if up { 1 } else { -1 };
-            }
-        }
-    }
-    if even_odd {
-        (winding & 1) != 0
-    } else {
-        winding != 0
-    }
-}
-
-/// Exact Liang-Barsky test: true if closed segment `(x0, y0)-(x1, y1)` touches
-/// or intersects closed axis-aligned rectangle `[rx0, ry0, rx1, ry1]`.
-fn segment_intersects_aabb([x0, y0, x1, y1]: [f32; 4], [rx0, ry0, rx1, ry1]: [f32; 4]) -> bool {
-    if x0.max(x1) < rx0 || x0.min(x1) > rx1 || y0.max(y1) < ry0 || y0.min(y1) > ry1 {
-        return false;
-    }
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let mut t0 = 0.0f32;
-    let mut t1 = 1.0f32;
-    for (p, q) in [
-        (-dx, x0 - rx0),
-        (dx, rx1 - x0),
-        (-dy, y0 - ry0),
-        (dy, ry1 - y0),
-    ] {
-        if p.abs() <= 1e-12 {
-            if q < 0.0 {
-                return false;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return false;
-                }
-                if r > t0 {
-                    t0 = r;
-                }
-            } else {
-                if r < t0 {
-                    return false;
-                }
-                if r < t1 {
-                    t1 = r;
-                }
-            }
-        }
-    }
-    t0 <= t1
+    crate::path_simd::point_in_path_scalar(edges, even_odd, px, py)
 }
 
 /// Computes a provably sound axis-aligned rectangle strictly inside a polygon
@@ -147,102 +91,14 @@ fn segment_intersects_aabb([x0, y0, x1, y1]: [f32; 4], [rx0, ry0, rx1, ry1]: [f3
 /// Requires `edges.len() >= 5` so trivial 4-edge box paths used by reference
 /// tests are left untouched while wavy reveal/liquid polygons (15-64 edges)
 /// expose their large flat interiors to zero-SSBO fast paths.
+#[inline(always)]
 pub(super) fn path_inscribed_interior(
     bounds: [f32; 4],
     edges: &[[f32; 4]],
     even_odd: bool,
     pad: f32,
 ) -> Option<[f32; 4]> {
-    if edges.len() < 5 || edges.len() > 256 {
-        return None;
-    }
-    let [bx0, by0, bx1, by1] = bounds;
-    if bx1 - bx0 <= 2.0 * pad + 2.0 || by1 - by0 <= 2.0 * pad + 2.0 {
-        return None;
-    }
-
-    // Collect Y-intervals of all non-vertical edges; any gap between merged
-    // intervals is free of horizontal/wavy boundary segments.
-    // `edges.len() <= 256` is enforced above, so stack buffers avoid all heap
-    // allocation on every path clip.
-    let mut y_spans = [(0.0f32, 0.0f32); 256];
-    let mut y_len = 0usize;
-    for &[x0, y0, x1, y1] in edges {
-        if (x1 - x0).abs() > 1e-3 {
-            y_spans[y_len] = (y0.min(y1), y0.max(y1));
-            y_len += 1;
-        }
-    }
-    let y_spans = &mut y_spans[..y_len];
-    y_spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut best_y = (0.0f32, 0.0f32);
-    let mut cur_max = by0;
-    for &(s0, s1) in y_spans.iter() {
-        if s0 > cur_max && (s0 - cur_max) > (best_y.1 - best_y.0) {
-            best_y = (cur_max, s0);
-        }
-        cur_max = cur_max.max(s1);
-    }
-    if by1 > cur_max && (by1 - cur_max) > (best_y.1 - best_y.0) {
-        best_y = (cur_max, by1);
-    }
-    let (gy0, gy1) = best_y;
-    if gy1 - gy0 <= 2.0 * pad + 2.0 {
-        return None;
-    }
-
-    // Intersect all edges with the midpoint scanline of the widest Y-gap and
-    // pick the widest interior X-span.
-    let y_mid = 0.5 * (gy0 + gy1);
-    let mut xs = [0.0f32; 256];
-    let mut x_len = 0usize;
-    for &[x0, y0, x1, y1] in edges {
-        if (y0 <= y_mid) != (y1 <= y_mid) {
-            let x = x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0);
-            xs[x_len] = x;
-            x_len += 1;
-        }
-    }
-    if x_len < 2 {
-        return None;
-    }
-    let xs = &mut xs[..x_len];
-    xs.sort_unstable_by(|a, b| a.total_cmp(b));
-
-    let mut best_x = (0.0f32, 0.0f32);
-    for pair in xs.windows(2) {
-        let (xa, xb) = (pair[0], pair[1]);
-        if xb - xa > best_x.1 - best_x.0 && point_in_path(edges, even_odd, 0.5 * (xa + xb), y_mid) {
-            best_x = (xa, xb);
-        }
-    }
-    let rx0 = best_x.0 + pad;
-    let ry0 = gy0 + pad;
-    let rx1 = best_x.1 - pad;
-    let ry1 = gy1 - pad;
-    if rx1 <= rx0 + 1.0 || ry1 <= ry0 + 1.0 {
-        return None;
-    }
-
-    // Soundness proof: verify no edge intersects the AA-expanded box and the
-    // center point is strictly inside the polygon.
-    let verify_margin = 0.6f32;
-    let verify = [
-        rx0 - verify_margin,
-        ry0 - verify_margin,
-        rx1 + verify_margin,
-        ry1 + verify_margin,
-    ];
-    for &e in edges {
-        if segment_intersects_aabb(e, verify) {
-            return None;
-        }
-    }
-    if !point_in_path(edges, even_odd, 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)) {
-        return None;
-    }
-    Some([rx0, ry0, rx1, ry1])
+    crate::path_simd::path_inscribed_interior(bounds, edges, even_odd, pad)
 }
 
 /// One clip; std430 layout of `Clip` in `shaders/clip.glsl`. A frame's
@@ -5215,6 +5071,10 @@ pub mod bench_support {
     };
 
     pub use crate::fast_hasher::{FastHasher, LegacyWymixHasher};
+    pub use crate::path_simd::{
+        path_inscribed_interior, path_inscribed_interior_scalar, point_in_path_scalar,
+        segment_intersects_aabb_scalar, simd_backend_name,
+    };
 
     use super::{
         ClipHashCache, ClipRecord, ClipSpan, Draw, Glass, GradStop, SHAPE_KIND_PATH,
