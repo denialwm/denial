@@ -197,6 +197,7 @@ impl PartialEq for DirectImage {
 // SAFETY: `DirectImage` pointers are only read synchronously during `stage` on
 // the raster thread while the engine's scene arrays are alive.
 unsafe impl Send for DirectImage {}
+// SAFETY: `DirectImage` is read-only during synchronous `stage` callbacks.
 unsafe impl Sync for DirectImage {}
 
 #[repr(C)]
@@ -409,7 +410,11 @@ impl Matrix3 {
         if !determinant.is_finite() || determinant == 0.0 {
             return None;
         }
-        let inverse = cofactor.map(|value| value / determinant);
+        let inv_det = 1.0 / determinant;
+        if !inv_det.is_finite() {
+            return None;
+        }
+        let inverse = cofactor.map(|value| value * inv_det);
         inverse
             .iter()
             .all(|value| value.is_finite())
@@ -692,15 +697,282 @@ pub struct Scene {
     pub direct_steps: Vec<DirectStep>,
 }
 
+/// Zero-copy borrowed view of one `ENTRY_DIRECT` slice's arrays, valid while
+/// the underlying [`SceneSource`] or [`Scene`] is borrowed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorrowedDirectSlice<'a> {
+    pub shapes: &'a [DirectShape],
+    pub grad_stops: &'a [DirectGradStop],
+    pub clips: &'a [DirectClip],
+    pub edges: &'a [[f32; 4]],
+    pub tex_quads: &'a [DirectTexQuad],
+    pub images: &'a [DirectImage],
+    pub steps: &'a [DirectStep],
+}
+
+/// One entry of a [`BorrowedScene`], borrowing bulk `Slice` blits and `Direct`
+/// arrays directly from the engine's `RawScene` without copying.
+#[derive(Clone, Copy, Debug)]
+pub enum BorrowedSceneEntry<'a> {
+    Slice {
+        key: SliceKey,
+        bottom_up: bool,
+        storage_width: u32,
+        storage_height: u32,
+        linear: bool,
+        opacity: f32,
+        blits: &'a [SliceBlit],
+    },
+    Texture {
+        texture_id: i64,
+        bounds: &'a Rect,
+        local: &'a EntryLocal,
+    },
+    Window {
+        texture_id: i64,
+        texture_bounds: &'a Rect,
+        texture_transform: &'a Matrix3,
+        surface_opacity: f32,
+        style: &'a WindowStyle,
+        backdrop: Option<&'a Material>,
+        local: &'a EntryLocal,
+    },
+    MaterialBegin {
+        material: &'a Material,
+        local: &'a EntryLocal,
+    },
+    MaterialEnd,
+    Direct(BorrowedDirectSlice<'a>),
+}
+
+enum BorrowedEntryMeta {
+    Slice {
+        key: SliceKey,
+        bottom_up: bool,
+        storage_width: u32,
+        storage_height: u32,
+        linear: bool,
+        opacity: f32,
+        entry_idx: usize,
+    },
+    Texture {
+        texture_id: i64,
+        bounds: Rect,
+        local: EntryLocal,
+    },
+    Window {
+        texture_id: i64,
+        texture_bounds: Rect,
+        texture_transform: Matrix3,
+        surface_opacity: f32,
+        style: WindowStyle,
+        backdrop: Option<Material>,
+        local: EntryLocal,
+    },
+    MaterialBegin {
+        material: Material,
+        local: EntryLocal,
+    },
+    MaterialEnd,
+    Direct {
+        entry_idx: usize,
+    },
+}
+
+/// Reusable scratch storage for [`SceneSource::borrow`]. Keeps only per-entry
+/// metadata, resolved mutation clips, and path edges; bulk direct-draw arrays,
+/// slice blits, and rewritten slice keys stay borrowed directly from the
+/// engine's `RawScene` with zero copying.
+#[derive(Default)]
+pub struct BorrowedSceneScratch {
+    entries: Vec<BorrowedEntryMeta>,
+    clips: Vec<Clip>,
+    path_edges: Vec<[f32; 4]>,
+}
+
+/// Validated zero-copy view of a [`SceneSource`], borrowing bulk C++ arrays
+/// directly for the lifetime `'a` of the synchronous `stage` call.
+pub struct BorrowedScene<'a> {
+    raw: &'a RawScene,
+    entry_stride: usize,
+    output_from_scene: Matrix3,
+    rewritten: &'a [SliceKey],
+    total_blits: usize,
+    scratch: &'a BorrowedSceneScratch,
+}
+
+impl<'a> BorrowedScene<'a> {
+    pub fn view_id(&self) -> i64 {
+        self.raw.view_id
+    }
+
+    pub fn ticket(&self) -> u64 {
+        self.raw.ticket
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.raw.scene_revision
+    }
+
+    pub fn width(&self) -> u32 {
+        self.raw.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.raw.height
+    }
+
+    pub fn output_from_scene(&self) -> Matrix3 {
+        self.output_from_scene
+    }
+
+    pub fn rewritten(&self) -> &'a [SliceKey] {
+        self.rewritten
+    }
+
+    pub fn clips(&self) -> &'a [Clip] {
+        &self.scratch.clips
+    }
+
+    pub fn path_edges(&self) -> &'a [[f32; 4]] {
+        &self.scratch.path_edges
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.scratch.entries.len()
+    }
+
+    pub fn total_blits(&self) -> usize {
+        self.total_blits
+    }
+
+    /// Iterates validated scene entries in paint order, yielding zero-copy
+    /// slices into the engine's `RawScene` arrays for `Slice` and `Direct`.
+    pub fn entries(&self) -> impl Iterator<Item = BorrowedSceneEntry<'a>> + '_ {
+        let entries_ptr = self.raw.entries.cast::<u8>();
+        let stride = self.entry_stride;
+        self.scratch.entries.iter().map(move |meta| match meta {
+            BorrowedEntryMeta::Slice {
+                key,
+                bottom_up,
+                storage_width,
+                storage_height,
+                linear,
+                opacity,
+                entry_idx,
+            } => {
+                // SAFETY: `borrow_scene` verified `entry_idx < raw.entry_count`,
+                // `!raw.entries.is_null()`, and `stride >= V1_ENTRY_SIZE` (which
+                // includes both `blit_count` and `blits`). The engine keeps the
+                // arrays alive for `'a`.
+                let blits = unsafe {
+                    let base = entries_ptr.add(*entry_idx * stride);
+                    let count = base
+                        .add(std::mem::offset_of!(RawEntry, blit_count))
+                        .cast::<usize>()
+                        .read_unaligned();
+                    let ptr = base
+                        .add(std::mem::offset_of!(RawEntry, blits))
+                        .cast::<*const SliceBlit>()
+                        .read_unaligned();
+                    borrowed(ptr, count)
+                };
+                BorrowedSceneEntry::Slice {
+                    key: *key,
+                    bottom_up: *bottom_up,
+                    storage_width: *storage_width,
+                    storage_height: *storage_height,
+                    linear: *linear,
+                    opacity: *opacity,
+                    blits,
+                }
+            }
+            BorrowedEntryMeta::Texture {
+                texture_id,
+                bounds,
+                local,
+            } => BorrowedSceneEntry::Texture {
+                texture_id: *texture_id,
+                bounds,
+                local,
+            },
+            BorrowedEntryMeta::Window {
+                texture_id,
+                texture_bounds,
+                texture_transform,
+                surface_opacity,
+                style,
+                backdrop,
+                local,
+            } => BorrowedSceneEntry::Window {
+                texture_id: *texture_id,
+                texture_bounds,
+                texture_transform,
+                surface_opacity: *surface_opacity,
+                style,
+                backdrop: backdrop.as_ref(),
+                local,
+            },
+            BorrowedEntryMeta::MaterialBegin { material, local } => {
+                BorrowedSceneEntry::MaterialBegin { material, local }
+            }
+            BorrowedEntryMeta::MaterialEnd => BorrowedSceneEntry::MaterialEnd,
+            BorrowedEntryMeta::Direct { entry_idx } => {
+                // SAFETY: `borrow_scene` verified `stride == size_of::<RawEntry>()`,
+                // `entry_idx < raw.entry_count`, `!direct.is_null()`, and
+                // `(*direct).struct_size == size_of::<RawDirectSlice>()`. The
+                // engine keeps all pointed-to arrays alive for `'a`.
+                let d = unsafe {
+                    let base = entries_ptr.add(*entry_idx * stride);
+                    let direct_ptr = base
+                        .add(std::mem::offset_of!(RawEntry, direct))
+                        .cast::<*const RawDirectSlice>()
+                        .read_unaligned();
+                    &*direct_ptr
+                };
+                // SAFETY: upheld by `SceneSource::new` for lifetime `'a`.
+                let slice = unsafe {
+                    BorrowedDirectSlice {
+                        shapes: borrowed(d.shapes, d.shape_count),
+                        grad_stops: borrowed(d.grad_stops, d.grad_stop_count),
+                        clips: borrowed(d.clips, d.clip_count),
+                        edges: borrowed(d.edges, d.edge_count),
+                        tex_quads: borrowed(d.tex_quads, d.tex_quad_count),
+                        images: borrowed(d.images, d.image_count),
+                        steps: borrowed(d.steps, d.step_count),
+                    }
+                };
+                BorrowedSceneEntry::Direct(slice)
+            }
+        })
+    }
+}
+
+impl Scene {
+    /// Returns a [`BorrowedDirectSlice`] view over one `SceneEntry::Direct`
+    /// entry's owned ranges.
+    pub fn direct_slice(&self, ranges: &DirectRanges) -> BorrowedDirectSlice<'_> {
+        BorrowedDirectSlice {
+            shapes: &self.direct_shapes[ranges.shapes.clone()],
+            grad_stops: &self.direct_grad_stops[ranges.grad_stops.clone()],
+            clips: &self.direct_clips[ranges.clips.clone()],
+            edges: &self.direct_edges[ranges.edges.clone()],
+            tex_quads: &self.direct_tex_quads[ranges.tex_quads.clone()],
+            images: &self.direct_images[ranges.images.clone()],
+            steps: &self.direct_steps[ranges.steps.clone()],
+        }
+    }
+}
+
 /// The engine's borrowed scene, valid only during the `stage` callback.
 pub struct SceneSource<'a> {
     raw: &'a RawScene,
 }
 
-impl SceneSource<'_> {
+impl<'a> SceneSource<'a> {
     /// # Safety
     /// `raw` and every array it points at must stay valid for `'a`.
-    pub(crate) unsafe fn new(raw: &RawScene) -> SceneSource<'_> {
+    pub(crate) unsafe fn new(raw: &'a RawScene) -> SceneSource<'a> {
         SceneSource { raw }
     }
 
@@ -716,6 +988,19 @@ impl SceneSource<'_> {
     /// declined the frame's own scene.
     pub fn engine_composed(&self) -> bool {
         self.raw.scene_revision & (1 << 63) != 0
+    }
+
+    /// Validates the engine's scene and returns a zero-copy [`BorrowedScene`]
+    /// backed by `scratch` for per-entry metadata and resolved clips. Bulk
+    /// direct-draw arrays, slice blits, and rewritten slice keys are borrowed
+    /// straight from the engine's `RawScene` with zero copying.
+    pub fn borrow<'b>(&'b self, scratch: &'b mut BorrowedSceneScratch) -> Option<BorrowedScene<'b>>
+    where
+        'a: 'b,
+    {
+        // SAFETY: SceneSource is only created for the duration of `stage`,
+        // whose arrays the engine keeps valid for that call.
+        unsafe { borrow_scene(self.raw, scratch) }
     }
 
     /// Copies the scene into `scene`, reusing its buffers. False when the
@@ -743,6 +1028,7 @@ unsafe fn extend_borrowed<T: Copy>(
     count: usize,
 ) -> std::ops::Range<usize> {
     let start = out.len();
+    // SAFETY: upheld by the caller.
     out.extend_from_slice(unsafe { borrowed(pointer, count) });
     start..out.len()
 }
@@ -759,11 +1045,14 @@ unsafe fn read_versioned<T: Copy>(
     if src.is_null() {
         return None;
     }
+    // SAFETY: `src` is non-null and led by `struct_size: usize`.
     let size = unsafe { src.cast::<usize>().read() };
     if size != allowed_a && size != allowed_b {
         return None;
     }
+    // SAFETY: `T` is a plain-data `#[repr(C)]` FFI struct valid when zeroed.
     let mut out = unsafe { std::mem::zeroed::<T>() };
+    // SAFETY: `size <= size_of::<T>()` and `src` holds at least `size` readable bytes.
     unsafe { std::ptr::copy_nonoverlapping(src, std::ptr::from_mut(&mut out).cast::<u8>(), size) };
     Some((out, size))
 }
@@ -863,6 +1152,156 @@ unsafe fn resolve_mutations(
 }
 
 /// # Safety
+/// `raw` and every array it points at must stay valid for `'a`.
+unsafe fn borrow_scene<'a>(
+    raw: &'a RawScene,
+    scratch: &'a mut BorrowedSceneScratch,
+) -> Option<BorrowedScene<'a>> {
+    if raw.struct_size != std::mem::size_of::<RawScene>() {
+        return None;
+    }
+    scratch.entries.clear();
+    scratch.clips.clear();
+    scratch.path_edges.clear();
+    let output_from_scene = Matrix3::from_flutter(&raw.output_from_scene);
+    // SAFETY: upheld by the caller for `'a`.
+    let rewritten = unsafe { borrowed(raw.rewritten, raw.rewritten_count) };
+    if raw.entry_count > 0 && raw.entries.is_null() {
+        return None;
+    }
+    scratch.entries.reserve(raw.entry_count);
+    const V1_ENTRY_SIZE: usize = std::mem::offset_of!(RawEntry, direct);
+    let mut entry_stride = 0usize;
+    let mut total_blits = 0usize;
+    for idx in 0..raw.entry_count {
+        let (allowed_a, allowed_b) = if idx == 0 {
+            (V1_ENTRY_SIZE, std::mem::size_of::<RawEntry>())
+        } else {
+            (entry_stride, entry_stride)
+        };
+        // SAFETY: `raw.entries` has `raw.entry_count` contiguous elements of
+        // `entry_stride` bytes (established by index 0).
+        let src = unsafe { raw.entries.cast::<u8>().add(idx * entry_stride) };
+        // SAFETY: `src` points to a valid `RawEntry` prefix of `entry_stride` bytes.
+        let (entry, size) = unsafe { read_versioned::<RawEntry>(src, allowed_a, allowed_b) }?;
+        entry_stride = size;
+        let entry = &entry;
+        match entry.kind {
+            ENTRY_DIRECT => {
+                if entry_stride < std::mem::size_of::<RawEntry>() || entry.direct.is_null() {
+                    return None;
+                }
+                // SAFETY: `entry.direct` is non-null and valid for `'a`.
+                let d = unsafe { &*entry.direct };
+                if d.struct_size != std::mem::size_of::<RawDirectSlice>() {
+                    return None;
+                }
+                scratch.entries.push(BorrowedEntryMeta::Direct { entry_idx: idx });
+            }
+            ENTRY_SLICE => {
+                let blit_count = if entry.blits.is_null() {
+                    0
+                } else {
+                    entry.blit_count
+                };
+                total_blits = total_blits.saturating_add(blit_count);
+                let linear = Sampling::from_raw(entry.sampling) != Sampling::Nearest;
+                scratch.entries.push(BorrowedEntryMeta::Slice {
+                    key: entry.slice,
+                    bottom_up: entry.slice_bottom_up,
+                    storage_width: entry.slice_storage_width,
+                    storage_height: entry.slice_storage_height,
+                    linear,
+                    opacity: if linear {
+                        entry.surface_opacity as f32
+                    } else {
+                        1.0
+                    },
+                    entry_idx: idx,
+                });
+            }
+            ENTRY_MATERIAL_END => scratch.entries.push(BorrowedEntryMeta::MaterialEnd),
+            ENTRY_TEXTURE | ENTRY_WINDOW | ENTRY_MATERIAL_BEGIN | ENTRY_WINDOW_MATERIAL => {
+                let first = scratch.clips.len();
+                // SAFETY: upheld by the caller.
+                let mutations = unsafe { borrowed(entry.mutations, entry.mutation_count) };
+                // SAFETY: upheld by the caller.
+                let paths = unsafe { borrowed(entry.clip_paths, entry.clip_path_count) };
+                // SAFETY: upheld by the caller.
+                let (scene_from_local, opacity) = unsafe {
+                    resolve_mutations(
+                        mutations,
+                        paths,
+                        &mut scratch.clips,
+                        &mut scratch.path_edges,
+                    )
+                }?;
+                let local = EntryLocal {
+                    scene_from_local,
+                    opacity,
+                    clips: first..scratch.clips.len(),
+                    sampling: Sampling::from_raw(entry.sampling),
+                    freeze: entry.freeze,
+                };
+                let material = if matches!(entry.kind, ENTRY_MATERIAL_BEGIN | ENTRY_WINDOW_MATERIAL)
+                {
+                    const V1_SIZE: usize = std::mem::offset_of!(RawMaterial, has_backdrop_group);
+                    // SAFETY: struct_size leads RawMaterial; accept both layouts.
+                    let (raw_mat, _) = unsafe {
+                        read_versioned::<RawMaterial>(
+                            entry.material.cast::<u8>(),
+                            V1_SIZE,
+                            std::mem::size_of::<RawMaterial>(),
+                        )
+                    }?;
+                    Some(Material::from_raw(&raw_mat)?)
+                } else {
+                    None
+                };
+                scratch.entries.push(if entry.kind == ENTRY_MATERIAL_BEGIN {
+                    let material = material?;
+                    BorrowedEntryMeta::MaterialBegin { material, local }
+                } else if entry.kind == ENTRY_TEXTURE {
+                    BorrowedEntryMeta::Texture {
+                        texture_id: entry.texture_id,
+                        bounds: Rect::from_flutter(&entry.texture_bounds),
+                        local,
+                    }
+                } else {
+                    BorrowedEntryMeta::Window {
+                        texture_id: entry.texture_id,
+                        texture_bounds: Rect::from_flutter(&entry.texture_bounds),
+                        texture_transform: Matrix3::from_flutter(&entry.texture_transform),
+                        surface_opacity: entry.surface_opacity as f32,
+                        style: WindowStyle {
+                            bounds: Rect::from_flutter(&entry.window_bounds),
+                            content_bounds: Rect::from_flutter(&entry.content_bounds),
+                            material_bounds: entry
+                                .has_material_bounds
+                                .then(|| Rect::from_flutter(&entry.material_bounds)),
+                            radius: entry.radius as f32,
+                            frame_color: entry.frame_color,
+                            direct_texture: entry.direct_texture,
+                        },
+                        backdrop: material,
+                        local,
+                    }
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(BorrowedScene {
+        raw,
+        entry_stride,
+        output_from_scene,
+        rewritten,
+        total_blits,
+        scratch,
+    })
+}
+
+/// # Safety
 /// `raw` and every array it points at must be valid for this call.
 unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
     // V1 layouts exactly: entries are iterated with this build's stride.
@@ -905,6 +1344,7 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
         // SAFETY: `raw.entries` has `raw.entry_count` contiguous elements of
         // `entry_stride` bytes (established by index 0).
         let src = unsafe { raw.entries.cast::<u8>().add(idx * entry_stride) };
+        // SAFETY: `src` points to a valid `RawEntry` prefix of `entry_stride` bytes.
         let Some((entry, size)) = (unsafe { read_versioned::<RawEntry>(src, allowed_a, allowed_b) })
         else {
             return false;
@@ -916,6 +1356,7 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                 if entry.direct.is_null() {
                     return false;
                 }
+                // SAFETY: `entry.direct` is non-null and valid for this call.
                 let d = unsafe { &*entry.direct };
                 if d.struct_size != std::mem::size_of::<RawDirectSlice>() {
                     return false;
@@ -983,10 +1424,10 @@ unsafe fn copy_scene(raw: &RawScene, scene: &mut Scene) -> bool {
                 };
                 let material = if matches!(entry.kind, ENTRY_MATERIAL_BEGIN | ENTRY_WINDOW_MATERIAL)
                 {
+                    const V1_SIZE: usize = std::mem::offset_of!(RawMaterial, has_backdrop_group);
                     // SAFETY: struct_size leads RawMaterial; accept both the
                     // previous layout (without backdrop_group) and the current
                     // one by copying only the prefix the engine initialized.
-                    const V1_SIZE: usize = std::mem::offset_of!(RawMaterial, has_backdrop_group);
                     let Some((raw, _)) = (unsafe {
                         read_versioned::<RawMaterial>(
                             entry.material.cast::<u8>(),
@@ -1119,5 +1560,217 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RawComposer, acquire_writer_vk), 72);
         assert_eq!(std::mem::offset_of!(RawComposer, prepare_gles_read), 56);
         assert_eq!(std::mem::offset_of!(RawComposer, pin_backdrop), 64);
+    }
+
+    #[test]
+    fn borrow_matches_copy_into_with_zero_copy_arrays() {
+        let blits = [
+            SliceBlit {
+                source: [0.0, 0.0, 100.0, 50.0],
+                destination: [10.0, 20.0, 110.0, 70.0],
+            },
+            SliceBlit {
+                source: [0.0, 50.0, 100.0, 100.0],
+                destination: [10.0, 70.0, 110.0, 120.0],
+            },
+        ];
+        let shapes = [DirectShape {
+            kind: 1,
+            aa: 1,
+            even_odd: 0,
+            tile_mode: 0,
+            clip_first: 0,
+            clip_count: 1,
+            grad_first: 0,
+            grad_count: 2,
+            edge_first: 0,
+            edge_count: 0,
+            rect: [0.0, 0.0, 200.0, 100.0],
+            radii: [8.0; 8],
+            rgba: [0.2, 0.4, 0.6, 1.0],
+            stroke_width: 0.0,
+            blur_sigma: 0.0,
+            opacity: 1.0,
+            grad_pts: [0.0, 0.0, 200.0, 100.0],
+        }];
+        let grad_stops = [
+            DirectGradStop {
+                rgba: [1.0, 0.0, 0.0, 1.0],
+                stop: 0.0,
+            },
+            DirectGradStop {
+                rgba: [0.0, 0.0, 1.0, 1.0],
+                stop: 1.0,
+            },
+        ];
+        let clips = [DirectClip {
+            kind: 0,
+            even_odd: 0,
+            edge_first: 0,
+            edge_count: 0,
+            rect: [0.0, 0.0, 500.0, 500.0],
+            radii: [0.0; 8],
+        }];
+        let edges = [[0.0_f32, 0.0, 10.0, 20.0]];
+        let tex_quads = [DirectTexQuad {
+            mode: 1,
+            image_idx: 0,
+            nearest: 0,
+            strict: 0,
+            clip_first: 0,
+            clip_count: 1,
+            use_alpha_channel: 1,
+            gamma_correct: 0,
+            dst: [5.0, 5.0, 25.0, 25.0],
+            src: [0.0, 0.0, 20.0, 20.0],
+            rgba: [1.0, 1.0, 1.0, 1.0],
+            blur_sigma: 0.0,
+        }];
+        let images = [DirectImage {
+            image: 0x1111,
+            image_view: 0x2222,
+            format: 37,
+            layout: 5,
+            width: 64,
+            height: 64,
+            content_id: 99,
+            retain: None,
+            release: None,
+            user_data: std::ptr::null_mut(),
+        }];
+        let steps = [
+            DirectStep {
+                is_tex: 0,
+                image_idx: 0,
+                nearest: 0,
+                first: 0,
+                count: 1,
+            },
+            DirectStep {
+                is_tex: 1,
+                image_idx: 0,
+                nearest: 0,
+                first: 0,
+                count: 1,
+            },
+        ];
+        let raw_direct = RawDirectSlice {
+            struct_size: std::mem::size_of::<RawDirectSlice>(),
+            shape_count: shapes.len(),
+            shapes: shapes.as_ptr(),
+            grad_stop_count: grad_stops.len(),
+            grad_stops: grad_stops.as_ptr(),
+            clip_count: clips.len(),
+            clips: clips.as_ptr(),
+            edge_count: edges.len(),
+            edges: edges.as_ptr(),
+            tex_quad_count: tex_quads.len(),
+            tex_quads: tex_quads.as_ptr(),
+            image_count: images.len(),
+            images: images.as_ptr(),
+            step_count: steps.len(),
+            steps: steps.as_ptr(),
+        };
+        let rewritten = [SliceKey {
+            allocation: 42,
+            generation: 7,
+        }];
+        // SAFETY: `RawEntry` is a `#[repr(C)]` plain-data FFI struct.
+        let mut slice_entry: RawEntry = unsafe { std::mem::zeroed() };
+        slice_entry.struct_size = std::mem::size_of::<RawEntry>();
+        slice_entry.kind = ENTRY_SLICE;
+        slice_entry.slice = SliceKey {
+            allocation: 1,
+            generation: 2,
+        };
+        slice_entry.slice_storage_width = 100;
+        slice_entry.slice_storage_height = 100;
+        slice_entry.blit_count = blits.len();
+        slice_entry.blits = blits.as_ptr();
+        slice_entry.sampling = 1;
+        slice_entry.surface_opacity = 0.75;
+
+        // SAFETY: `RawEntry` is a `#[repr(C)]` plain-data FFI struct.
+        let mut direct_entry: RawEntry = unsafe { std::mem::zeroed() };
+        direct_entry.struct_size = std::mem::size_of::<RawEntry>();
+        direct_entry.kind = ENTRY_DIRECT;
+        direct_entry.direct = &raw_direct;
+
+        let entries = [slice_entry, direct_entry];
+        let raw_scene = RawScene {
+            struct_size: std::mem::size_of::<RawScene>(),
+            view_id: 3,
+            ticket: 19,
+            scene_revision: 55,
+            width: 1080,
+            height: 2400,
+            output_from_scene: sys::FlutterTransformation {
+                scaleX: 1.0,
+                skewX: 0.0,
+                transX: 0.0,
+                skewY: 0.0,
+                scaleY: 1.0,
+                transY: 0.0,
+                pers0: 0.0,
+                pers1: 0.0,
+                pers2: 1.0,
+            },
+            entry_count: entries.len(),
+            entries: entries.as_ptr(),
+            rewritten_count: rewritten.len(),
+            rewritten: rewritten.as_ptr(),
+        };
+
+        // SAFETY: `raw_scene` and all referenced arrays live for the test scope.
+        let source = unsafe { SceneSource::new(&raw_scene) };
+        let mut copied = Scene::default();
+        assert!(source.copy_into(&mut copied));
+
+        let mut scratch = BorrowedSceneScratch::default();
+        let borrowed = source.borrow(&mut scratch).expect("valid scene borrows");
+        assert_eq!(borrowed.view_id(), copied.view_id);
+        assert_eq!(borrowed.ticket(), copied.ticket);
+        assert_eq!(borrowed.revision(), copied.revision);
+        assert_eq!(borrowed.width(), copied.width);
+        assert_eq!(borrowed.height(), copied.height);
+        assert_eq!(borrowed.output_from_scene(), copied.output_from_scene);
+        assert_eq!(borrowed.rewritten(), copied.rewritten.as_slice());
+        assert!(std::ptr::eq(borrowed.rewritten().as_ptr(), rewritten.as_ptr()));
+        assert_eq!(borrowed.entry_count(), copied.entries.len());
+        assert_eq!(borrowed.total_blits(), copied.blits.len());
+
+        let borrowed_entries: Vec<_> = borrowed.entries().collect();
+        match borrowed_entries[0] {
+            BorrowedSceneEntry::Slice {
+                key,
+                linear,
+                opacity,
+                blits: b,
+                ..
+            } => {
+                assert_eq!(key, slice_entry.slice);
+                assert!(linear);
+                assert_eq!(opacity, 0.75);
+                assert_eq!(b, &blits);
+                assert!(std::ptr::eq(b.as_ptr(), blits.as_ptr()));
+            }
+            other => panic!("expected Slice entry, got {other:?}"),
+        }
+        match borrowed_entries[1] {
+            BorrowedSceneEntry::Direct(d) => {
+                let SceneEntry::Direct(ref ranges) = copied.entries[1] else {
+                    panic!("expected copied Direct entry");
+                };
+                assert_eq!(d, copied.direct_slice(ranges));
+                assert!(std::ptr::eq(d.shapes.as_ptr(), shapes.as_ptr()));
+                assert!(std::ptr::eq(d.grad_stops.as_ptr(), grad_stops.as_ptr()));
+                assert!(std::ptr::eq(d.clips.as_ptr(), clips.as_ptr()));
+                assert!(std::ptr::eq(d.edges.as_ptr(), edges.as_ptr()));
+                assert!(std::ptr::eq(d.tex_quads.as_ptr(), tex_quads.as_ptr()));
+                assert!(std::ptr::eq(d.images.as_ptr(), images.as_ptr()));
+                assert!(std::ptr::eq(d.steps.as_ptr(), steps.as_ptr()));
+            }
+            other => panic!("expected Direct entry, got {other:?}"),
+        }
     }
 }
