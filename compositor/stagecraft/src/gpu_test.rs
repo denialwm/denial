@@ -5100,6 +5100,63 @@ fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
     }
 }
 
+/// Subgroup-cooperative zero-LDS downsample (`frost_downsample_subgroup.comp`)
+/// matches `frost_downsample.comp` within <= 1 LSB on every pixel for both
+/// `h3` (4x4 taps) and `h4` (8x8 taps).
+#[test]
+#[ignore = "needs a GPU"]
+fn subgroup_downsample_matches_scalar_compute_downsample_within_one_lsb() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let r = ((x.wrapping_mul(41) ^ y.wrapping_mul(23)) & 0xff) as u8;
+        let g = ((x.wrapping_add(y.wrapping_mul(3))) & 0xff) as u8;
+        let b = if ((x / 7) + (y / 11)) % 2 == 0 {
+            240
+        } else {
+            20
+        };
+        [r, g, b, 255]
+    });
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    for (label, rect, sigma) in [
+        ("h3_4x4", [0.0, 0.0, W as f32, H as f32], 24.0f32),
+        ("h4_8x8", [0.0, 0.0, W as f32, H as f32], 32.0f32),
+    ] {
+        let draw = blur_material(&rig, rect, sigma);
+        assert!(
+            super::material::uses_staged_compute(&draw.plan),
+            "{label}: expected staged compute downsample"
+        );
+        let sub_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("subgroup frost"));
+        let (draws_s, steps_s) = steps_with(&rig, &draw, &sub_frost, true);
+        submit_and_wait(&rig, &mut frame, &draws_s, &[draw.glass], &steps_s);
+        let subgroup_pixels = read_target(&rig);
+
+        let baseline_pixels = super::material::with_subgroup_downsample_disabled(|| {
+            let base_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("base frost"));
+            let (draws_b, steps_b) = steps_with(&rig, &draw, &base_frost, true);
+            submit_and_wait(&rig, &mut frame, &draws_b, &[draw.glass], &steps_b);
+            read_target(&rig)
+        });
+
+        let mut max_diff = 0i32;
+        let mut worst = None;
+        for (idx, (s, b)) in subgroup_pixels.iter().zip(baseline_pixels.iter()).enumerate() {
+            for ch in 0..4 {
+                let d = (i32::from(s[ch]) - i32::from(b[ch])).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    worst = Some((idx as u32 % W, idx as u32 / W, *s, *b));
+                }
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "{label}: subgroup vs baseline compute downsample differed by {max_diff} LSB (worst={worst:?})"
+        );
+    }
+}
+
 /// Full-screen superset frost reuse succeeds when tracked client damage lands
 /// strictly outside the current material's read region, and rebuilds if the
 /// material later moves into that damaged area even after damage clears.

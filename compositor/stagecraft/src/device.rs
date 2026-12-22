@@ -291,6 +291,11 @@ const FROST_FUSED_SPV: &[u8] = include_bytes!("shaders/frost_fused.comp.spv");
 /// Embedded SPIR-V for the zero-apron compute downsample shader (`frost_downsample.comp`).
 const FROST_DOWNSAMPLE_SPV: &[u8] = include_bytes!("shaders/frost_downsample.comp.spv");
 
+/// Embedded SPIR-V for the subgroup-cooperative zero-apron compute downsample
+/// shader (`frost_downsample_subgroup.comp`).
+const FROST_DOWNSAMPLE_SUBGROUP_SPV: &[u8] =
+    include_bytes!("shaders/frost_downsample_subgroup.comp.spv");
+
 /// Embedded SPIR-V for the stacked frost chaining compute shader (`frost_chain.comp`).
 const FROST_CHAIN_SPV: &[u8] = include_bytes!("shaders/frost_chain.comp.spv");
 
@@ -316,6 +321,7 @@ fn shaders_spv_hash() -> u64 {
     }
     mix(FROST_FUSED_SPV);
     mix(FROST_DOWNSAMPLE_SPV);
+    mix(FROST_DOWNSAMPLE_SUBGROUP_SPV);
     mix(FROST_CHAIN_SPV);
     mix(BACKDROP_SAMPLE_SPV);
     h
@@ -400,10 +406,58 @@ pub(super) fn write_cache_file(path: &std::path::Path, data: &[u8]) -> bool {
     false
 }
 
+/// Flag-specialized compute pipeline slots for frost shaders that declare
+/// `layout(constant_id = 0) const uint kFrostFlags = 0xffffffffu`.
+struct FrostComputeVariants {
+    /// `kFrostFlags = 0` (plain target-source frost, no clamp/strip/opaque).
+    plain: Arc<Mutex<vk::Pipeline>>,
+    /// `kFrostFlags = 1` (`FROST_FLAG_CLAMP`).
+    clamp: Arc<Mutex<vk::Pipeline>>,
+    /// `kFrostFlags = 5` (`FROST_FLAG_CLAMP | FROST_FLAG_FORCE_OPAQUE`).
+    clamp_opaque: Arc<Mutex<vk::Pipeline>>,
+    /// Unspecialized fallback (`kFrostFlags = 0xffffffff`, dynamic `pass.flags`).
+    dynamic: Arc<Mutex<vk::Pipeline>>,
+}
+
+impl FrostComputeVariants {
+    fn new() -> Self {
+        Self {
+            plain: Arc::new(Mutex::new(vk::Pipeline::null())),
+            clamp: Arc::new(Mutex::new(vk::Pipeline::null())),
+            clamp_opaque: Arc::new(Mutex::new(vk::Pipeline::null())),
+            dynamic: Arc::new(Mutex::new(vk::Pipeline::null())),
+        }
+    }
+
+    fn slot_for(&self, flags: u32) -> (&Mutex<vk::Pipeline>, Option<u32>) {
+        match flags {
+            0 => (&self.plain, Some(0)),
+            1 => (&self.clamp, Some(1)),
+            5 => (&self.clamp_opaque, Some(5)),
+            _ => (&self.dynamic, None),
+        }
+    }
+
+    /// Destroys every built pipeline handle in this variant set.
+    ///
+    /// # Safety
+    /// `device` is live and idle (no submissions reference these pipelines).
+    unsafe fn destroy(&self, device: &ash::Device) {
+        for slot in [&self.plain, &self.clamp, &self.clamp_opaque, &self.dynamic] {
+            let pipeline = std::mem::replace(&mut *lock(slot), vk::Pipeline::null());
+            // SAFETY: upheld by caller; vkDestroyPipeline ignores VK_NULL_HANDLE.
+            unsafe { device.destroy_pipeline(pipeline, None) };
+        }
+    }
+}
+
 /// Returns the compute pipeline in `slot`, compiling it into `cache` on first
 /// use. Shared between `stagecraft-pso` startup precompilation and
 /// `flutter-raster` fallback calls so neither thread compiles the same compute
 /// pipeline twice.
+///
+/// When `specialization_flags` is `Some(flags)`, specialization constant 0
+/// (`kFrostFlags`) is bound to `flags` so unused branches fold away.
 ///
 /// Returns `(pipeline, true)` when this call compiled the pipeline, or
 /// `(pipeline, false)` when it was already built.
@@ -413,6 +467,7 @@ pub(super) fn get_or_build_compute_pipeline(
     slot: &Mutex<vk::Pipeline>,
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
+    specialization_flags: Option<u32>,
     label: &'static str,
 ) -> Result<(vk::Pipeline, bool)> {
     let mut guard = lock(slot);
@@ -424,10 +479,21 @@ pub(super) fn get_or_build_compute_pipeline(
             "Stagecraft {label}: compute shader module or layout is not initialized"
         ));
     }
-    let stage = vk::PipelineShaderStageCreateInfo::default()
+    let spec_entries = [vk::SpecializationMapEntry::default()
+        .constant_id(0)
+        .offset(0)
+        .size(std::mem::size_of::<u32>())];
+    let spec_data = specialization_flags.unwrap_or(0).to_ne_bytes();
+    let spec_info = vk::SpecializationInfo::default()
+        .map_entries(&spec_entries)
+        .data(&spec_data);
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(c"main");
+    if specialization_flags.is_some() {
+        stage = stage.specialization_info(&spec_info);
+    }
     let create = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout);
@@ -1195,11 +1261,16 @@ pub(super) struct GpuInner {
     /// Shader modules for compute frost shaders (also stored in `unique_modules`).
     frost_compute_module: vk::ShaderModule,
     frost_downsample_module: vk::ShaderModule,
+    frost_downsample_subgroup_module: vk::ShaderModule,
     frost_chain_module: vk::ShaderModule,
+    /// True when the device supports `VK_SUBGROUP_FEATURE_QUAD_BIT` in compute
+    /// shaders with a power-of-two subgroup size in `4..=256`.
+    pub(super) subgroup_quad: bool,
     /// Compute pipelines for compute frost shaders, precompiled on
     /// `stagecraft-pso` or created on first use if needed earlier.
-    frost_compute_pipeline: Arc<Mutex<vk::Pipeline>>,
-    frost_downsample_pipeline: Arc<Mutex<vk::Pipeline>>,
+    frost_compute_pipelines: FrostComputeVariants,
+    frost_downsample_pipelines: FrostComputeVariants,
+    frost_downsample_subgroup_pipelines: FrostComputeVariants,
     frost_chain_pipeline: Arc<Mutex<vk::Pipeline>>,
     /// Push-descriptor set layout and pipeline layout of the backdrop sample
     /// shader (`backdrop_sample.comp`): binding 0 sampled frost, binding 1
@@ -1278,16 +1349,9 @@ impl Drop for GpuInner {
             for pipeline in self.pipelines.drain() {
                 self.device.destroy_pipeline(pipeline, None);
             }
-            let compute_pipeline = std::mem::replace(
-                &mut *lock(&self.frost_compute_pipeline),
-                vk::Pipeline::null(),
-            );
-            self.device.destroy_pipeline(compute_pipeline, None);
-            let downsample_pipeline = std::mem::replace(
-                &mut *lock(&self.frost_downsample_pipeline),
-                vk::Pipeline::null(),
-            );
-            self.device.destroy_pipeline(downsample_pipeline, None);
+            self.frost_compute_pipelines.destroy(&self.device);
+            self.frost_downsample_pipelines.destroy(&self.device);
+            self.frost_downsample_subgroup_pipelines.destroy(&self.device);
             let chain_pipeline = std::mem::replace(
                 &mut *lock(&self.frost_chain_pipeline),
                 vk::Pipeline::null(),
@@ -1544,16 +1608,29 @@ impl Gpu {
             supported = supported.push_next(&mut supported_reports);
         }
         let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         // SAFETY: queries on a Vulkan 1.3 device of this instance.
         let (memory, properties) = unsafe {
             instance.get_physical_device_features2(physical, &mut supported);
-            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props12);
+            let mut props2 = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut props12)
+                .push_next(&mut subgroup_props);
             instance.get_physical_device_properties2(physical, &mut props2);
             (
                 instance.get_physical_device_memory_properties(physical),
                 props2.properties,
             )
         };
+        let subgroup_quad = subgroup_props
+            .supported_stages
+            .contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroup_props
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::QUAD)
+            && subgroup_props.subgroup_size >= 4
+            && subgroup_props.subgroup_size <= 256
+            && subgroup_props.subgroup_size.is_power_of_two()
+            && (256 % subgroup_props.subgroup_size == 0);
         let base = supported.features;
         // Impeller's shaders demote fragments to helper invocations where
         // the device can.
@@ -1706,9 +1783,12 @@ impl Gpu {
             frost_compute_layout: vk::PipelineLayout::null(),
             frost_compute_module: vk::ShaderModule::null(),
             frost_downsample_module: vk::ShaderModule::null(),
+            frost_downsample_subgroup_module: vk::ShaderModule::null(),
             frost_chain_module: vk::ShaderModule::null(),
-            frost_compute_pipeline: Arc::new(Mutex::new(vk::Pipeline::null())),
-            frost_downsample_pipeline: Arc::new(Mutex::new(vk::Pipeline::null())),
+            subgroup_quad,
+            frost_compute_pipelines: FrostComputeVariants::new(),
+            frost_downsample_pipelines: FrostComputeVariants::new(),
+            frost_downsample_subgroup_pipelines: FrostComputeVariants::new(),
             frost_chain_pipeline: Arc::new(Mutex::new(vk::Pipeline::null())),
             sample_set_layout: vk::DescriptorSetLayout::null(),
             sample_layout: vk::PipelineLayout::null(),
@@ -1752,43 +1832,93 @@ impl Gpu {
                     .contains(needs)
             };
             let layouts = [inner.layout, inner.bindless_layout];
-            let compute_warmups = [
+            let mut compute_warmup_specs = vec![
                 (
-                    Arc::clone(&inner.frost_compute_pipeline),
+                    Arc::clone(&inner.frost_compute_pipelines.plain),
                     inner.frost_compute_layout,
                     inner.frost_compute_module,
-                    "frost compute pipeline",
+                    Some(0u32),
+                    "frost compute pipeline (plain)",
                 ),
                 (
-                    Arc::clone(&inner.frost_downsample_pipeline),
+                    Arc::clone(&inner.frost_compute_pipelines.clamp_opaque),
+                    inner.frost_compute_layout,
+                    inner.frost_compute_module,
+                    Some(5u32),
+                    "frost compute pipeline (clamp+opaque)",
+                ),
+                (
+                    Arc::clone(&inner.frost_compute_pipelines.dynamic),
+                    inner.frost_compute_layout,
+                    inner.frost_compute_module,
+                    None,
+                    "frost compute pipeline (dynamic)",
+                ),
+                (
+                    Arc::clone(&inner.frost_downsample_pipelines.plain),
                     inner.frost_compute_layout,
                     inner.frost_downsample_module,
-                    "frost downsample compute pipeline",
+                    Some(0u32),
+                    "frost downsample compute pipeline (plain)",
+                ),
+                (
+                    Arc::clone(&inner.frost_downsample_pipelines.clamp_opaque),
+                    inner.frost_compute_layout,
+                    inner.frost_downsample_module,
+                    Some(5u32),
+                    "frost downsample compute pipeline (clamp+opaque)",
+                ),
+                (
+                    Arc::clone(&inner.frost_downsample_pipelines.dynamic),
+                    inner.frost_compute_layout,
+                    inner.frost_downsample_module,
+                    None,
+                    "frost downsample compute pipeline (dynamic)",
                 ),
                 (
                     Arc::clone(&inner.frost_chain_pipeline),
                     inner.frost_compute_layout,
                     inner.frost_chain_module,
+                    None,
                     "frost chain compute pipeline",
                 ),
                 (
                     Arc::clone(&inner.sample_pipeline),
                     inner.sample_layout,
                     inner.sample_module,
+                    None,
                     "backdrop sample pipeline",
                 ),
-            ]
-            .into_iter()
-            .filter(|(_, layout, module, _)| {
-                *layout != vk::PipelineLayout::null() && *module != vk::ShaderModule::null()
-            })
-            .map(|(slot, layout, module, label)| ComputeWarmup {
-                slot,
-                layout,
-                module,
-                label,
-            })
-            .collect();
+            ];
+            if inner.subgroup_quad {
+                compute_warmup_specs.push((
+                    Arc::clone(&inner.frost_downsample_subgroup_pipelines.plain),
+                    inner.frost_compute_layout,
+                    inner.frost_downsample_subgroup_module,
+                    Some(0u32),
+                    "frost subgroup downsample pipeline (plain)",
+                ));
+                compute_warmup_specs.push((
+                    Arc::clone(&inner.frost_downsample_subgroup_pipelines.clamp_opaque),
+                    inner.frost_compute_layout,
+                    inner.frost_downsample_subgroup_module,
+                    Some(5u32),
+                    "frost subgroup downsample pipeline (clamp+opaque)",
+                ));
+            }
+            let compute_warmups = compute_warmup_specs
+                .into_iter()
+                .filter(|(_, layout, module, _, _)| {
+                    *layout != vk::PipelineLayout::null() && *module != vk::ShaderModule::null()
+                })
+                .map(|(slot, layout, module, specialization_flags, label)| ComputeWarmup {
+                    slot,
+                    layout,
+                    module,
+                    specialization_flags,
+                    label,
+                })
+                .collect();
             inner.pipelines.start(
                 builder,
                 layouts,
@@ -1819,6 +1949,8 @@ impl Gpu {
             drm_minor = libc::minor(device_number),
             family,
             bindless_slots = inner.bindless_slots,
+            subgroup_quad = inner.subgroup_quad,
+            subgroup_size = subgroup_props.subgroup_size,
             async_upload_queue = inner.upload_queue.is_some(),
             upload_family = inner.upload_queue.as_ref().map(|u| u.family),
             upload_cross_family = inner.upload_queue.as_ref().is_some_and(|u| u.cross_family),
@@ -2174,6 +2306,12 @@ impl GpuInner {
             }
             self.frost_compute_module = module("frost_fused.comp", FROST_FUSED_SPV)?;
             self.frost_downsample_module = module("frost_downsample.comp", FROST_DOWNSAMPLE_SPV)?;
+            if self.subgroup_quad {
+                self.frost_downsample_subgroup_module = module(
+                    "frost_downsample_subgroup.comp",
+                    FROST_DOWNSAMPLE_SUBGROUP_SPV,
+                )?;
+            }
             self.frost_chain_module = module("frost_chain.comp", FROST_CHAIN_SPV)?;
             self.sample_module = module("backdrop_sample.comp", BACKDROP_SAMPLE_SPV)?;
             self.command_pool = d
@@ -2304,6 +2442,7 @@ impl GpuInner {
         slot: &Mutex<vk::Pipeline>,
         layout: vk::PipelineLayout,
         module: vk::ShaderModule,
+        specialization_flags: Option<u32>,
         label: &'static str,
     ) -> Result<vk::Pipeline> {
         let (pipeline, compiled) = get_or_build_compute_pipeline(
@@ -2312,6 +2451,7 @@ impl GpuInner {
             slot,
             layout,
             module,
+            specialization_flags,
             label,
         )?;
         if compiled {
@@ -2320,24 +2460,43 @@ impl GpuInner {
         Ok(pipeline)
     }
 
-    /// Compute pipeline for the fused LDS frost shader (`frost_fused.comp`).
-    pub(super) fn frost_compute_pipeline(&self) -> Result<vk::Pipeline> {
+    /// Compute pipeline for the fused LDS frost shader (`frost_fused.comp`),
+    /// specialized on `kFrostFlags` for hot flag combinations.
+    pub(super) fn frost_compute_pipeline(&self, flags: u32) -> Result<vk::Pipeline> {
+        let (slot, spec) = self.frost_compute_pipelines.slot_for(flags);
         self.get_or_create_compute_pipeline(
-            &self.frost_compute_pipeline,
+            slot,
             self.frost_compute_layout,
             self.frost_compute_module,
+            spec,
             "frost compute pipeline",
         )
     }
 
     /// Compute pipeline for the zero-apron compute downsample shader
-    /// (`frost_downsample.comp`).
-    pub(super) fn frost_downsample_pipeline(&self) -> Result<vk::Pipeline> {
+    /// (`frost_downsample.comp`), specialized on `kFrostFlags`.
+    pub(super) fn frost_downsample_pipeline(&self, flags: u32) -> Result<vk::Pipeline> {
+        let (slot, spec) = self.frost_downsample_pipelines.slot_for(flags);
         self.get_or_create_compute_pipeline(
-            &self.frost_downsample_pipeline,
+            slot,
             self.frost_compute_layout,
             self.frost_downsample_module,
+            spec,
             "frost downsample compute pipeline",
+        )
+    }
+
+    /// Compute pipeline for the subgroup-cooperative zero-apron compute
+    /// downsample shader (`frost_downsample_subgroup.comp`), specialized on
+    /// `kFrostFlags`. Caller must check `self.subgroup_quad`.
+    pub(super) fn frost_downsample_subgroup_pipeline(&self, flags: u32) -> Result<vk::Pipeline> {
+        let (slot, spec) = self.frost_downsample_subgroup_pipelines.slot_for(flags);
+        self.get_or_create_compute_pipeline(
+            slot,
+            self.frost_compute_layout,
+            self.frost_downsample_subgroup_module,
+            spec,
+            "frost subgroup downsample pipeline",
         )
     }
 
@@ -2347,6 +2506,7 @@ impl GpuInner {
             &self.frost_chain_pipeline,
             self.frost_compute_layout,
             self.frost_chain_module,
+            None,
             "frost chain compute pipeline",
         )
     }
@@ -2357,6 +2517,7 @@ impl GpuInner {
             &self.sample_pipeline,
             self.sample_layout,
             self.sample_module,
+            None,
             "backdrop sample pipeline",
         )
     }
