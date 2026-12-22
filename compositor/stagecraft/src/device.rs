@@ -31,6 +31,7 @@ use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
 use super::pipeline_store::{
     Builder as PipelineBuilder, ComputeWarmup, Entry as PipelineEntry, PipelineKey, PipelineStore,
+    listed_conversions,
 };
 use super::record::{
     ClipRecord, ColorGrade, Draw, FEATURES_ALL, FrostPlan, Glass, GradStop, Shape, TexQuad,
@@ -732,16 +733,34 @@ pub(super) fn ycbcr_chroma_swapped(fourcc: Fourcc) -> bool {
 }
 
 /// How a YCbCr image's samples become RGB.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct YcbcrKey {
-    format: vk::Format,
-    model: vk::SamplerYcbcrModelConversion,
-    range: vk::SamplerYcbcrRange,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct YcbcrKey {
+    pub(super) format: vk::Format,
+    pub(super) model: vk::SamplerYcbcrModelConversion,
+    pub(super) range: vk::SamplerYcbcrRange,
     /// The format stores Cr before Cb (YVU420).
-    swapped: bool,
-    x_offset: vk::ChromaLocation,
-    y_offset: vk::ChromaLocation,
-    filter: vk::Filter,
+    pub(super) swapped: bool,
+    pub(super) x_offset: vk::ChromaLocation,
+    pub(super) y_offset: vk::ChromaLocation,
+    pub(super) filter: vk::Filter,
+}
+
+impl YcbcrKey {
+    /// An image whose modifier has `features` can be sampled through it.
+    fn supported(&self, features: vk::FormatFeatureFlags) -> bool {
+        let mut needs = Usage::Sampled.features();
+        for offset in [self.x_offset, self.y_offset] {
+            needs |= if offset == vk::ChromaLocation::MIDPOINT {
+                vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES
+            } else {
+                vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES
+            };
+        }
+        if self.filter == vk::Filter::LINEAR {
+            needs |= vk::FormatFeatureFlags::SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER;
+        }
+        features.contains(needs)
+    }
 }
 
 /// A conversion to RGB with the immutable sampler that applies it and the
@@ -2046,10 +2065,22 @@ impl Gpu {
                     label,
                 })
                 .collect();
+            // The conversions the list's pipelines sample through, those this
+            // GPU still has: the layouts below are theirs.
+            let list = pipeline_list_path(&properties);
+            for key in list.as_deref().map(listed_conversions).unwrap_or_default() {
+                let supported = inner.ycbcr_conversion
+                    && query_modifiers(instance, physical, key.format)
+                        .iter()
+                        .any(|modifier| key.supported(modifier.features));
+                if supported && let Err(error) = inner.ycbcr(key) {
+                    tracing::warn!(?key, %error, "Stagecraft could not make a listed conversion");
+                }
+            }
             inner.pipelines.start(
                 builder,
                 layouts,
-                pipeline_list_path(&properties),
+                list,
                 inner.pipeline_cache_path.clone(),
                 compute_warmups,
                 usable,
@@ -2771,10 +2802,8 @@ impl GpuInner {
             }
             return Err(vk_error("YCbCr conversion", error));
         }
-        tracing::info!(
-            ?key,
-            "Stagecraft samples YCbCr clients through a conversion"
-        );
+        tracing::info!(?key, "Stagecraft made a YCbCr conversion for its clients");
+        self.pipelines.note_conversion(ycbcr.layout, key);
         made.push((key, ycbcr));
         Ok(ycbcr)
     }

@@ -154,7 +154,9 @@ through its own YCbCr conversion and HDR grade, and blends them in order before
 the window's corners, opacity and backdrop apply, so the result is the one a
 single image of the window would give. A window of more surfaces, and the GLES
 composition, first draw the surfaces into one image; deniald then logs `window
-copied` for that window, at most once every ten seconds.
+copied` for that window, at most once every ten seconds. That image holds the
+scene's colors, so such a window with HDR or otherwise described colors stays a
+tree of surfaces that the engine draws.
 
 ## Input
 

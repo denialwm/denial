@@ -278,15 +278,14 @@ pipeline layout, so each conversion has pipelines of its own, specialized
 the same way. A window drawn from its layers takes the layout with its
 video's sampler at the video's place in the stack; with further layers of
 YCbCr above the lowest one, every sampler of their binding is immutable and
-each such stack has its own layout (`GpuInner::layered_layout`). These
-layouts are made as videos appear, so their pipelines are not listed below:
-the first video of a kind waits for its unspecialized one, from the
-pipeline cache after the first time.
+each such stack has its own layout (`GpuInner::layered_layout`).
 
 The pipelines a GPU drew with, unspecialized and specialized, are listed
 beside the pipeline cache in
 `~/.cache/denial/stagecraft-pipelines-VENDOR-DEVICE.txt` (this session's
-first, at most 256). The list outlives a Mesa or shader update, which
+first, at most 256), each with the YCbCr conversion it samples through, if
+any; the stacks above are not listed. The first video of a kind ever drawn
+waits for its unspecialized pipeline. The list outlives a Mesa or shader update, which
 starts a new pipeline cache: at start the same thread builds what it names,
 unspecialized ones first, before the first frames need them (cold, about
 half a second for the six unspecialized programs on the Edge 70; from a

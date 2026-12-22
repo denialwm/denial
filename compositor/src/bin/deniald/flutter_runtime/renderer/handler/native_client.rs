@@ -355,10 +355,10 @@ impl FlutterGlHandler {
         let scene = crate::output_color::scene_encoding();
         let mut frame_indices: Option<HashMap<i64, usize>> = None;
         // Incremental and frozen windows omit `frame.presentation` (retaining
-        // the slot's last presentation). Snapshot any non-crop retained layer
-        // presentations before locking `native_clients` so lock ordering stays
-        // strictly flat.
-        let retained_non_crop = {
+        // the slot's last presentation). Snapshot the retained layers with a
+        // non-crop presentation, and those with converted colors, before
+        // locking `native_clients` so lock ordering stays strictly flat.
+        let (retained_non_crop, retained_converted) = {
             let mut need_retained = false;
             for window in windows.iter() {
                 if window.content_kind != wire::WindowContentKind::SurfaceTree {
@@ -384,21 +384,24 @@ impl FlutterGlHandler {
             }
             if need_retained {
                 let sources = lock(&self.external_texture_sources);
-                let mut map = HashSet::default();
+                let mut non_crop = HashSet::default();
+                let mut converted = HashSet::default();
                 for (&id, slot) in sources.iter() {
-                    if !reproduces_presentation(slot.desired_presentation())
-                        || slot
-                            .current
-                            .as_ref()
-                            .and_then(ExternalTextureSource::color)
-                            .is_some_and(|color| color.needs_pass(scene))
+                    if !reproduces_presentation(slot.desired_presentation()) {
+                        non_crop.insert(id);
+                    }
+                    if slot
+                        .current
+                        .as_ref()
+                        .and_then(ExternalTextureSource::color)
+                        .is_some_and(|color| color.needs_pass(scene))
                     {
-                        map.insert(id);
+                        converted.insert(id);
                     }
                 }
-                map
+                (non_crop, converted)
             } else {
-                HashSet::default()
+                (HashSet::default(), HashSet::default())
             }
         };
         let mut state = lock(&self.native_clients);
@@ -443,8 +446,11 @@ impl FlutterGlHandler {
                 }
                 map
             });
-            // The pass maps crops only and copies pixels as they are: other
-            // canvases and converted pixels need the engine.
+            // Stagecraft converts each layer as it draws the window from them;
+            // a merged image holds pixels as they are.
+            let converts = self.composer_layered && plan.layers.len() <= LAYERED_DRAW_LIMIT;
+            // Both map crops only: the engine draws other canvases, and the
+            // converted pixels a merge cannot.
             if plan.layers.iter().any(|layer| {
                 match frame_indices
                     .get(&layer.texture_id)
@@ -456,9 +462,13 @@ impl FlutterGlHandler {
                             None => retained_non_crop.contains(&layer.texture_id),
                         };
                         bad_presentation
-                            || frame.color().is_some_and(|color| color.needs_pass(scene))
+                            || !converts
+                                && frame.color().is_some_and(|color| color.needs_pass(scene))
                     }
-                    None => retained_non_crop.contains(&layer.texture_id),
+                    None => {
+                        retained_non_crop.contains(&layer.texture_id)
+                            || !converts && retained_converted.contains(&layer.texture_id)
+                    }
                 }
             }) {
                 continue;
