@@ -194,35 +194,51 @@ pub(super) fn clip_damage_rects(
     Some(clipped)
 }
 
-/// Clip damage rects and subtract opaque child subsurface `occluded_rects` (in
-/// parent buffer coordinates) before applying the 75% partial-copy threshold.
+/// What a partial SHM snapshot copies, and what it leaves out of date.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct ShmCopyPlan {
+    /// Clipped rects to copy from the client's buffer.
+    copy: Vec<[u32; 4]>,
+    /// Rects the client drew that an opaque child covers. Skipping them is
+    /// only safe while they are covered, so the caller must remember them.
+    uncopied: Vec<[u32; 4]>,
+}
+
+/// Plan a partial copy: the new damage plus whatever earlier snapshots left in
+/// `uncopied`, minus the opaque child subsurface `occluded_rects` (all in
+/// parent buffer coordinates).
 ///
-/// When `occluded_rects` is non-empty and `damage_rects` is missing, fragmented
-/// beyond `MAX_SHM_DAMAGE_RECTS`, or covers >= 75% of the buffer (e.g. a GTK3
-/// toplevel carrier under Firefox's opaque WebRender subsurface sending
-/// full-window damage every frame), occlusion is subtracted from the full
-/// buffer rect `[0, 0, width, height]` so only the visible border is copied.
-pub(super) fn clip_damage_with_occlusion(
+/// When `damage_rects` is missing, fragmented beyond `MAX_SHM_DAMAGE_RECTS`, or
+/// covers >= 75% of the buffer (e.g. a GTK3 toplevel carrier under Firefox's
+/// opaque WebRender subsurface sending full-window damage every frame),
+/// occlusion is subtracted from the full buffer rect so only the visible border
+/// is copied.
+///
+/// Returns `None` when the whole buffer has to be copied, which leaves nothing
+/// out of date.
+fn plan_shm_copy(
     damage_rects: Option<&[[i32; 4]]>,
+    uncopied: &[[u32; 4]],
     occluded_rects: &[[i32; 4]],
     width: u32,
     height: u32,
-) -> Option<Vec<[u32; 4]>> {
+) -> Option<ShmCopyPlan> {
     let total_pixels = u64::from(width).checked_mul(u64::from(height))?;
     if total_pixels == 0 {
         return None;
     }
-    let clipped_occ = clip_rects_to_bounds(occluded_rects, width, height);
-    if clipped_occ.is_empty() {
-        return clip_damage_rects(damage_rects?, width, height);
+    let occluders = clip_rects_to_bounds(occluded_rects, width, height);
+    if occluders.is_empty() && uncopied.is_empty() {
+        return clip_damage_rects(damage_rects?, width, height).map(|copy| ShmCopyPlan {
+            copy,
+            uncopied: Vec::new(),
+        });
     }
 
-    let mut rects = match damage_rects {
+    let full = [0, 0, width, height];
+    let wanted = match damage_rects {
         Some(raw) => {
-            let clipped = clip_rects_to_bounds(raw, width, height);
-            if clipped.is_empty() {
-                return Some(Vec::new());
-            }
+            let mut clipped = clip_rects_to_bounds(raw, width, height);
             let raw_area: u64 = clipped
                 .iter()
                 .map(|r| u64::from(r[2]) * u64::from(r[3]))
@@ -230,37 +246,78 @@ pub(super) fn clip_damage_with_occlusion(
             if clipped.len() > MAX_SHM_DAMAGE_RECTS
                 || raw_area.saturating_mul(4) >= total_pixels.saturating_mul(3)
             {
-                vec![[0, 0, width, height]]
+                vec![full]
             } else {
+                clipped.extend_from_slice(uncopied);
                 clipped
             }
         }
-        None => vec![[0, 0, width, height]],
+        None => vec![full],
     };
 
-    let mut next = Vec::with_capacity(rects.len().min(MAX_SHM_DAMAGE_RECTS));
-    for occ in clipped_occ {
+    let mut still_uncopied = Vec::new();
+    for rect in &wanted {
+        for occluder in &occluders {
+            if let Some(covered) = intersect_rects(*rect, *occluder) {
+                add_uncopied_rect(&mut still_uncopied, covered);
+            }
+        }
+    }
+
+    let mut copy = wanted;
+    let mut next = Vec::with_capacity(copy.len().min(MAX_SHM_DAMAGE_RECTS));
+    for occluder in occluders {
         next.clear();
-        for rect in &rects {
-            subtract_rect(*rect, occ, &mut next);
+        for rect in &copy {
+            subtract_rect(*rect, occluder, &mut next);
             if next.len() > MAX_SHM_DAMAGE_RECTS {
                 return None;
             }
         }
-        std::mem::swap(&mut rects, &mut next);
-        if rects.is_empty() {
-            return Some(rects);
-        }
+        std::mem::swap(&mut copy, &mut next);
     }
 
-    let mut damaged_pixels = 0u64;
-    for rect in &rects {
-        damaged_pixels = damaged_pixels.saturating_add(u64::from(rect[2]) * u64::from(rect[3]));
-        if damaged_pixels.saturating_mul(4) >= total_pixels.saturating_mul(3) {
+    let mut copied_pixels = 0u64;
+    for rect in &copy {
+        copied_pixels = copied_pixels.saturating_add(u64::from(rect[2]) * u64::from(rect[3]));
+        if copied_pixels.saturating_mul(4) >= total_pixels.saturating_mul(3) {
             return None;
         }
     }
-    Some(rects)
+    Some(ShmCopyPlan {
+        copy,
+        uncopied: still_uncopied,
+    })
+}
+
+fn intersect_rects(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
+    (x0 < x1 && y0 < y1).then(|| [x0, y0, x1 - x0, y1 - y0])
+}
+
+/// Adds `rect` unless the list already covers it. A list that grows past
+/// `MAX_SHM_DAMAGE_RECTS` becomes its bounding box: copying more of the client's
+/// current buffer than needed is always correct.
+fn add_uncopied_rect(rects: &mut Vec<[u32; 4]>, rect: [u32; 4]) {
+    if rects
+        .iter()
+        .any(|&known| intersect_rects(known, rect) == Some(rect))
+    {
+        return;
+    }
+    rects.retain(|&known| intersect_rects(known, rect) != Some(known));
+    rects.push(rect);
+    if rects.len() > MAX_SHM_DAMAGE_RECTS {
+        let x0 = rects.iter().map(|r| r[0]).min().unwrap_or(0);
+        let y0 = rects.iter().map(|r| r[1]).min().unwrap_or(0);
+        let x1 = rects.iter().map(|r| r[0] + r[2]).max().unwrap_or(0);
+        let y1 = rects.iter().map(|r| r[1] + r[3]).max().unwrap_or(0);
+        rects.clear();
+        rects.push([x0, y0, x1 - x0, y1 - y0]);
+    }
 }
 
 /// Combine two already-clipped damage rect lists for double-buffer spare catch-up.
@@ -483,6 +540,7 @@ unsafe fn snapshot_raw_shm_buffer(
                 frame,
                 snapshot_commit,
                 spare: None,
+                uncopied: Vec::new(),
             },
             revision_advanced: true,
         });
@@ -501,14 +559,28 @@ unsafe fn snapshot_raw_shm_buffer(
             && prev.frame.rgba.pixels.is_some()
     });
 
-    if previous_matches
-        && let Some(clipped) =
-            clip_damage_with_occlusion(damage_rects, occluded_rects, width_u32, height_u32)
+    let plan = previous
+        .as_ref()
+        .filter(|_| previous_matches)
+        .and_then(|prev| {
+            plan_shm_copy(
+                damage_rects,
+                &prev.uncopied,
+                occluded_rects,
+                width_u32,
+                height_u32,
+            )
+        });
+    if let Some(ShmCopyPlan {
+        copy: clipped,
+        uncopied,
+    }) = plan
     {
         let mut prev_state = previous.take().expect("checked above");
         if clipped.is_empty() {
-            // Zero damaged pixels: keep the existing immutable frame unchanged.
+            // No visible damage: keep the existing immutable frame unchanged.
             prev_state.snapshot_commit = snapshot_commit;
+            prev_state.uncopied = uncopied;
             if !can_keep_spare {
                 prev_state.spare = None;
             }
@@ -559,6 +631,7 @@ unsafe fn snapshot_raw_shm_buffer(
                         frame,
                         snapshot_commit,
                         spare: updated_spare,
+                        uncopied,
                     },
                     revision_advanced: true,
                 });
@@ -601,6 +674,7 @@ unsafe fn snapshot_raw_shm_buffer(
                             frame,
                             snapshot_commit,
                             spare: next_spare,
+                            uncopied,
                         },
                         revision_advanced: true,
                     });
@@ -639,6 +713,7 @@ unsafe fn snapshot_raw_shm_buffer(
                         frame,
                         snapshot_commit,
                         spare: next_spare,
+                        uncopied,
                     },
                     revision_advanced: true,
                 });
@@ -694,6 +769,7 @@ unsafe fn snapshot_raw_shm_buffer(
             frame,
             snapshot_commit,
             spare: None,
+            uncopied: Vec::new(),
         },
         revision_advanced: true,
     })
@@ -719,6 +795,7 @@ pub(super) fn snapshot_shm_buffer(
                 frame,
                 snapshot_commit,
                 spare: None,
+                uncopied: Vec::new(),
             },
             revision_advanced: true,
         }));
@@ -1030,23 +1107,27 @@ mod tests {
         let webrender = [[0i32, 190, 1220, 2522]];
 
         // Full-window damage (100% >= 75%) shrinks to ONLY the 7% top chrome bar.
-        let visible = clip_damage_with_occlusion(Some(&[[0, 0, w as i32, h as i32]]), &webrender, w, h)
+        let visible = plan_shm_copy(Some(&[[0, 0, w as i32, h as i32]]), &[], &webrender, w, h)
             .expect("93%-occluded full damage must stay on partial path");
-        assert_eq!(visible, vec![[0, 0, 1220, 190]]);
+        assert_eq!(visible.copy, vec![[0, 0, 1220, 190]]);
+        assert_eq!(visible.uncopied, vec![[0, 190, 1220, 2522]]);
 
         // Missing damage (`None`) also subtracts occlusion from [0, 0, w, h].
-        let visible_none = clip_damage_with_occlusion(None, &webrender, w, h)
+        let visible_none = plan_shm_copy(None, &[], &webrender, w, h)
             .expect("missing damage with 93% occlusion must stay on partial path");
-        assert_eq!(visible_none, vec![[0, 0, 1220, 190]]);
+        assert_eq!(visible_none, visible);
 
-        // Damage strictly inside the opaque WebRender child produces zero copy work.
-        let hidden = clip_damage_with_occlusion(Some(&[[40, 220, 900, 1800]]), &webrender, w, h)
+        // Damage strictly inside the opaque WebRender child produces zero copy
+        // work, and is remembered.
+        let hidden = plan_shm_copy(Some(&[[40, 220, 900, 1800]]), &[], &webrender, w, h)
             .expect("occluded damage returns empty list");
-        assert!(hidden.is_empty());
+        assert!(hidden.copy.is_empty());
+        assert_eq!(hidden.uncopied, vec![[40, 220, 900, 1800]]);
 
         // Centered opaque child splits full buffer into 4 exact disjoint border strips.
-        let strips = clip_damage_with_occlusion(Some(&[[0, 0, 100, 100]]), &[[10, 20, 80, 70]], 100, 100)
-            .expect("centered 56%-occluded rect stays partial (44% < 75%)");
+        let strips = plan_shm_copy(Some(&[[0, 0, 100, 100]]), &[], &[[10, 20, 80, 70]], 100, 100)
+            .expect("centered 56%-occluded rect stays partial (44% < 75%)")
+            .copy;
         assert_eq!(
             strips,
             vec![
@@ -1060,7 +1141,7 @@ mod tests {
         assert_eq!(area, 100 * 100 - 80 * 70);
 
         // Deduplication in merge_clipped_damage avoids doubling identical border spans.
-        let merged = merge_clipped_damage(&visible, &visible, w, h).expect("deduplicated merge");
+        let merged = merge_clipped_damage(&visible.copy, &visible.copy, w, h).expect("deduplicated merge");
         assert_eq!(merged, vec![[0, 0, 1220, 190]]);
     }
 
@@ -1166,5 +1247,135 @@ mod tests {
         .unwrap();
         assert!(!out3.revision_advanced);
         assert_eq!(out3.state.frame.revision, 2);
+    }
+
+    #[test]
+    fn uncopied_rects_stay_until_uncovered_and_collapse_to_their_bounds() {
+        // Nothing new drawn, still covered: nothing to copy, nothing forgotten.
+        let covered = plan_shm_copy(Some(&[]), &[[0, 20, 100, 80]], &[[0, 20, 100, 80]], 100, 100)
+            .expect("partial");
+        assert!(covered.copy.is_empty());
+        assert_eq!(covered.uncopied, vec![[0, 20, 100, 80]]);
+
+        // The child shrinks: the uncovered part is copied, the rest waits.
+        let shrunk = plan_shm_copy(Some(&[]), &covered.uncopied, &[[0, 60, 100, 40]], 100, 100)
+            .expect("partial");
+        assert_eq!(shrunk.copy, vec![[0, 20, 100, 40]]);
+        assert_eq!(shrunk.uncopied, vec![[0, 60, 100, 40]]);
+
+        // The child goes: the rest is copied.
+        let gone = plan_shm_copy(Some(&[]), &shrunk.uncopied, &[], 100, 100).expect("partial");
+        assert_eq!(gone.copy, vec![[0, 60, 100, 40]]);
+        assert!(gone.uncopied.is_empty());
+
+        // Uncovering most of the buffer copies all of it.
+        assert!(plan_shm_copy(Some(&[]), &covered.uncopied, &[], 100, 100).is_none());
+
+        let mut rects = Vec::new();
+        for index in 0..=MAX_SHM_DAMAGE_RECTS as u32 {
+            add_uncopied_rect(&mut rects, [index * 4, index * 2, 2, 2]);
+        }
+        assert_eq!(rects, vec![[0, 0, 66, 34]]);
+        // Already covered by the list.
+        add_uncopied_rect(&mut rects, [5, 5, 10, 10]);
+        assert_eq!(rects.len(), 1);
+    }
+
+    /// Whatever the client draws, wherever opaque children sit and however
+    /// long the renderer holds frames, every pixel a snapshot does not list as
+    /// uncopied matches the client's buffer.
+    #[test]
+    fn snapshots_match_the_buffer_everywhere_no_opaque_child_covers() {
+        let pool = Arc::new(ShmSnapshotPool::new());
+        let (width, height) = (32usize, 32usize);
+        let stride = width * 4;
+        let data = BufferData {
+            offset: 0,
+            width: width as i32,
+            height: height as i32,
+            stride: stride as i32,
+            format: wl_shm::Format::Argb8888,
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |bound: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as i32
+        };
+        let mut shm = make_pattern(width, height, stride, 1);
+        let mut previous = None;
+        let mut held = std::collections::VecDeque::new();
+        let mut child: Option<[i32; 4]> = None;
+        let (mut skipped, mut uncovered) = (0, 0);
+        for step in 1..=4000u64 {
+            // The child moves, resizes or goes, in half of the steps without
+            // any commit of the parent.
+            if random(4) == 0 {
+                child = (random(4) != 0)
+                    .then(|| [random(24), random(24), 1 + random(32), 1 + random(32)]);
+            }
+            let mut damage = Vec::new();
+            if random(2) == 0 {
+                for _ in 0..1 + random(3) {
+                    let (x, y) = (random(32), random(32));
+                    let rect = [x, y, 1 + random(32 - x), 1 + random(32 - y)];
+                    for row in rect[1]..rect[1] + rect[3] {
+                        for column in rect[0]..rect[0] + rect[2] {
+                            let at = row as usize * stride + column as usize * 4;
+                            shm[at..at + 4].copy_from_slice(&(step as u32).to_ne_bytes());
+                        }
+                    }
+                    damage.push(rect);
+                }
+            }
+            let had_uncopied = previous
+                .as_ref()
+                .is_some_and(|state: &SurfaceShmState| !state.uncopied.is_empty());
+            // SAFETY: `shm` covers `data`.
+            let outcome = unsafe {
+                snapshot_raw_shm_buffer(
+                    shm.as_ptr(),
+                    shm.len(),
+                    data,
+                    step,
+                    4 * 1024 * 1024,
+                    &pool,
+                    false,
+                    Some(&damage),
+                    child.as_slice(),
+                    Some(CommitCounter::from(step as usize)),
+                    &mut previous,
+                )
+            }
+            .unwrap();
+            let state = outcome.state;
+            skipped += usize::from(!state.uncopied.is_empty());
+            uncovered += usize::from(had_uncopied && state.uncopied.is_empty());
+            let within = |rect: &[i32; 4], x: i32, y: i32| {
+                (rect[0]..rect[0] + rect[2]).contains(&x)
+                    && (rect[1]..rect[1] + rect[3]).contains(&y)
+            };
+            for (at, (shown, drawn)) in state
+                .frame
+                .raw_pixels()
+                .chunks_exact(4)
+                .zip(shm.chunks_exact(4))
+                .enumerate()
+            {
+                let (x, y) = ((at % width) as i32, (at / width) as i32);
+                assert!(
+                    shown == drawn || child.as_ref().is_some_and(|child| within(child, x, y)),
+                    "step {step}: stale pixel at {x},{y} with child {child:?}"
+                );
+            }
+            // The renderer holds the last frame or two, as it does on screen.
+            held.push_back(state.frame.clone());
+            while held.len() > random(3) as usize {
+                held.pop_front();
+            }
+            previous = Some(state);
+        }
+        assert!(skipped > 500 && uncovered > 100, "{skipped} {uncovered}");
     }
 }

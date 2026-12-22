@@ -306,6 +306,7 @@ impl WaylandFrontend {
             shm_snapshot_bytes: 0,
             shm_snapshot_budget_bytes,
             next_shm_revision: 1,
+            covered_shm_surfaces: Vec::new(),
             committed_surfaces_scratch: Vec::new(),
             published_surface_ids_scratch: Vec::new(),
             scene_windows_scratch: Vec::new(),

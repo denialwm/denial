@@ -567,6 +567,8 @@ pub(super) struct WaylandFrontend {
     shm_snapshot_bytes: usize,
     shm_snapshot_budget_bytes: usize,
     next_shm_revision: u64,
+    /// Surfaces whose SHM snapshot is out of date under an opaque child.
+    covered_shm_surfaces: Vec<WlSurface>,
     committed_surfaces_scratch: Vec<WlSurface>,
     published_surface_ids_scratch: Vec<u64>,
     scene_windows_scratch: Vec<WindowDescription>,

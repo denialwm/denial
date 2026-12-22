@@ -863,6 +863,11 @@ impl WaylandFrontend {
                 if outcome.revision_advanced {
                     self.next_shm_revision = revision.wrapping_add(1).max(1);
                 }
+                if !outcome.state.uncopied.is_empty()
+                    && !self.covered_shm_surfaces.contains(surface)
+                {
+                    self.covered_shm_surfaces.push(surface.clone());
+                }
                 self.surfaces.set_shm_state(surface_id, outcome.state);
                 true
             }
@@ -885,6 +890,42 @@ impl WaylandFrontend {
                     "could not snapshot Wayland SHM buffer for Flutter"
                 );
                 false
+            }
+        }
+    }
+
+    /// Copies the parts of SHM snapshots that were skipped under an opaque
+    /// child and that nothing opaque covers any more. A child can shrink,
+    /// move, turn transparent or go away without a commit of its parent, and
+    /// each of those rebuilds the scene, so this runs before every rebuild.
+    fn copy_uncovered_shm(&mut self) {
+        if self.covered_shm_surfaces.is_empty() {
+            return;
+        }
+        let mut surfaces = std::mem::take(&mut self.covered_shm_surfaces);
+        surfaces.retain(|surface| {
+            surface.is_alive() && self.surfaces.has_uncopied_shm(&surface.id())
+        });
+        for surface in surfaces {
+            // An unpublished buffer brings its own snapshot when it is
+            // published, and that one copies these parts too.
+            if self.surfaces.has_pending_shm_snapshot(&surface.id()) {
+                self.covered_shm_surfaces.push(surface);
+                continue;
+            }
+            // The buffer was released after its snapshot, so the client may be
+            // drawing the next frame into it. Those pixels are in the damage
+            // of the commit that follows, which copies them again. A destroyed
+            // buffer may have lost its memory and is not read: the surface's
+            // next buffer brings these parts.
+            let buffer = with_renderer_surface_state(&surface, |state| {
+                state.buffer().map(|buffer| (**buffer).clone())
+            })
+            .flatten()
+            .filter(|buffer| buffer.is_alive());
+            if let Some(buffer) = buffer {
+                // Lists the surface again while parts stay covered.
+                self.update_surface_shm_frame(&surface, &buffer, false);
             }
         }
     }
@@ -1829,6 +1870,7 @@ impl WaylandFrontend {
         ),
         Box<dyn Error>,
     > {
+        self.copy_uncovered_shm();
         let has_potentially_frozen = self.mobile_shell && self.has_potentially_frozen_windows();
         let use_previous_index = dirty_windows.is_some() || has_potentially_frozen;
         let mut previous_index = std::mem::take(&mut self.scene_previous_index_scratch);
