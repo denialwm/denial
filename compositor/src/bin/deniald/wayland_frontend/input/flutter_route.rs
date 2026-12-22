@@ -1536,6 +1536,9 @@ pub(super) fn begin_local_super_pointer_grab(
     if !super::super::window_management::activate_local_flutter_window(state, region.window_id) {
         return false;
     }
+    if matches!(action, SuperPointerAction::Move) {
+        state.frontend_mut().queue_drag_position(position);
+    }
     super::super::window_management::queue_local_flutter_window_placement(
         state,
         region.window_id,
@@ -1593,7 +1596,10 @@ pub(super) fn begin_super_pointer_grab(
     if route.region.geometry_locked() {
         return false;
     }
-    release_client_geometry_for_shell_grab(state, &window);
+    let layout_managed = state.frontend().window_is_layout_managed(&window);
+    if layout_managed || matches!(action, SuperPointerAction::Resize) {
+        release_client_geometry_for_shell_grab(state, &window);
+    }
     let layout_managed = state.frontend().window_is_layout_managed(&window);
     if layout_managed {
         let (position, geometry) = {
@@ -1673,16 +1679,26 @@ pub(super) fn begin_super_pointer_grab(
         .expect("seat has no pointer");
     match action {
         SuperPointerAction::Move => {
-            super::super::queue_window_placement(
-                state,
-                &window,
-                geometry,
-                WindowPlacementPhase::Begin,
-                WindowPlacementChange::Move,
-            );
+            let pending_restore =
+                super::super::window_management::deferred_move_restore(state.frontend(), &window);
+            if pending_restore.is_none() {
+                state.frontend_mut().queue_drag_position(position);
+                super::super::queue_window_placement(
+                    state,
+                    &window,
+                    geometry,
+                    WindowPlacementPhase::Begin,
+                    WindowPlacementChange::Move,
+                );
+            }
             pointer.set_grab(
                 state,
-                MoveSurfaceGrab::new_compositor(start_data, window, initial_location),
+                MoveSurfaceGrab::new_compositor(
+                    start_data,
+                    window,
+                    initial_location,
+                    pending_restore,
+                ),
                 serial,
                 Focus::Clear,
             );
@@ -1838,7 +1854,10 @@ pub(in super::super) fn begin_shell_window_grab(
                 return false;
             }
         }
-        release_client_geometry_for_shell_grab(state, &window);
+        let layout_managed = state.frontend().window_is_layout_managed(&window);
+        if layout_managed || edges.is_some() {
+            release_client_geometry_for_shell_grab(state, &window);
+        }
         let frontend = state.frontend();
         let geometry = frontend.window_geometry_target(&window);
         if frontend.window_is_layout_managed(&window) {
@@ -1891,6 +1910,9 @@ pub(in super::super) fn begin_shell_window_grab(
     }
     match target {
         Target::Local(geometry) => {
+            if edges.is_none() {
+                state.frontend_mut().queue_drag_position(press.location);
+            }
             super::super::window_management::queue_local_flutter_window_placement(
                 state,
                 window_id,
@@ -1939,21 +1961,42 @@ pub(in super::super) fn begin_shell_window_grab(
             state
                 .frontend_mut()
                 .set_compositor_pointer_grab_active(true);
-            super::super::queue_window_placement(
-                state,
-                &window,
-                geometry,
-                WindowPlacementPhase::Begin,
-                change,
-            );
             match edges {
-                None => pointer.set_grab(
-                    state,
-                    MoveSurfaceGrab::new_compositor(start_data, window, location),
-                    serial,
-                    Focus::Clear,
-                ),
+                None => {
+                    let pending_restore = super::super::window_management::deferred_move_restore(
+                        state.frontend(),
+                        &window,
+                    );
+                    if pending_restore.is_none() {
+                        state.frontend_mut().queue_drag_position(press.location);
+                        super::super::queue_window_placement(
+                            state,
+                            &window,
+                            geometry,
+                            WindowPlacementPhase::Begin,
+                            change,
+                        );
+                    }
+                    pointer.set_grab(
+                        state,
+                        MoveSurfaceGrab::new_compositor(
+                            start_data,
+                            window,
+                            location,
+                            pending_restore,
+                        ),
+                        serial,
+                        Focus::Clear,
+                    );
+                }
                 Some(edges) => {
+                    super::super::queue_window_placement(
+                        state,
+                        &window,
+                        geometry,
+                        WindowPlacementPhase::Begin,
+                        change,
+                    );
                     state.frontend().prepare_window_interactive_resize(
                         &window,
                         geometry.size,

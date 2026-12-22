@@ -45,8 +45,8 @@ use super::super::RuntimeState;
 use super::focus::request_keyboard_focus;
 use super::window_management::activate_window;
 use super::window_management::{
-    ManagedClientStateRequest, apply_managed_client_state_request, managed_client_grab_allowed,
-    store_client_restore_geometry,
+    ManagedClientStateRequest, apply_managed_client_state_request, deferred_move_restore,
+    managed_client_grab_allowed, managed_client_move_grab_allowed, store_client_restore_geometry,
 };
 use super::window_management::{
     apply_managed_minimize, queue_restored_window_state, queue_window_placement,
@@ -1706,7 +1706,7 @@ impl XwmHandler for RuntimeState {
         let Some(element) = window_for_x11(self, &window) else {
             return;
         };
-        if !managed_client_grab_allowed(self, &element) {
+        if !managed_client_move_grab_allowed(self, &element) {
             return;
         }
         let pointer = self
@@ -1728,15 +1728,21 @@ impl XwmHandler for RuntimeState {
             );
             return;
         };
-        let initial_location = self
-            .frontend()
-            .space
-            .element_location(&element)
-            .unwrap_or_default();
+        let (initial_location, pending_restore) = {
+            let frontend = self.frontend();
+            (
+                frontend
+                    .space
+                    .element_location(&element)
+                    .unwrap_or_default(),
+                deferred_move_restore(frontend, &element),
+            )
+        };
         // Flutter follows a native move through a retained paint translation
         // that is enabled only by this begin packet. Without it, every update
         // during the grab stays invisible until the end packet commits.
-        {
+        if pending_restore.is_none() {
+            self.frontend_mut().queue_drag_position(start_data.location);
             let geometry = self.frontend().window_geometry_target(&element);
             queue_window_placement(
                 self,
@@ -1748,7 +1754,7 @@ impl XwmHandler for RuntimeState {
         }
         pointer.set_grab(
             self,
-            MoveSurfaceGrab::new(start_data, element, initial_location),
+            MoveSurfaceGrab::new(start_data, element, initial_location, pending_restore),
             SERIAL_COUNTER.next_serial(),
             Focus::Clear,
         );

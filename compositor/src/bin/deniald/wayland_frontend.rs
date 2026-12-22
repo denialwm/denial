@@ -301,13 +301,14 @@ use topology::{
     centered_transient_geometry, choose_popup_output, clamp_window_geometry, configure_output,
     output_logical_bounds, saturating_point_sub,
 };
-use window_management::{ShellFrame, ShellFrames};
+pub(super) use window_management::ShellFrame;
+use window_management::{ShellFrames, shell_content_geometry};
 pub(super) use window_management::{
     apply_window_commands, finalize_topology_window_reconciliation, finish_desk_window_drag,
     queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
-    refuse_window_commands, synchronize_over_lock_window,
+    refuse_window_commands, release_window_for_move_drag, shell_frame_geometry,
+    synchronize_over_lock_window, window_accepts_deferred_move_grab,
 };
-use window_management::{shell_content_geometry, shell_frame_geometry};
 use window_registry::{WindowId, WindowRegistry};
 pub(crate) use window_rules::WindowRule;
 
@@ -666,6 +667,9 @@ pub(super) struct WaylandFrontend {
     ///
     /// This bypasses Flutter hit testing while a Wayland client owns input.
     pending_cursor_position: Option<(f64, f64)>,
+    /// Scene-space pointer or contact position queued by an active floating
+    /// window move grab so the shell can evaluate per-monitor snap zones.
+    pending_drag_position: Option<(f64, f64)>,
     flutter_touch_slots: HashSet<i32>,
     /// Touch slots delivered to a shared widget surface while simultaneously
     /// observed by Flutter's gesture arena (`slot -> widget_id`).

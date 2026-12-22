@@ -75,6 +75,7 @@ class DesktopPanelEdgeTriggers extends ConsumerWidget {
           open: state.launcherOpen || state.dashboardOpen,
           resting:
               state.overviewActive ||
+              state.placements.values.any((placement) => placement.dragging) ||
               (!overlays.openOverFullscreen &&
                   state.showsFullscreenOn(shellMonitorId)),
         ),

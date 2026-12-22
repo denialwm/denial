@@ -35,6 +35,7 @@ import 'desktop_panel_edges.dart';
 import 'desktop_panel_overlay.dart';
 import 'desktop_pixel_alignment.dart';
 import 'desktop_scene_layers.dart';
+import 'desktop_snap_zone_overlay.dart';
 import 'desktop_window_frame.dart';
 import 'desktop_window_layers.dart';
 import 'desktop_window_switcher_bounds.dart';
@@ -387,6 +388,8 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
   // Overview and restore move minimized windows between sibling scene planes.
   // Retain the whole frame subtree so its position and opacity tweens survive.
   final Map<int, GlobalKey> _windowFrameKeys = <int, GlobalKey>{};
+  final GlobalKey _snapZoneOverlayKey = GlobalKey();
+  int? _snapZoneAnchorObjectId;
   final DesktopPanelEdgePointer _panelEdgePointer = DesktopPanelEdgePointer();
   final DesktopWindowRevealMountRegistry _windowRevealRegistry =
       DesktopWindowRevealMountRegistry();
@@ -604,6 +607,16 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
     _windowFrameKeys.removeWhere(
       (objectId, _) => !activeObjectIds.contains(objectId),
     );
+    for (final placement in widget.desktop.placements.values) {
+      if (placement.dragging && activeObjectIds.contains(placement.objectId)) {
+        _snapZoneAnchorObjectId = placement.objectId;
+        break;
+      }
+    }
+    if (_snapZoneAnchorObjectId != null &&
+        !activeObjectIds.contains(_snapZoneAnchorObjectId)) {
+      _snapZoneAnchorObjectId = null;
+    }
     _minimizeLayerHandoff.retainOnly(activeObjectIds);
     final animateMinimize = !MediaQuery.disableAnimationsOf(context);
     for (final placement in widget.desktop.placements.values) {
@@ -1004,6 +1017,11 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
         minimizedPlacementExitFrames: _minimizedPlacementExitFrames,
         windowRevealRegistry: _windowRevealRegistry,
         windowFrameKeys: _windowFrameKeys,
+        snapZoneOverlay: Positioned.fill(
+          key: _snapZoneOverlayKey,
+          child: const DesktopSnapZoneOverlay(),
+        ),
+        snapZoneAnchorObjectId: _snapZoneAnchorObjectId,
         onActivateWindow: onActivateWindow,
         onCloseWindow: onCloseWindow,
         onBeginOverviewDrag: onBeginOverviewDrag,
@@ -1277,6 +1295,11 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                         overviewEntryFrames: _overviewEntryFrames,
                         overviewDepartingFrames: _overviewDepartingFrames,
                         heldLayers: heldLayers,
+                        snapZoneOverlay: Positioned.fill(
+                          key: _snapZoneOverlayKey,
+                          child: const DesktopSnapZoneOverlay(),
+                        ),
+                        snapZoneAnchorObjectId: _snapZoneAnchorObjectId,
                       ),
                     ),
                   ),

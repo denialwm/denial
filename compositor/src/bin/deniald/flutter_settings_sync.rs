@@ -101,6 +101,15 @@ pub(super) fn synchronize_flutter_window_management(
     }
     // Also drain here when handing off or replacing the Flutter runtime.
     synchronize_flutter_window_commands(runtime, events)?;
+    // Flush any floating-drag pointer sample before window placement events so
+    // a fast motion-and-release batch updates Dart's snap zone before Move End.
+    if let Some((x, y)) = events
+        .wayland
+        .as_mut()
+        .and_then(wayland_frontend::WaylandFrontend::take_drag_position_update)
+    {
+        runtime.send_cursor_position(x, y)?;
+    }
     if events.window_events.pending.is_empty() {
         return Ok(());
     }

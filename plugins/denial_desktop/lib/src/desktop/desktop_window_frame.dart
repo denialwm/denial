@@ -1067,7 +1067,9 @@ class _DesktopAnimatedWindowPositionState
         widget.rect != oldWidget.rect &&
         (widget.layoutPreviewing || oldWidget.layoutPreviewing);
     _moveJustEndedAtRest = false;
-    if (oldWidget.dragging && !widget.dragging) {
+    if (widget.dragging) {
+      _dragReleaseAnimationOrigin = null;
+    } else if (oldWidget.dragging && !widget.dragging) {
       final translation = ref
           .read(desktopLiveWindowPlacementsProvider)
           .settleTranslation(widget.placementObjectId);

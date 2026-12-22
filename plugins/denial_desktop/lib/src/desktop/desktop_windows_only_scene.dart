@@ -32,6 +32,8 @@ Widget buildDesktopWindowsOnlyScene({
   required Map<int, Rect> minimizedPlacementExitFrames,
   required DesktopWindowRevealMountRegistry windowRevealRegistry,
   required Map<int, GlobalKey> windowFrameKeys,
+  Widget? snapZoneOverlay,
+  int? snapZoneAnchorObjectId,
   required ValueChanged<DenialWindow> onActivateWindow,
   required ValueChanged<DenialWindow> onCloseWindow,
   required ValueChanged<DenialWindow> onBeginOverviewDrag,
@@ -122,7 +124,11 @@ Widget buildDesktopWindowsOnlyScene({
         onUpdateOverviewDrag: onUpdateOverviewDrag,
         onEndOverviewDrag: onEndOverviewDrag,
         onCancelOverviewDrag: onCancelOverviewDrag,
+        overviewEntryFrames: const <int, Rect>{},
+        overviewDepartingFrames: const <int, Rect>{},
         heldLayers: heldLayers,
+        snapZoneOverlay: snapZoneOverlay,
+        snapZoneAnchorObjectId: snapZoneAnchorObjectId,
       ),
       // Input method popups come after the top and overlay layers.
       for (final popup in popupSurfaces)

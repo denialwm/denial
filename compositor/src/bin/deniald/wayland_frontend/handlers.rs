@@ -3,7 +3,7 @@ use super::focus::request_keyboard_focus;
 use super::managed_window::{ManagedWindow, set_client_title_bar};
 use super::window_management::{
     ManagedClientStateRequest, activate_window, apply_managed_client_state_request,
-    managed_client_grab_allowed,
+    deferred_move_restore, managed_client_grab_allowed, managed_client_move_grab_allowed,
 };
 use super::window_management::{
     activate_topmost_window, apply_managed_minimize, queue_client_window_placement_for_monitor,
@@ -2301,7 +2301,7 @@ impl XdgShellHandler for RuntimeState {
         let Some(window) = window else {
             return;
         };
-        if !managed_client_grab_allowed(self, &window) {
+        if !managed_client_move_grab_allowed(self, &window) {
             warn!("ignored managed-window move while its geometry is constrained");
             return;
         }
@@ -2319,12 +2319,15 @@ impl XdgShellHandler for RuntimeState {
             );
             return;
         };
-        let initial_location = self
-            .frontend()
-            .space
-            .element_location(&window)
-            .unwrap_or_default();
-        {
+        let (initial_location, pending_restore) = {
+            let frontend = self.frontend();
+            (
+                frontend.space.element_location(&window).unwrap_or_default(),
+                deferred_move_restore(frontend, &window),
+            )
+        };
+        if pending_restore.is_none() {
+            self.frontend_mut().queue_drag_position(start_data.location);
             let geometry = self.frontend().window_geometry_target(&window);
             queue_window_placement(
                 self,
@@ -2337,7 +2340,7 @@ impl XdgShellHandler for RuntimeState {
         let pointer = seat.get_pointer().expect("seat has no pointer");
         pointer.set_grab(
             self,
-            MoveSurfaceGrab::new(start_data, window, initial_location),
+            MoveSurfaceGrab::new(start_data, window, initial_location, pending_restore),
             serial,
             Focus::Clear,
         );

@@ -1160,6 +1160,28 @@ fn apply_placement(
             window_management::activate_local_flutter_window(state, window_id);
         }
         let geometry = constrain_local_geometry(geometry, change);
+        if change == WindowPlacementChange::Move {
+            let contact_position = {
+                let frontend = state.frontend();
+                match frontend.touch_gestures.gesture {
+                    Some(Gesture::Move { slot, origin, .. }) => {
+                        if phase == WindowPlacementPhase::Begin {
+                            Some(origin)
+                        } else {
+                            frontend
+                                .touch_gestures
+                                .contacts
+                                .get(&slot)
+                                .map(|contact| contact.position)
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(position) = contact_position {
+                state.frontend_mut().queue_drag_position(position);
+            }
+        }
         state
             .frontend_mut()
             .set_local_flutter_window_global_geometry(window_id, geometry);
@@ -1229,6 +1251,28 @@ fn apply_placement(
             geometry.size,
             phase == WindowPlacementPhase::End,
         );
+    }
+    if change == WindowPlacementChange::Move {
+        let contact_position = {
+            let frontend = state.frontend();
+            match frontend.touch_gestures.gesture {
+                Some(Gesture::Move { slot, origin, .. }) => {
+                    if phase == WindowPlacementPhase::Begin {
+                        Some(origin)
+                    } else {
+                        frontend
+                            .touch_gestures
+                            .contacts
+                            .get(&slot)
+                            .map(|contact| contact.position)
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(position) = contact_position {
+            state.frontend_mut().queue_drag_position(position);
+        }
     }
     state
         .frontend_mut()

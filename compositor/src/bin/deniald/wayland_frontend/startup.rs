@@ -379,6 +379,7 @@ impl WaylandFrontend {
             cursor_output: None,
             cursor_output_scale: None,
             pending_cursor_position: None,
+            pending_drag_position: None,
             flutter_touch_slots: HashSet::new(),
             flutter_observed_touch_slots: HashMap::new(),
             client_touch_routes: HashMap::new(),

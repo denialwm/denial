@@ -9,8 +9,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/models.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
 
+import 'desktop_snap_zones.dart';
 import 'desktop_workspace.dart';
 import 'desktop_live_window_placements.dart';
 import '../state/phone_desk.dart';
@@ -58,6 +60,8 @@ class DesktopWindowPlacementFrameBatch {
 final desktopWindowCoordinatorProvider = Provider<void>((ref) {
   ref.read(referenceShellProvider);
   final livePlacements = ref.read(desktopLiveWindowPlacementsProvider);
+  final snapPreview = ref.read(desktopSnapPreviewProvider.notifier);
+  final pendingLocalMaximizeMonitors = <int, int>{};
   final placementFrameBatch = DesktopWindowPlacementFrameBatch();
   int? placementFrameCallbackId;
   var disposed = false;
@@ -77,22 +81,35 @@ final desktopWindowCoordinatorProvider = Provider<void>((ref) {
             .containsKey(target.objectId);
   }
 
-  int? objectIdFor(DenialWindowEvent event) {
+  DenialWindow? userWindowFor(DenialWindowEvent event) {
     final target = ref
         .read(referenceShellProvider)
         .desk
         .windowByWindowId(event.windowId);
-    return target?.isUserApp == true ? target!.objectId : null;
+    return target?.isUserApp == true ? target : null;
   }
+
+  int? objectIdFor(DenialWindowEvent event) => userWindowFor(event)?.objectId;
 
   void processPlacementUpdate(DenialWindowPlacementEvent event) {
     final objectId = objectIdFor(event);
     if (objectId == null) {
-      _reduceWindowEvent(ref, event);
+      _reduceWindowEvent(
+        ref,
+        event,
+        pendingLocalMaximizeMonitors: pendingLocalMaximizeMonitors,
+      );
       return;
     }
+    if (event.change == DenialWindowPlacementChange.move) {
+      snapPreview.noteMoveUpdate(objectId, event.contentRect);
+    }
     void reduceAndMaybeStart() {
-      final accepted = _reduceWindowEvent(ref, event);
+      final accepted = _reduceWindowEvent(
+        ref,
+        event,
+        pendingLocalMaximizeMonitors: pendingLocalMaximizeMonitors,
+      );
       if (accepted && event.change == DenialWindowPlacementChange.move) {
         // A defensive update-without-begin still gets the fast path from its
         // next sample onward after this packet establishes a committed anchor.
@@ -107,7 +124,11 @@ final desktopWindowCoordinatorProvider = Provider<void>((ref) {
       case DesktopLivePlacementUpdateResult.incompatible:
         final pending = livePlacements.finish(objectId);
         if (pending != null) {
-          _reduceWindowEvent(ref, pending);
+          _reduceWindowEvent(
+            ref,
+            pending,
+            pendingLocalMaximizeMonitors: pendingLocalMaximizeMonitors,
+          );
         }
         reduceAndMaybeStart();
         return;
@@ -118,20 +139,47 @@ final desktopWindowCoordinatorProvider = Provider<void>((ref) {
   }
 
   void processPlacementBoundary(DenialWindowPlacementEvent event) {
-    final objectId = objectIdFor(event);
+    final target = userWindowFor(event);
+    final objectId = target?.objectId;
     if (objectId != null &&
         livePlacements.isStaleBoundary(objectId, event.sequence)) {
       return;
     }
-    final accepted = _reduceWindowEvent(ref, event);
-    if (!accepted || objectId == null) {
+    final accepted = _reduceWindowEvent(
+      ref,
+      event,
+      pendingLocalMaximizeMonitors: pendingLocalMaximizeMonitors,
+    );
+    if (!accepted || target == null || objectId == null) {
       return;
     }
     if (event.phase == DenialWindowPlacementPhase.begin &&
         event.change == DenialWindowPlacementChange.move) {
       livePlacements.start(objectId, event);
+      snapPreview.beginMove(target, initialContentRect: event.contentRect);
     } else {
       livePlacements.finish(objectId);
+      if (event.phase == DenialWindowPlacementPhase.end &&
+          event.change == DenialWindowPlacementChange.move) {
+        final snap = snapPreview.endMove(
+          objectId,
+          finalContentRect: event.contentRect,
+        );
+        if (snap != null) {
+          if (snap.window.isLocalFlutter &&
+              snap.target.zone.isMaximize &&
+              snap.target.monitorId != null) {
+            pendingLocalMaximizeMonitors[objectId] = snap.target.monitorId!;
+          }
+          unawaited(
+            ref
+                .read(denialBridgeProvider)
+                .placeWindow(snap.window, snap.target.toWindowPlace()),
+          );
+        }
+      } else if (event.change != DenialWindowPlacementChange.layoutPreview) {
+        snapPreview.cancel(objectId: objectId);
+      }
     }
   }
 
@@ -140,9 +188,14 @@ final desktopWindowCoordinatorProvider = Provider<void>((ref) {
     if (objectId == null) {
       return;
     }
+    snapPreview.cancel(objectId: objectId);
     final pending = livePlacements.finish(objectId);
     if (pending != null) {
-      _reduceWindowEvent(ref, pending);
+      _reduceWindowEvent(
+        ref,
+        pending,
+        pendingLocalMaximizeMonitors: pendingLocalMaximizeMonitors,
+      );
     }
   }
 
@@ -184,7 +237,11 @@ final desktopWindowCoordinatorProvider = Provider<void>((ref) {
           processPlacementUpdate(pending);
         }
         commitLivePlacementBeforeAction(event);
-        _reduceWindowEvent(ref, event);
+        _reduceWindowEvent(
+          ref,
+          event,
+          pendingLocalMaximizeMonitors: pendingLocalMaximizeMonitors,
+        );
     }
   }
 
@@ -197,18 +254,32 @@ final desktopWindowCoordinatorProvider = Provider<void>((ref) {
   );
 
   ref.listen(referenceShellProvider, (previous, next) => events.drain());
-  ref.listen(desktopWorkspaceProvider, (previous, next) => events.drain());
-  ref.listen<DisplayLayout?>(
-    deskDisplayLayoutProvider,
-    (previous, next) => ref
-        .read(desktopWorkspaceProvider.notifier)
-        .syncWorkAreas(next?.workAreasByMonitor() ?? const <int, Rect>{}),
-    fireImmediately: true,
+  ref.listen(desktopWorkspaceProvider, (previous, next) {
+    events.drain();
+    pendingLocalMaximizeMonitors.removeWhere(
+      (objectId, _) => !next.placements.containsKey(objectId),
+    );
+    snapPreview.syncWorkspace(next);
+  });
+  ref.listen<DesktopWindowLayout>(
+    shellSettingsProvider.select((settings) => settings.layout.windowLayout),
+    (previous, next) {
+      if (next != DesktopWindowLayout.stacking) {
+        snapPreview.cancel();
+      }
+    },
   );
-  final subscription = ref
-      .read(denialBridgeProvider)
-      .windowEvents
-      .listen(events.add);
+  ref.listen<DisplayLayout?>(deskDisplayLayoutProvider, (previous, next) {
+    ref
+        .read(desktopWorkspaceProvider.notifier)
+        .syncWorkAreas(next?.workAreasByMonitor() ?? const <int, Rect>{});
+    snapPreview.reevaluate();
+  }, fireImmediately: true);
+  final bridge = ref.read(denialBridgeProvider);
+  final subscription = bridge.windowEvents.listen(events.add);
+  final cursorSubscription = bridge.cursorPositions.listen(
+    snapPreview.updateCursorPosition,
+  );
   ref.onDispose(() {
     disposed = true;
     if (placementFrameCallbackId case final callbackId?) {
@@ -217,11 +288,18 @@ final desktopWindowCoordinatorProvider = Provider<void>((ref) {
     events.clear();
     placementFrameBatch.clear();
     livePlacements.clear();
+    pendingLocalMaximizeMonitors.clear();
+    snapPreview.cancel();
+    unawaited(cursorSubscription.cancel());
     unawaited(subscription.cancel());
   });
 });
 
-bool _reduceWindowEvent(Ref ref, DenialWindowEvent event) {
+bool _reduceWindowEvent(
+  Ref ref,
+  DenialWindowEvent event, {
+  Map<int, int>? pendingLocalMaximizeMonitors,
+}) {
   final shell = ref.read(referenceShellProvider);
   final target = shell.desk.windowByWindowId(event.windowId);
   if (target == null || !target.isUserApp) {
@@ -249,10 +327,20 @@ bool _reduceWindowEvent(Ref ref, DenialWindowEvent event) {
         }
         return true;
       }
+      final preferredMaximizeMonitorId =
+          event.action == DenialWindowAction.maximize
+          ? pendingLocalMaximizeMonitors?.remove(target.objectId)
+          : null;
       workspace.applyFlutterOwnedWindowAction(
         target,
         event.action,
-        maximizeBounds: _outputBounds(ref, target.objectId, workArea: true),
+        maximizeBounds: _outputBounds(
+          ref,
+          target.objectId,
+          workArea: true,
+          preferredMonitorId: preferredMaximizeMonitorId,
+        ),
+        maximizeMonitorId: preferredMaximizeMonitorId,
         fullscreenBounds: _outputBounds(ref, target.objectId, workArea: false),
       );
       if (event.action == DenialWindowAction.minimize) {
@@ -262,7 +350,12 @@ bool _reduceWindowEvent(Ref ref, DenialWindowEvent event) {
   }
 }
 
-Rect _outputBounds(Ref ref, int objectId, {required bool workArea}) {
+Rect _outputBounds(
+  Ref ref,
+  int objectId, {
+  required bool workArea,
+  int? preferredMonitorId,
+}) {
   final workspace = ref.read(desktopWorkspaceProvider);
   final displayLayout = ref.read(deskDisplayLayoutProvider);
   final viewSize = workspace.viewSize.isEmpty
@@ -280,6 +373,17 @@ Rect _outputBounds(Ref ref, int objectId, {required bool workArea}) {
         ? displayLayout!.workAreaOf(output)
         : output.logicalRect;
     return rect.intersect(canvas);
+  }
+
+  if (preferredMonitorId != null) {
+    for (final output in outputs) {
+      if (output.monitorId == preferredMonitorId) {
+        final bounds = resolve(output);
+        if (!bounds.isEmpty) {
+          return bounds;
+        }
+      }
+    }
   }
 
   for (final output in outputs) {
