@@ -1153,7 +1153,8 @@ pub fn changed_with_since(view_id: i64, seen: u64) -> Option<(u64, Instant, Obse
         .map(|view| (view.serial, view.since, view.observed.clone()))
 }
 
-fn yuv(fourcc: Fourcc) -> bool {
+/// Whether `fourcc` stores YCbCr, which only a conversion shows as RGB.
+pub fn yuv(fourcc: Fourcc) -> bool {
     matches!(
         fourcc,
         Fourcc::Nv12
