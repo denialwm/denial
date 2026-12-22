@@ -116,8 +116,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use denial_flutter_engine::scene::{
-    BLEND_DST, BLEND_SRC, BLEND_SRC_OVER, Clip, DirectRanges, Matrix3, Rect, Sampling, Scene,
-    SceneEntry, SceneSource, SliceKey, SliceWriterVk,
+    BLEND_DST, BLEND_SRC, BLEND_SRC_OVER, BorrowedDirectSlice, BorrowedScene, BorrowedSceneEntry,
+    BorrowedSceneScratch, Clip, Matrix3, Rect, Sampling, SceneSource, SliceKey, SliceWriterVk,
 };
 use denial_flutter_engine::sys;
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf, WeakDmabuf};
@@ -1184,11 +1184,36 @@ fn apply_replay_updates(
     }
 }
 
+struct ResolvedReplayLayer {
+    sampled: SampledClient,
+    declared_opaque: bool,
+    backing: Backing,
+}
+
+enum ResolvedReplayKind {
+    Single {
+        sampled: SampledClient,
+        declared_opaque: bool,
+        backing: Backing,
+    },
+    Layered {
+        layers: Vec<ResolvedReplayLayer>,
+    },
+}
+
+struct ResolvedReplayClient {
+    look: Option<Arc<Lut>>,
+    content: u64,
+    changed: bool,
+    kind: ResolvedReplayKind,
+}
+
 /// Reusable scratch buffers for `SceneComposer::replay_retained`.
 #[derive(Default)]
 struct ReplayScratch {
     client_images: Vec<(Arc<Image>, Option<Layers>, Arc<Image>, u64)>,
     updates: Vec<ReplayClientUpdate>,
+    frame_damage: Vec<sys::FlutterRect>,
 }
 
 impl ReplayScratch {
@@ -1197,6 +1222,7 @@ impl ReplayScratch {
     fn clear_handles(&mut self) {
         self.client_images.clear();
         self.updates.clear();
+        self.frame_damage.clear();
     }
 }
 
@@ -1254,7 +1280,7 @@ struct State {
     submit_scratch: SubmitScratch,
     /// Reusable buffer of retired slice allocation IDs collected during `reap`.
     reap_retired: Vec<u64>,
-    scratch: Scene,
+    scratch: BorrowedSceneScratch,
     /// GLES sampled composer storage since the last submission.
     gles_read: bool,
     /// A failed submission: decline every later frame.
@@ -1290,6 +1316,9 @@ struct State {
     retained: HashMap<i64, RetainedScene>,
     retained_scratch: Option<RetainedScene>,
     replay_scratch: ReplayScratch,
+    replay_specs_scratch: Vec<RetainedClient>,
+    replay_missing_scratch: Vec<(i64, Rect)>,
+    replay_resolved_scratch: Vec<ResolvedReplayClient>,
     next_retained_id: u64,
     retained_reject: Option<&'static str>,
     /// The shell's backdrop sample requests (`backdrop_sample.rs`).
@@ -3066,10 +3095,11 @@ impl SceneComposer {
         if self.has_unwaited_conversions.load(Ordering::Acquire) {
             return Ok(ReplayOutcome::Fallback);
         }
-        // Snapshot client specs outside `self.state` so `resolve.client` never
-        // nests locks with `self.state`.
-        let (retained_id, target_size, specs, missing_textures, is_direct) = {
-            let state = lock(&self.state);
+        // Snapshot client specs into reusable scratch buffers outside
+        // `self.state` so `resolve.client` never nests locks with `self.state`
+        // and steady-state 120 Hz replays avoid per-frame heap allocations.
+        let (retained_id, target_size, mut specs, mut missing_textures, mut resolved, is_direct) = {
+            let mut state = lock(&self.state);
             if state.broken || state.gles_read {
                 return Ok(ReplayOutcome::Fallback);
             }
@@ -3104,11 +3134,23 @@ impl SceneComposer {
                 }
                 false
             };
+            let retained_id = retained.id;
+            let target_size = target.size;
+            let mut specs = std::mem::take(&mut state.replay_specs_scratch);
+            let mut missing_textures = std::mem::take(&mut state.replay_missing_scratch);
+            let mut resolved = std::mem::take(&mut state.replay_resolved_scratch);
+            let retained = state.retained.get(&view_id).expect("checked retained");
+            specs.clone_from(&retained.clients);
+            missing_textures.clear();
+            missing_textures.extend_from_slice(&retained.missing_textures);
+            resolved.clear();
+            resolved.reserve(specs.len());
             (
-                retained.id,
-                target.size,
-                retained.clients.clone(),
-                retained.missing_textures.clone(),
+                retained_id,
+                target_size,
+                specs,
+                missing_textures,
+                resolved,
                 is_direct,
             )
         };
@@ -3119,31 +3161,6 @@ impl SceneComposer {
             }
         }
 
-        struct ResolvedReplayLayer {
-            sampled: SampledClient,
-            declared_opaque: bool,
-            backing: Backing,
-        }
-
-        enum ResolvedReplayKind {
-            Single {
-                sampled: SampledClient,
-                declared_opaque: bool,
-                backing: Backing,
-            },
-            Layered {
-                layers: Vec<ResolvedReplayLayer>,
-            },
-        }
-
-        struct ResolvedReplayClient {
-            look: Option<Arc<Lut>>,
-            content: u64,
-            changed: bool,
-            kind: ResolvedReplayKind,
-        }
-
-        let mut resolved = Vec::with_capacity(specs.len());
         for spec in &specs {
             let Ok(client) = resolve.client(spec.scene_texture_id, spec.bounds) else {
                 return Ok(ReplayOutcome::Fallback);
@@ -3276,6 +3293,12 @@ impl SceneComposer {
             Ok(state) => state,
             Err(error) => {
                 let mut state = lock(&self.state);
+                specs.clear();
+                missing_textures.clear();
+                resolved.clear();
+                state.replay_specs_scratch = specs;
+                state.replay_missing_scratch = missing_textures;
+                state.replay_resolved_scratch = resolved;
                 if device::device_lost() {
                     state.broken = true;
                 }
@@ -3283,6 +3306,13 @@ impl SceneComposer {
                 return Err(error);
             }
         };
+        // Return snapshot scratch immediately (handles cleared) so every exit
+        // path below preserves capacities without lingering buffer references.
+        specs.clear();
+        missing_textures.clear();
+        state.replay_specs_scratch = specs;
+        state.replay_missing_scratch = missing_textures;
+
         if state.broken
             || state.gles_read
             || self.has_unwaited_conversions.load(Ordering::Acquire)
@@ -3299,13 +3329,14 @@ impl SceneComposer {
                     retained.id != retained_id || retained.direct.is_some() != is_direct
                 })
         {
+            resolved.clear();
+            state.replay_resolved_scratch = resolved;
             return Ok(ReplayOutcome::Fallback);
         }
 
         let mut staged = state.staged_scratch.take().unwrap_or_default();
         let mut replay_scratch = std::mem::take(&mut state.replay_scratch);
         replay_scratch.clear_handles();
-        let mut frame_damage = Vec::new();
         let mut fallback = false;
         {
             let state_ref = &mut *state;
@@ -3405,7 +3436,7 @@ impl SceneComposer {
                             .map_err(|_| ()),
                     }
                 };
-            for (entry, client) in resolved.into_iter().zip(&retained.clients) {
+            for (entry, client) in resolved.drain(..).zip(&retained.clients) {
                 let Ok(look_image) =
                     self.look_image_in(&state_ref.looks, &mut staged, entry.look.as_ref())
                 else {
@@ -3448,7 +3479,10 @@ impl SceneComposer {
                                 fallback = true;
                                 break;
                             };
-                            frame_damage.push(rect);
+                            if replay_scratch.frame_damage.is_empty() {
+                                replay_scratch.frame_damage.reserve(retained.clients.len() + 1);
+                            }
+                            replay_scratch.frame_damage.push(rect);
                         }
                         replay_scratch.updates.push(ReplayClientUpdate::Single(
                             sampled.texture_id,
@@ -3515,7 +3549,10 @@ impl SceneComposer {
                                 fallback = true;
                                 break;
                             };
-                            frame_damage.push(rect);
+                            if replay_scratch.frame_damage.is_empty() {
+                                replay_scratch.frame_damage.reserve(retained.clients.len() + 1);
+                            }
+                            replay_scratch.frame_damage.push(rect);
                         }
                         let mut iter = imported_layers.into_iter();
                         let lowest = iter.next().expect("non-empty layers");
@@ -3588,6 +3625,8 @@ impl SceneComposer {
             }
         }
         replay_scratch.client_images.clear();
+        resolved.clear();
+        state.replay_resolved_scratch = resolved;
 
         if fallback {
             replay_scratch.clear_handles();
@@ -3600,7 +3639,7 @@ impl SceneComposer {
         let mut frosts_resolved = false;
         if !must_present
             && staged.direct.is_none()
-            && frame_damage.is_empty()
+            && replay_scratch.frame_damage.is_empty()
             && staged.uploads.is_empty()
         {
             let mut scratch = std::mem::take(&mut state.submit_scratch);
@@ -3646,9 +3685,14 @@ impl SceneComposer {
             }
         }
 
-        let mut buffer_damage = Vec::with_capacity(existing_damage.len() + frame_damage.len());
+        let total_damage = existing_damage.len() + replay_scratch.frame_damage.len();
+        let mut buffer_damage = if total_damage > 0 {
+            Vec::with_capacity(total_damage + 1)
+        } else {
+            Vec::new()
+        };
         buffer_damage.extend_from_slice(existing_damage);
-        buffer_damage.extend_from_slice(&frame_damage);
+        buffer_damage.extend_from_slice(&replay_scratch.frame_damage);
 
         let existing_gles_wait = match state.last_gles_fence.as_ref().and_then(share) {
             Some(fence) => Some(fence),
@@ -3665,7 +3709,7 @@ impl SceneComposer {
             &mut staged,
             framebuffer,
             FrameDamage {
-                frame: &frame_damage,
+                frame: &replay_scratch.frame_damage,
                 buffer: &buffer_damage,
             },
             wait,
@@ -3677,6 +3721,7 @@ impl SceneComposer {
                     apply_replay_updates(&mut retained.clients, replay_scratch.updates.drain(..));
                 }
                 state.tally.retained_replays = state.tally.retained_replays.saturating_add(1);
+                let mut frame_damage = std::mem::take(&mut replay_scratch.frame_damage);
                 if let Some(added) = submitted.added {
                     frame_damage.push(added);
                     buffer_damage.push(added);
@@ -7011,10 +7056,10 @@ impl SceneComposer {
         Ok(image)
     }
 
-    /// Copies the engine's scene and builds its draws. `resolve` gives each
-    /// texture's image as the engine would paint it; `copyable` says whether
-    /// materials can copy from the view's output buffers. On success the
-    /// frame waits for its view's root present.
+    /// Borrows the engine's scene zero-copy and builds its draws. `resolve`
+    /// gives each texture's image as the engine would paint it; `copyable`
+    /// says whether materials can copy from the view's output buffers. On
+    /// success the frame waits for its view's root present.
     pub fn stage(
         &self,
         source: SceneSource<'_>,
@@ -7026,32 +7071,31 @@ impl SceneComposer {
         if state.broken || source.ticket() != state.ticket {
             return Err("stale ticket");
         }
-        let mut scene = std::mem::take(&mut state.scratch);
+        let ticket = source.ticket();
+        let mut scene_scratch = std::mem::take(&mut state.scratch);
         let mut staged = state.staged_scratch.take().unwrap_or_default();
         let mut stage_scratch = std::mem::take(&mut state.stage_scratch);
         // Looks that are gone; frames in flight keep their images.
         state.looks.retain(|(look, _)| look.strong_count() > 0);
         let result = (|| {
-            if !source.copy_into(&mut scene) {
-                return Err("scene Stagecraft cannot describe");
-            }
+            let scene = source
+                .borrow(&mut scene_scratch)
+                .ok_or("scene Stagecraft cannot describe")?;
+            let output_from_scene = scene.output_from_scene();
             let ndc_from_target = record::ndc_from_target(width, height);
-            let ndc_from_scene = ndc_from_target.then(&scene.output_from_scene);
-            let scene_from_target = scene
-                .output_from_scene
-                .inverse()
-                .ok_or("output transform")?;
+            let ndc_from_scene = ndc_from_target.then(&output_from_scene);
+            let scene_from_target = output_from_scene.inverse().ok_or("output transform")?;
             let [direct_ndc0, direct_ndc1, _] = record::rows(&ndc_from_scene);
             staged.clear();
-            staged.view_id = scene.view_id;
-            staged.output_from_scene = scene.output_from_scene;
-            staged.scene_revision = scene.revision;
+            staged.view_id = scene.view_id();
+            staged.output_from_scene = output_from_scene;
+            staged.scene_revision = scene.revision();
             staged
                 .draws
-                .reserve(scene.entries.len() + scene.blits.len());
-            staged.edges.extend_from_slice(&scene.path_edges);
+                .reserve(scene.entry_count() + scene.total_blits());
+            staged.edges.extend_from_slice(scene.path_edges());
             staged.direct_ndc = [direct_ndc0, direct_ndc1];
-            staged.slices_rewritten = scene.rewritten.len() as u32;
+            staged.slices_rewritten = scene.rewritten().len() as u32;
             let observing =
                 denial_core::environment::planes() != denial_core::environment::Planes::Off;
             let mut observer = plane_candidates::Observer::default();
@@ -7091,7 +7135,7 @@ impl SceneComposer {
             // Each entry's clips, reduced to what the shaders evaluate and
             // stored once in the frame's clip buffer; consecutive entries
             // with the same clips share them.
-            let screen = record::screen_in_scene(&scene.output_from_scene, (width, height));
+            let screen = record::screen_in_scene(&output_from_scene, (width, height));
             // A 64th of a pixel: far below what an edge's coverage shows.
             let slack = screen.map_or(0.0, |screen| {
                 (screen[2] - screen[0]) / width.max(1) as f32 / 64.0
@@ -7107,15 +7151,16 @@ impl SceneComposer {
                 } = &mut stage_scratch;
                 reduced.clear();
                 open.clear();
+                let scene_clips = scene.clips();
                 let mut last_clips = ClipSpan::default();
                 let mut reduce = |range: std::ops::Range<usize>, records: &mut Vec<ClipRecord>| {
-                    record::reduce_clips(&scene.clips[range], screen, slack, reduced);
+                    record::reduce_clips(&scene_clips[range], screen, slack, reduced);
                     last_clips = record::intern_clips(reduced, last_clips, records);
                     last_clips
                 };
-                for entry in &scene.entries {
+                for entry in scene.entries() {
                 match entry {
-                    SceneEntry::Slice {
+                    BorrowedSceneEntry::Slice {
                         key,
                         bottom_up,
                         storage_width,
@@ -7125,16 +7170,16 @@ impl SceneComposer {
                         blits,
                     } => {
                         let slice = state.slices.get(&key.allocation).ok_or("unknown slice")?;
-                        if slice.image.size != (*storage_width, *storage_height) {
+                        if slice.image.size != (storage_width, storage_height) {
                             return Err("slice storage size");
                         }
                         let image = Arc::clone(&slice.image);
-                        let content = slice_content(key);
-                        staged.slices.push(*key);
-                        for blit in &scene.blits[blits.clone()] {
+                        let content = slice_content(&key);
+                        staged.slices.push(key);
+                        for blit in blits {
                             let mut draw =
-                                record::slice_blit(blit, image.size, *bottom_up, &ndc_from_target);
-                            record::fade(&mut draw, *opacity);
+                                record::slice_blit(blit, image.size, bottom_up, &ndc_from_target);
+                            record::fade(&mut draw, opacity);
                             if let Some(&(clips, opacity)) = open.last() {
                                 record::inside_material(
                                     &mut draw,
@@ -7151,33 +7196,32 @@ impl SceneComposer {
                                 content,
                                 false,
                                 &self.no_look,
-                                !*linear,
+                                !linear,
                             );
                         }
                     }
-                    SceneEntry::Direct(ranges) => {
+                    BorrowedSceneEntry::Direct(direct) => {
                         self.stage_direct(
-                            &scene,
+                            direct,
                             &mut staged,
                             direct_scratch,
                             open.last().copied(),
-                            ranges,
                         )?;
                     }
-                    SceneEntry::Texture {
+                    BorrowedSceneEntry::Texture {
                         texture_id,
                         bounds,
                         local,
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
-                        let client = resolve.client(*texture_id, *bounds)?;
+                        let client = resolve.client(texture_id, *bounds)?;
                         if matches!(client, Client::Missing)
                             && !staged
                                 .missing_textures
                                 .iter()
-                                .any(|&(id, _)| id == *texture_id)
+                                .any(|&(id, _)| id == texture_id)
                         {
-                            staged.missing_textures.push((*texture_id, *bounds));
+                            staged.missing_textures.push((texture_id, *bounds));
                         }
                         let image_spec = match &client {
                             Client::Image { sampled, look, .. } => Some((
@@ -7260,7 +7304,7 @@ impl SceneComposer {
                         if staged.full_cover == Some(Some("clipped")) {
                             log_clipped_cover(
                                 "texture",
-                                *texture_id,
+                                texture_id,
                                 &scene,
                                 local,
                                 (width, height),
@@ -7270,7 +7314,7 @@ impl SceneComposer {
                         let index = staged.draws.len() as u32;
                         staged
                             .client_draws
-                            .push((crate::native_window::surface_texture(*texture_id), index));
+                            .push((crate::native_window::surface_texture(texture_id), index));
                         if opaque {
                             for cover in draw
                                 .opaque(Some(shown_local), strip_local, (width, height))
@@ -7286,7 +7330,7 @@ impl SceneComposer {
                         if staged.converted == prev_converted {
                             if let Some(kind) = layered_track {
                                 staged.tracked_clients.push(TrackedClientSpec {
-                                    scene_texture_id: *texture_id,
+                                    scene_texture_id: texture_id,
                                     bounds: *bounds,
                                     target_bounds: draw.bounds((width, height)),
                                     draw_index: index,
@@ -7301,7 +7345,7 @@ impl SceneComposer {
                                     image_spec
                             {
                                 staged.tracked_clients.push(TrackedClientSpec {
-                                    scene_texture_id: *texture_id,
+                                    scene_texture_id: texture_id,
                                     bounds: *bounds,
                                     target_bounds: draw.bounds((width, height)),
                                     draw_index: index,
@@ -7332,7 +7376,7 @@ impl SceneComposer {
                             local.sampling == Sampling::Nearest,
                         );
                     }
-                    SceneEntry::Window {
+                    BorrowedSceneEntry::Window {
                         texture_id,
                         texture_bounds,
                         texture_transform,
@@ -7342,16 +7386,16 @@ impl SceneComposer {
                         local,
                     } => {
                         let clips = reduce(local.clips.clone(), &mut staged.clips);
-                        let client = resolve.client(*texture_id, *texture_bounds)?;
+                        let client = resolve.client(texture_id, *texture_bounds)?;
                         if matches!(client, Client::Missing)
                             && !staged
                                 .missing_textures
                                 .iter()
-                                .any(|&(id, _)| id == *texture_id)
+                                .any(|&(id, _)| id == texture_id)
                         {
                             staged
                                 .missing_textures
-                                .push((*texture_id, *texture_bounds));
+                                .push((texture_id, *texture_bounds));
                         }
                         let image_spec = match &client {
                             Client::Image { sampled, look, .. } => Some((
@@ -7397,7 +7441,7 @@ impl SceneComposer {
                             &ndc_from_scene,
                             style,
                             texture_transform,
-                            *surface_opacity,
+                            surface_opacity,
                             client
                                 .as_ref()
                                 .map(|client| (&client.placement, client.size)),
@@ -7436,7 +7480,7 @@ impl SceneComposer {
                                     style.material_bounds.as_ref(),
                                     local,
                                     clips,
-                                    &scene.output_from_scene,
+                                    &output_from_scene,
                                     (width, height),
                                 )?
                                 .map(|behind| (material, behind))
@@ -7498,7 +7542,7 @@ impl SceneComposer {
                         if staged.full_cover == Some(Some("clipped")) {
                             log_clipped_cover(
                                 "window",
-                                *texture_id,
+                                texture_id,
                                 &scene,
                                 local,
                                 (width, height),
@@ -7508,7 +7552,7 @@ impl SceneComposer {
                         let draw_index = staged.draws.len() as u32;
                         if let Some((img, placement)) = &image {
                             staged.client_draws.push((
-                                crate::native_window::surface_texture(*texture_id),
+                                crate::native_window::surface_texture(texture_id),
                                 draw_index,
                             ));
                             if staged.converted == prev_converted
@@ -7516,7 +7560,7 @@ impl SceneComposer {
                             {
                                 if let Some(kind) = layered_track {
                                     staged.tracked_clients.push(TrackedClientSpec {
-                                        scene_texture_id: *texture_id,
+                                        scene_texture_id: texture_id,
                                         bounds: *texture_bounds,
                                         target_bounds: draw.bounds((width, height)),
                                         draw_index,
@@ -7531,7 +7575,7 @@ impl SceneComposer {
                                         image_spec
                                 {
                                     staged.tracked_clients.push(TrackedClientSpec {
-                                        scene_texture_id: *texture_id,
+                                        scene_texture_id: texture_id,
                                         bounds: *texture_bounds,
                                         target_bounds: draw.bounds((width, height)),
                                         draw_index,
@@ -7599,7 +7643,7 @@ impl SceneComposer {
                             }),
                         );
                     }
-                    SceneEntry::MaterialBegin { material, local } => {
+                    BorrowedSceneEntry::MaterialBegin { material, local } => {
                         if !copyable {
                             return Err("output buffer Stagecraft cannot copy");
                         }
@@ -7634,7 +7678,7 @@ impl SceneComposer {
                             material,
                             local,
                             material_clips,
-                            &scene.output_from_scene,
+                            &output_from_scene,
                             (width, height),
                         )?
                         else {
@@ -7668,7 +7712,7 @@ impl SceneComposer {
                             None,
                         );
                     }
-                    SceneEntry::MaterialEnd => {
+                    BorrowedSceneEntry::MaterialEnd => {
                         open.pop();
                     }
                 }
@@ -7698,7 +7742,7 @@ impl SceneComposer {
         })();
         stage_scratch.clear_handles();
         state.stage_scratch = stage_scratch;
-        state.scratch = scene;
+        state.scratch = scene_scratch;
         match result {
             Ok(()) => {
                 if state.full_covers.get(&staged.view_id) != Some(&staged.full_cover) {
@@ -7716,7 +7760,6 @@ impl SceneComposer {
                     }
                 }
                 state.remove_retained(staged.view_id);
-                let ticket = state.scratch.ticket;
                 if let Some((_, mut displaced)) = state.staged.replace((ticket, staged)) {
                     displaced.clear();
                     state.staged_scratch = Some(displaced);
@@ -7731,23 +7774,20 @@ impl SceneComposer {
         }
     }
 
-    /// Stages one `SceneEntry::Direct` slice into `staged`: wraps borrowed
+    /// Stages one borrowed `ENTRY_DIRECT` slice into `staged`: wraps borrowed
     /// Impeller images, folds axis-aligned clips on the CPU, splits large
     /// hollow borders / rounded-clip solid sheets / wavy paths into fast-path
     /// interiors plus strips, and emits merged `Shapes` / `TexQuads` steps.
     fn stage_direct(
         &self,
-        scene: &Scene,
+        direct: BorrowedDirectSlice<'_>,
         staged: &mut Staged,
         scratch: &mut DirectScratch,
         mat_open: Option<(ClipSpan, f32)>,
-        ranges: &DirectRanges,
     ) -> Result<(), Decline> {
         let mat_opacity = mat_open.map_or(1.0, |(_, op)| op);
         let edge_base = staged.edges.len() as u32;
-        staged
-            .edges
-            .extend_from_slice(&scene.direct_edges[ranges.edges.clone()]);
+        staged.edges.extend_from_slice(direct.edges);
 
         // Convert slice-local clips into ClipRecords; fold axis-aligned rect
         // clips and interior rrect clips on the CPU so shapes and text quads
@@ -7764,7 +7804,7 @@ impl SceneComposer {
             tex_runs,
         } = scratch;
         local_clips.clear();
-        local_clips.extend(scene.direct_clips[ranges.clips.clone()].iter().map(|c| {
+        local_clips.extend(direct.clips.iter().map(|c| {
             match c.kind {
                 0 => ClipRecord::rect(c.rect),
                 1 => ClipRecord::rrect(
@@ -7840,7 +7880,7 @@ impl SceneComposer {
         };
 
         // Wrap borrowed Impeller Vulkan images zero-copy.
-        let raw_imgs = &scene.direct_images[ranges.images.clone()];
+        let raw_imgs = direct.images;
         wrapped_imgs.clear();
         wrapped_imgs.reserve(raw_imgs.len());
         for di in raw_imgs {
@@ -7871,8 +7911,8 @@ impl SceneComposer {
 
         // Build Shape records (splitting large hollow stroked borders, rounded-clip
         // solid rects, and wavy path fills into fast interiors plus strips).
-        let raw_stops = &scene.direct_grad_stops[ranges.grad_stops.clone()];
-        let raw_shapes = &scene.direct_shapes[ranges.shapes.clone()];
+        let raw_stops = direct.grad_stops;
+        let raw_shapes = direct.shapes;
         shape_runs.clear();
         shape_runs.reserve(raw_shapes.len());
         strip_buf.clear();
@@ -7954,7 +7994,7 @@ impl SceneComposer {
         }
 
         // Build TexQuad records.
-        let raw_tex = &scene.direct_tex_quads[ranges.tex_quads.clone()];
+        let raw_tex = direct.tex_quads;
         tex_runs.clear();
         tex_runs.reserve(raw_tex.len());
         for dt in raw_tex {
@@ -8023,7 +8063,7 @@ impl SceneComposer {
             let len = runs[i1 - 1].1 - start;
             (len > 0).then_some((start, len))
         };
-        for st in &scene.direct_steps[ranges.steps.clone()] {
+        for st in direct.steps {
             if st.count == 0 {
                 continue;
             }
@@ -8079,19 +8119,20 @@ impl SceneComposer {
 fn log_clipped_cover(
     kind: &str,
     texture_id: i64,
-    scene: &Scene,
+    scene: &BorrowedScene<'_>,
     local: &denial_flutter_engine::scene::EntryLocal,
     size: (u32, u32),
     bounds: &Rect,
 ) {
     static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+        let output_from_scene = scene.output_from_scene();
         info!(
             kind,
             texture_id,
-            clips = ?&scene.clips[local.clips.clone()],
-            screen = ?record::screen_in_scene(&scene.output_from_scene, size),
-            output_from_scene = ?scene.output_from_scene,
+            clips = ?&scene.clips()[local.clips.clone()],
+            screen = ?record::screen_in_scene(&output_from_scene, size),
+            output_from_scene = ?output_from_scene,
             scene_from_local = ?local.scene_from_local,
             ?bounds,
             "a clipped client over the whole output"

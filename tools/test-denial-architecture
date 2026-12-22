@@ -62,4 +62,30 @@ if denial_flutter_engine_target invalid 2>/dev/null; then
   fail 'unsupported engine mode was accepted'
 fi
 
+# Test PGO and AArch64 target-feature helpers.
+[[ -z "$(DENIAL_PGO_GENERATE='' DENIAL_PGO_USE='' denial_rust_pgo_flags)" ]] \
+  || fail 'empty PGO env vars produced flags'
+[[ "$(DENIAL_PGO_GENERATE=/tmp/pgo-gen DENIAL_PGO_USE='' denial_rust_pgo_flags)" == '-C profile-generate=/tmp/pgo-gen' ]] \
+  || fail 'DENIAL_PGO_GENERATE flag mismatch'
+[[ "$(DENIAL_PGO_GENERATE='' DENIAL_PGO_USE=/tmp/merged.profdata denial_rust_pgo_flags)" == '-C profile-use=/tmp/merged.profdata' ]] \
+  || fail 'DENIAL_PGO_USE flag mismatch'
+if DENIAL_PGO_GENERATE=/tmp/a DENIAL_PGO_USE=/tmp/b denial_rust_pgo_flags 2>/dev/null; then
+  fail 'simultaneous PGO generate and use was accepted'
+fi
+
+(
+  denial_arch_configure aarch64 aarch64
+  RUSTFLAGS=''
+  denial_rust_profile_configure
+  [[ "$RUSTFLAGS" == *'-C target-feature=+lse'* ]] \
+    || fail 'native aarch64 did not default to +lse'
+)
+(
+  denial_arch_configure aarch64 aarch64
+  RUSTFLAGS=''
+  DENIAL_AARCH64_TARGET_FEATURES='' denial_rust_profile_configure
+  [[ "$RUSTFLAGS" != *'+lse'* ]] \
+    || fail 'empty DENIAL_AARCH64_TARGET_FEATURES did not suppress +lse'
+)
+
 printf 'Architecture mappings passed.\n'

@@ -104,12 +104,49 @@ denial_flutter_host_engine_target() {
   fi
 }
 
+# Prints optional LLVM PGO rustflags controlled by DENIAL_PGO_GENERATE or
+# DENIAL_PGO_USE. Fails if both are set simultaneously.
+denial_rust_pgo_flags() {
+  local pgo_gen="${DENIAL_PGO_GENERATE:-}"
+  local pgo_use="${DENIAL_PGO_USE:-}"
+
+  if [[ -n "$pgo_gen" && -n "$pgo_use" ]]; then
+    printf 'DENIAL_PGO_GENERATE and DENIAL_PGO_USE cannot both be set\n' >&2
+    return 1
+  fi
+  if [[ -n "$pgo_gen" ]]; then
+    printf -- '-C profile-generate=%s\n' "$pgo_gen"
+  elif [[ -n "$pgo_use" ]]; then
+    printf -- '-C profile-use=%s\n' "$pgo_use"
+  fi
+}
+
+# Appends one whitespace-separated flag group to a variable if not already present.
+denial_append_rustflags_var() {
+  local var_name="$1"
+  local extra="$2"
+  local current="${!var_name:-}"
+
+  [[ -n "$extra" ]] || return 0
+  case " $current " in
+    *" $extra "*) return 0 ;;
+  esac
+  if [[ -n "$current" ]]; then
+    printf -v "$var_name" '%s %s' "$current" "$extra"
+  else
+    printf -v "$var_name" '%s' "$extra"
+  fi
+  export "${var_name?}"
+}
+
 # Every build but a release candidate is a development build: it skips
 # whole-program optimization, keeps Cargo's incremental state, and splits
 # each crate in 8 codegen units. DENIAL_RUST_PROFILE=release, set by main's
 # branch validation, keeps the release profile Cargo.toml defines (thin LTO,
 # one unit) and builds from scratch.
 denial_rust_profile_configure() {
+  local pgo_flags
+
   case "${DENIAL_RUST_PROFILE:-development}" in
     development)
       export CARGO_PROFILE_RELEASE_LTO=false
@@ -126,6 +163,22 @@ denial_rust_profile_configure() {
       return 1
       ;;
   esac
+
+  pgo_flags="$(denial_rust_pgo_flags)" || return
+  if ! ((DENIAL_CROSS)); then
+    if [[ "${DENIAL_ARCH:-}" == aarch64 ]]; then
+      local aarch64_features="${DENIAL_AARCH64_TARGET_FEATURES-+lse}"
+      if [[ -n "$aarch64_features" ]]; then
+        denial_append_rustflags_var RUSTFLAGS "-C target-feature=$aarch64_features"
+      fi
+      if [[ -n "${DENIAL_AARCH64_RUSTFLAGS:-}" ]]; then
+        denial_append_rustflags_var RUSTFLAGS "$DENIAL_AARCH64_RUSTFLAGS"
+      fi
+    fi
+    if [[ -n "$pgo_flags" ]]; then
+      denial_append_rustflags_var RUSTFLAGS "$pgo_flags"
+    fi
+  fi
 }
 
 # Points Cargo, cc and pkg-config at the cross compiler and the target root
@@ -133,6 +186,9 @@ denial_rust_profile_configure() {
 denial_cross_configure_rust() {
   ((DENIAL_CROSS)) || return 0
   local sysroot="${DENIAL_ARM64_SYSROOT:-}"
+  local aarch64_features="${DENIAL_AARCH64_TARGET_FEATURES-+lse}"
+  local pgo_flags
+  local rustflags
 
   [[ -n "$sysroot" && -d "$sysroot/usr/lib/pkgconfig" ]] || {
     printf 'DENIAL_ARM64_SYSROOT must name an Arch Linux ARM root: %s\n' \
@@ -143,6 +199,7 @@ denial_cross_configure_rust() {
     printf 'missing cross compiler: aarch64-linux-gnu-gcc\n' >&2
     return 1
   }
+  pgo_flags="$(denial_rust_pgo_flags)" || return
   export PKG_CONFIG_ALLOW_CROSS=1
   export PKG_CONFIG_SYSROOT_DIR="$sysroot"
   export PKG_CONFIG_LIBDIR="$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig"
@@ -155,8 +212,19 @@ denial_cross_configure_rust() {
   # The root's own library directory goes first: the cross compiler's built-in
   # one holds linker scripts that name the build machine's /lib. The link
   # uses LLVM's lld, as native x86_64 Rust links by default: GNU ld links
-  # deniald on one thread.
-  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=--sysroot=$sysroot -C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
+  # deniald on one thread. All supported Denial ARM64 targets are ARMv8.2+/v9
+  # with LSE atomics; override DENIAL_AARCH64_TARGET_FEATURES="" for ARMv8.0.
+  rustflags="-C link-arg=-fuse-ld=lld -C link-arg=--sysroot=$sysroot -C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
+  if [[ -n "$aarch64_features" ]]; then
+    rustflags+=" -C target-feature=$aarch64_features"
+  fi
+  if [[ -n "${DENIAL_AARCH64_RUSTFLAGS:-}" ]]; then
+    rustflags+=" $DENIAL_AARCH64_RUSTFLAGS"
+  fi
+  if [[ -n "$pgo_flags" ]]; then
+    rustflags+=" $pgo_flags"
+  fi
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$rustflags"
 }
 
 # Prints the canonical architecture of an ELF file, from its e_machine field.
