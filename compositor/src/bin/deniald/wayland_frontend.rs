@@ -215,6 +215,8 @@ mod security_context;
 #[path = "wayland_frontend/startup.rs"]
 mod startup;
 pub(crate) use startup::FrontendConfig;
+#[path = "wayland_frontend/subsurface_position.rs"]
+mod subsurface_position;
 #[path = "wayland_frontend/surface_pipeline.rs"]
 mod surface_pipeline;
 pub(crate) use screencopy::{

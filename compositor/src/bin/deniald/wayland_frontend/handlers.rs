@@ -1293,6 +1293,10 @@ impl CompositorHandler for RuntimeState {
         self.frontend_mut().register_surface(surface);
     }
 
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        super::subsurface_position::track::<Self>(surface, parent);
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         super::app_scale::convert_committed(surface);
         let synchronized = is_sync_subsurface(surface);

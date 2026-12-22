@@ -201,6 +201,9 @@ pub(super) fn rescale_surface(surface: &WlSurface, old_scale: f64, new_scale: f6
             let pending = cached.pending();
             pending.location = rescale_point(pending.location, old_scale, new_scale);
         }
+        super::subsurface_position::convert(states, |position| {
+            rescale_point(position, old_scale, new_scale)
+        });
         {
             let mut cached = states.cached_state.get::<ViewportCachedState>();
             if let Some(dst) = cached.current().dst.as_mut() {
