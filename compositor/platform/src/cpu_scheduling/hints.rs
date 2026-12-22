@@ -735,9 +735,11 @@ impl Worker {
         let mut focused_floor = 0;
         if let Some(process) = next {
             self.pending.retain(|(pending, _)| *pending != process);
+            // Restore background caps before raising the floor: the kernel
+            // rejects sched_util_min > sched_util_max with EINVAL.
+            self.restore_focused(process, &topology);
             let floor = self.current_floor(&topology);
             self.apply_frame_floor(process, floor);
-            self.restore_focused(process, &topology);
             if self.boosting {
                 focused_floor = floor;
             }
@@ -1832,5 +1834,49 @@ mod tests {
         assert_eq!(reused.sched_policy, before.sched_policy);
         finish();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn refocusing_a_demoted_app_while_boosting_raises_its_floor_above_the_old_cap() {
+        let app = App::start();
+        let before = get_attr(app.root.pid).unwrap();
+        if before.sched_policy != libc::SCHED_OTHER as u32 {
+            return;
+        }
+        match set_clamp(app.root.pid, Some(0), Some(364), false) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("kernel must accept a utilization cap: {error}"),
+        }
+        set_clamp(app.root.pid, Some(0), Some(UTIL_MAX), false).unwrap();
+
+        let domain = sched_getaffinity(Pid::from_raw(std::process::id() as i32)).unwrap();
+        let mut worker = Worker::new(Config::from_lookup(|key| match key {
+            "DENIAL_CPU_HINTS_BOOST" => Some("365".to_owned()),
+            "DENIAL_CPU_HINTS_BACKGROUND_MAX" => Some("364".to_owned()),
+            "DENIAL_CPU_HINTS_PIN" => Some("0".to_owned()),
+            "DENIAL_GPU_HINTS" => Some("0".to_owned()),
+            _ => None,
+        }));
+        worker.topology = Some(Topology {
+            domain,
+            little: None,
+        });
+
+        worker.focus(Some(app.root.pid));
+        worker.focus(None);
+        demote_pending(&mut worker);
+        let demoted = get_attr(app.root.pid).unwrap();
+        assert_eq!((demoted.sched_util_min, demoted.sched_util_max), (0, 364));
+
+        // Refocus while interaction boost (365) exceeds the background cap (364).
+        worker.boosting = true;
+        worker.focus(Some(app.root.pid));
+        let refocused = get_attr(app.root.pid).unwrap();
+        assert_eq!(
+            (refocused.sched_util_min, refocused.sched_util_max),
+            (365, UTIL_MAX)
+        );
+        assert!(!worker.warned);
     }
 }
