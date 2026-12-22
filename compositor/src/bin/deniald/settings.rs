@@ -38,6 +38,7 @@ pub(super) const MIN_WORKSPACE_COUNT: u8 = 2;
 pub(super) const MAX_WORKSPACE_COUNT: u8 = 9;
 pub(super) const DEFAULT_WORKSPACE_COUNT: u8 = 4;
 pub(super) const DEFAULT_CALLS_APP: &str = "org.denialwm.Calls";
+pub(super) const DEFAULT_CLOCK_APP: &str = "org.denialwm.Clock";
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 const MAX_APPLICATION_ENVIRONMENT_ENTRIES: usize = 256;
 const MAX_APPLICATION_ENVIRONMENT_APPLICATIONS: usize = 256;
@@ -1487,6 +1488,18 @@ impl SettingsManager {
             .and_then(Value::as_str)
             .filter(|app| !app.is_empty())
             .unwrap_or(DEFAULT_CALLS_APP)
+    }
+
+    /// The desktop entry of the clock app whose ringing alarm window may show
+    /// over the lock screen while its `alarm.ringing` notification stands.
+    pub(super) fn clock_app(&self) -> &str {
+        self.document
+            .get("lockScreen")
+            .and_then(Value::as_object)
+            .and_then(|lock| lock.get("clockApp"))
+            .and_then(Value::as_str)
+            .filter(|app| !app.is_empty())
+            .unwrap_or(DEFAULT_CLOCK_APP)
     }
 
     /// Where a shoulder trigger touches for an app: a fraction of the phone's
