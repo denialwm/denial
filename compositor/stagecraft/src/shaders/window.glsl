@@ -15,6 +15,9 @@
 #ifdef LAYERED
 #define WIN_LAYER_LIMITS(i) draws[DRAW_RECORD.layers_first + uint(i)].limits
 #define WIN_LAYER_COVERAGE(i) draws[DRAW_RECORD.layers_first + uint(i)].coverage
+#define WIN_LAYER_STRIP_TEXEL(i)                                        \
+  vec2(draws[DRAW_RECORD.layers_first + uint(i)].strip_u,               \
+       draws[DRAW_RECORD.layers_first + uint(i)].strip_v)
 #define WIN_LAYER_OPACITY                                              \
   vec4(draws[DRAW_RECORD.layers_first].params.w,                       \
        draws[DRAW_RECORD.layers_first].params.z,                       \
@@ -244,19 +247,29 @@ mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, me
 }
 
 // The window's layers over each other, premultiplied: what a merge of
-// them into one image would hold at this point.
-mediump vec4 layeredClient() {
+// them into one image would hold at these coordinates.
+mediump vec4 layeredClientAt(vec2 uv0, vec2 uv1, vec2 uv2, vec2 uv3) {
   const mediump vec4 opacities = WIN_LAYER_OPACITY;
-  mediump vec4 color = layerColor(surface_texture, v_uv, WIN_LIMITS, WIN_COVERAGE, opacities.x);
-  mediump vec4 above = layerColor(layer_textures[0], v_layer_uv[0], WIN_LAYER_LIMITS(0),
+  mediump vec4 color = layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x);
+  mediump vec4 above = layerColor(layer_textures[0], uv1, WIN_LAYER_LIMITS(0),
                                   WIN_LAYER_COVERAGE(0), opacities.y);
   color = above + color * (1.0 - above.a);
-  above = layerColor(layer_textures[1], v_layer_uv[1], WIN_LAYER_LIMITS(1),
+  above = layerColor(layer_textures[1], uv2, WIN_LAYER_LIMITS(1),
                      WIN_LAYER_COVERAGE(1), opacities.z);
   color = above + color * (1.0 - above.a);
-  above = layerColor(layer_textures[2], v_layer_uv[2], WIN_LAYER_LIMITS(2),
+  above = layerColor(layer_textures[2], uv3, WIN_LAYER_LIMITS(2),
                      WIN_LAYER_COVERAGE(2), opacities.w);
   return above + color * (1.0 - above.a);
+}
+
+// The window's layers at this fragment, or their composite backing strip fill
+// when the fragment lies in the presentation's strip (`v_local`).
+mediump vec4 layeredClient() {
+  if (WHEN_FEATURE(FEATURE_STRIP, inStrip(v_local))) {
+    return layeredClientAt(WIN_STRIP_TEXEL, WIN_LAYER_STRIP_TEXEL(0),
+                           WIN_LAYER_STRIP_TEXEL(1), WIN_LAYER_STRIP_TEXEL(2));
+  }
+  return layeredClientAt(v_uv, v_layer_uv[0], v_layer_uv[1], v_layer_uv[2]);
 }
 
 // The layers under the window's look and surface opacity.

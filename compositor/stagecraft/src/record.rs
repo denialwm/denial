@@ -2517,6 +2517,12 @@ pub(super) const DRAW_LAYERS: usize = 4;
 /// `set_layers`. `kept[i]` says whether layer `i` is drawn: one without
 /// area in the image is left out.
 ///
+/// When `strip` is `Some((strip_local, sample_pixel))`, `draw.strip` holds the
+/// backing strip rectangle in `v_local` coordinates and each layer record holds
+/// that layer's normalized UV at `sample_pixel` (or `[-1.0, -1.0]` when the
+/// layer does not cover `sample_pixel`), so the layered shader composites the
+/// backing strip fill directly without an intermediate merge target.
+///
 /// None when a layer's buffer is turned other than by quarter turns, which
 /// a rectangle of texture coordinates cannot bound, or `layers` are more
 /// than `DRAW_LAYERS`.
@@ -2524,6 +2530,7 @@ pub(super) fn layered(
     draw: &mut Draw,
     size: (u32, u32),
     layers: &[Layer],
+    strip: Option<([f32; 4], [f32; 2])>,
 ) -> Option<([Draw; DRAW_LAYERS - 1], [bool; DRAW_LAYERS])> {
     if layers.len() > DRAW_LAYERS {
         return None;
@@ -2570,11 +2577,18 @@ pub(super) fn layered(
             let term = |at: usize| along_x * width * image_x[at] + along_y * height * image_y[at];
             [term(0), term(1), term(2) + offset, 0.0]
         };
+        let strip_texel = match strip {
+            Some((_, [sx, sy])) if sx >= x0 && sx <= x1 && sy >= y0 && sy <= y1 => {
+                [at(u, sx, sy), at(v, sx, sy)]
+            }
+            _ => [-1.0, -1.0],
+        };
         records[used] = Draw {
             uv_x: row(u),
             uv_y: row(v),
             limits: layer.limits,
             coverage,
+            strip_texel,
             ..Draw::default()
         };
         opacities[used] = layer.opacity;
@@ -2586,8 +2600,13 @@ pub(super) fn layered(
     draw.uv_y = lowest.uv_y;
     draw.limits = lowest.limits;
     draw.coverage = lowest.coverage;
-    draw.strip = [0.0; 4];
-    draw.strip_texel = [0.0; 2];
+    if let Some((strip_local, _)) = strip {
+        draw.strip = strip_local;
+        draw.strip_texel = lowest.strip_texel;
+    } else {
+        draw.strip = [0.0; 4];
+        draw.strip_texel = [0.0; 2];
+    }
     for (record, opacity) in further.iter_mut().zip(&opacities[1..]) {
         record.params[2] = *opacity;
     }
@@ -5648,7 +5667,7 @@ pub(super) mod tests {
                 0.25,
             ),
         ];
-        let (further, kept) = layered(&mut draw, size, &layers).unwrap();
+        let (further, kept) = layered(&mut draw, size, &layers, None).unwrap();
         assert_eq!(kept, [true, true, false, true]);
         // Local (10 + 2x, 20 + 2y) shows image pixel (x, y).
         let close = |got: (f32, f32), want: (f32, f32)| {
@@ -5714,9 +5733,28 @@ pub(super) mod tests {
             1.0,
         );
         assert!(full.bounded() && !sheared.bounded());
-        assert!(layered(&mut fresh(), size, &[full, sheared]).is_none());
-        assert!(layered(&mut fresh(), size, &[full; DRAW_LAYERS + 1]).is_none());
-        assert!(layered(&mut fresh(), size, &[full; DRAW_LAYERS]).is_some());
+        assert!(layered(&mut fresh(), size, &[full, sheared], None).is_none());
+        assert!(layered(&mut fresh(), size, &[full; DRAW_LAYERS + 1], None).is_none());
+        assert!(layered(&mut fresh(), size, &[full; DRAW_LAYERS], None).is_some());
+        // A backing strip records local strip bounds and per-layer sample UVs.
+        let mut with_strip = fresh();
+        let partial = layer(
+            [40.0, 40.0, 200.0, 100.0],
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            1.0,
+        );
+        let strip_local = [0.0, 0.0, 200.0, 48.0];
+        let (further, kept) =
+            layered(&mut with_strip, size, &[full, partial, full], Some((strip_local, [5.5, 5.5])))
+                .unwrap();
+        assert_eq!(kept, [true, true, true, false]);
+        assert_eq!(with_strip.strip, strip_local);
+        assert!((with_strip.strip_texel[0] - 5.5 / 200.0).abs() < 1e-6);
+        assert!((with_strip.strip_texel[1] - 5.5 / 100.0).abs() < 1e-6);
+        assert_eq!(further[0].strip_texel, [-1.0, -1.0]);
+        assert!((further[1].strip_texel[0] - 5.5 / 200.0).abs() < 1e-6);
+        assert!((further[1].strip_texel[1] - 5.5 / 100.0).abs() < 1e-6);
+        assert_ne!(with_strip.features(&[]) & FEATURE_STRIP, 0);
         // Whole and opaque only with its buffer over every pixel.
         assert!(full.fills(size));
         assert!(!layer(full.quad, full.uv, 0.5).fills(size));

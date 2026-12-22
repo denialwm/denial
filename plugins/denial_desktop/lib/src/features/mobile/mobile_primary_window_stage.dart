@@ -89,7 +89,9 @@ class _KeyboardResizeMotionState extends State<_KeyboardResizeMotion>
   );
 
   static double _aspectOf(DenialWindow window) =>
-      window.width > 0 && window.height > 0
+      window.surfaceWidth > 0 && window.surfaceHeight > 0
+      ? window.surfaceHeight / window.surfaceWidth
+      : window.width > 0 && window.height > 0
       ? window.height / window.width
       : 0.0;
 

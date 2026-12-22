@@ -817,6 +817,8 @@ impl FlutterGlHandler {
         let (image, image_view, format, (width, height)) = image?.lent();
         let presentation = if texture_id == crate::flutter_runtime::cursor_scene::TEXTURE {
             self.cursor_image_placement()
+        } else if self.uses_native_window_texture(texture_id) {
+            self.native_window_presentation(texture_id)
         } else {
             let sources = lock(&self.external_texture_sources);
             sources

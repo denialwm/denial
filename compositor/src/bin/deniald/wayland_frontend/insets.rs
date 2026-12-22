@@ -699,6 +699,63 @@ impl WaylandFrontend {
         );
     }
 
+    /// Rescales cached client-space surface state after `apps_scale` changes so
+    /// subsurfaces and viewports configured at the previous scale stay aligned
+    /// with subsequent window geometry commits.
+    pub(super) fn rescale_client_surfaces(
+        &mut self,
+        client: &Client,
+        old_scale: f64,
+        new_scale: f64,
+    ) {
+        let surfaces: Vec<WlSurface> = self
+            .surfaces_by_id
+            .values()
+            .filter(|surface| surface.client().as_ref() == Some(client))
+            .cloned()
+            .collect();
+        for surface in &surfaces {
+            super::app_scale::rescale_surface(surface, old_scale, new_scale);
+        }
+        for surface in &surfaces {
+            if is_sync_subsurface(surface) {
+                continue;
+            }
+            let ready = with_states(surface, |states| {
+                states.data_map.get::<RendererSurfaceStateUserData>().is_some()
+                    && states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .buffer
+                        .is_none()
+            });
+            if ready {
+                on_commit_buffer_handler::<RuntimeState>(surface);
+            }
+        }
+        let windows: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|window| {
+                self.window_root_surface(window)
+                    .and_then(|root| root.client())
+                    .as_ref()
+                    == Some(client)
+            })
+            .cloned()
+            .collect();
+        for window in &windows {
+            window.on_commit();
+            self.update_window_output_membership(window);
+        }
+        for entry in &self.outputs {
+            entry.output.change_current_state(None, None, None, None);
+        }
+        self.send_system_insets();
+        self.send_keyboard_insets(0);
+    }
+
     /// `apps.scale` enlarges an app only as far as it still fits the phone:
     /// one that cannot get narrow enough would leave a strip of wallpaper
     /// under it, or lose its sides.
@@ -712,14 +769,19 @@ impl WaylandFrontend {
         let Some(geometry) = self.mobile_window_geometry(window) else {
             return;
         };
-        if !super::app_scale::fit_width(&root, geometry.size.w) {
+        let Some((old_scale, new_scale)) = super::app_scale::fit_width(&root, geometry.size.w)
+        else {
             return;
-        }
-        for entry in &self.outputs {
-            entry.output.change_current_state(None, None, None, None);
+        };
+        if let Some(client) = root.client() {
+            self.rescale_client_surfaces(&client, old_scale, new_scale);
+        } else {
+            for entry in &self.outputs {
+                entry.output.change_current_state(None, None, None, None);
+            }
+            self.update_window_output_membership(window);
         }
         self.configure_mobile_window(window);
-        self.update_window_output_membership(window);
     }
 
     pub(super) fn mobile_window_inset(&self, window: &Window) -> i32 {
@@ -733,9 +795,11 @@ impl WaylandFrontend {
 }
 
 impl WaylandFrontend {
-    /// Project a larger window canvas around the original client buffer. The
-    /// engine draws the reserved strip inside the root TextureLayer; client
-    /// DMA-BUF imports, storage, and buffer-only updates remain unchanged.
+    /// Project a larger window canvas around the original client buffer. Single
+    /// main-surface windows draw the reserved strip inside their TextureLayer;
+    /// multi-surface windows leave their clipped layer inputs untouched so
+    /// `NativeWindowPlan` composes the content and projects the strip from the
+    /// combined top-edge pixels.
     pub(super) fn project_mobile_inset(
         &self,
         window: &Window,
@@ -747,22 +811,78 @@ impl WaylandFrontend {
         if top <= 0 {
             return content;
         }
-        let Some(root_id) = self
+        let root_id = self
             .window_root_surface(window)
-            .and_then(|root| self.surface_id(&root))
-        else {
-            return content;
-        };
-        let Some(root_index) = layers
-            .iter()
-            .position(|layer| layer.surface_id == root_id && layer.texture_id > 0)
-        else {
-            return content;
-        };
+            .and_then(|root| self.surface_id(&root));
         let frame = Rectangle::new(
             (content.loc.x, content.loc.y - top).into(),
             (content.size.w, content.size.h.saturating_add(top)).into(),
         );
+        // Clip ordinary children in source geometry, without adding Flutter
+        // clip layers. Popups retain their own surface-tree coordinates.
+        for layer in layers
+            .iter_mut()
+            .filter(|layer| layer.popup_root_surface_id == 0)
+        {
+            clip_layer_to_content(layer, content, Some(layer.surface_id) == root_id);
+            if layer.texture_id == 0
+                && let Some(texture) = textures
+                    .iter_mut()
+                    .find(|texture| texture.texture_id == layer.surface_id as i64)
+            {
+                texture.expects_sample = false;
+            }
+        }
+        let mut painted_main_count = 0usize;
+        let mut sole_painted_main = None;
+        for (index, layer) in layers.iter().enumerate() {
+            if layer.popup_root_surface_id == 0
+                && layer.texture_id > 0
+                && layer.opacity > 0.0
+                && layer.surface_width > 0.0
+                && layer.surface_height > 0.0
+            {
+                painted_main_count += 1;
+                if painted_main_count == 1 {
+                    sole_painted_main = Some(index);
+                }
+            }
+        }
+        if painted_main_count >= 2 {
+            // Multiple main surfaces (for example Firefox's transparent GTK3
+            // carrier root plus its WebRender subsurface): keep every layer as
+            // a crop-only input in `content` so `NativeWindowPlan` composites
+            // them and projects the status-bar strip from the visible result.
+            return frame;
+        }
+        let target_index = if let Some(index) = sole_painted_main {
+            // If the root was clipped to 0x0 while a single subsurface supplies
+            // all visible content, stop sampling the empty root and project the
+            // inset directly onto that sole visible subsurface.
+            if let Some(root_id) = root_id
+                && layers[index].surface_id != root_id
+                && let Some(root_layer) = layers
+                    .iter_mut()
+                    .find(|layer| layer.surface_id == root_id && layer.surface_width <= 0.0)
+            {
+                root_layer.texture_id = 0;
+                if let Some(texture) = textures
+                    .iter_mut()
+                    .find(|texture| texture.texture_id == root_id as i64)
+                {
+                    texture.expects_sample = false;
+                }
+            }
+            index
+        } else if let Some(root_id) = root_id
+            && let Some(root_index) = layers
+                .iter()
+                .position(|layer| layer.surface_id == root_id && layer.texture_id > 0)
+        {
+            root_index
+        } else {
+            return content;
+        };
         let scale = self
             .output_for_geometry(self.window_geometry_target(window))
             .map_or(1.0, |output| {
@@ -772,42 +892,28 @@ impl WaylandFrontend {
         let height = (f64::from(frame.size.h) * scale).round().max(1.0);
         let sx = width / f64::from(frame.size.w);
         let sy = height / f64::from(frame.size.h);
-        // Clip ordinary children in source geometry, without adding Flutter
-        // clip layers. Popups retain their own surface-tree coordinates.
-        for layer in layers
+        let target = &mut layers[target_index];
+        let target_id = target.surface_id;
+        let target_texture = textures
             .iter_mut()
-            .filter(|layer| layer.popup_root_surface_id == 0)
-        {
-            clip_layer_to_content(layer, content, layer.surface_id == root_id);
-            if layer.texture_id == 0
-                && let Some(texture) = textures
-                    .iter_mut()
-                    .find(|texture| texture.texture_id == layer.surface_id as i64)
-            {
-                texture.expects_sample = false;
-            }
-        }
-        let root = &mut layers[root_index];
-        let root_texture = textures
-            .iter_mut()
-            .find(|texture| texture.texture_id == root_id as i64);
-        // A cropped root is published in canvas coordinates; this presentation
-        // replaces that canvas, so address the original buffer directly.
+            .find(|texture| texture.texture_id == target_id as i64);
+        // A cropped surface is published in canvas coordinates; this
+        // presentation replaces that canvas, so address the buffer directly.
         let source = super::surface_pipeline::canvas_rect_to_buffer(
-            root_texture
+            target_texture
                 .as_ref()
                 .and_then(|texture| texture.presentation.as_ref()),
             [
-                root.texture_source_x,
-                root.texture_source_y,
-                root.texture_source_width,
-                root.texture_source_height,
+                target.texture_source_x,
+                target.texture_source_y,
+                target.texture_source_width,
+                target.texture_source_height,
             ],
         );
-        let dest_x = ((root.surface_x - f64::from(frame.loc.x)) * sx).clamp(0.0, width);
-        let dest_y = ((root.surface_y - f64::from(frame.loc.y)) * sy).clamp(0.0, height);
-        let dest_w = (root.surface_width * sx).min(width - dest_x).max(0.0);
-        let dest_h = (root.surface_height * sy).min(height - dest_y).max(0.0);
+        let dest_x = ((target.surface_x - f64::from(frame.loc.x)) * sx).clamp(0.0, width);
+        let dest_y = ((target.surface_y - f64::from(frame.loc.y)) * sy).clamp(0.0, height);
+        let dest_w = (target.surface_width * sx).min(width - dest_x).max(0.0);
+        let dest_h = (target.surface_height * sy).min(height - dest_y).max(0.0);
         let bg_h = (f64::from(top) * sy).clamp(0.0, height);
         let presentation = denial_flutter_engine::ExternalTexturePresentation {
             struct_size: std::mem::size_of::<denial_flutter_engine::ExternalTexturePresentation>(),
@@ -819,19 +925,19 @@ impl WaylandFrontend {
             // The engine samples the current app image; black is the empty-source fallback.
             background_argb: 0xff000000,
         };
-        if let Some(texture) = root_texture {
+        if let Some(texture) = target_texture {
             texture.presentation = Some(presentation);
         }
-        root.width = width as u32;
-        root.height = height as u32;
-        root.surface_x = f64::from(frame.loc.x);
-        root.surface_y = f64::from(frame.loc.y);
-        root.surface_width = f64::from(frame.size.w);
-        root.surface_height = f64::from(frame.size.h);
-        root.texture_source_x = 0.0;
-        root.texture_source_y = 0.0;
-        root.texture_source_width = width;
-        root.texture_source_height = height;
+        target.width = width as u32;
+        target.height = height as u32;
+        target.surface_x = f64::from(frame.loc.x);
+        target.surface_y = f64::from(frame.loc.y);
+        target.surface_width = f64::from(frame.size.w);
+        target.surface_height = f64::from(frame.size.h);
+        target.texture_source_x = 0.0;
+        target.texture_source_y = 0.0;
+        target.texture_source_width = width;
+        target.texture_source_height = height;
         frame
     }
 }

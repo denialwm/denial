@@ -1900,6 +1900,64 @@ impl WaylandFrontend {
                 texture.hidden = !expects_sample;
             }
 
+            let window_opacity = protocol_facts.opacity;
+            let tree_opacity_class = if layers.len() > 1
+                && window_opacity == 1.0
+                && content.size.w > 0
+                && content.size.h > 0
+            {
+                let mut combined_opaque = Vec::new();
+                for layer in &layers {
+                    if layer.popup_root_surface_id != 0
+                        || layer.texture_id == 0
+                        || layer.opacity != 1.0
+                    {
+                        continue;
+                    }
+                    let left = layer.surface_x.ceil() as i32;
+                    let top = layer.surface_y.ceil() as i32;
+                    let right = (layer.surface_x + layer.surface_width).floor() as i32;
+                    let bottom = (layer.surface_y + layer.surface_height).floor() as i32;
+                    if right <= left || bottom <= top {
+                        continue;
+                    }
+                    let layer_rect = Rectangle::new(
+                        (left, top).into(),
+                        (right.saturating_sub(left), bottom.saturating_sub(top)).into(),
+                    );
+                    if layer.opaque {
+                        combined_opaque.push(layer_rect);
+                        continue;
+                    }
+                    let origin = Point::from((
+                        layer.surface_x.round() as i32,
+                        layer.surface_y.round() as i32,
+                    ));
+                    if let Some(child_surface) = self.surfaces_by_id.get(&layer.surface_id) {
+                        with_renderer_surface_state(child_surface, |state| {
+                            if let Some(regions) = state.opaque_regions() {
+                                for rect in regions {
+                                    let translated = Rectangle::new(
+                                        saturating_point_add(origin, rect.loc),
+                                        rect.size,
+                                    );
+                                    if let Some(clipped) = translated.intersection(layer_rect) {
+                                        combined_opaque.push(clipped);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                if combined_opaque.is_empty() {
+                    WindowOpacityClass::ContentTranslucent
+                } else {
+                    classify_window_opacity(content, content, Some(&combined_opaque), 1.0)
+                }
+            } else {
+                WindowOpacityClass::ContentTranslucent
+            };
+
             let frame = self.project_mobile_inset(window, content, &mut layers, &mut textures);
 
             for layer in &layers {
@@ -1978,7 +2036,6 @@ impl WaylandFrontend {
             let presentation = self.managed_window_presentation(window);
             let suppress_animations = protocol_facts.x11 && !presentation.server_side_decorated;
             let server_side_decorated = presentation.server_side_decorated;
-            let window_opacity = protocol_facts.opacity;
             if window_opacity < 1.0 {
                 for layer in &mut layers {
                     layer.opacity *= window_opacity;
@@ -1997,34 +2054,18 @@ impl WaylandFrontend {
                 )
             })
             .unwrap_or(WindowOpacityClass::ContentTranslucent);
-            // An invisible carrier root can have opaque child content. Prove
-            // coverage from the complete tree so such windows do not request
-            // backdrop work merely because the root itself is transparent.
-            if layers.len() > 1 && content.size.w > 0 && content.size.h > 0 {
-                let opaque_children = layers
-                    .iter()
-                    .filter(|layer| {
-                        layer.popup_root_surface_id == 0
-                            && layer.texture_id != 0
-                            && layer.opaque
-                            && layer.opacity == 1.0
-                    })
-                    .filter_map(|layer| {
-                        let left = layer.surface_x.ceil() as i32;
-                        let top = layer.surface_y.ceil() as i32;
-                        let right = (layer.surface_x + layer.surface_width).floor() as i32;
-                        let bottom = (layer.surface_y + layer.surface_height).floor() as i32;
-                        (right > left && bottom > top).then(|| {
-                            Rectangle::new(
-                                (left, top).into(),
-                                (right.saturating_sub(left), bottom.saturating_sub(top)).into(),
-                            )
-                        })
-                    });
-                if content.subtract_rects(opaque_children).is_empty() {
-                    opacity_class = WindowOpacityClass::FullyOpaque;
+            // An invisible carrier root can have opaque child content (or
+            // child content with rounded-corner border alpha only). Combine
+            // the tree's declared opaque regions so multi-surface apps do not
+            // request backdrop blur merely because the root is transparent.
+            opacity_class = match (opacity_class, tree_opacity_class) {
+                (WindowOpacityClass::FullyOpaque, _) | (_, WindowOpacityClass::FullyOpaque) => {
+                    WindowOpacityClass::FullyOpaque
                 }
-            }
+                (WindowOpacityClass::BorderAlphaOnly, _)
+                | (_, WindowOpacityClass::BorderAlphaOnly) => WindowOpacityClass::BorderAlphaOnly,
+                _ => WindowOpacityClass::ContentTranslucent,
+            };
             // App-specific: a Chromium browser that declares no opaque
             // region is opaque all the same (`app_specific`).
             if opacity_class != WindowOpacityClass::FullyOpaque

@@ -463,6 +463,12 @@ pub(in crate::flutter_runtime) struct ExternalTextureSlot {
 }
 
 impl ExternalTextureSlot {
+    pub(in crate::flutter_runtime) fn desired_presentation(
+        &self,
+    ) -> &denial_flutter_engine::ExternalTexturePresentation {
+        &self.desired_presentation
+    }
+
     pub(in crate::flutter_runtime) fn reset_cursor_queue(&mut self) {
         *self = Self {
             desired_presentation: self.desired_presentation,

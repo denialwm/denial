@@ -244,12 +244,8 @@ impl Program {
                     | FEATURE_FRAME
             }
             Self::Glass => CLIPS | GLASS | FEATURE_SHAPED | FEATURE_OVERLAY,
-            Self::WindowGlass | Self::WindowGlassOpaque => {
+            Self::WindowGlass | Self::WindowGlassOpaque | Self::WindowGlassLayered => {
                 CLIPS | FEATURE_GRADE | FEATURE_STRIP | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
-            }
-            // A window drawn from its layers has no backing strip.
-            Self::WindowGlassLayered => {
-                CLIPS | FEATURE_GRADE | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
             }
             _ => 0,
         }

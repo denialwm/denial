@@ -1729,7 +1729,7 @@ fn native_window_layers_draw_without_a_merge() {
     // The records of the further layers first, then the draw that names
     // them.
     let records = |mut draw: record::Draw| {
-        let (further, kept) = record::layered(&mut draw, (W, H), &layers).expect("layered draw");
+        let (further, kept) = record::layered(&mut draw, (W, H), &layers, None).expect("layered draw");
         assert_eq!(kept, [true, true, true, false]);
         draw.set_layers(0);
         let mut draws = further.to_vec();
@@ -2230,7 +2230,14 @@ fn a_native_window_is_staged_from_its_layers() {
     let mut staged = empty_staged(1);
     let mut merge_keys = Vec::new();
     let mut client = composer
-        .resolved_image(&mut state, &mut staged, &mut merge_keys, window(4), &mut copy)
+        .resolved_image(
+            &mut state,
+            &mut staged,
+            &mut merge_keys,
+            window(4),
+            true,
+            &mut copy,
+        )
         .expect("not declined")
         .expect("a client");
     assert!(staged.merges.is_empty(), "nothing is merged");
@@ -2245,10 +2252,10 @@ fn a_native_window_is_staged_from_its_layers() {
         client.size,
     )
     .expect("texture draw");
-    let layers = client
-        .layer(&mut draw, &mut staged.draws)
-        .expect("not declined")
-        .expect("a layered draw");
+    let (layers, _) = client
+        .layer(&mut draw, &mut staged.draws, None)
+        .expect("not declined");
+    let layers = layers.expect("a layered draw");
     assert_eq!(staged.draws.len(), 3, "the records of the further layers");
     // The draw samples the lowest layer's image, and the others in order.
     let image = |texture_id: i64| &state.uploads[&texture_id].image;
@@ -2259,7 +2266,14 @@ fn a_native_window_is_staged_from_its_layers() {
 
     let mut staged = empty_staged(1);
     let client = composer
-        .resolved_image(&mut state, &mut staged, &mut merge_keys, window(5), &mut copy)
+        .resolved_image(
+            &mut state,
+            &mut staged,
+            &mut merge_keys,
+            window(5),
+            true,
+            &mut copy,
+        )
         .expect("not declined")
         .expect("a client");
     assert!(client.layers.is_none());
@@ -5258,7 +5272,14 @@ fn render_graded_client(
         // Background layer (opaque premultiplied).
         let bg_client = shm_solid_client(1, 1, background, None, None);
         let bg_resolved = composer
-            .resolved_image(&mut state, &mut staged, &mut merge_keys, bg_client, &mut copy)
+            .resolved_image(
+                &mut state,
+                &mut staged,
+                &mut merge_keys,
+                bg_client,
+                true,
+                &mut copy,
+            )
             .expect("bg resolve")
             .expect("bg client");
         let bg_draw = record::texture(
@@ -5284,7 +5305,14 @@ fn render_graded_client(
 
         // Foreground graded client.
         let fg_resolved = composer
-            .resolved_image(&mut state, &mut staged, &mut merge_keys, client, &mut copy)
+            .resolved_image(
+                &mut state,
+                &mut staged,
+                &mut merge_keys,
+                client,
+                true,
+                &mut copy,
+            )
             .expect("fg resolve")
             .expect("fg client");
         let look_image = composer
