@@ -97,6 +97,151 @@ pub struct LayoutPlacement<WindowId> {
     pub geometry: Rectangle<i32, Logical>,
 }
 
+/// One internal split seam between two subtrees of a binary split tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutDivider<WindowId> {
+    /// Stable path from the root split: low 6 bits hold depth (0 for root),
+    /// higher bits hold branch steps (0 = first, 1 = second).
+    pub path: u64,
+    pub axis: LayoutAxis,
+    pub ratio: f64,
+    /// The gap rectangle between the first and second subtrees.
+    pub geometry: Rectangle<i32, Logical>,
+    /// The enclosing rectangle of the split node itself.
+    pub bounds: Rectangle<i32, Logical>,
+    pub first_window: WindowId,
+    pub second_window: WindowId,
+}
+
+/// Minimum and maximum split ratio accepted by manual divider resizes.
+pub const MIN_SPLIT_RATIO: f64 = 0.15;
+pub const MAX_SPLIT_RATIO: f64 = 0.85;
+
+/// Reusable binary-space-partitioning split tree built on the same
+/// `DwindleNode` algorithm used by desktop Dwindle tiling.
+#[derive(Clone, Debug)]
+pub struct SplitTree<WindowId> {
+    root: Option<DwindleNode<WindowId>>,
+    minimum_sizes: Vec<(WindowId, Size<i32, Logical>)>,
+}
+
+impl<WindowId> SplitTree<WindowId>
+where
+    WindowId: Clone + Eq,
+{
+    /// Creates a two-window split. When `adaptive_axis` is true, `axis` stays
+    /// unpinned so portrait/landscape rotation automatically flips vertical
+    /// and horizontal splits while keeping sibling order and ratio.
+    pub fn new_pair(
+        target: WindowId,
+        joining: WindowId,
+        direction: Option<LayoutDirection>,
+        adaptive_axis: bool,
+    ) -> Self {
+        let inserts_first = direction.is_some_and(LayoutDirection::inserts_first);
+        let (first, second) = if inserts_first {
+            (joining, target)
+        } else {
+            (target, joining)
+        };
+        let axis = if adaptive_axis {
+            None
+        } else {
+            direction.map(LayoutDirection::split_axis)
+        };
+        Self {
+            root: Some(DwindleNode::Split {
+                axis,
+                ratio: 0.5,
+                first: Box::new(DwindleNode::Window(first)),
+                second: Box::new(DwindleNode::Window(second)),
+            }),
+            minimum_sizes: Vec::new(),
+        }
+    }
+
+    pub fn contains(&self, window: &WindowId) -> bool {
+        self.root.as_ref().is_some_and(|root| root.contains(window))
+    }
+
+    pub fn leaf_count(&self) -> usize {
+        self.root.as_ref().map_or(0, DwindleNode::leaf_count)
+    }
+
+    pub fn window_ids(&self) -> Vec<WindowId> {
+        self.root.as_ref().map_or_else(Vec::new, DwindleNode::window_ids)
+    }
+
+    /// Splits `target` by inserting `window` beside it in `direction`.
+    /// When `pin_axis` is false, the new split adapts to its container aspect.
+    pub fn split_beside(
+        &mut self,
+        target: &WindowId,
+        window: WindowId,
+        direction: Option<LayoutDirection>,
+        pin_axis: bool,
+    ) -> bool {
+        if self.contains(&window) {
+            return false;
+        }
+        let Some(root) = self.root.as_mut() else {
+            return false;
+        };
+        match direction {
+            Some(direction) if pin_axis => root.split_window_beside(target, window, direction),
+            Some(direction) => root.split_window_adaptive(target, window, direction.inserts_first()),
+            None => root.split_window(target, window),
+        }
+    }
+
+    pub fn remove(&mut self, window: &WindowId) -> bool {
+        let Some(root) = self.root.take() else {
+            return false;
+        };
+        let (next, removed) = root.remove(window);
+        self.root = next;
+        if removed {
+            remove_layout_minimum_size(&mut self.minimum_sizes, window);
+        }
+        removed
+    }
+
+    pub fn update_minimum_size(&mut self, window: &WindowId, minimum: Size<i32, Logical>) -> bool {
+        self.contains(window)
+            && update_layout_minimum_size(&mut self.minimum_sizes, window, minimum)
+    }
+
+    pub fn set_divider_ratio(&mut self, path: u64, ratio: f64) -> bool {
+        if !ratio.is_finite() {
+            return false;
+        }
+        let clamped = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        self.root
+            .as_mut()
+            .is_some_and(|root| root.set_divider_ratio(path, clamped))
+    }
+
+    pub fn arrange_with_dividers(
+        &self,
+        work_area: Rectangle<i32, Logical>,
+        gap: i32,
+    ) -> (Vec<LayoutPlacement<WindowId>>, Vec<LayoutDivider<WindowId>>) {
+        let Some(root) = self.root.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut placements = Vec::new();
+        let mut dividers = Vec::new();
+        root.arrange_with_dividers(
+            work_area,
+            gap.max(0),
+            &self.minimum_sizes,
+            &mut placements,
+            &mut dividers,
+        );
+        (placements, dividers)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LayoutDirection {
     Left,
@@ -675,6 +820,13 @@ where
         }
     }
 
+    fn first_window(&self) -> &WindowId {
+        match self {
+            Self::Window(window) => window,
+            Self::Split { first, .. } => first.first_window(),
+        }
+    }
+
     fn last_window(&self) -> &WindowId {
         match self {
             Self::Window(window) => window,
@@ -738,6 +890,63 @@ where
                 first.split_window(anchor, window.clone()) || second.split_window(anchor, window)
             }
         }
+    }
+
+    fn split_window_adaptive(
+        &mut self,
+        anchor: &WindowId,
+        window: WindowId,
+        inserts_first: bool,
+    ) -> bool {
+        match self {
+            Self::Window(candidate) if candidate == anchor => {
+                let previous = candidate.clone();
+                let (first, second) = if inserts_first {
+                    (Self::Window(window), Self::Window(previous))
+                } else {
+                    (Self::Window(previous), Self::Window(window))
+                };
+                *self = Self::Split {
+                    axis: None,
+                    ratio: 0.5,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                };
+                true
+            }
+            Self::Window(_) => false,
+            Self::Split { first, second, .. } => {
+                first.split_window_adaptive(anchor, window.clone(), inserts_first)
+                    || second.split_window_adaptive(anchor, window, inserts_first)
+            }
+        }
+    }
+
+    fn set_divider_ratio(&mut self, path: u64, next_ratio: f64) -> bool {
+        let depth = (path & 0x3f) as usize;
+        if depth > 58 {
+            return false;
+        }
+        let bits = path >> 6;
+        let mut cursor = self;
+        for step in 0..depth {
+            let Self::Split { first, second, .. } = cursor else {
+                return false;
+            };
+            cursor = if ((bits >> step) & 1) == 0 {
+                first.as_mut()
+            } else {
+                second.as_mut()
+            };
+        }
+        let Self::Split { ratio, .. } = cursor else {
+            return false;
+        };
+        if (*ratio - next_ratio).abs() <= f64::EPSILON {
+            return false;
+        }
+        *ratio = next_ratio;
+        true
     }
 
     fn split_window_beside(
@@ -942,6 +1151,28 @@ where
         minimum_sizes: &[(WindowId, Size<i32, Logical>)],
         placements: &mut Vec<LayoutPlacement<WindowId>>,
     ) {
+        self.arrange_inner(geometry, gap, minimum_sizes, placements, None);
+    }
+
+    fn arrange_with_dividers(
+        &self,
+        geometry: Rectangle<i32, Logical>,
+        gap: i32,
+        minimum_sizes: &[(WindowId, Size<i32, Logical>)],
+        placements: &mut Vec<LayoutPlacement<WindowId>>,
+        dividers: &mut Vec<LayoutDivider<WindowId>>,
+    ) {
+        self.arrange_inner(geometry, gap, minimum_sizes, placements, Some(dividers));
+    }
+
+    fn arrange_inner(
+        &self,
+        geometry: Rectangle<i32, Logical>,
+        gap: i32,
+        minimum_sizes: &[(WindowId, Size<i32, Logical>)],
+        placements: &mut Vec<LayoutPlacement<WindowId>>,
+        dividers: Option<&mut Vec<LayoutDivider<WindowId>>>,
+    ) {
         if let Self::Window(window) = self {
             placements.push(LayoutPlacement {
                 window: window.clone(),
@@ -951,9 +1182,20 @@ where
         }
         let mut cache = Vec::new();
         let root = self.cache_minimum_sizes(geometry, gap, minimum_sizes, &mut cache);
-        self.arrange_cached(geometry, gap, minimum_sizes, &mut cache, root, placements);
+        self.arrange_cached(
+            geometry,
+            gap,
+            minimum_sizes,
+            &mut cache,
+            root,
+            0,
+            0,
+            placements,
+            dividers,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn arrange_cached(
         &self,
         geometry: Rectangle<i32, Logical>,
@@ -961,7 +1203,10 @@ where
         minimum_sizes: &[(WindowId, Size<i32, Logical>)],
         cache: &mut Vec<DwindleMinimumEntry>,
         mut node_index: usize,
+        depth: usize,
+        bits: u64,
         placements: &mut Vec<LayoutPlacement<WindowId>>,
+        mut dividers: Option<&mut Vec<LayoutDivider<WindowId>>>,
     ) {
         match self {
             Self::Window(window) => placements.push(LayoutPlacement {
@@ -990,13 +1235,55 @@ where
                     second_minimum,
                     resolved,
                 );
+                if let Some(dividers) = dividers.as_deref_mut()
+                    && depth <= 58
+                {
+                    let divider_rect = match resolved {
+                        LayoutAxis::Horizontal => {
+                            let x = first_geometry.loc.x.saturating_add(first_geometry.size.w);
+                            let w = second_geometry.loc.x.saturating_sub(x).max(0);
+                            Rectangle::new(
+                                Point::from((x, geometry.loc.y)),
+                                Size::from((w, geometry.size.h)),
+                            )
+                        }
+                        LayoutAxis::Vertical => {
+                            let y = first_geometry.loc.y.saturating_add(first_geometry.size.h);
+                            let h = second_geometry.loc.y.saturating_sub(y).max(0);
+                            Rectangle::new(
+                                Point::from((geometry.loc.x, y)),
+                                Size::from((geometry.size.w, h)),
+                            )
+                        }
+                    };
+                    let total_extent =
+                        resolved.main_extent(first_geometry) + resolved.main_extent(second_geometry);
+                    let effective_ratio = if total_extent > 0 {
+                        (f64::from(resolved.main_extent(first_geometry)) / f64::from(total_extent))
+                            .clamp(0.1, 0.9)
+                    } else {
+                        *ratio
+                    };
+                    dividers.push(LayoutDivider {
+                        path: (bits << 6) | (depth as u64),
+                        axis: resolved,
+                        ratio: effective_ratio,
+                        geometry: divider_rect,
+                        bounds: geometry,
+                        first_window: first.last_window().clone(),
+                        second_window: second.first_window().clone(),
+                    });
+                }
                 first.arrange_cached(
                     first_geometry,
                     gap,
                     minimum_sizes,
                     cache,
                     entry.first_child,
+                    depth + 1,
+                    bits,
                     placements,
+                    dividers.as_deref_mut(),
                 );
                 second.arrange_cached(
                     second_geometry,
@@ -1004,7 +1291,10 @@ where
                     minimum_sizes,
                     cache,
                     entry.second_child,
+                    depth + 1,
+                    bits | (1_u64 << depth),
                     placements,
+                    dividers,
                 );
             }
         }

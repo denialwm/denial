@@ -61,6 +61,7 @@ License:        BSD-3-Clause
 Requires:       fontconfig
 Requires:       glibc >= %{glibc_baseline}
 Provides:       denial-flutter-engine-abi = %{flutter_engine_abi}
+Provides:       denial-flutter-dart = %{flutter_dart}
 Conflicts:      denial-flutter-engine-git
 
 %description -n denial-flutter-engine

@@ -74,7 +74,17 @@ enum WindowRequestKind : ubyte {
   BeginWindowResize = 15,
   // Declares the frame the shell draws around the content of every window
   // it decorates (frame_margins, maximized_frame_margins).
-  ConfigureWindowFrame = 16
+  ConfigureWindowFrame = 16,
+  // Adds window_id to the mobile split group of target_window_id (creating a
+  // new group when target_window_id is standalone). flags encodes direction:
+  // 0=auto, 1=left, 2=right, 3=up, 4=down.
+  JoinSplitGroup = 17,
+  // Detaches window_id from its mobile split group, dissolving the group if
+  // fewer than two windows remain.
+  LeaveSplitGroup = 18,
+  // Updates the split ratio of one divider in a mobile split group
+  // (split_group_id, split_path, split_ratio).
+  ResizeSplitDivider = 19
 }
 
 enum WindowResponseKind : ubyte {
@@ -158,7 +168,16 @@ enum KeyboardCommandKind : ubyte {
   // autocorrection or a picked suggestion.
   Replace = 4,
   // Switches the keyboard to its next configured layout, as Super+Space.
-  NextLayout = 5
+  NextLayout = 5,
+  // Copies the focused client or shell editor's current selection to the
+  // clipboard without losing focus.
+  Copy = 6,
+  // Cuts the focused editor's current selection to the clipboard.
+  Cut = 7,
+  // Pastes the active clipboard contents into the focused editor or client.
+  Paste = 8,
+  // Selects all text in the focused editor or client.
+  SelectAll = 9
 }
 
 enum SettingsRequestKind : ubyte {
@@ -248,12 +267,15 @@ enum ShortcutActionKind : ubyte {
   ResetWindowWidth = 59,
   CyclePresetWindowWidth = 60,
   FocusNextMonitor = 61,
-  FocusPreviousMonitor = 62
+  FocusPreviousMonitor = 62,
+  ScrollLayoutUp = 63,
+  ScrollLayoutDown = 64
 }
 
 enum ShortcutInputKind : ubyte {
   Key = 0,
-  Gesture = 1
+  Gesture = 1,
+  Pointer = 2
 }
 
 enum ShortcutInputCategory : ubyte {
@@ -265,7 +287,8 @@ enum ShortcutInputCategory : ubyte {
   Media = 5,
   Hardware = 6,
   Special = 7,
-  Gesture = 8
+  Gesture = 8,
+  Pointer = 9
 }
 
 enum ShortcutValidationKind : ubyte {
@@ -551,6 +574,23 @@ table Window {
   // before its first; a new one is a new picture.
   ambient:bool;
   ambient_frame:uint;
+  // Appended for compatibility. Non-zero when this mobile window belongs to
+  // a split group managed by the compositor's split tree.
+  split_group_id:ulong;
+}
+
+// One internal seam between two subtrees of a mobile split group.
+table SplitDivider {
+  group_id:ulong;
+  path:ulong;
+  // 0 = horizontal split (vertical bar between left and right),
+  // 1 = vertical split (horizontal bar between top and bottom).
+  axis:ubyte;
+  ratio:double = 0.5;
+  rect:WireRect;
+  bounds:WireRect;
+  first_window_id:ulong;
+  second_window_id:ulong;
 }
 
 table WindowSnapshot {
@@ -570,6 +610,11 @@ table WindowSnapshot {
   // When false on a window-only delta, receivers keep their previous widgets.
   widgets:[WidgetDescription];
   widgets_included:bool;
+  // Appended for wire compatibility. When split_dividers_included is true,
+  // split_dividers carries the complete list of mobile split dividers.
+  // When false on a window-only delta, receivers keep their previous dividers.
+  split_dividers:[SplitDivider];
+  split_dividers_included:bool;
 }
 
 table DisplayOutput {
@@ -668,6 +713,13 @@ table WindowRequest {
   // reservations on that output, in the same order, where the shell's scale
   // there makes it differ. Empty keeps their own thickness.
   reservation_thicknesses:[double];
+  // Mobile split groups: JoinSplitGroup names target_window_id (flags for
+  // direction); ResizeSplitDivider sets split_group_id, split_path, and
+  // split_ratio.
+  target_window_id:ulong;
+  split_group_id:ulong;
+  split_path:ulong;
+  split_ratio:double = 0.5;
 }
 
 table WindowResponse {
@@ -766,6 +818,23 @@ table TextInputState {
   text_before_cursor_at_start:bool;
   // Visual and semantic role of the software keyboard's Enter key.
   enter_action:TextInputEnterAction = Default;
+  // Non-zero when the focused editor or client currently exposes a non-sensitive
+  // text selection (from text-input-v3 surrounding text, Flutter text input,
+  // primary-selection-v1 or X11 PRIMARY). Increments on each new selection so
+  // the shell can dismiss and reopen overlays cleanly even when a client leaves
+  // primary selection populated after deselect.
+  selection_serial:ulong;
+  // True when the current selection belongs to an editable non-terminal field
+  // where Cut, Paste and SelectAll apply.
+  selection_editable:bool;
+  // Optional selection/caret anchor rectangle in Flutter logical coordinates,
+  // reported when a Wayland text-input-v3 editor supplies a non-empty cursor
+  // rectangle so the mobile selection pill can float near the selected text.
+  has_selection_rect:bool;
+  selection_x:int;
+  selection_y:int;
+  selection_width:int;
+  selection_height:int;
 }
 
 // KeyboardCommand.flags: bit 0 means Ctrl is held; bit 1 is key press; bit 2

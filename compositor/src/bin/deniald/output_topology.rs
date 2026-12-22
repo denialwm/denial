@@ -51,15 +51,64 @@ pub(super) struct RuntimeOutputConfiguration {
     pub(super) sensor_rotation: OutputTransform,
     pub(super) vrr_outputs: BTreeSet<String>,
     pub(super) disabled_outputs: BTreeSet<String>,
-    /// Transient lid position. It shapes which outputs are lit, but it is
-    /// never saved with the output preferences.
-    pub(super) lid_closed: bool,
+    /// What covers the built-in panels now: the lid, or a monitor beside a
+    /// phone whose screen stays off beside one. It shapes which outputs are
+    /// lit, but it is never saved with the output preferences.
+    pub(super) cover: output_policy::PanelCover,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ConnectedConnector {
     pub(super) info: connector::Info,
     pub(super) crtc: crtc::Handle,
+}
+
+/// The DRM connectors with a display, each on a CRTC of its own.
+///
+/// VR headsets are kept apart: the kernel marks their connector
+/// `non-desktop`, and Denial never makes an output of one. Clients lease them
+/// (`wayland_frontend::headset_lease`).
+pub(super) struct ConnectorScanner {
+    scanner: DrmScanner<SimpleCrtcMapper>,
+    /// One property for every connector of the device, once one was found.
+    non_desktop: Option<property::Handle>,
+    headsets: Vec<ConnectedConnector>,
+}
+
+impl ConnectorScanner {
+    pub(super) fn new() -> Self {
+        Self {
+            scanner: DrmScanner::new(),
+            non_desktop: None,
+            headsets: Vec::new(),
+        }
+    }
+
+    /// The headsets of the last scan.
+    pub(super) fn headsets(&self) -> &[ConnectedConnector] {
+        &self.headsets
+    }
+
+    /// Whether the kernel says the display on `connector` is no part of a
+    /// desktop. False where it cannot say: a display is better lit than lost.
+    fn is_headset(&mut self, drm: &DrmDevice, connector: connector::Handle) -> bool {
+        let Ok(properties) = drm.get_properties(connector) else {
+            return false;
+        };
+        for (handle, value) in properties {
+            let non_desktop = match self.non_desktop {
+                Some(known) => known == handle,
+                None => drm
+                    .get_property(handle)
+                    .is_ok_and(|info| info.name().to_bytes() == b"non-desktop"),
+            };
+            if non_desktop {
+                self.non_desktop = Some(handle);
+                return value != 0;
+            }
+        }
+        false
+    }
 }
 
 impl RuntimeOutputConfiguration {
@@ -97,8 +146,19 @@ impl RuntimeOutputConfiguration {
             sensor_rotation: OutputTransform::Normal,
             vrr_outputs: options.vrr_outputs.clone(),
             disabled_outputs: options.disabled_outputs.clone(),
-            lid_closed: false,
+            cover: output_policy::PanelCover::default(),
         }
+    }
+
+    /// Returns to the user's earlier `configuration`, as a rollback does.
+    /// What follows the device, the lid, the monitors and the orientation
+    /// sensor, stays as it is now.
+    pub(super) fn roll_back_to(&mut self, configuration: Self) {
+        let cover = std::mem::take(&mut self.cover);
+        let sensor_rotation = self.sensor_rotation;
+        *self = configuration;
+        self.cover = cover;
+        self.sensor_rotation = sensor_rotation;
     }
 
     pub(super) fn effective_transform(&self, name: &str) -> OutputTransform {
@@ -151,25 +211,29 @@ pub(super) struct ConfiguredOutputs {
     pub(super) outputs: Vec<ConnectedOutput>,
     pub(super) selection: output_policy::OutputSelection,
     /// Connected connectors left off: by the configuration, a closed lid or
-    /// the output limit.
+    /// the output limit, and VR headsets.
     pub(super) unlit: Vec<connector::Handle>,
 }
 
 pub(super) fn connected_outputs(
-    scanner: &mut DrmScanner<SimpleCrtcMapper>,
+    scanner: &mut ConnectorScanner,
     drm: &DrmDevice,
     max_outputs: usize,
     configuration: &RuntimeOutputConfiguration,
 ) -> Result<ConfiguredOutputs, Box<dyn Error>> {
     let connected = scan_connected_connectors(scanner, drm)?;
-    configured_outputs(connected, max_outputs, configuration)
+    let mut configured = configured_outputs(connected, max_outputs, configuration)?;
+    configured
+        .unlit
+        .extend(scanner.headsets.iter().map(|headset| headset.info.handle()));
+    Ok(configured)
 }
 
 pub(super) fn scan_connected_connectors(
-    scanner: &mut DrmScanner<SimpleCrtcMapper>,
+    scanner: &mut ConnectorScanner,
     drm: &DrmDevice,
 ) -> Result<Vec<ConnectedConnector>, Box<dyn Error>> {
-    let scan = scanner.scan_connectors(drm)?;
+    let scan = scanner.scanner.scan_connectors(drm)?;
     for event in scan.iter() {
         match event {
             DrmScanEvent::Connected { connector, crtc } => info!(
@@ -189,10 +253,25 @@ pub(super) fn scan_connected_connectors(
             ),
         }
     }
+    let mut headsets = all_connected_connectors(&scanner.scanner);
+    headsets.retain(|connector| scanner.is_headset(drm, connector.info.handle()));
+    scanner.headsets = headsets;
     Ok(current_connected_connectors(scanner))
 }
 
-fn current_connected_connectors(scanner: &DrmScanner<SimpleCrtcMapper>) -> Vec<ConnectedConnector> {
+/// The connected displays the desktop may use.
+fn current_connected_connectors(scanner: &ConnectorScanner) -> Vec<ConnectedConnector> {
+    let mut connected = all_connected_connectors(&scanner.scanner);
+    connected.retain(|connector| {
+        !scanner
+            .headsets
+            .iter()
+            .any(|headset| headset.info.handle() == connector.info.handle())
+    });
+    connected
+}
+
+fn all_connected_connectors(scanner: &DrmScanner<SimpleCrtcMapper>) -> Vec<ConnectedConnector> {
     let mut connected = scanner
         .crtcs()
         .filter(|(connector, _)| connector.state() == connector::State::Connected)
@@ -223,7 +302,7 @@ pub(super) fn configured_outputs(
     let selection = output_policy::select_outputs(
         named.iter().map(|(name, _)| name.as_str()),
         &configuration.disabled_outputs,
-        configuration.lid_closed,
+        &configuration.cover,
     );
     let connected = named
         .iter()
@@ -237,6 +316,18 @@ pub(super) fn configured_outputs(
         lit
     });
     named.truncate(max_outputs);
+    // One display's fault must not cost the others, nor the session: a
+    // connector that lists no mode stays dark until a rescan finds one.
+    named.retain(|(name, connector)| {
+        let usable = !connector.info.modes().is_empty();
+        if !usable {
+            warn!(
+                output = name,
+                "connected display lists no mode; leaving it off"
+            );
+        }
+        usable
+    });
     let unlit = connected
         .into_iter()
         .filter(|handle| {
@@ -251,25 +342,28 @@ pub(super) fn configured_outputs(
         .map(|(name, connector)| {
             let vrr_enabled = configuration.vrr_outputs.contains(&name);
             let mode_preference = configuration.modes.get(&name).copied();
-            let mode = select_output_mode(&connector.info, mode_preference).ok_or_else(|| {
-                mode_preference.map_or_else(
-                    || format!("{name} has no usable native mode"),
-                    |preference| {
-                        let size = preference.width.zip(preference.height).map_or_else(
-                            || "native resolution".to_owned(),
-                            |(width, height)| format!("{width}x{height}"),
-                        );
-                        let refresh = preference.refresh_millihz.map_or_else(
-                            || "the highest available refresh".to_owned(),
-                            |refresh| format!("{} mHz", refresh),
-                        );
-                        format!("{name} has no mode compatible with {size} at {refresh}")
-                    },
-                )
-            })?;
+            let configured_mode = select_output_mode(connector.info.modes(), mode_preference);
+            let mode = configured_mode
+                .or_else(|| select_output_mode(connector.info.modes(), None))
+                .ok_or_else(|| format!("{name} has no usable native mode"))?;
             let output_mode = denial_kms::mode_refresh::output_mode(mode);
-            let configured_refresh_millihz =
-                mode_preference.and_then(|preference| preference.refresh_millihz);
+            if configured_mode.is_none() {
+                // A dock or a cable that trained a slower link comes back
+                // without the larger modes. The preference stays, for the
+                // rescan that finds its resolution again.
+                warn!(
+                    output = name,
+                    requested = ?mode_preference,
+                    width = output_mode.size.w,
+                    height = output_mode.size.h,
+                    refresh_millihz = output_mode.refresh,
+                    "configured resolution is unavailable; using the display's own mode"
+                );
+            }
+            // Of the configured resolution: the fallback has its own refresh.
+            let configured_refresh_millihz = configured_mode
+                .and(mode_preference)
+                .and_then(|preference| preference.refresh_millihz);
             if let (Some(configured), Ok(selected)) = (
                 configured_refresh_millihz,
                 u32::try_from(output_mode.refresh),
@@ -323,7 +417,7 @@ pub(super) fn configured_outputs(
 }
 
 pub(super) fn output_control_state(
-    scanner: &DrmScanner<SimpleCrtcMapper>,
+    scanner: &ConnectorScanner,
     scanouts: &[Scanout],
     topology: &TopologyManager,
     configuration: &RuntimeOutputConfiguration,
@@ -356,9 +450,12 @@ pub(super) fn output_control_state(
         let current_mode =
             scanout.and_then(|scanout| output_control_mode(&connector.info, scanout.output.mode));
         let fallback_mode = current_mode.or_else(|| {
-            select_output_mode(&connector.info, configuration.modes.get(&name).copied())
-                .and_then(|mode| output_control_mode(&connector.info, mode))
-                .or_else(|| modes.first().copied())
+            select_output_mode(
+                connector.info.modes(),
+                configuration.modes.get(&name).copied(),
+            )
+            .and_then(|mode| output_control_mode(&connector.info, mode))
+            .or_else(|| modes.first().copied())
         });
         let scale_120 = spec
             .map(|output| output.scale_120)
@@ -759,7 +856,7 @@ pub(super) fn configuration_from_output_request(
             height: Some(output.mode.height),
             refresh_millihz: Some(output.mode.refresh_millihz),
         };
-        if select_output_mode(&connector.info, Some(mode)).is_none() {
+        let Some(selected) = select_output_mode(connector.info.modes(), Some(mode)) else {
             return Err(output_control::OutputControlFailure::new(
                 "invalid_configuration",
                 format!(
@@ -767,13 +864,21 @@ pub(super) fn configuration_from_output_request(
                     name, output.mode.width, output.mode.height, output.mode.refresh_millihz
                 ),
             ));
-        }
+        };
 
         let scale_120 = (output.scale * f64::from(SCALE_BASE)).round() as u32;
         staged
             .positions
             .insert(name.clone(), LogicalPoint::new(output.x, output.y));
-        staged.modes.insert(name.clone(), mode);
+        // A request states every output's mode. Where it only repeats the mode
+        // standing in for a resolution the display lost, the saved one stays.
+        if !stands_in_for_preference(
+            connector.info.modes(),
+            current.modes.get(&name).copied(),
+            selected,
+        ) {
+            staged.modes.insert(name.clone(), mode);
+        }
         staged.scales_120.insert(name.clone(), scale_120);
         let effective_transform = output_transform_from_name(output.transform);
         staged.transforms.insert(
@@ -801,8 +906,8 @@ pub(super) fn configuration_from_output_request(
             staged.vrr_outputs.remove(&name);
         }
     }
-    // Settings shows a fallback output as on and a panel under the closed lid
-    // as off. Changing only the preferences this layout needs keeps such an
+    // Settings shows a fallback output as on and a covered panel as off.
+    // Changing only the preferences this layout needs keeps such an
     // output's saved preference when the user leaves it untouched.
     let names = connectors
         .iter()
@@ -811,7 +916,7 @@ pub(super) fn configuration_from_output_request(
     staged.disabled_outputs = output_policy::reconcile_disabled_outputs(
         &names.iter().map(String::as_str).collect::<Vec<_>>(),
         &current.disabled_outputs,
-        current.lid_closed,
+        &current.cover,
         |name| requested_by_name[name].enabled,
     );
     Ok((staged, power))
@@ -847,15 +952,26 @@ pub(super) fn stage_output_vrr(
 
 const REFRESH_FALLBACK_WARNING_MILLIHERTZ: u32 = 1_000;
 
-fn select_output_mode(
-    connector: &connector::Info,
+/// Whether `selected` is the display's own mode, in use because `modes` lacks
+/// the resolution `preference` names.
+fn stands_in_for_preference(
+    modes: &[Mode],
     preference: Option<OutputModePreference>,
-) -> Option<Mode> {
-    let preferred = connector
-        .modes()
+    selected: Mode,
+) -> bool {
+    preference.is_some()
+        && select_output_mode(modes, preference).is_none()
+        && select_output_mode(modes, None) == Some(selected)
+}
+
+/// The mode of `modes` that `preference` asks for: its resolution, or the
+/// display's own, at the refresh closest to its own, or the highest. None when
+/// no mode has that resolution.
+fn select_output_mode(modes: &[Mode], preference: Option<OutputModePreference>) -> Option<Mode> {
+    let preferred = modes
         .iter()
         .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .or_else(|| connector.modes().first())?;
+        .or_else(|| modes.first())?;
     let selected_size = match preference {
         Some(OutputModePreference {
             width: Some(width),
@@ -872,8 +988,7 @@ fn select_output_mode(
     };
     let configured_refresh_millihz = preference.and_then(|preference| preference.refresh_millihz);
 
-    let matching_modes = connector
-        .modes()
+    let matching_modes = modes
         .iter()
         .filter(|mode| mode.size() == selected_size)
         .filter_map(|mode| {
@@ -1056,6 +1171,48 @@ mod tests {
         }
     }
 
+    fn mode(width: u16, height: u16, hertz: u32, preferred: bool) -> Mode {
+        let (htotal, vtotal) = (width + 160, height + 40);
+        let mut raw = drm_ffi::drm_mode_modeinfo::default();
+        raw.hdisplay = width;
+        raw.vdisplay = height;
+        raw.htotal = htotal;
+        raw.vtotal = vtotal;
+        raw.vrefresh = hertz;
+        raw.clock = u32::from(htotal) * u32::from(vtotal) * hertz / 1000;
+        if preferred {
+            raw.type_ = ModeTypeFlags::PREFERRED.bits();
+        }
+        Mode::from(raw)
+    }
+
+    fn preference(width: u32, height: u32, refresh_millihz: u32) -> Option<OutputModePreference> {
+        Some(OutputModePreference {
+            width: Some(width),
+            height: Some(height),
+            refresh_millihz: Some(refresh_millihz),
+        })
+    }
+
+    #[test]
+    fn a_lost_resolution_leaves_the_displays_own_mode_and_keeps_the_preference() {
+        let saved = preference(2560, 1440, 59_951);
+        let whole = [mode(2560, 1440, 60, true), mode(1920, 1080, 60, false)];
+        let reduced = [mode(1024, 768, 60, false), mode(1920, 1080, 60, true)];
+
+        assert_eq!(select_output_mode(&whole, saved), Some(whole[0]));
+        assert!(!stands_in_for_preference(&whole, saved, whole[0]));
+
+        assert_eq!(select_output_mode(&reduced, saved), None);
+        assert_eq!(select_output_mode(&reduced, None), Some(reduced[1]));
+        assert!(stands_in_for_preference(&reduced, saved, reduced[1]));
+        // Another mode is the user's own choice, and so is any mode where
+        // nothing was saved.
+        assert!(!stands_in_for_preference(&reduced, saved, reduced[0]));
+        assert!(!stands_in_for_preference(&reduced, None, reduced[1]));
+        assert_eq!(select_output_mode(&[], None), None);
+    }
+
     #[test]
     fn handheld_panels_scale_to_the_tuned_density_in_quarter_steps() {
         let scale = |pixels: (f64, f64), mm: (f64, f64)| {
@@ -1082,7 +1239,7 @@ mod tests {
             sensor_rotation: OutputTransform::Rotate270,
             vrr_outputs: BTreeSet::new(),
             disabled_outputs: BTreeSet::new(),
-            lid_closed: false,
+            cover: Default::default(),
         };
         // The native frozen offset applies to internal panels, including a
         // panel that reconnects later; never rotate an external monitor.

@@ -568,6 +568,8 @@ pub struct FlutterRuntime {
     clipboard: super::clipboard::ClipboardManager,
     published_clipboard_revision: u64,
     published_weather_revision: u64,
+    published_rotation_offer: u8,
+    accepted_rotation_offer: Option<u8>,
     system_commands: system_command::SystemCommandHandler,
     authentication: Arc<super::authentication::AuthenticationController>,
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,
@@ -1047,6 +1049,7 @@ fn project_from_bundle(
         // scenes from retaining more than a conservative desktop-sized budget.
         resource_cache_max_bytes_threshold: FLUTTER_RESOURCE_CACHE_MAX_BYTES_THRESHOLD,
         float_color: false,
+        persistent_cache_path: None,
     })
 }
 

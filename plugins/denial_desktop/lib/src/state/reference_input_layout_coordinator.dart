@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/applications.dart'
@@ -7,6 +9,7 @@ import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/platform.dart';
 
+import 'mobile_split_state.dart';
 import 'phone_desk_input.dart';
 import 'reference_shell_state.dart';
 import 'reference_shell_metrics.dart';
@@ -64,13 +67,21 @@ class ReferenceInputLayoutCoordinator {
       split: splitKeyboard,
     );
     List<Rect> softwareKeyboardRegions({required bool scrollStripVisible}) =>
-        ReferenceShellMetrics.softwareKeyboardRegions(
-          viewSize,
-          progress: resolvedEdgePanelProgress,
-          scrollStripVisible: scrollStripVisible,
-          shortcuts: shortcuts,
-          split: splitKeyboard,
-        );
+        <Rect>[
+          ...ReferenceShellMetrics.softwareKeyboardRegions(
+            viewSize,
+            progress: resolvedEdgePanelProgress,
+            scrollStripVisible: scrollStripVisible,
+            shortcuts: shortcuts,
+            split: splitKeyboard,
+          ),
+          for (final region in interactions.keepEditorFocusRegions)
+            if (!region
+                .shift(-_sceneOrigin)
+                .intersect(Offset.zero & viewSize)
+                .isEmpty)
+              region.shift(-_sceneOrigin).intersect(Offset.zero & viewSize),
+        ];
     // The calls app's window over the lock screen takes its touches; the
     // keyboard stays with the lock screen.
     if (state.lockLayerVisible && overLockWindow != null) {
@@ -161,6 +172,12 @@ class ReferenceInputLayoutCoordinator {
         ? edgePanelRect.top.clamp(0.0, viewSize.height).toDouble()
         : viewSize.height;
     final inputWindow = state.inputWindow;
+    final splitFullscreen = state.activeSplitFullscreenWindow;
+    final activeSplit =
+        inputWindow != null && state.inActiveSplit && splitFullscreen == null;
+    final activeSplitDividers = activeSplit
+        ? localSplitDividers(state.activeSplitDividers, _sceneOrigin)
+        : const <DenialSplitDivider>[];
     final canvas = Offset.zero & viewSize;
     final shellOwnsCanvas =
         inputWindow == null ||
@@ -181,10 +198,11 @@ class ReferenceInputLayoutCoordinator {
         homeWidgetRegions.interactiveRegions.isNotEmpty;
     final scrollStripVisible = state.keyboardScrollStripVisible;
     // Over a full-screen app the status strip lets touches through and
-    // claims only a pull down from the top edge; the tucked gesture pills'
-    // strip only a swipe up from the bottom edge, which brings them back.
-    final statusEdge = state.statusBarHidden;
+    // claims only a pull down from the top edge, the tucked gesture pills'
+    // strip only a swipe up from the bottom edge: they bring them back.
+    final statusEdge = state.statusBarTucked;
     final pillsEdge = state.gesturePillsTucked;
+    final splitInputClip = Rect.fromLTRB(0, 0, viewSize.width, inputBottom);
     final shellRegions = <Rect>[
       if (shellOwnsCanvas && !homeWidgetsInteractive)
         canvas
@@ -213,6 +231,16 @@ class ReferenceInputLayoutCoordinator {
           ReferenceShellMetrics.edgePanelGestureRect(viewSize),
         ],
       ],
+      if (activeSplit && !shellOwnsCanvas)
+        for (final divider in activeSplitDividers)
+          if (!mobileSplitHandleHitRect(
+            divider,
+            viewSize,
+          ).intersect(splitInputClip).isEmpty)
+            mobileSplitHandleHitRect(
+              divider,
+              viewSize,
+            ).intersect(splitInputClip),
       // Child regions are in scene coordinates.
       for (final region in interactions.childRegions)
         if (!region.shift(-_sceneOrigin).intersect(canvas).isEmpty)
@@ -240,10 +268,19 @@ class ReferenceInputLayoutCoordinator {
 
     final inputRegions = inputWindow == null
         ? const <InputWindowRegion>[]
-        : _inputRegionsForWindow(
-            window: inputWindow,
+        : activeSplit
+        ? _inputRegionsForSplit(
+            state: state,
             viewSize: viewSize,
-            fitWidth: resizeApps && inputWindow.keyboardInset,
+            contentOffset: contentOffset,
+            inputBottom: inputBottom,
+            topInset: topInset,
+          )
+        : _inputRegionsForWindow(
+            window: splitFullscreen ?? inputWindow,
+            viewSize: viewSize,
+            fitWidth:
+                resizeApps && (splitFullscreen ?? inputWindow).keyboardInset,
             contentOffset: contentOffset,
             inputBottom: inputBottom,
             topInset: topInset,
@@ -252,7 +289,22 @@ class ReferenceInputLayoutCoordinator {
     _publishInputLayout(
       viewSize: viewSize,
       shellRegions: shellRegions,
-      windows: inputRegions,
+      windows: <InputWindowRegion>[
+        // Clear of the apps' own popups, as on the desktop.
+        for (final popup in state.mobilePopupSurfaces)
+          InputWindowRegion(
+            window: popup,
+            surfaceId: popup.objectId,
+            rect: popup.geometry!.shift(
+              -_sceneOrigin - Offset(0, contentOffset),
+            ),
+            sourceRect: popup.contentCoordinateRect,
+            z: 1000000000,
+            hitTest: !appsMoving,
+            geometryLocked: true,
+          ),
+        ...inputRegions,
+      ],
       sharedWidgetRegions: homeWidgetsInteractive
           ? homeWidgetRegions.interactiveRegions
           : const <InputWidgetRegion>[],
@@ -263,6 +315,7 @@ class ReferenceInputLayoutCoordinator {
       edgeSwipeRegions: edgeSwipeRegions,
       keyboardCapture: quickSettingsActive || interactions.capturesKeyboard,
       exclusiveShellMode: interactions.compositorExclusive,
+      observeClientPointerPresses: interactions.observesClientPointerPresses,
     );
   }
 
@@ -280,6 +333,145 @@ class ReferenceInputLayoutCoordinator {
       if (!strips.right.isEmpty)
         InputEdgeSwipeRegion(rect: strips.right, edge: InputEdge.right),
     ];
+  }
+
+  List<InputWindowRegion> _inputRegionsForSplit({
+    required ReferenceShellState state,
+    required Size viewSize,
+    required double contentOffset,
+    required double inputBottom,
+    required double topInset,
+  }) {
+    final tiles = state.activeSplitWindows;
+    final rects = localSplitTileRects(tiles, _sceneOrigin, viewSize);
+    final focusedRoot = state.deckAppOf(state.foregroundObjectId);
+    final regions = <InputWindowRegion>[];
+    var zBase = 0;
+    // Publish focused tile last with higher z so its overflowing popups sit
+    // above neighbor tiles.
+    final ordered = <DenialWindow>[
+      for (final tile in tiles)
+        if (tile.objectId != focusedRoot) tile,
+      for (final tile in tiles)
+        if (tile.objectId == focusedRoot) tile,
+    ];
+    for (final tile in ordered) {
+      final baseRect = rects[tile.objectId];
+      if (baseRect == null || baseRect.isEmpty) continue;
+      final shiftedRect = baseRect.shift(Offset(0, topInset - contentOffset));
+      final clip = Rect.fromLTRB(
+        math.max(0.0, shiftedRect.left),
+        math.max(topInset, shiftedRect.top),
+        math.min(viewSize.width, shiftedRect.right),
+        math.min(inputBottom, shiftedRect.bottom),
+      );
+      if (clip.isEmpty) continue;
+      final stack = <DenialWindow>[
+        tile,
+        ...state.deckWindowsOver(tile.objectId),
+      ];
+      for (final window in stack) {
+        regions.addAll(
+          _inputRegionsInRect(
+            window: window,
+            targetRect: shiftedRect,
+            clipRect: clip,
+            popupClipRect: Rect.fromLTRB(
+              0.0,
+              topInset,
+              viewSize.width,
+              inputBottom,
+            ),
+            zBase: zBase,
+          ),
+        );
+        zBase += 16;
+      }
+    }
+    return regions;
+  }
+
+  List<InputWindowRegion> _inputRegionsInRect({
+    required DenialWindow window,
+    required Rect targetRect,
+    required Rect clipRect,
+    required Rect popupClipRect,
+    required int zBase,
+  }) {
+    final frame = window.presentationCoordinateRect;
+    final content = window.contentCoordinateRect;
+    if (frame.isEmpty ||
+        content.isEmpty ||
+        targetRect.isEmpty ||
+        clipRect.isEmpty) {
+      return const <InputWindowRegion>[];
+    }
+    final widthScale = targetRect.width / frame.width;
+    final heightScale = targetRect.height / frame.height;
+    final scale = widthScale > heightScale ? widthScale : heightScale;
+    final frameLeft =
+        targetRect.left + (targetRect.width - frame.width * scale) / 2.0;
+    final frameTop = targetRect.top;
+    final fullContentRect = Rect.fromLTWH(
+      frameLeft,
+      frameTop,
+      frame.width * scale,
+      frame.height * scale,
+    );
+    final clientRect = Rect.fromLTWH(
+      frameLeft + (content.left - frame.left) * scale,
+      frameTop + (content.top - frame.top) * scale,
+      content.width * scale,
+      content.height * scale,
+    );
+    final rect = clientRect.intersect(clipRect);
+    if (rect.isEmpty) {
+      return const <InputWindowRegion>[];
+    }
+    final sourceRect = Rect.fromLTWH(
+      content.left + (rect.left - clientRect.left) / scale,
+      content.top + (rect.top - clientRect.top) / scale,
+      rect.width / scale,
+      rect.height / scale,
+    );
+    final regions = <InputWindowRegion>[];
+    for (final popup in window.popupRootsFrontToBack) {
+      final popupRect = window.mapSurfaceRect(popup, fullContentRect);
+      final clipped = popupRect.intersect(popupClipRect);
+      if (clipped.isEmpty ||
+          popupRect.width <= 0.0 ||
+          popupRect.height <= 0.0) {
+        continue;
+      }
+      final scaleX = popup.surfaceWidth / popupRect.width;
+      final scaleY = popup.surfaceHeight / popupRect.height;
+      regions.add(
+        InputWindowRegion(
+          window: window,
+          surfaceId: popup.surfaceId,
+          rect: clipped,
+          sourceRect: Rect.fromLTWH(
+            (clipped.left - popupRect.left) * scaleX,
+            (clipped.top - popupRect.top) * scaleY,
+            clipped.width * scaleX,
+            clipped.height * scaleY,
+          ),
+          z: zBase + popup.compositionOrder + 1,
+          geometryLocked: true,
+        ),
+      );
+    }
+    regions.add(
+      InputWindowRegion(
+        window: window,
+        surfaceId: window.objectId,
+        rect: rect,
+        sourceRect: sourceRect,
+        z: zBase,
+        geometryLocked: true,
+      ),
+    );
+    return regions;
   }
 
   List<InputWindowRegion> _inputRegionsForWindow({
@@ -382,6 +574,7 @@ class ReferenceInputLayoutCoordinator {
         const <InputEdgeSwipeRegion>[],
     bool keyboardCapture = false,
     bool exclusiveShellMode = false,
+    bool observeClientPointerPresses = false,
   }) {
     if (viewSize.width <= 0 || viewSize.height <= 0) {
       return;
@@ -407,6 +600,7 @@ class ReferenceInputLayoutCoordinator {
       visibleSurfaceIds: visibleSurfaceIds.toList(growable: false),
       keyboardCapture: keyboardCapture,
       exclusiveShellMode: exclusiveShellMode,
+      observeClientPointerPresses: observeClientPointerPresses,
       mobilePresentation: true,
     );
     if (_lastInputLayoutSnapshot?.hasSameRoutingAs(snapshot) ?? false) {

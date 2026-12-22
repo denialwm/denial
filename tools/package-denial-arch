@@ -137,6 +137,12 @@ validate_engine_package() {
       printf 'package-denial-arch: engine package has the wrong ABI capability\n' >&2
       return 1
     }
+  bsdtar -xOf "$package" .PKGINFO \
+    | grep -Fqx "provides = denial-flutter-dart=$("$ROOT/tools/read-denial-flutter-dart")" \
+    || {
+      printf 'package-denial-arch: engine package does not provide its Dart version\n' >&2
+      return 1
+    }
 }
 
 validate_denial_package() (

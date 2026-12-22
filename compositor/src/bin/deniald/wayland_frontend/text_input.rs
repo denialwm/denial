@@ -153,6 +153,8 @@ struct SessionState<I, C, S> {
     focus: Option<Focus<S, C>>,
     active: Option<I>,
     activation_serial: u64,
+    had_selection: bool,
+    selection_serial: u64,
 }
 
 impl<I, C, S> Default for SessionState<I, C, S> {
@@ -162,6 +164,8 @@ impl<I, C, S> Default for SessionState<I, C, S> {
             focus: None,
             active: None,
             activation_serial: 0,
+            had_selection: false,
+            selection_serial: 0,
         }
     }
 }
@@ -197,6 +201,7 @@ where
         self.instances.retain(|instance| &instance.id != id);
         if was_active {
             self.active = None;
+            self.had_selection = false;
         }
         was_active
     }
@@ -207,6 +212,7 @@ where
         }
 
         self.active = None;
+        self.had_selection = false;
         let mut transition = FocusTransition::default();
         for instance in &mut self.instances {
             if instance.entered {
@@ -410,11 +416,13 @@ where
                 if touch_authorized {
                     self.activation_serial = self.activation_serial.wrapping_add(1);
                 }
+                self.refresh_selection();
                 CommitEffect::Activated
             }
             Some(false) => {
                 if self.active.as_ref() == Some(id) {
                     self.active = None;
+                    self.had_selection = false;
                     self.instances[index].current = EditorState::default();
                     self.instances[index].input_panel_visible_hint = None;
                     self.instances[index].touch_dismissed = true;
@@ -432,8 +440,40 @@ where
                     self.instances[index].touch_dismissed = false;
                     self.activation_serial = self.activation_serial.wrapping_add(1);
                 }
+                self.refresh_selection();
                 CommitEffect::Updated
             }
+        }
+    }
+
+    fn refresh_selection(&mut self) {
+        let has_selection = self
+            .active
+            .as_ref()
+            .and_then(|active| {
+                self.instances
+                    .iter()
+                    .find(|instance| &instance.id == active && instance.entered)
+            })
+            .is_some_and(|instance| {
+                let (hint, purpose) = instance.current.content_type.unwrap_or_default();
+                has_non_sensitive_selection(
+                    instance
+                        .current
+                        .surrounding
+                        .as_ref()
+                        .map(|s| (s.text.as_str(), s.cursor, s.anchor)),
+                    hint,
+                    purpose,
+                )
+            });
+        if has_selection {
+            if !self.had_selection {
+                self.selection_serial = self.selection_serial.wrapping_add(1).max(1);
+            }
+            self.had_selection = true;
+        } else {
+            self.had_selection = false;
         }
     }
 
@@ -524,6 +564,9 @@ struct TextSessionBroker {
     flutter_panel_authorized: bool,
     flutter_touch_authorization_deadline: Option<Instant>,
     activation_serial: u64,
+    flutter_had_selection: bool,
+    flutter_selection_serial: u64,
+    flutter_selection_client_id: Option<i64>,
 }
 
 impl TextSessionBroker {
@@ -573,6 +616,8 @@ impl TextSessionBroker {
         self.flutter = None;
         self.flutter_panel_authorized = false;
         self.flutter_touch_authorization_deadline = None;
+        self.flutter_had_selection = false;
+        self.flutter_selection_client_id = None;
     }
 
     fn observe_flutter_editor(&mut self, generation: u64, snapshot: TextInputSnapshot) -> bool {
@@ -597,6 +642,29 @@ impl TextSessionBroker {
             self.flutter_panel_authorized = false;
         }
         let revision = snapshot.revision;
+        let has_selection = snapshot.active
+            && !snapshot.secure
+            && has_non_sensitive_selection(
+                snapshot
+                    .surrounding_text
+                    .as_deref()
+                    .map(|text| (text, snapshot.cursor, snapshot.anchor)),
+                snapshot.content_hint,
+                snapshot.content_purpose,
+            );
+        if has_selection {
+            if !self.flutter_had_selection
+                || self.flutter_selection_client_id != Some(snapshot.client_id)
+            {
+                self.flutter_selection_serial =
+                    self.flutter_selection_serial.wrapping_add(1).max(1);
+            }
+            self.flutter_had_selection = true;
+            self.flutter_selection_client_id = Some(snapshot.client_id);
+        } else {
+            self.flutter_had_selection = false;
+            self.flutter_selection_client_id = None;
+        }
         self.flutter = Some(FlutterEditor {
             generation,
             lifecycle: snapshot.lifecycle_revision,
@@ -623,18 +691,52 @@ impl TextSessionBroker {
 }
 
 const MAX_BEFORE_CURSOR_BYTES: usize = 64;
+const FLUTTER_SELECTION_SERIAL_TAG: u64 = 1 << 61;
+const WAYLAND_SELECTION_SERIAL_TAG: u64 = 1 << 62;
+const PRIMARY_SELECTION_SERIAL_TAG: u64 = 1 << 63;
+
+fn is_sensitive_editor(content_hint: u32, content_purpose: u32) -> bool {
+    let hints = zwp_text_input_v3::ContentHint::from_bits_truncate(content_hint);
+    hints.intersects(
+        zwp_text_input_v3::ContentHint::HiddenText
+            | zwp_text_input_v3::ContentHint::SensitiveData,
+    ) || content_purpose == ContentPurpose::Password as u32
+}
+
+fn non_sensitive_selection_slice(
+    surrounding: Option<(&str, u32, u32)>,
+    content_hint: u32,
+    content_purpose: u32,
+) -> Option<&str> {
+    if is_sensitive_editor(content_hint, content_purpose) {
+        return None;
+    }
+    let (text, cursor, anchor) = surrounding?;
+    if cursor == anchor {
+        return None;
+    }
+    let start = cursor.min(anchor) as usize;
+    let end = cursor.max(anchor) as usize;
+    if end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        return None;
+    }
+    Some(&text[start..end])
+}
+
+fn has_non_sensitive_selection(
+    surrounding: Option<(&str, u32, u32)>,
+    content_hint: u32,
+    content_purpose: u32,
+) -> bool {
+    non_sensitive_selection_slice(surrounding, content_hint, content_purpose).is_some()
+}
 
 fn before_cursor_tail(
     surrounding: Option<(&str, u32, u32)>,
     content_hint: u32,
     content_purpose: u32,
 ) -> (Option<String>, bool) {
-    let hints = zwp_text_input_v3::ContentHint::from_bits_truncate(content_hint);
-    if hints.intersects(
-        zwp_text_input_v3::ContentHint::HiddenText
-            | zwp_text_input_v3::ContentHint::SensitiveData,
-    ) || content_purpose == ContentPurpose::Password as u32
-    {
+    if is_sensitive_editor(content_hint, content_purpose) {
         return (None, false);
     }
     let Some((text, cursor, anchor)) = surrounding else {
@@ -672,6 +774,14 @@ pub(crate) struct SoftwareKeyboardState {
     pub text_before_cursor_at_start: bool,
     /// Visual and semantic role of the software keyboard's Enter key.
     pub enter_action: TextInputEnterAction,
+    /// Non-zero while the focused editor or client exposes a non-sensitive
+    /// text selection. Increments on each new selection.
+    pub selection_serial: u64,
+    /// True when the active selection belongs to an editable non-terminal field.
+    pub selection_editable: bool,
+    /// Optional `[x, y, width, height]` anchor rectangle in Flutter logical
+    /// coordinates when a Wayland `text-input-v3` editor reports a cursor rect.
+    pub selection_rect: Option<[i32; 4]>,
 }
 
 #[derive(Debug)]
@@ -786,6 +896,47 @@ impl TextInputManager {
         self.broker.shell_capture
     }
 
+    pub(super) fn targets_flutter(&self) -> bool {
+        self.broker.shell_capture || self.broker.seat_focus == SeatFocusKind::None
+    }
+
+    pub(super) fn is_terminal_editor(&self) -> bool {
+        let Some(active) = self.sessions.active.as_ref() else {
+            return false;
+        };
+        self.sessions.instances.iter().any(|instance| {
+            &instance.id == active
+                && instance.entered
+                && instance
+                    .current
+                    .content_type
+                    .is_some_and(|(_, purpose)| purpose == ContentPurpose::Terminal as u32)
+        })
+    }
+
+    /// Returns `(selected_text, possibly_truncated)` when the active Wayland
+    /// `zwp_text_input_v3` editor reports a non-sensitive selection.
+    pub(super) fn wayland_selected_text(&self) -> Option<(String, bool)> {
+        if self.targets_flutter() || self.broker.seat_focus != SeatFocusKind::Wayland {
+            return None;
+        }
+        let active = self.sessions.active.as_ref()?;
+        let instance = self
+            .sessions
+            .instances
+            .iter()
+            .find(|instance| &instance.id == active && instance.entered)?;
+        let (content_hint, content_purpose) = instance.current.content_type.unwrap_or_default();
+        let surrounding = instance.current.surrounding.as_ref()?;
+        let selected = non_sensitive_selection_slice(
+            Some((surrounding.text.as_str(), surrounding.cursor, surrounding.anchor)),
+            content_hint,
+            content_purpose,
+        )?;
+        let possibly_truncated = surrounding.text.len() >= MAX_SURROUNDING_TEXT_BYTES - 64;
+        Some((selected.to_owned(), possibly_truncated))
+    }
+
     pub(super) fn observe_flutter_editor(&mut self, generation: u64, snapshot: TextInputSnapshot) {
         self.broker.observe_flutter_editor(generation, snapshot);
     }
@@ -881,6 +1032,11 @@ impl TextInputManager {
         } else {
             TextInputEnterAction::Default
         };
+        let selection_serial = if self.sessions.had_selection {
+            self.sessions.selection_serial | WAYLAND_SELECTION_SERIAL_TAG
+        } else {
+            0
+        };
         SoftwareKeyboardState {
             active: true,
             input_panel_visible: instance.input_panel_visible_hint.unwrap_or(true)
@@ -894,6 +1050,10 @@ impl TextInputManager {
             text_before_cursor,
             text_before_cursor_at_start,
             enter_action,
+            selection_serial,
+            selection_editable: selection_serial != 0
+                && content_purpose != ContentPurpose::Terminal as u32,
+            selection_rect: None,
         }
     }
 
@@ -926,6 +1086,11 @@ impl TextInputManager {
                 editor.content_purpose,
             )
         };
+        let selection_serial = if self.broker.flutter_had_selection {
+            self.broker.flutter_selection_serial | FLUTTER_SELECTION_SERIAL_TAG
+        } else {
+            0
+        };
         SoftwareKeyboardState {
             active: true,
             input_panel_visible: editor.input_panel_visible && self.broker.flutter_panel_authorized,
@@ -937,7 +1102,35 @@ impl TextInputManager {
             text_before_cursor,
             text_before_cursor_at_start,
             enter_action: editor.enter_action,
+            selection_serial,
+            selection_editable: selection_serial != 0,
+            selection_rect: None,
         }
+    }
+
+    /// Returns the focused Wayland `text-input-v3` surface and its committed
+    /// non-empty cursor rectangle in logical surface-local coordinates.
+    pub(super) fn wayland_cursor_rectangle(
+        &self,
+    ) -> Option<(WlSurface, Rectangle<i32, smithay::utils::Logical>)> {
+        if self.targets_flutter() || self.broker.seat_focus != SeatFocusKind::Wayland {
+            return None;
+        }
+        let surface = self.focus_surface.as_ref()?.clone();
+        let active = self.sessions.active.as_ref()?;
+        let instance = self
+            .sessions
+            .instances
+            .iter()
+            .find(|instance| &instance.id == active && instance.entered)?;
+        let rect = instance.current.cursor_rectangle?;
+        if rect.width < 0 || rect.height <= 0 {
+            return None;
+        }
+        Some((
+            surface,
+            Rectangle::new((rect.x, rect.y).into(), (rect.width, rect.height).into()),
+        ))
     }
 
     pub(super) fn input_method_snapshot(&self) -> Option<EditorSnapshot> {
@@ -1194,9 +1387,13 @@ impl Dispatch<ZwpTextInputV3, TextInputUserData> for RuntimeState {
                 )
             }
             zwp_text_input_v3::Request::Commit => {
+                let had_selection = sessions.had_selection;
                 let effect = sessions.commit(&id);
                 if matches!(effect, CommitEffect::Activated | CommitEffect::Updated) {
                     frontend.text_input.broker.legacy_touch_keyboard = false;
+                }
+                if had_selection && !frontend.text_input.sessions.had_selection {
+                    frontend.primary_selection.suppress_overlay();
                 }
                 commit_effect = Some(effect);
             }
@@ -1406,7 +1603,28 @@ impl WaylandFrontend {
             state.text_before_cursor_at_start = false;
             state.enter_action = TextInputEnterAction::Default;
         }
+        if !self.text_input.targets_flutter() {
+            let is_terminal = self.text_input.is_terminal_editor()
+                || super::clipboard_io::is_focused_terminal(self);
+            if state.selection_serial != 0 {
+                state.selection_editable = !is_terminal;
+            } else if let Some(primary_serial) = self.primary_selection.overlay_serial() {
+                state.selection_serial = primary_serial | PRIMARY_SELECTION_SERIAL_TAG;
+                state.selection_editable = state.active && !is_terminal;
+            }
+            if state.selection_serial != 0 {
+                state.selection_rect = self.wayland_selection_rectangle_flutter();
+            }
+        }
         state
+    }
+
+    pub(crate) fn text_input_targets_flutter(&self) -> bool {
+        self.text_input.targets_flutter()
+    }
+
+    pub(crate) fn clear_primary_selection_tracker(&mut self) {
+        self.primary_selection.clear();
     }
 
     pub(crate) fn observe_flutter_text_editor(
@@ -1800,5 +2018,67 @@ mod tests {
 
         enable(&mut sessions);
         assert_eq!(sessions.instances[0].current.enter_action, TextInputEnterAction::Default);
+    }
+
+    #[test]
+    fn selection_serial_advances_once_per_selection_and_skips_passwords() {
+        let mut sessions = focused();
+        enable(&mut sessions);
+        assert!(!sessions.had_selection);
+        assert_eq!(sessions.selection_serial, 0);
+
+        sessions.set_surrounding(
+            &1,
+            SurroundingText {
+                text: "hello world".to_owned(),
+                cursor: 5,
+                anchor: 0,
+            },
+        );
+        sessions.commit(&1);
+        assert!(sessions.had_selection);
+        assert_eq!(sessions.selection_serial, 1);
+
+        // Adjusting a selection handle keeps the same serial without re-triggering.
+        sessions.set_surrounding(
+            &1,
+            SurroundingText {
+                text: "hello world".to_owned(),
+                cursor: 11,
+                anchor: 0,
+            },
+        );
+        sessions.commit(&1);
+        assert!(sessions.had_selection);
+        assert_eq!(sessions.selection_serial, 1);
+
+        // Collapsing the selection clears had_selection; a new selection gets serial 2.
+        sessions.set_surrounding(
+            &1,
+            SurroundingText {
+                text: "hello world".to_owned(),
+                cursor: 11,
+                anchor: 11,
+            },
+        );
+        sessions.commit(&1);
+        assert!(!sessions.had_selection);
+
+        sessions.set_surrounding(
+            &1,
+            SurroundingText {
+                text: "hello world".to_owned(),
+                cursor: 6,
+                anchor: 11,
+            },
+        );
+        sessions.commit(&1);
+        assert!(sessions.had_selection);
+        assert_eq!(sessions.selection_serial, 2);
+
+        // Password fields never expose a selection.
+        sessions.set_content_type(&1, 0, ContentPurpose::Password as u32);
+        sessions.commit(&1);
+        assert!(!sessions.had_selection);
     }
 }

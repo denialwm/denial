@@ -17,8 +17,11 @@ use smithay::reexports::wayland_server::Client;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Size};
-use smithay::wayland::compositor::with_states;
+use smithay::wayland::compositor::{
+    RegionAttributes, SubsurfaceCachedState, SurfaceAttributes, with_states,
+};
 use smithay::wayland::shell::xdg::SurfaceCachedState;
+use smithay::wayland::viewporter::ViewportCachedState;
 
 use super::handlers::DenialClientState;
 
@@ -74,19 +77,17 @@ fn length_in(factor: f64, length: u32) -> u32 {
 }
 
 /// Puts the client of a new layer surface back at the screen's scale.
-/// Answers whether it was drawing apps larger, so its outputs need telling.
-pub(super) fn leave_apps(surface: &WlSurface) -> bool {
-    let Some(client) = surface.client() else {
-        return false;
-    };
-    let Some(data) = client.get_data::<DenialClientState>() else {
-        return false;
-    };
-    if data.apps_scale() == 1.0 {
-        return false;
+/// Returns the previous scale when it was drawing apps larger, so existing
+/// surfaces and outputs can be rescaled and notified.
+pub(super) fn leave_apps(surface: &WlSurface) -> Option<f64> {
+    let client = surface.client()?;
+    let data = client.get_data::<DenialClientState>()?;
+    let previous = data.apps_scale();
+    if previous == 1.0 {
+        return None;
     }
     data.set_apps_scale(1.0);
-    true
+    Some(previous)
 }
 
 /// The sizes Denial asked of a window, in its client's units and in logical
@@ -157,6 +158,146 @@ pub(super) fn convert_committed(surface: &WlSurface) {
         current.min_size = scale_size(current.min_size, factor);
         current.max_size = scale_size(current.max_size, factor);
     });
+}
+
+/// Lowers the scale `surface`'s client draws apps at where its narrowest
+/// window would be wider than `width`, logical, but never below the screen's
+/// own scale. Returns `(previous_scale, new_scale)` when it changed, so
+/// existing surfaces, outputs, scale and size can be updated. The size limits
+/// must be converted already.
+pub(super) fn fit_width(surface: &WlSurface, width: i32) -> Option<(f64, f64)> {
+    let client = surface.client()?;
+    let data = client.get_data::<DenialClientState>()?;
+    let minimum = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .min_size
+            .w
+    });
+    let previous = data.apps_scale();
+    let fitting = fitting_scale(previous, minimum, width)?;
+    data.set_apps_scale(fitting);
+    Some((previous, fitting))
+}
+
+/// Rescales cached surface coordinates that Smithay converted at `old_scale`
+/// (before `set_apps_scale` lowered the client's scale to `new_scale`).
+///
+/// Because `old_scale > 1.0`, dividing by `old_scale` and rounding recovers the
+/// exact integer client coordinate before applying `new_scale`. This keeps
+/// subsurfaces positioned before `fit_width` (such as Firefox's WebRender
+/// subsurface) aligned with the reconfigured window geometry.
+pub(super) fn rescale_surface(surface: &WlSurface, old_scale: f64, new_scale: f64) {
+    if old_scale <= 0.0 || new_scale <= 0.0 || (old_scale - new_scale).abs() < f64::EPSILON {
+        return;
+    }
+    with_states(surface, |states| {
+        {
+            let mut cached = states.cached_state.get::<SubsurfaceCachedState>();
+            let current = cached.current();
+            current.location = rescale_point(current.location, old_scale, new_scale);
+            let pending = cached.pending();
+            pending.location = rescale_point(pending.location, old_scale, new_scale);
+        }
+        {
+            let mut cached = states.cached_state.get::<ViewportCachedState>();
+            if let Some(dst) = cached.current().dst.as_mut() {
+                *dst = rescale_size(*dst, old_scale, new_scale);
+            }
+            if let Some(dst) = cached.pending().dst.as_mut() {
+                *dst = rescale_size(*dst, old_scale, new_scale);
+            }
+        }
+        {
+            let mut cached = states.cached_state.get::<SurfaceAttributes>();
+            rescale_surface_attributes(cached.current(), old_scale, new_scale);
+            rescale_surface_attributes(cached.pending(), old_scale, new_scale);
+        }
+        {
+            // Only `current()` has been converted by `convert_committed`;
+            // `pending()` remains in raw client units until committed.
+            let mut cached = states.cached_state.get::<SurfaceCachedState>();
+            let current = cached.current();
+            if let Some(geometry) = current.geometry.as_mut() {
+                *geometry = rescale_rect(*geometry, old_scale, new_scale);
+            }
+            current.min_size = rescale_size(current.min_size, old_scale, new_scale);
+            current.max_size = rescale_size(current.max_size, old_scale, new_scale);
+        }
+        if let Some(asked) = states.data_map.get::<AskedSizes>() {
+            asked
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+    });
+}
+
+fn rescale_surface_attributes(attrs: &mut SurfaceAttributes, old_scale: f64, new_scale: f64) {
+    if let Some(region) = attrs.opaque_region.as_mut() {
+        rescale_region(region, old_scale, new_scale);
+    }
+    if let Some(region) = attrs.input_region.as_mut() {
+        rescale_region(region, old_scale, new_scale);
+    }
+    if let Some(delta) = attrs.buffer_delta.as_mut() {
+        *delta = rescale_point(*delta, old_scale, new_scale);
+    }
+}
+
+fn rescale_region(region: &mut RegionAttributes, old_scale: f64, new_scale: f64) {
+    for (_, rect) in &mut region.rects {
+        *rect = rescale_rect(*rect, old_scale, new_scale);
+    }
+}
+
+fn rescale_i32(value: i32, old_scale: f64, new_scale: f64) -> i32 {
+    let client = (f64::from(value) / old_scale).round();
+    let scaled = if new_scale == 1.0 {
+        client
+    } else {
+        (client * new_scale).round()
+    };
+    scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+fn rescale_point(point: Point<i32, Logical>, old_scale: f64, new_scale: f64) -> Point<i32, Logical> {
+    Point::from((
+        rescale_i32(point.x, old_scale, new_scale),
+        rescale_i32(point.y, old_scale, new_scale),
+    ))
+}
+
+fn rescale_size(size: Size<i32, Logical>, old_scale: f64, new_scale: f64) -> Size<i32, Logical> {
+    let side = |value: i32| {
+        if value > 0 {
+            rescale_i32(value, old_scale, new_scale).max(1)
+        } else {
+            value
+        }
+    };
+    Size::from((side(size.w), side(size.h)))
+}
+
+fn rescale_rect(
+    rect: Rectangle<i32, Logical>,
+    old_scale: f64,
+    new_scale: f64,
+) -> Rectangle<i32, Logical> {
+    Rectangle::new(
+        rescale_point(rect.loc, old_scale, new_scale),
+        rescale_size(rect.size, old_scale, new_scale),
+    )
+}
+
+/// The scale below `scale` that brings `minimum`, a width at `scale`, down to
+/// `width`. None where it fits as it is or `scale` enlarges nothing.
+fn fitting_scale(scale: f64, minimum: i32, width: i32) -> Option<f64> {
+    (scale > 1.0 && width > 0 && minimum > width)
+        .then(|| (scale * f64::from(width) / f64::from(minimum)).max(1.0))
 }
 
 fn resolve_implicit_geometry_size(
@@ -305,6 +446,21 @@ mod tests {
     }
 
     #[test]
+    fn an_app_too_wide_for_the_phone_is_enlarged_less() {
+        // Firefox is never narrower than 500 of its pixels: 875 at 1.75, on
+        // a screen 762 wide.
+        let minimum = scale_size(Size::from((500, 120)), 1.75).w;
+        let fitting = fitting_scale(1.75, minimum, 762).unwrap();
+        assert_eq!(scale_size(Size::from((762, 1168)), fitting.recip()).w, 500);
+        assert_eq!(scale_size(Size::from((500, 120)), fitting).w, 762);
+        assert_eq!(fitting_scale(fitting, 762, 762), None);
+        assert_eq!(fitting_scale(1.75, 700, 762), None);
+        // Too wide at the screen's own scale as well.
+        assert_eq!(fitting_scale(1.5, 1500, 762), Some(1.0));
+        assert_eq!(fitting_scale(1.0, 1500, 762), None);
+    }
+
+    #[test]
     fn inset_lengths_are_in_the_clients_pixels() {
         // The shell's 414 px keyboard over an app drawn at App size 1.5.
         assert_eq!(length_in(1.5, 414), 276);
@@ -342,5 +498,33 @@ mod tests {
         let bbox_down = scale_size(sent_down, 1.75);
         assert_eq!(bbox_down.w, 607);
         assert_eq!(resolve_implicit_geometry_size(&asked_down, bbox_down, 1.75), None);
+    }
+
+    #[test]
+    fn rescaling_cached_coordinates_recovers_exact_client_offsets() {
+        // Firefox sets subsurface position (20, 20) while apps_scale is 1.5
+        // (stored as (30, 30)), then fit_width lowers apps_scale to 610/512.
+        let old_scale = 1.5;
+        let new_scale = 610.0 / 512.0;
+        let initial = scale_point(Point::from((20, 20)), old_scale);
+        assert_eq!(initial, Point::from((30, 30)));
+        assert_eq!(
+            rescale_point(initial, old_scale, new_scale),
+            scale_point(Point::from((20, 20)), new_scale)
+        );
+        assert_eq!(rescale_point(initial, old_scale, new_scale), Point::from((24, 24)));
+
+        // Leaving apps scale back to 1.0 restores exact client coordinates.
+        assert_eq!(rescale_point(initial, old_scale, 1.0), Point::from((20, 20)));
+        let neg = scale_point(Point::from((-200, -198)), old_scale);
+        assert_eq!(rescale_point(neg, old_scale, 1.0), Point::from((-200, -198)));
+
+        // Viewport sizes and zero limits stay consistent across scale drops.
+        let dst = scale_size(Size::from((512, 1098)), old_scale);
+        assert_eq!(
+            rescale_size(dst, old_scale, new_scale),
+            scale_size(Size::from((512, 1098)), new_scale)
+        );
+        assert_eq!(rescale_size(Size::from((0, 0)), old_scale, new_scale), Size::from((0, 0)));
     }
 }

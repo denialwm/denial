@@ -20,6 +20,7 @@ package_release="$4"
 flutter_engine_abi="$5"
 glibc_baseline="$6"
 architecture="$7"
+flutter_dart="$("$(dirname -- "${BASH_SOURCE[0]}")/read-denial-flutter-dart")"
 expected_version="${package_version}-${package_release}"
 
 [[ -f "$package" && ! -L "$package" ]] \
@@ -160,6 +161,9 @@ verify_deb() {
       has_deb_relation "$package_provides" \
         "denial-flutter-engine-abi (= $flutter_engine_abi)" \
         || fail 'Debian engine package provides the wrong Flutter ABI'
+      has_deb_relation "$package_provides" \
+        "denial-flutter-dart (= $flutter_dart)" \
+        || fail 'Debian engine package does not provide its Dart version'
       grep -Fxq \
         './usr/share/doc/denial-flutter-engine/copyright' \
         <<<"$payload_listing" \
@@ -300,6 +304,8 @@ verify_rpm() {
       grep -Fxq "denial-flutter-engine-abi = $flutter_engine_abi" \
         <<<"$provides" \
         || fail 'Flutter Engine RPM provides the wrong ABI'
+      grep -Fxq "denial-flutter-dart = $flutter_dart" <<<"$provides" \
+        || fail 'Flutter Engine RPM does not provide its Dart version'
       for expected_license in \
         /usr/share/licenses/denial-flutter-engine/LICENSE.flutter \
         /usr/share/licenses/denial-flutter-engine/LICENSE.third_party; do

@@ -528,6 +528,9 @@ mod tests {
             without_xwayland.get("WAYLAND_DISPLAY").map(String::as_str),
             Some("wayland-7")
         );
+        assert!(!with_xwayland.contains_key("DENIAL_GPU_CACHE_DIR"));
+        assert!(!with_xwayland.contains_key("DENIAL_INTERNAL_MESA_SHADER_CACHE"));
+        assert!(!with_xwayland.contains_key("MESA_SHADER_CACHE_DIR"));
     }
 
     #[test]

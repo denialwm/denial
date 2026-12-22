@@ -101,6 +101,22 @@ final class BridgeInputClient {
     _context.sendWire(_context.codec.encodeNextKeyboardLayout());
   }
 
+  void sendKeyboardCopy() {
+    _context.sendWire(_context.codec.encodeKeyboardCopy());
+  }
+
+  void sendKeyboardCut() {
+    _context.sendWire(_context.codec.encodeKeyboardCut());
+  }
+
+  void sendKeyboardPaste() {
+    _context.sendWire(_context.codec.encodeKeyboardPaste());
+  }
+
+  void sendKeyboardSelectAll() {
+    _context.sendWire(_context.codec.encodeKeyboardSelectAll());
+  }
+
   void reportKeyboardPanelMotion(int height, Duration duration) {
     _context.sendWire(
       _context.codec.encodeKeyboardPanelMotion(height, duration),

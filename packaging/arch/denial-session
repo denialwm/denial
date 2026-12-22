@@ -92,8 +92,38 @@ default_user_output_config() {
 }
 
 # An encrypted home the PIN has not unlocked yet takes no files: the display
-# state of this login stays in the runtime directory.
+# state of this login stays in the runtime directory, and deniald keeps its
+# own GPU shader and pipeline caches in an unencrypted cache directory.
 readonly ENCRYPTED_HOME_LOCKED=/run/phonewave-encryption/locked
+readonly DEFAULT_GPU_CACHE_DIR=/var/cache/denial
+
+configure_gpu_cache() {
+  local cache_dir="${DENIAL_GPU_CACHE_DIR:-}"
+  unset DENIAL_INTERNAL_MESA_SHADER_CACHE
+  if [[ -z "$cache_dir" && -e "$ENCRYPTED_HOME_LOCKED" \
+    && -d "$DEFAULT_GPU_CACHE_DIR" && -w "$DEFAULT_GPU_CACHE_DIR" && -x "$DEFAULT_GPU_CACHE_DIR" ]]; then
+    cache_dir="$DEFAULT_GPU_CACHE_DIR"
+  fi
+  if [[ -z "$cache_dir" || "$cache_dir" != /* ]]; then
+    return 0
+  fi
+  if [[ ! -d "$cache_dir" ]]; then
+    (umask 077 && mkdir -p -- "$cache_dir") 2>/dev/null || return 0
+  fi
+  if [[ ! -d "$cache_dir" || ! -w "$cache_dir" || ! -x "$cache_dir" ]]; then
+    return 0
+  fi
+  export DENIAL_GPU_CACHE_DIR="$cache_dir"
+  if [[ -z "${MESA_SHADER_CACHE_DIR:-}" ]]; then
+    local mesa_dir="${cache_dir%/}/mesa_shader_cache"
+    if (umask 077 && mkdir -p -- "$mesa_dir") 2>/dev/null \
+      && [[ -d "$mesa_dir" && -w "$mesa_dir" && -x "$mesa_dir" ]]; then
+      chmod 700 -- "$mesa_dir" 2>/dev/null || true
+      export MESA_SHADER_CACHE_DIR="$mesa_dir"
+      export DENIAL_INTERNAL_MESA_SHADER_CACHE=1
+    fi
+  fi
+}
 
 default_user_output_state() {
   if [[ -e "$ENCRYPTED_HOME_LOCKED" && "${XDG_RUNTIME_DIR:-}" == /* ]]; then
@@ -583,6 +613,7 @@ fi
 
 unset DISPLAY WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK I3SOCK
 unset NO_COLOR WLR_DRM_DEVICES AQ_DRM_DEVICES
+configure_gpu_cache
 export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
 export RUST_LOG="${DENIAL_RUST_LOG:-denial=info,smithay=warn}"
 

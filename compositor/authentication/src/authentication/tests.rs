@@ -652,3 +652,80 @@ fn a_session_started_unlocked_allows_fingerprints_at_once() {
     state.pin_length = 4;
     assert!(state.fingerprint_allowed());
 }
+
+/// Records the PINs passed on, and how the session stood then.
+struct KeyringBackend {
+    pins: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AuthenticationBackend for KeyringBackend {
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn unavailable_reason(&self) -> String {
+        String::new()
+    }
+
+    fn validate_account(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn authenticate(
+        &mut self,
+        _username: &str,
+        _conversation: &mut dyn FnMut(PromptStyle, &str) -> Option<SecureString>,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> BackendResult {
+        BackendResult::Failure
+    }
+
+    fn takes_pins(&self) -> bool {
+        true
+    }
+
+    fn pass_on_pin(&self, _username: &str, pin: &SecureString) {
+        self.pins.lock().unwrap().push(pin.as_bytes().to_vec());
+    }
+}
+
+#[test]
+fn only_a_pin_that_unlocks_is_passed_on() {
+    let store = temporary_pin_store("passed-on");
+    write_quick_record(&store, "2580");
+    let pins = Arc::new(Mutex::new(Vec::new()));
+    let controller = AuthenticationController::with_backend(
+        Box::new(KeyringBackend {
+            pins: Arc::clone(&pins),
+        }),
+        Some(store.clone()),
+        true,
+    )
+    .unwrap();
+    for (typed, unlocks) in [(b"0000", false), (b"2580", true)] {
+        // The wrong PIN's cooldown is not what this test is about.
+        lock_unpoisoned(&controller.shared.state).cooldown_until = None;
+        controller.begin(false);
+        let prompt = wait_for_event(&controller, |event| {
+            matches!(event.kind, AuthenticationEventKind::Prompt { .. })
+        });
+        let AuthenticationEventKind::Prompt { sequence, .. } = prompt.kind else {
+            unreachable!();
+        };
+        assert!(controller.respond(prompt.state.attempt_id, sequence, SecureString::new(typed)));
+        let result = wait_for_event(&controller, |event| {
+            matches!(event.kind, AuthenticationEventKind::Result { .. })
+        });
+        assert_eq!(
+            result.kind,
+            AuthenticationEventKind::Result {
+                success: unlocks,
+                cancelled: false
+            }
+        );
+    }
+    // Dropping the controller joins its worker.
+    drop(controller);
+    assert_eq!(*pins.lock().unwrap(), [b"2580".to_vec()]);
+    remove_pin_store(&store);
+}

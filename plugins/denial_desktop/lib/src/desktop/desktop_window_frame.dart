@@ -1481,17 +1481,45 @@ class _DesktopSurfaceTextureState extends State<_DesktopSurfaceTexture> {
             ],
           );
         }
+        final tree = WindowSurfaceTree(
+          window: widget.window,
+          filterQuality: filterQuality,
+          presentationScale: widget.presentationScale,
+          pixelGridOrigin: widget.pixelGridOrigin,
+        );
+        if (widget.backdrop == null) {
+          final innerRadius = (widget.radius - widget.frameWidth)
+              .clamp(0.0, size.shortestSide / 2)
+              .toDouble();
+          final clipped = innerRadius > 0
+              ? ClipRRect(
+                  borderRadius: BorderRadius.circular(innerRadius),
+                  child: tree,
+                )
+              : tree;
+          if (widget.frameWidth > 0 && widget.frameColor.a > 0) {
+            return DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(widget.radius),
+                border: Border.all(
+                  color: widget.frameColor,
+                  width: widget.frameWidth,
+                ),
+              ),
+              child: Padding(
+                padding: EdgeInsets.all(widget.frameWidth),
+                child: clipped,
+              ),
+            );
+          }
+          return clipped;
+        }
         return WindowPlane.child(
           radius: widget.radius,
           frameWidth: widget.frameWidth,
           frameColor: widget.frameColor,
           backdrop: widget.backdrop,
-          child: WindowSurfaceTree(
-            window: widget.window,
-            filterQuality: filterQuality,
-            presentationScale: widget.presentationScale,
-            pixelGridOrigin: widget.pixelGridOrigin,
-          ),
+          child: tree,
         );
       },
     );

@@ -1108,6 +1108,7 @@ fn apply_control_shortcut_update(
 const fn shortcut_input_kind_name(kind: native_shortcut::ShortcutInputKind) -> &'static str {
     match kind {
         native_shortcut::ShortcutInputKind::Key => "key",
+        native_shortcut::ShortcutInputKind::Pointer => "pointer",
         native_shortcut::ShortcutInputKind::Gesture => "gesture",
     }
 }
@@ -1125,6 +1126,7 @@ const fn shortcut_input_category_name(
         native_shortcut::ShortcutInputCategory::Hardware => "hardware",
         native_shortcut::ShortcutInputCategory::Special => "special",
         native_shortcut::ShortcutInputCategory::Gesture => "gesture",
+        native_shortcut::ShortcutInputCategory::Pointer => "pointer",
     }
 }
 

@@ -438,6 +438,39 @@ abstract final class DesktopMetrics {
     );
   }
 
+  /// What a closed panel's hover strip [trigger] keeps above the windows.
+  ///
+  /// The pointer stops at the screen's edge, so one pixel there opens the
+  /// panel and leaves the rest of the strip to a window over it. An edge the
+  /// pointer crosses to one of [otherOutputs] keeps the whole strip: a fast
+  /// pointer would skip the pixel.
+  static Rect triggerOverWindows(
+    Rect trigger, {
+    required ShellPopupAnchor anchor,
+    Iterable<Rect> otherOutputs = const <Rect>[],
+  }) {
+    if (trigger.isEmpty) {
+      return Rect.zero;
+    }
+    final Rect kept;
+    final Offset outward;
+    if (anchor.horizontal < 0) {
+      kept = Rect.fromLTWH(trigger.left, trigger.top, 1, trigger.height);
+      outward = const Offset(-1, 0);
+    } else if (anchor.horizontal > 0) {
+      kept = Rect.fromLTWH(trigger.right - 1, trigger.top, 1, trigger.height);
+      outward = const Offset(1, 0);
+    } else if (anchor.vertical <= 0) {
+      kept = Rect.fromLTWH(trigger.left, trigger.top, trigger.width, 1);
+      outward = const Offset(0, -1);
+    } else {
+      kept = Rect.fromLTWH(trigger.left, trigger.bottom - 1, trigger.width, 1);
+      outward = const Offset(0, 1);
+    }
+    final beyond = kept.shift(outward);
+    return otherOutputs.any(beyond.overlaps) ? trigger : kept;
+  }
+
   static double _edgeTriggerWidthFor(ShellPopupPlacement placement) {
     final configuredMargin = placement.margin.isFinite
         ? math.max(0.0, placement.margin)

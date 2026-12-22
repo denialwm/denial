@@ -1140,6 +1140,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         aot_library: Some(bundle.join("lib/libapp.so")),
         resource_cache_max_bytes_threshold: 0,
         float_color: false,
+        persistent_cache_path: None,
     };
     let library = Arc::new(EngineLibrary::load(&project.engine_library)?);
     let host = EngineHost::start_with_library_and_priority_setter(

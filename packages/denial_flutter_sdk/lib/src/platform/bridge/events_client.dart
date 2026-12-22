@@ -186,6 +186,19 @@ final class BridgeEventsClient {
             textBeforeCursor: payload.textBeforeCursor,
             textBeforeCursorAtStart: payload.textBeforeCursorAtStart,
             enterAction: _decodeEnterAction(payload.enterAction),
+            selectionSerial: payload.selectionSerial,
+            selectionEditable: payload.selectionEditable,
+            selectionRect:
+                payload.hasSelectionRect &&
+                    payload.selectionWidth >= 0 &&
+                    payload.selectionHeight > 0
+                ? DenialSelectionRect(
+                    x: payload.selectionX.toDouble(),
+                    y: payload.selectionY.toDouble(),
+                    width: payload.selectionWidth.toDouble(),
+                    height: payload.selectionHeight.toDouble(),
+                  )
+                : null,
           );
           _currentTextInputState = state;
           _textInputStates.add(state);

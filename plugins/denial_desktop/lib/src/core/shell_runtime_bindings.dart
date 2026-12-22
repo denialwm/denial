@@ -10,6 +10,10 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show listEquals;
 
+import 'package:denial_flutter_sdk/input.dart'
+    show shellClientPointerPressesProvider;
+import 'package:denial_flutter_sdk/platform.dart'
+    show DenialShellAction, DenialShellActionEvent;
 import 'package:denial_flutter_sdk/popups.dart';
 import 'package:denial_flutter_sdk/surfaces.dart';
 import 'package:denial_flutter_sdk/settings.dart';
@@ -57,6 +61,7 @@ class ShellRuntimeBindings extends ConsumerStatefulWidget {
 
 class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
   StreamSubscription<void>? _powerMenuRequests;
+  StreamSubscription<DenialShellActionEvent>? _shellActions;
 
   @override
   void didUpdateWidget(ShellRuntimeBindings oldWidget) {
@@ -117,11 +122,20 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
             showPowerSessionSurface(ref);
           }
         });
+    _shellActions = ref.read(denialBridgeProvider).shellActions.listen((event) {
+      if (!mounted) {
+        return;
+      }
+      if (event.action == DenialShellAction.clientPointerPressed) {
+        ref.read(shellClientPointerPressesProvider.notifier).notePress();
+      }
+    });
   }
 
   @override
   void dispose() {
     unawaited(_powerMenuRequests?.cancel());
+    unawaited(_shellActions?.cancel());
     super.dispose();
   }
 

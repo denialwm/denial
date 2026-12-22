@@ -11,6 +11,8 @@ enum DenialShortcutAction {
   resetWindowHeight,
   resetWindowWidth,
   cyclePresetWindowWidth,
+  scrollLayoutUp,
+  scrollLayoutDown,
 
   windowSwitcher,
   openClipboard,
@@ -91,7 +93,7 @@ enum DenialShortcutAction {
   };
 }
 
-enum DenialShortcutInputKind { key, gesture }
+enum DenialShortcutInputKind { key, gesture, pointer }
 
 enum DenialShortcutInputCategory {
   modifier,
@@ -103,6 +105,7 @@ enum DenialShortcutInputCategory {
   hardware,
   special,
   gesture,
+  pointer,
 }
 
 enum DenialShortcutValidationKind { valid, conflict, invalid }

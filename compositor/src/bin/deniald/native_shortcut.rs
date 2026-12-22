@@ -14,7 +14,7 @@ use super::atomic_file::{self, AtomicFileError};
 use super::keyboard_resize::KeyboardResize;
 use super::window_layout::LayoutDirection;
 
-const SHORTCUT_SCHEMA_VERSION: u64 = 13;
+const SHORTCUT_SCHEMA_VERSION: u64 = 14;
 const OLDEST_SHORTCUT_SCHEMA_VERSION: u64 = 1;
 const MAX_SHORTCUT_FILE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_SHORTCUTS: usize = 256;
@@ -91,6 +91,11 @@ const SHORTCUT_V10_ADDITIONS: &[(&str, ShortcutAction)] = &[
 const SHORTCUT_V13_ADDITIONS: &[(&str, ShortcutAction)] =
     &[("Super+R", ShortcutAction::CyclePresetWindowWidth)];
 
+const SHORTCUT_V14_ADDITIONS: &[(&str, ShortcutAction)] = &[
+    ("Super+WheelUp", ShortcutAction::ScrollLayoutUp),
+    ("Super+WheelDown", ShortcutAction::ScrollLayoutDown),
+];
+
 const SHORTCUT_V12_PLUGIN_ADDITIONS: &[(&str, &str)] =
     &[("Super+Alt+P", crate::plugin_actions::COLOR_TUNING_ACTION)];
 
@@ -117,6 +122,16 @@ const KEY_F1: u32 = 59;
 const KEY_F10: u32 = 68;
 const KEY_F11: u32 = 87;
 const KEY_F12: u32 = 88;
+const BTN_MIDDLE: u32 = 0x112;
+const BTN_SIDE: u32 = 0x113;
+const BTN_EXTRA: u32 = 0x114;
+const BTN_TASK: u32 = 0x117;
+// One wheel notch is a press and a release of a code past the kernel's last
+// one (KEY_MAX, 0x2ff), so a chord names the wheel as it names a key.
+const WHEEL_UP: u32 = 0x300;
+const WHEEL_DOWN: u32 = 0x301;
+const WHEEL_LEFT: u32 = 0x302;
+const WHEEL_RIGHT: u32 = 0x303;
 
 const LEFT_MODIFIER: u8 = 1 << 0;
 const RIGHT_MODIFIER: u8 = 1 << 1;
@@ -228,6 +243,8 @@ pub(super) enum ShortcutAction {
     FocusDown,
     FocusNextMonitor,
     FocusPreviousMonitor,
+    ScrollLayoutUp,
+    ScrollLayoutDown,
     SwapLeft,
     SwapRight,
     SwapUp,
@@ -257,7 +274,7 @@ pub(super) enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub(super) const ALL: [Self; 63] = [
+    pub(super) const ALL: [Self; 65] = [
         Self::OpenApplications,
         Self::OpenDashboard,
         Self::OpenSettings,
@@ -295,6 +312,8 @@ impl ShortcutAction {
         Self::FocusDown,
         Self::FocusNextMonitor,
         Self::FocusPreviousMonitor,
+        Self::ScrollLayoutUp,
+        Self::ScrollLayoutDown,
         Self::SwapLeft,
         Self::SwapRight,
         Self::SwapUp,
@@ -327,6 +346,7 @@ impl ShortcutAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShortcutInputKind {
     Key,
+    Pointer,
     Gesture,
 }
 
@@ -341,6 +361,7 @@ pub(super) enum ShortcutInputCategory {
     Hardware,
     Special,
     Gesture,
+    Pointer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -435,6 +456,8 @@ impl ShortcutTarget {
                     | ShortcutAction::FocusRight
                     | ShortcutAction::FocusUp
                     | ShortcutAction::FocusDown
+                    | ShortcutAction::ScrollLayoutUp
+                    | ShortcutAction::ScrollLayoutDown
                     | ShortcutAction::SwapLeft
                     | ShortcutAction::SwapRight
                     | ShortcutAction::SwapUp
@@ -934,7 +957,7 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         6 => &[SHORTCUT_V9_ADDITIONS],
         7 => &[SHORTCUT_V9_ADDITIONS],
         8 => &[SHORTCUT_V9_ADDITIONS],
-        9..=12 => &[],
+        9..=13 => &[],
         version => {
             return Err(ShortcutError::Document(format!(
                 "shortcut version {version} is not supported; expected {OLDEST_SHORTCUT_SCHEMA_VERSION}..={SHORTCUT_SCHEMA_VERSION}"
@@ -952,7 +975,7 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         )));
     }
 
-    // Versions 10 to 12 already applied earlier migrations. Preserve every
+    // Versions 10 to 13 already applied earlier migrations. Preserve every
     // user deletion and remapping; add only what came after.
     let mut changed = 0;
     if file.version >= 10 {
@@ -962,7 +985,10 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         if file.version < 12 {
             changed += add_default_plugin_shortcuts(file)?;
         }
-        changed += add_default_actions(file, SHORTCUT_V13_ADDITIONS)?;
+        if file.version < 13 {
+            changed += add_default_actions(file, SHORTCUT_V13_ADDITIONS)?;
+        }
+        changed += add_default_actions(file, SHORTCUT_V14_ADDITIONS)?;
         file.version = SHORTCUT_SCHEMA_VERSION;
         file.revision = file.revision.saturating_add(1);
         return Ok(Some(changed));
@@ -991,11 +1017,11 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
     for binding in &file.shortcuts {
         configured.insert(parse_shortcut(&binding.shortcut)?);
     }
-    for additions in additions
-        .iter()
-        .copied()
-        .chain([SHORTCUT_V10_ADDITIONS, SHORTCUT_V13_ADDITIONS])
-    {
+    for additions in additions.iter().copied().chain([
+        SHORTCUT_V10_ADDITIONS,
+        SHORTCUT_V13_ADDITIONS,
+        SHORTCUT_V14_ADDITIONS,
+    ]) {
         for &(shortcut, action) in additions {
             let trigger = parse_shortcut(shortcut)?;
             if configured.contains(&trigger) || file.shortcuts.len() == MAX_SHORTCUTS {
@@ -1236,6 +1262,7 @@ fn default_shortcut_file() -> ShortcutFile {
             .chain(SHORTCUT_V9_ADDITIONS.iter().copied())
             .chain(SHORTCUT_V10_ADDITIONS.iter().copied())
             .chain(SHORTCUT_V13_ADDITIONS.iter().copied())
+            .chain(SHORTCUT_V14_ADDITIONS.iter().copied())
             .map(|(shortcut, action)| ShortcutBinding {
                 shortcut: shortcut.to_owned(),
                 target: if action == ShortcutAction::OpenApplications {
@@ -1367,6 +1394,11 @@ fn parse_shortcut(expression: &str) -> Result<ShortcutTrigger, ShortcutError> {
     let (keycode, canonical_key) = parse_key(key_name).ok_or_else(|| {
         ShortcutError::Document(format!("unrecognized shortcut key {key_name:?}"))
     })?;
+    if modifiers == 0 && needs_modifier(keycode) {
+        return Err(ShortcutError::Document(format!(
+            "shortcut {expression:?} needs a modifier such as Super"
+        )));
+    }
     Ok(ShortcutTrigger {
         modifiers,
         key: TriggerKey::Evdev(keycode),
@@ -1687,7 +1719,100 @@ const NAMED_KEYS: &[NamedKeyDefinition] = &[
         aliases: &["XF86KbdBrightnessUp"],
         category: ShortcutInputCategory::Hardware,
     },
+    NamedKeyDefinition {
+        keycode: WHEEL_UP,
+        canonical: "WheelUp",
+        aliases: &["WheelScrollUp"],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: WHEEL_DOWN,
+        canonical: "WheelDown",
+        aliases: &["WheelScrollDown"],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: WHEEL_LEFT,
+        canonical: "WheelLeft",
+        aliases: &["WheelScrollLeft"],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: WHEEL_RIGHT,
+        canonical: "WheelRight",
+        aliases: &["WheelScrollRight"],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: BTN_MIDDLE,
+        canonical: "MouseMiddle",
+        aliases: &["MouseButton3"],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: BTN_SIDE,
+        canonical: "MouseBack",
+        aliases: &["MouseButton4"],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: BTN_EXTRA,
+        canonical: "MouseForward",
+        aliases: &["MouseButton5"],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: 0x115,
+        canonical: "MouseButton6",
+        aliases: &[],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: 0x116,
+        canonical: "MouseButton7",
+        aliases: &[],
+        category: ShortcutInputCategory::Pointer,
+    },
+    NamedKeyDefinition {
+        keycode: BTN_TASK,
+        canonical: "MouseButton8",
+        aliases: &[],
+        category: ShortcutInputCategory::Pointer,
+    },
 ];
+
+/// Without a modifier the wheel scrolls and the middle button pastes, in
+/// every app: a shortcut on either alone would take that away. The left and
+/// right buttons have no name at all, so no shortcut can take a click.
+const fn needs_modifier(evdev_keycode: u32) -> bool {
+    matches!(
+        evdev_keycode,
+        BTN_MIDDLE | WHEEL_UP | WHEEL_DOWN | WHEEL_LEFT | WHEEL_RIGHT
+    )
+}
+
+/// Whether shortcuts can name this mouse button.
+pub(super) const fn is_shortcut_button(button: u32) -> bool {
+    matches!(button, BTN_MIDDLE..=BTN_TASK)
+}
+
+/// The code of a wheel that turned by these steps, up and left negative, and
+/// by how much. One event turns one wheel.
+pub(super) fn wheel_turn(horizontal: f64, vertical: f64) -> Option<(u32, f64)> {
+    if vertical != 0.0 {
+        let code = if vertical < 0.0 { WHEEL_UP } else { WHEEL_DOWN };
+        Some((code, vertical.abs()))
+    } else if horizontal != 0.0 {
+        let code = if horizontal < 0.0 {
+            WHEEL_LEFT
+        } else {
+            WHEEL_RIGHT
+        };
+        Some((code, horizontal.abs()))
+    } else {
+        None
+    }
+}
 
 pub(super) fn supported_inputs() -> Vec<ShortcutInputDefinition> {
     let mut inputs = vec![
@@ -1699,7 +1824,11 @@ pub(super) fn supported_inputs() -> Vec<ShortcutInputDefinition> {
     inputs.extend(NAMED_KEYS.iter().map(|key| {
         ShortcutInputDefinition {
             canonical: key.canonical.to_owned(),
-            kind: ShortcutInputKind::Key,
+            kind: if key.category == ShortcutInputCategory::Pointer {
+                ShortcutInputKind::Pointer
+            } else {
+                ShortcutInputKind::Key
+            },
             category: key.category,
             aliases: key
                 .aliases
@@ -1864,6 +1993,10 @@ pub(super) enum ShortcutDisposition {
     RequestFocusMonitor {
         forward: bool,
     },
+    /// One step of the wheel over the scrolling layout.
+    RequestScrollLayout {
+        up: bool,
+    },
     RequestSwap(LayoutDirection),
     RequestPreviousWorkspace,
     RequestNextWorkspace,
@@ -1940,6 +2073,9 @@ pub(super) struct ShortcutEngine {
     window_switcher_release: Option<WindowSwitcherRelease>,
     captured_keys: HashMap<u32, ShortcutTarget>,
     captured_vt_keys: HashSet<u32>,
+    /// The part of a step a fine-grained wheel turned for a chord, by its
+    /// code and modifiers.
+    wheel_rest: Option<(u32, u8, f64)>,
 }
 
 impl Default for ShortcutEngine {
@@ -1961,6 +2097,7 @@ impl ShortcutEngine {
             window_switcher_release: None,
             captured_keys: HashMap::new(),
             captured_vt_keys: HashSet::new(),
+            wheel_rest: None,
         })
     }
 
@@ -2095,6 +2232,25 @@ impl ShortcutEngine {
                 && self.target_available(&binding.target))
             .then(|| (binding.target.clone(), binding.trigger.modifiers))
         })
+    }
+
+    /// What pressing the key would do now, without pressing it.
+    pub(super) fn peek(&self, evdev_keycode: u32) -> Option<ShortcutDisposition> {
+        self.target_for_key(evdev_keycode)
+            .map(|(target, _)| target.into())
+    }
+
+    /// Adds `steps` to what the wheel turned for this chord and returns the
+    /// whole steps it completes. Another chord or direction starts over.
+    pub(super) fn turn_wheel(&mut self, wheel: u32, steps: f64) -> u32 {
+        let modifiers = self.active_modifiers();
+        let rest = match self.wheel_rest {
+            Some((last, held, rest)) if last == wheel && held == modifiers => rest,
+            _ => 0.0,
+        };
+        let turned = rest + steps;
+        self.wheel_rest = Some((wheel, modifiers, turned.fract()));
+        turned as u32
     }
 
     fn modifier_tap_target(&self, modifier: Modifier) -> Option<ShortcutTarget> {
@@ -2282,6 +2438,7 @@ impl ShortcutEngine {
         self.window_switcher_release = None;
         self.captured_keys.clear();
         self.captured_vt_keys.clear();
+        self.wheel_rest = None;
     }
 
     /// Releases a just-matched key when a context-sensitive action declines
@@ -2356,6 +2513,8 @@ impl From<ShortcutAction> for ShortcutDisposition {
             ShortcutAction::FocusDown => Self::RequestFocus(LayoutDirection::Down),
             ShortcutAction::FocusNextMonitor => Self::RequestFocusMonitor { forward: true },
             ShortcutAction::FocusPreviousMonitor => Self::RequestFocusMonitor { forward: false },
+            ShortcutAction::ScrollLayoutUp => Self::RequestScrollLayout { up: true },
+            ShortcutAction::ScrollLayoutDown => Self::RequestScrollLayout { up: false },
             ShortcutAction::SwapLeft => Self::RequestSwap(LayoutDirection::Left),
             ShortcutAction::SwapRight => Self::RequestSwap(LayoutDirection::Right),
             ShortcutAction::SwapUp => Self::RequestSwap(LayoutDirection::Up),

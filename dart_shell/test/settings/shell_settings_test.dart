@@ -287,6 +287,26 @@ void main() {
     expect(ShellSettings.fromJson(settings.toJson()), settings);
   });
 
+  test('the phone screen stays on beside a monitor until set off', () {
+    expect(
+      ShellSettings.fromJson(const {}).power.phoneScreenWithMonitor,
+      isTrue,
+    );
+    for (final invalid in <Object?>[null, 0, 'false']) {
+      expect(
+        ShellSettings.fromJson(<String, dynamic>{
+          'power': <String, dynamic>{'phoneScreenWithMonitor': invalid},
+        }).power.phoneScreenWithMonitor,
+        isTrue,
+      );
+    }
+    final off = ShellSettings.fromJson(<String, dynamic>{
+      'power': <String, dynamic>{'phoneScreenWithMonitor': false},
+    });
+    expect(off.power.phoneScreenWithMonitor, isFalse);
+    expect(ShellSettings.fromJson(off.toJson()), off);
+  });
+
   test('windows and the interface have roundness of their own', () {
     // The roundness kept before, one or per shell, is not read: each takes
     // its default, windows 25% and the interface 60% of the slider.

@@ -23,6 +23,10 @@ use smithay::wayland::selection::data_device::{
     clear_data_device_selection, current_data_device_selection_userdata,
     request_data_device_client_selection, set_data_device_selection,
 };
+use smithay::wayland::selection::primary_selection::{
+    clear_primary_selection, current_primary_selection_userdata,
+    request_primary_client_selection, set_primary_selection,
+};
 use smithay::wayland::xwayland_keyboard_grab::{
     XWaylandKeyboardGrabHandler, XWaylandKeyboardGrabState,
 };
@@ -1773,11 +1777,8 @@ impl XwmHandler for RuntimeState {
         }
     }
 
-    fn allow_selection_access(&mut self, xwm: XwmId, selection: SelectionTarget) -> bool {
+    fn allow_selection_access(&mut self, xwm: XwmId, _selection: SelectionTarget) -> bool {
         if self.secure_session_locked() {
-            return false;
-        }
-        if selection != SelectionTarget::Clipboard {
             return false;
         }
         self.wayland
@@ -1805,19 +1806,28 @@ impl XwmHandler for RuntimeState {
         if self.secure_session_locked() {
             return;
         }
-        if selection != SelectionTarget::Clipboard {
-            return;
-        }
-        let retained_item_id = current_data_device_selection_userdata(&self.frontend().seat)
-            .and_then(|selection| selection.history_item_id());
-        if let Some(item_id) = retained_item_id {
-            super::clipboard_io::send_retained_selection(self, item_id, &mime_type, fd);
-            return;
-        }
-        if let Err(error) =
-            request_data_device_client_selection(&self.frontend().seat, mime_type, fd)
-        {
-            error!(%error, "could not send Wayland clipboard data to Xwayland");
+        match selection {
+            SelectionTarget::Clipboard => {
+                let retained_item_id =
+                    current_data_device_selection_userdata(&self.frontend().seat)
+                        .and_then(|selection| selection.history_item_id());
+                if let Some(item_id) = retained_item_id {
+                    super::clipboard_io::send_retained_selection(self, item_id, &mime_type, fd);
+                    return;
+                }
+                if let Err(error) =
+                    request_data_device_client_selection(&self.frontend().seat, mime_type, fd)
+                {
+                    error!(%error, "could not send Wayland clipboard data to Xwayland");
+                }
+            }
+            SelectionTarget::Primary => {
+                if let Err(error) =
+                    request_primary_client_selection(&self.frontend().seat, mime_type, fd)
+                {
+                    debug!(%error, "could not send Wayland primary selection data to Xwayland");
+                }
+            }
         }
     }
 
@@ -1825,43 +1835,75 @@ impl XwmHandler for RuntimeState {
         if self.secure_session_locked() {
             return;
         }
-        if selection != SelectionTarget::Clipboard {
-            return;
+        match selection {
+            SelectionTarget::Clipboard => {
+                super::clipboard_io::observe_selection(
+                    self,
+                    super::clipboard_io::CaptureOwner::Xwayland,
+                    &mime_types,
+                );
+                let frontend = self.frontend();
+                set_data_device_selection(
+                    &frontend.display_handle,
+                    &frontend.seat,
+                    mime_types,
+                    super::super::clipboard::ClipboardSelection::Xwayland,
+                );
+            }
+            SelectionTarget::Primary => {
+                super::clipboard_io::observe_primary_selection(
+                    self,
+                    super::clipboard_io::CaptureOwner::Xwayland,
+                    &mime_types,
+                );
+                let frontend = self.frontend();
+                set_primary_selection(
+                    &frontend.display_handle,
+                    &frontend.seat,
+                    mime_types,
+                    super::super::clipboard::ClipboardSelection::Xwayland,
+                );
+            }
         }
-        super::clipboard_io::observe_selection(
-            self,
-            super::clipboard_io::CaptureOwner::Xwayland,
-            &mime_types,
-        );
-        let frontend = self.frontend();
-        set_data_device_selection(
-            &frontend.display_handle,
-            &frontend.seat,
-            mime_types,
-            super::super::clipboard::ClipboardSelection::Xwayland,
-        );
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
         if self.secure_session_locked() {
             return;
         }
-        if selection != SelectionTarget::Clipboard {
-            return;
-        }
-        let xwayland_owned = self
-            .wayland
-            .as_ref()
-            .and_then(|frontend| current_data_device_selection_userdata(&frontend.seat))
-            .is_some_and(|selection| selection.is_xwayland());
-        if xwayland_owned {
-            super::clipboard_io::observe_selection(
-                self,
-                super::clipboard_io::CaptureOwner::Xwayland,
-                &[],
-            );
-            let frontend = self.frontend();
-            clear_data_device_selection(&frontend.display_handle, &frontend.seat);
+        match selection {
+            SelectionTarget::Clipboard => {
+                let xwayland_owned = self
+                    .wayland
+                    .as_ref()
+                    .and_then(|frontend| current_data_device_selection_userdata(&frontend.seat))
+                    .is_some_and(|selection| selection.is_xwayland());
+                if xwayland_owned {
+                    super::clipboard_io::observe_selection(
+                        self,
+                        super::clipboard_io::CaptureOwner::Xwayland,
+                        &[],
+                    );
+                    let frontend = self.frontend();
+                    clear_data_device_selection(&frontend.display_handle, &frontend.seat);
+                }
+            }
+            SelectionTarget::Primary => {
+                let xwayland_owned = self
+                    .wayland
+                    .as_ref()
+                    .and_then(|frontend| current_primary_selection_userdata(&frontend.seat))
+                    .is_some_and(|selection| selection.is_xwayland());
+                if xwayland_owned {
+                    super::clipboard_io::observe_primary_selection(
+                        self,
+                        super::clipboard_io::CaptureOwner::Xwayland,
+                        &[],
+                    );
+                    let frontend = self.frontend();
+                    clear_primary_selection(&frontend.display_handle, &frontend.seat);
+                }
+            }
         }
     }
 

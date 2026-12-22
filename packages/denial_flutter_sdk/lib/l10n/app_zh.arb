@@ -380,6 +380,7 @@
   "powerSessionUnavailable": "系统电源控件不可用。锁定和注销仍由 Denial 本地处理。",
   "powerWatts": "{watts} W",
   "powerWattsDecimal": "{watts} W",
+  "rotateScreen": "旋转屏幕",
   "quickSettingsAutoRotate": "自动旋转",
   "quickSettingsScreenRecording": "屏幕录制",
   "quickSettingsRecording": "正在录制",
@@ -404,6 +405,8 @@
   "quickSettingsOpenOnScreen": "打开屏幕键盘",
   "quickSettingsPerformance": "性能",
   "quickSettingsSettingsUnavailable": "设置不可用。",
+  "quickSettingsNightLight": "护眼模式",
+  "quickSettingsNightLightSun": "日落到日出",
   "quickSettingsSilent": "静音",
   "settingsAboutArchitecture": "Flutter 不是覆盖在另一个合成器之上的界面，而是合成器基础的一部分。",
   "settingsAboutCollaboration": "与 AI 模型（主要是 Sol 6.1 和 Opus 5.5）持续协作构建。",
@@ -1708,5 +1711,10 @@
   "homeWidgetConfigure": "配置",
   "homeWidgetTapToStart": "点按以启动",
   "homeWidgetUnavailable": "小组件不可用",
-  "homeWidgetNeedsSetup": "点按以设置"
+  "homeWidgetNeedsSetup": "点按以设置",
+  "selectionActionCopy": "复制",
+  "selectionActionCut": "剪切",
+  "selectionActionPaste": "粘贴",
+  "selectionActionSelectAll": "全选",
+  "selectionActionDismiss": "关闭选择操作"
 }

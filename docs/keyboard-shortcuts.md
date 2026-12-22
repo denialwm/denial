@@ -1,3 +1,31 @@
+# Mouse buttons and the wheel
+
+A shortcut can end in a mouse button or a wheel direction, as it can in a key:
+
+| Name | Input | Also accepted |
+| --- | --- | --- |
+| `WheelUp`, `WheelDown`, `WheelLeft`, `WheelRight` | One step of the wheel | `WheelScrollUp` and so on |
+| `MouseMiddle` | Middle button | `MouseButton3` |
+| `MouseBack`, `MouseForward` | The two side buttons | `MouseButton4`, `MouseButton5` |
+| `MouseButton6` to `MouseButton8` | Further buttons | |
+
+The wheel and the middle button need a modifier, so plain scrolling and pasting
+always reach the app. The left and right buttons cannot be used: `Super` with
+them moves and resizes windows. A touchpad's scrolling is no wheel; its
+gestures have their own names.
+
+`Super+WheelUp` and `Super+WheelDown` are `scrollLayoutUp` and
+`scrollLayoutDown` by default: they scroll the scrolling layout by as much as
+the wheel turns, with the speed and direction of the wheel settings, and reach
+the app in the other layouts. Assigned to a key, each press scrolls one step.
+Any other action happens once per step, also on wheels that report finer
+movement. To change workspace with the wheel, assign `Super+WheelUp` to
+`previousWorkspace` and `Super+WheelDown` to `nextWorkspace`.
+
+Schema version 14 adds the two defaults to older configurations, except where
+the chord is already in use. An app that holds the keyboard shortcuts receives
+these too, and nothing here acts on the lock screen.
+
 # Keyboard window resizing
 
 These native shortcuts resize the focused window in stacking, dwindle, and

@@ -17,7 +17,7 @@ const DISPLAY_WAIT_RESCAN: Duration = Duration::from_secs(1);
 fn await_presentable_outputs(
     event_loop: &mut EventLoop<'_, RuntimeState>,
     drm: &mut DrmDevice,
-    drm_scanner: &mut DrmScanner<SimpleCrtcMapper>,
+    drm_scanner: &mut ConnectorScanner,
     max_outputs: usize,
     configuration: &mut RuntimeOutputConfiguration,
     policy_journal: &mut output_policy::OutputPolicyJournal,
@@ -54,7 +54,7 @@ fn await_presentable_outputs(
         // Without libinput yet, only logind can report the lid opening over
         // the one panel the preferences left available.
         if covered && let Ok(closed) = lid_switch::read_closed() {
-            configuration.lid_closed = closed;
+            configuration.cover.lid_closed = closed;
         }
         let configured = connected_outputs(drm_scanner, drm, max_outputs, configuration)?;
         policy_journal.record(&configured.selection);
@@ -257,6 +257,9 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
             output_configuration.sensor_rotation = rotation;
         }
         settings.current_sensor_rotation = output_configuration.sensor_rotation;
+        // A session started beside a monitor follows its flips from the first
+        // frame; the phone's screen stays on until the monitor shows one.
+        output_configuration.cover.monitor_covers = !settings.phone_screen_with_monitor();
     }
     let mut shortcuts = options.wayland.then(ShortcutManager::load).transpose()?;
     if let Some(settings) = settings.as_mut()
@@ -490,10 +493,10 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         None
     };
 
-    let mut drm_scanner: DrmScanner<SimpleCrtcMapper> = DrmScanner::new();
+    let mut drm_scanner = ConnectorScanner::new();
     // Read only after the signal mask is in place: the D-Bus client starts a
     // worker thread.
-    output_configuration.lid_closed = lid_switch::startup_closed();
+    output_configuration.cover.lid_closed = lid_switch::startup_closed();
     let mut policy_journal = output_policy::OutputPolicyJournal::default();
     let mut configured = connected_outputs(
         &mut drm_scanner,
@@ -544,7 +547,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         let event_loop = frame_event_loop
             .as_mut()
             .ok_or("Wayland frontend has no event loop")?;
-        let frontend = wayland_frontend::WaylandFrontend::new(
+        let mut frontend = wayland_frontend::WaylandFrontend::new(
             event_loop,
             &snapshot,
             session.clone(),
@@ -563,6 +566,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
                     .expect("Wayland shortcuts were loaded before frontend startup"),
             },
         )?;
+        frontend.set_dark_panels(configured.selection.dark_panels());
         let x11_display = frontend.xdisplay_name();
         info!(
             wayland_display = ?frontend.socket_name(),

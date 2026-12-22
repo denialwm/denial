@@ -41,6 +41,8 @@ SOURCE_DATE_EPOCH="${native_metadata[3]}"
 GLIBC_BASELINE="${native_metadata[4]}"
 FLUTTER_ENGINE_ABI="${native_metadata[5]}"
 FLUTTER_ENGINE_SHA256="${native_metadata[6]}"
+FLUTTER_DART="$("$ROOT/tools/read-denial-flutter-dart")"
+readonly FLUTTER_DART
 # The packages take the architecture of the binaries they carry.
 PACKAGE_ARCH="$(denial_elf_arch "$STAGE_ROOT/denial/usr/bin/deniald")"
 case "$PACKAGE_ARCH" in
@@ -92,7 +94,7 @@ engine_control="$(cat <<EOF
 Section: libs
 Priority: optional
 Depends: libc6 (>= $GLIBC_BASELINE), libfontconfig1
-Provides: denial-flutter-engine-abi (= $FLUTTER_ENGINE_ABI)
+Provides: denial-flutter-engine-abi (= $FLUTTER_ENGINE_ABI), denial-flutter-dart (= $FLUTTER_DART)
 Conflicts: denial-flutter-engine-git
 Homepage: https://github.com/denialwm/denial
 Description: pinned Flutter Engine runtime for Denial

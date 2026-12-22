@@ -55,6 +55,7 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
         (state) => (
           overviewVisible: state.overviewVisible,
           inputWindow: state.inputWindow,
+          popupSurfaces: state.mobilePopupSurfaces,
           launchRequestId: state.launchRequest?.requestId,
           launchingObjectId: state.launchingObjectId,
           // The shade's input region does not follow its drag.
@@ -67,8 +68,13 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
           edgePanelScrollActive: state.edgePanelScrollActive,
           oskShortcuts: state.oskShortcuts,
           gesturePillsTucked: state.gesturePillsTucked,
+          statusBarTucked: state.statusBarTucked,
           lockLayerVisible: state.lockLayerVisible,
           systemOverlay: state.systemOverlay,
+          activeSplitGroupId: state.activeSplitGroupId,
+          activeSplitWindows: state.activeSplitWindows,
+          activeSplitDividers: state.activeSplitDividers,
+          activeSplitFullscreen: state.activeSplitFullscreenWindow,
         ),
       ),
     );

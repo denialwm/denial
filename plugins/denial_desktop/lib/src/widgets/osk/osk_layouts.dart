@@ -7,20 +7,40 @@ import 'package:flutter/foundation.dart';
 /// that layout knows, with the letters the language needs.
 @immutable
 class OskLetterLayout {
-  const OskLetterLayout(this.language, this.rows, {this.capitals = const {}});
+  const OskLetterLayout(
+    this.language,
+    this.rows, {
+    this.capitals = const {},
+    this.shifted = const [],
+  });
 
   /// The ISO 639-1 language its letters write, which chooses the accented
   /// letters a long press offers.
   final String language;
 
-  /// Three rows of keys separated by spaces. The third sits between Shift
-  /// and Backspace.
+  /// Three or four rows of keys separated by spaces. The last sits between
+  /// Shift and Backspace.
   final List<String> rows;
 
   /// Capitals that are not the letter's `toUpperCase`: Turkish `i` and `ı`.
   final Map<String, String> capitals;
 
+  /// What the keys of [rows] type with Shift, key for key, in a script that
+  /// has no capitals but more letters than keys.
+  final List<String> shifted;
+
   List<List<String>> get keys => [for (final row in rows) row.split(' ')];
+
+  /// Whether Shift starts a sentence. Without capitals it only finds other
+  /// letters, so it is the user's alone.
+  bool get hasCapitals =>
+      rows.any((row) => row.toUpperCase() != row.toLowerCase());
+
+  /// The character the key [column] of [row] types with Shift, where that is
+  /// not its letter's `toUpperCase`.
+  String? shiftOf(int row, int column) => shifted.isEmpty
+      ? capitals[keys[row][column]]
+      : shifted[row].split(' ')[column];
 
   @override
   bool operator ==(Object other) =>
@@ -186,6 +206,22 @@ OskLetterLayout oskLetterLayout(String layout, String variant) => switch ((
     'ش س ي ب ل ا ت ن م ك ط',
     'ذ ء ؤ ر ى ة و ز ظ د',
   ]),
+  // Kedmanee, as XKB has it: the digits' row holds letters too.
+  ('th', _) => const OskLetterLayout(
+    'th',
+    [
+      'ๅ / - ภ ถ ุ ึ ค ต จ ข ช',
+      'ๆ ไ ำ พ ะ ั ี ร น ย บ ล',
+      'ฟ ห ก ด เ ้ ่ า ส ว ง ฃ',
+      'ผ ป แ อ ิ ื ท ม ใ ฝ',
+    ],
+    shifted: [
+      '+ ๑ ๒ ๓ ๔ ู ฿ ๕ ๖ ๗ ๘ ๙',
+      '๐ " ฎ ฑ ธ ํ ๊ ณ ฯ ญ ฐ ,',
+      'ฤ ฆ ฏ โ ฌ ็ ๋ ษ ศ ซ . ฅ',
+      '( ) ฉ ฮ ฺ ์ ? ฒ ฬ ฦ',
+    ],
+  ),
   _ => const OskLetterLayout('en', _qwerty),
 };
 

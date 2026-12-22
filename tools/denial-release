@@ -1044,6 +1044,7 @@ source_audit() {
     "$ROOT/tools/promote-denial-apk-candidate" \
     "$ROOT/tools/promote-denial-native-candidate" \
     "$ROOT/tools/read-denial-native-metadata" \
+    "$ROOT/tools/read-denial-flutter-dart" \
     "$ROOT/tools/run-denial-promotion-no-build" \
     "$ROOT/tools/stage-denial-runtime" \
     "$ROOT/tools/test-denial-apk-publication" \

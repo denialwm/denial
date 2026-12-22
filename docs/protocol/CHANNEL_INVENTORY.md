@@ -7,9 +7,11 @@ Flutter channels are outside this inventory.
 | --- | --- | --- | --- |
 | `denial/wire/to_native` | Dart → native | FlatBuffers `DENW` | Input layout, window requests, OSK keys, notification commands, revisioned settings requests |
 | `denial/wire/to_flutter` | Native → Dart | FlatBuffers `DENW` or fixed `DENP` | Window/display state, actions, cursor state, notifications, settings state, ordered placement |
-| `denial/input_deck` | Dart → native | UTF-8 JSON, at most 1 KiB | Embedded-shell input display selection, raw evdev keys, relative motion, buttons, finger axes and touch-cancellation acknowledgements |
+| `denial/input_deck` | Dart → native | UTF-8 JSON, at most 1 KiB | Embedded-shell input display selection, raw evdev keys, relative motion, buttons, finger axes, palm-rest areas and touch-cancellation acknowledgements |
 | `denial/input_deck_state` | Native → Dart | UTF-8 JSON | Mapped touch outputs, availability, active reservation and current XKB key legends |
 | `denial/weather_state` | Native → Dart | UTF-8 JSON | Validated weather snapshot from the optional session D-Bus provider `org.denialwm.Weather1` (`weather-v1.md`) |
+| `denial/rotation_offer` | Native → Dart | 1 byte | Quarter turns a rotation lock keeps back while the device is held another way, 0 for none |
+| `denial/rotation_accept` | Dart → native | 1 byte | The offered turns the user took; the lock moves to the way the device is held |
 | `denial/input_method_panel_state` | Native → Dart | UTF-8 JSON | fcitx5's candidates and preedit for the keyboard's suggestion strip, and its input methods for the language key (see "Input method candidates") |
 | `denial/input_method_panel` | Dart → native | at most 257 bytes | Pick a candidate (`0` and a little-endian `int32` index), turn to the previous (`1`) or next (`2`) page, or switch input methods (`3` and the method's UTF-8 name) |
 | `denial/haptics` | Dart → native | 1 byte | Prewarm, click, tick, heavy click, texture tick or vibration strength through the optional hapticd system D-Bus service |

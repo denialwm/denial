@@ -208,6 +208,7 @@ impl WireBridge {
                     request_id,
                     &self.windows,
                     &self.widgets,
+                    &self.split_dividers,
                     &self.restored_window_ids,
                 )?;
                 self.window_deltas = request.window_deltas();
@@ -637,6 +638,73 @@ impl WireBridge {
                     });
                 Ok(None)
             }
+            fb::WindowRequestKind::JoinSplitGroup => {
+                if request_id != 0 {
+                    return Err(WireError::RequestId);
+                }
+                if self.pending_window_commands.len() >= MAX_PENDING_WINDOW_COMMANDS {
+                    return Err(WireError::Count);
+                }
+                let window_id = request.window_id();
+                let target_window_id = request.target_window_id();
+                if window_id == 0 || target_window_id == 0 || window_id == target_window_id {
+                    return Err(WireError::Identity);
+                }
+                let direction = match request.flags() {
+                    0 => None,
+                    1 => Some(super::super::window_layout::LayoutDirection::Left),
+                    2 => Some(super::super::window_layout::LayoutDirection::Right),
+                    3 => Some(super::super::window_layout::LayoutDirection::Up),
+                    4 => Some(super::super::window_layout::LayoutDirection::Down),
+                    _ => return Err(WireError::Flags),
+                };
+                self.pending_window_commands
+                    .push_back(WindowCommand::JoinSplitGroup {
+                        window_id,
+                        target_window_id,
+                        direction,
+                    });
+                Ok(None)
+            }
+            fb::WindowRequestKind::LeaveSplitGroup => {
+                if request_id != 0 {
+                    return Err(WireError::RequestId);
+                }
+                if self.pending_window_commands.len() >= MAX_PENDING_WINDOW_COMMANDS {
+                    return Err(WireError::Count);
+                }
+                let window_id = request.window_id();
+                if window_id == 0 {
+                    return Err(WireError::Identity);
+                }
+                self.pending_window_commands
+                    .push_back(WindowCommand::LeaveSplitGroup { window_id });
+                Ok(None)
+            }
+            fb::WindowRequestKind::ResizeSplitDivider => {
+                if request_id != 0 {
+                    return Err(WireError::RequestId);
+                }
+                if self.pending_window_commands.len() >= MAX_PENDING_WINDOW_COMMANDS {
+                    return Err(WireError::Count);
+                }
+                let group_id = request.split_group_id();
+                let path = request.split_path();
+                let ratio = request.split_ratio();
+                if group_id == 0 {
+                    return Err(WireError::Identity);
+                }
+                if !ratio.is_finite() || ratio <= 0.0 || ratio >= 1.0 {
+                    return Err(WireError::Geometry);
+                }
+                self.pending_window_commands
+                    .push_back(WindowCommand::ResizeSplitDivider {
+                        group_id,
+                        path,
+                        ratio,
+                    });
+                Ok(None)
+            }
             kind => Err(WireError::Request(kind)),
         }
     }
@@ -851,7 +919,11 @@ fn decode_keyboard_command(command: fb::KeyboardCommand<'_>) -> Result<KeyboardC
                 duration_ms: command.panel_duration_ms(),
             })
         }
-        fb::KeyboardCommandKind::NextLayout => {
+        fb::KeyboardCommandKind::NextLayout
+        | fb::KeyboardCommandKind::Copy
+        | fb::KeyboardCommandKind::Cut
+        | fb::KeyboardCommandKind::Paste
+        | fb::KeyboardCommandKind::SelectAll => {
             if command.flags() != 0
                 || command.text().is_some()
                 || command.key().is_some()
@@ -859,7 +931,14 @@ fn decode_keyboard_command(command: fb::KeyboardCommand<'_>) -> Result<KeyboardC
             {
                 return Err(WireError::Payload);
             }
-            Ok(KeyboardCommand::NextLayout)
+            Ok(match command.kind() {
+                fb::KeyboardCommandKind::NextLayout => KeyboardCommand::NextLayout,
+                fb::KeyboardCommandKind::Copy => KeyboardCommand::Copy,
+                fb::KeyboardCommandKind::Cut => KeyboardCommand::Cut,
+                fb::KeyboardCommandKind::Paste => KeyboardCommand::Paste,
+                fb::KeyboardCommandKind::SelectAll => KeyboardCommand::SelectAll,
+                _ => unreachable!(),
+            })
         }
         fb::KeyboardCommandKind::Text => {
             if command.flags() != 0 {
@@ -1367,6 +1446,8 @@ fn shortcut_action_from_wire(action: fb::ShortcutActionKind) -> Result<ShortcutA
         fb::ShortcutActionKind::MoveToWorkspace7 => Ok(ShortcutAction::MoveToWorkspace7),
         fb::ShortcutActionKind::MoveToWorkspace8 => Ok(ShortcutAction::MoveToWorkspace8),
         fb::ShortcutActionKind::MoveToWorkspace9 => Ok(ShortcutAction::MoveToWorkspace9),
+        fb::ShortcutActionKind::ScrollLayoutUp => Ok(ShortcutAction::ScrollLayoutUp),
+        fb::ShortcutActionKind::ScrollLayoutDown => Ok(ShortcutAction::ScrollLayoutDown),
         _ => Err(WireError::Enumeration),
     }
 }

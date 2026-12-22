@@ -8,6 +8,11 @@ boundaries may change before 1.0.
 
 ### Added
 
+- `denial-flutter-engine` also provides `denial-flutter-dart`, the Dart
+  version of its engine (3.14.3), in every package format. A Flutter app
+  built with the stock SDK against the stock embedder API can depend on it
+  instead of on `denial-flutter-engine-abi`: Denial's own engine changes then
+  install without waiting for the app's rebuild.
 - Version 3 of `denial-insets-v1` tells an app how much of its window the
   mobile status bar and home pill cover (`get_system_insets`): 48 and 24
   logical pixels on the phone, zero on a desk, in the desktop layout and for

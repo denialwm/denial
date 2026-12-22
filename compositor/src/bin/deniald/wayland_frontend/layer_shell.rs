@@ -290,9 +290,13 @@ impl WlrLayerShellHandler for RuntimeState {
     ) {
         super::handlers::install_layer_surface_unmap_compatibility_hooks(surface.wl_surface());
         let frontend = self.frontend_mut();
-        if super::app_scale::leave_apps(surface.wl_surface()) {
-            for entry in &frontend.outputs {
-                entry.output.change_current_state(None, None, None, None);
+        if let Some(old_scale) = super::app_scale::leave_apps(surface.wl_surface()) {
+            if let Some(client) = surface.wl_surface().client() {
+                frontend.rescale_client_surfaces(&client, old_scale, 1.0);
+            } else {
+                for entry in &frontend.outputs {
+                    entry.output.change_current_state(None, None, None, None);
+                }
             }
         }
         let output = requested_output

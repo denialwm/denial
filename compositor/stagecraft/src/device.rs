@@ -21,14 +21,14 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
 use super::pipeline_store::{
-    Builder as PipelineBuilder, Entry as PipelineEntry, PipelineKey, PipelineStore,
+    Builder as PipelineBuilder, ComputeWarmup, Entry as PipelineEntry, PipelineKey, PipelineStore,
 };
 use super::record::{
     ClipRecord, ColorGrade, Draw, FEATURES_ALL, FrostPlan, Glass, GradStop, Shape, TexQuad,
@@ -244,12 +244,8 @@ impl Program {
                     | FEATURE_FRAME
             }
             Self::Glass => CLIPS | GLASS | FEATURE_SHAPED | FEATURE_OVERLAY,
-            Self::WindowGlass | Self::WindowGlassOpaque => {
+            Self::WindowGlass | Self::WindowGlassOpaque | Self::WindowGlassLayered => {
                 CLIPS | FEATURE_GRADE | FEATURE_STRIP | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
-            }
-            // A window drawn from its layers has no backing strip.
-            Self::WindowGlassLayered => {
-                CLIPS | FEATURE_GRADE | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
             }
             _ => 0,
         }
@@ -326,16 +322,37 @@ fn shaders_spv_hash() -> u64 {
 }
 
 /// Where the composer keeps what it learns about a GPU across restarts.
-fn cache_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
+fn cache_dir_from(
+    gpu_cache_dir: Option<&std::ffi::OsStr>,
+    xdg_cache_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = gpu_cache_dir
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(dir);
+    }
+    let base = xdg_cache_home
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| std::path::PathBuf::from(home).join(".cache"))
+            home.filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
         })?;
     Some(base.join("denial"))
+}
+
+fn cache_dir() -> Option<std::path::PathBuf> {
+    cache_dir_from(
+        std::env::var_os("DENIAL_GPU_CACHE_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// The pipelines this GPU drew with (`pipeline_store`): kept across driver
@@ -361,23 +378,66 @@ fn pipeline_cache_path(properties: &vk::PhysicalDeviceProperties) -> Option<std:
 }
 
 /// Replaces the file at `path` with `data` at once, or leaves it.
-pub(super) fn write_cache_file(path: &std::path::Path, data: &[u8]) {
+/// Returns whether the replacement succeeded.
+pub(super) fn write_cache_file(path: &std::path::Path, data: &[u8]) -> bool {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent() else {
-        return;
+        return false;
     };
     if std::fs::create_dir_all(parent).is_err() {
-        return;
+        return false;
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     if std::fs::write(&tmp, data).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if std::fs::rename(&tmp, path).is_ok() {
+            return true;
         }
+        let _ = std::fs::remove_file(&tmp);
     } else {
         let _ = std::fs::remove_file(&tmp);
     }
+    false
+}
+
+/// Returns the compute pipeline in `slot`, compiling it into `cache` on first
+/// use. Shared between `stagecraft-pso` startup precompilation and
+/// `flutter-raster` fallback calls so neither thread compiles the same compute
+/// pipeline twice.
+///
+/// Returns `(pipeline, true)` when this call compiled the pipeline, or
+/// `(pipeline, false)` when it was already built.
+pub(super) fn get_or_build_compute_pipeline(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    slot: &Mutex<vk::Pipeline>,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+    label: &'static str,
+) -> Result<(vk::Pipeline, bool)> {
+    let mut guard = lock(slot);
+    if *guard != vk::Pipeline::null() {
+        return Ok((*guard, false));
+    }
+    if layout == vk::PipelineLayout::null() || module == vk::ShaderModule::null() {
+        return Err(format!(
+            "Stagecraft {label}: compute shader module or layout is not initialized"
+        ));
+    }
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let create = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    // SAFETY: valid create info on the live device; `slot` is owned by
+    // `GpuInner`, which joins `stagecraft-pso` before destroying any pipeline,
+    // cache, layout or shader module.
+    let pipeline = unsafe { device.create_compute_pipelines(cache, &[create], None) }
+        .map_err(|(_, e)| vk_error(label, e))?[0];
+    *guard = pipeline;
+    Ok((pipeline, true))
 }
 
 /// Further layers a layered draw samples beside its own image.
@@ -1136,10 +1196,11 @@ pub(super) struct GpuInner {
     frost_compute_module: vk::ShaderModule,
     frost_downsample_module: vk::ShaderModule,
     frost_chain_module: vk::ShaderModule,
-    /// Lazily created compute pipelines for compute frost shaders.
-    frost_compute_pipeline: Mutex<vk::Pipeline>,
-    frost_downsample_pipeline: Mutex<vk::Pipeline>,
-    frost_chain_pipeline: Mutex<vk::Pipeline>,
+    /// Compute pipelines for compute frost shaders, precompiled on
+    /// `stagecraft-pso` or created on first use if needed earlier.
+    frost_compute_pipeline: Arc<Mutex<vk::Pipeline>>,
+    frost_downsample_pipeline: Arc<Mutex<vk::Pipeline>>,
+    frost_chain_pipeline: Arc<Mutex<vk::Pipeline>>,
     /// Push-descriptor set layout and pipeline layout of the backdrop sample
     /// shader (`backdrop_sample.comp`): binding 0 sampled frost, binding 1
     /// the frame's sample buffer, `SamplePass` push constants.
@@ -1147,8 +1208,9 @@ pub(super) struct GpuInner {
     pub(super) sample_layout: vk::PipelineLayout,
     /// Shader module for `backdrop_sample.comp` (also in `unique_modules`).
     sample_module: vk::ShaderModule,
-    /// Created the first time a sample is due.
-    sample_pipeline: Mutex<vk::Pipeline>,
+    /// Backdrop sample compute pipeline, precompiled on `stagecraft-pso` or
+    /// created on first use if needed earlier.
+    sample_pipeline: Arc<Mutex<vk::Pipeline>>,
     /// Vertex and fragment module per program, indexed by `Program as usize`.
     modules: [(vk::ShaderModule, vk::ShaderModule); Program::ALL.len()],
     /// Unique shader modules owned by this device, destroyed in `Drop`.
@@ -1160,10 +1222,7 @@ pub(super) struct GpuInner {
     pipeline_cache: vk::PipelineCache,
     /// On-disk location for persisting `pipeline_cache` across restarts.
     pipeline_cache_path: Option<std::path::PathBuf>,
-    /// Set whenever a compute pipeline was compiled in this session (the
-    /// graphics pipelines' store keeps its own).
-    pipeline_cache_dirty: AtomicBool,
-    /// Graphics pipelines, and the thread that compiles specialized ones.
+    /// Graphics pipelines, compute warmup, and the thread that compiles them.
     pipelines: PipelineStore,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
@@ -1201,14 +1260,7 @@ impl Drop for GpuInner {
                 let _queue = shell_queue::lock();
                 let _ = self.device.device_wait_idle();
             }
-            if self.pipeline_cache != vk::PipelineCache::null()
-                && (self.pipeline_cache_dirty.load(Ordering::Acquire) || self.pipelines.compiled())
-                && let Some(path) = self.pipeline_cache_path.as_deref()
-                && let Ok(data) = self.device.get_pipeline_cache_data(self.pipeline_cache)
-                && !data.is_empty()
-            {
-                write_cache_file(path, &data);
-            }
+            self.pipelines.flush_cache_on_drop();
             for slot in lock(&self.transfer_pool).drain(..) {
                 self.device.destroy_semaphore(slot.wait, None);
                 self.device.destroy_fence(slot.fence, None);
@@ -1655,13 +1707,13 @@ impl Gpu {
             frost_compute_module: vk::ShaderModule::null(),
             frost_downsample_module: vk::ShaderModule::null(),
             frost_chain_module: vk::ShaderModule::null(),
-            frost_compute_pipeline: Mutex::new(vk::Pipeline::null()),
-            frost_downsample_pipeline: Mutex::new(vk::Pipeline::null()),
-            frost_chain_pipeline: Mutex::new(vk::Pipeline::null()),
+            frost_compute_pipeline: Arc::new(Mutex::new(vk::Pipeline::null())),
+            frost_downsample_pipeline: Arc::new(Mutex::new(vk::Pipeline::null())),
+            frost_chain_pipeline: Arc::new(Mutex::new(vk::Pipeline::null())),
             sample_set_layout: vk::DescriptorSetLayout::null(),
             sample_layout: vk::PipelineLayout::null(),
             sample_module: vk::ShaderModule::null(),
-            sample_pipeline: Mutex::new(vk::Pipeline::null()),
+            sample_pipeline: Arc::new(Mutex::new(vk::Pipeline::null())),
             modules: [(vk::ShaderModule::null(), vk::ShaderModule::null()); Program::ALL.len()],
             unique_modules: Vec::new(),
             samplers: [vk::Sampler::null(); 2],
@@ -1669,7 +1721,6 @@ impl Gpu {
             descriptor_pool: vk::DescriptorPool::null(),
             pipeline_cache: vk::PipelineCache::null(),
             pipeline_cache_path: pipeline_cache_path(&properties),
-            pipeline_cache_dirty: AtomicBool::new(false),
             pipelines: PipelineStore::new(),
             ycbcr_conversion,
             ycbcr: Mutex::new(Vec::new()),
@@ -1701,9 +1752,51 @@ impl Gpu {
                     .contains(needs)
             };
             let layouts = [inner.layout, inner.bindless_layout];
-            inner
-                .pipelines
-                .start(builder, layouts, pipeline_list_path(&properties), usable);
+            let compute_warmups = [
+                (
+                    Arc::clone(&inner.frost_compute_pipeline),
+                    inner.frost_compute_layout,
+                    inner.frost_compute_module,
+                    "frost compute pipeline",
+                ),
+                (
+                    Arc::clone(&inner.frost_downsample_pipeline),
+                    inner.frost_compute_layout,
+                    inner.frost_downsample_module,
+                    "frost downsample compute pipeline",
+                ),
+                (
+                    Arc::clone(&inner.frost_chain_pipeline),
+                    inner.frost_compute_layout,
+                    inner.frost_chain_module,
+                    "frost chain compute pipeline",
+                ),
+                (
+                    Arc::clone(&inner.sample_pipeline),
+                    inner.sample_layout,
+                    inner.sample_module,
+                    "backdrop sample pipeline",
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, layout, module, _)| {
+                *layout != vk::PipelineLayout::null() && *module != vk::ShaderModule::null()
+            })
+            .map(|(slot, layout, module, label)| ComputeWarmup {
+                slot,
+                layout,
+                module,
+                label,
+            })
+            .collect();
+            inner.pipelines.start(
+                builder,
+                layouts,
+                pipeline_list_path(&properties),
+                inner.pipeline_cache_path.clone(),
+                compute_warmups,
+                usable,
+            );
         }
         // Slices use dedicated allocations, so shared blocks hold only small
         // private images (frost tiles, placeholders, SHM uploads): start at
@@ -2204,88 +2297,68 @@ impl GpuInner {
         }
     }
 
-    /// Lazily creates a compute pipeline using `self.frost_compute_layout`.
-    fn get_or_create_frost_pipeline(
+    /// Lazily creates a compute pipeline into `slot` if `stagecraft-pso` has
+    /// not precompiled it yet.
+    fn get_or_create_compute_pipeline(
         &self,
         slot: &Mutex<vk::Pipeline>,
+        layout: vk::PipelineLayout,
         module: vk::ShaderModule,
         label: &'static str,
     ) -> Result<vk::Pipeline> {
-        let mut guard = lock(slot);
-        if *guard != vk::Pipeline::null() {
-            return Ok(*guard);
+        let (pipeline, compiled) = get_or_build_compute_pipeline(
+            &self.device,
+            self.pipeline_cache,
+            slot,
+            layout,
+            module,
+            label,
+        )?;
+        if compiled {
+            self.pipelines.note_cache_compiled();
         }
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(c"main");
-        let create = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(self.frost_compute_layout);
-        // SAFETY: valid create info on the live device; stored and destroyed in Drop.
-        let pipeline = unsafe {
-            self.device
-                .create_compute_pipelines(self.pipeline_cache, &[create], None)
-        }
-        .map_err(|(_, e)| vk_error(label, e))?[0];
-        self.pipeline_cache_dirty.store(true, Ordering::Release);
-        *guard = pipeline;
         Ok(pipeline)
     }
 
-    /// Lazily created compute pipeline for the fused LDS frost shader
-    /// (`frost_fused.comp`).
+    /// Compute pipeline for the fused LDS frost shader (`frost_fused.comp`).
     pub(super) fn frost_compute_pipeline(&self) -> Result<vk::Pipeline> {
-        self.get_or_create_frost_pipeline(
+        self.get_or_create_compute_pipeline(
             &self.frost_compute_pipeline,
+            self.frost_compute_layout,
             self.frost_compute_module,
             "frost compute pipeline",
         )
     }
 
-    /// Lazily created compute pipeline for the zero-apron compute downsample
-    /// shader (`frost_downsample.comp`).
+    /// Compute pipeline for the zero-apron compute downsample shader
+    /// (`frost_downsample.comp`).
     pub(super) fn frost_downsample_pipeline(&self) -> Result<vk::Pipeline> {
-        self.get_or_create_frost_pipeline(
+        self.get_or_create_compute_pipeline(
             &self.frost_downsample_pipeline,
+            self.frost_compute_layout,
             self.frost_downsample_module,
             "frost downsample compute pipeline",
         )
     }
 
-    /// Lazily created compute pipeline for stacked frost-to-frost chaining
-    /// (`frost_chain.comp`).
+    /// Compute pipeline for stacked frost-to-frost chaining (`frost_chain.comp`).
     pub(super) fn frost_chain_pipeline(&self) -> Result<vk::Pipeline> {
-        self.get_or_create_frost_pipeline(
+        self.get_or_create_compute_pipeline(
             &self.frost_chain_pipeline,
+            self.frost_compute_layout,
             self.frost_chain_module,
             "frost chain compute pipeline",
         )
     }
 
-    /// The backdrop sample pipeline (`backdrop_sample.comp`), created the
-    /// first time a sample is due.
+    /// Backdrop sample compute pipeline (`backdrop_sample.comp`).
     pub(super) fn sample_pipeline(&self) -> Result<vk::Pipeline> {
-        let mut slot = lock(&self.sample_pipeline);
-        if *slot != vk::Pipeline::null() {
-            return Ok(*slot);
-        }
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(self.sample_module)
-            .name(c"main");
-        let create = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(self.sample_layout);
-        // SAFETY: valid create info on the live device; destroyed in Drop.
-        let pipeline = unsafe {
-            self.device
-                .create_compute_pipelines(self.pipeline_cache, &[create], None)
-        }
-        .map_err(|(_, e)| vk_error("backdrop sample pipeline", e))?[0];
-        self.pipeline_cache_dirty.store(true, Ordering::Release);
-        *slot = pipeline;
-        Ok(pipeline)
+        self.get_or_create_compute_pipeline(
+            &self.sample_pipeline,
+            self.sample_layout,
+            self.sample_module,
+            "backdrop sample pipeline",
+        )
     }
 
     /// The pipeline of `program` that samples `image` at binding 0: through
@@ -9837,5 +9910,66 @@ mod ycbcr_tests {
         // Single graphics queue only (e.g. mobile Turnip): stays inline.
         let single = [family(gfx, 1, fine)];
         assert_eq!(select_upload_queue_family(0, &single, true), None);
+    }
+
+    #[test]
+    fn cache_dir_prefers_denial_gpu_cache_dir_then_xdg_then_home() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            cache_dir_from(
+                Some(OsStr::new("/var/cache/denial")),
+                Some(OsStr::new("/xdg/cache")),
+                Some(OsStr::new("/home/user")),
+            ),
+            Some(PathBuf::from("/var/cache/denial"))
+        );
+        // Relative or empty DENIAL_GPU_CACHE_DIR is ignored.
+        assert_eq!(
+            cache_dir_from(
+                Some(OsStr::new("relative/cache")),
+                Some(OsStr::new("/xdg/cache")),
+                Some(OsStr::new("/home/user")),
+            ),
+            Some(PathBuf::from("/xdg/cache/denial"))
+        );
+        assert_eq!(
+            cache_dir_from(
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/user")),
+            ),
+            Some(PathBuf::from("/home/user/.cache/denial"))
+        );
+        assert_eq!(
+            cache_dir_from(None, Some(OsStr::new("relative/xdg")), Some(OsStr::new("/home/user"))),
+            Some(PathBuf::from("/home/user/.cache/denial"))
+        );
+        assert_eq!(
+            cache_dir_from(None, None, Some(OsStr::new("relative/home"))),
+            None
+        );
+        assert_eq!(cache_dir_from(None, None, None), None);
+    }
+
+    #[test]
+    fn write_cache_file_replaces_atomically_and_reports_failures() {
+        let root = std::env::temp_dir().join(format!(
+            "stagecraft-write-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join("nested/cache.bin");
+        assert!(write_cache_file(&file, b"first"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        assert!(write_cache_file(&file, b"second"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+
+        // Writing beneath a regular file parent fails cleanly.
+        let blocked = file.join("impossible.bin");
+        assert!(!write_cache_file(&blocked, b"nope"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

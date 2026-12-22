@@ -150,6 +150,7 @@ pub(in super::super) fn synchronize_input_deck(
         if let Some(frontend) = state.wayland.as_mut() {
             frontend.input_deck_output = None;
         }
+        state.input_deck.palm_rests.clear();
         state.input_deck.legend_signature = None;
         state.input_deck.last_window_revision = None;
     }
@@ -182,6 +183,7 @@ pub(in super::super) fn synchronize_input_deck(
                 .input_deck
                 .screen_gestures
                 .acknowledge_cancellation(device),
+            Command::PalmRests { areas } => state.input_deck.palm_rests = areas,
             Command::Configure { output } => {
                 let allowed = output.is_none()
                     || (!locked
@@ -195,6 +197,7 @@ pub(in super::super) fn synchronize_input_deck(
                 }
                 if current.active_output != output {
                     cancel_screen_gestures(state);
+                    state.input_deck.palm_rests.clear();
                     let frontend = state.frontend_mut();
                     frontend.input_deck_output = output
                         .as_ref()

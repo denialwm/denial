@@ -2,6 +2,8 @@ import 'package:flutter/widgets.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/state.dart' show ShellState;
 
+import 'mobile_split_state.dart';
+
 /// Which way the bottom gesture drags the shell's visuals, if at all.
 ///
 /// The drag itself changes on every frame of a swipe. It lives in
@@ -47,6 +49,7 @@ class ReferenceShellState {
     required this.edgePanelScrollActive,
     required this.oskShortcuts,
     required this.gesturePillsRevealed,
+    required this.statusBarRevealed,
     required this.lockLayerVisible,
     required this.foregroundObjectId,
     required this.launchingObjectId,
@@ -72,6 +75,7 @@ class ReferenceShellState {
       edgePanelScrollActive: false,
       oskShortcuts: false,
       gesturePillsRevealed: false,
+      statusBarRevealed: false,
       lockLayerVisible: platform.locked,
       foregroundObjectId: platform.foregroundObjectId,
       launchingObjectId: null,
@@ -111,6 +115,7 @@ class ReferenceShellState {
   List<DenialWindow> get positionedPopupSurfaces =>
       platform.positionedPopupSurfaces;
   List<DenialWindow> get layerSurfaces => platform.layerSurfaces;
+  List<DenialSplitDivider> get splitDividers => platform.splitDividers;
 
   /// Denial's own overlay on top, such as the authentication prompt, which a
   /// phone shows above everything but the keyboard.
@@ -156,6 +161,10 @@ class ReferenceShellState {
   /// A swipe from the bottom edge brought the gesture pills back over a
   /// full-screen app, for a while: see [gesturePillsTucked].
   final bool gesturePillsRevealed;
+
+  /// A swipe from the top edge brought the status bar back over a
+  /// full-screen app, for a while: see [statusBarTucked].
+  final bool statusBarRevealed;
   final bool lockLayerVisible;
   final int? foregroundObjectId;
   final int? launchingObjectId;
@@ -190,6 +199,7 @@ class ReferenceShellState {
     bool? edgePanelScrollActive,
     bool? oskShortcuts,
     bool? gesturePillsRevealed,
+    bool? statusBarRevealed,
     bool? lockLayerVisible,
     int? foregroundObjectId,
     bool clearForegroundObjectId = false,
@@ -207,10 +217,9 @@ class ReferenceShellState {
     final nextLaunchRequest = clearLaunchRequest
         ? null
         : launchRequest ?? this.launchRequest;
-    final sameOpenApps = identical(
-      nextPlatform.openAppWindows,
-      this.platform.openAppWindows,
-    );
+    final sameOpenApps =
+        identical(nextPlatform.openAppWindows, this.platform.openAppWindows) &&
+        identical(nextPlatform.splitDividers, this.platform.splitDividers);
     final sameBehindPrimary =
         identical(nextPlatform.windows, this.platform.windows) &&
         nextForegroundObjectId == this.foregroundObjectId &&
@@ -231,6 +240,7 @@ class ReferenceShellState {
           edgePanelScrollActive ?? this.edgePanelScrollActive,
       oskShortcuts: oskShortcuts ?? this.oskShortcuts,
       gesturePillsRevealed: gesturePillsRevealed ?? this.gesturePillsRevealed,
+      statusBarRevealed: statusBarRevealed ?? this.statusBarRevealed,
       lockLayerVisible: lockLayerVisible ?? this.lockLayerVisible,
       foregroundObjectId: nextForegroundObjectId,
       launchingObjectId: clearLaunchingObjectId
@@ -312,9 +322,22 @@ class ReferenceShellState {
     return primaryWindow;
   }
 
-  /// The app on screen asked for full screen: the status bar steps aside,
-  /// and its strip only pulls the shade down from the top edge.
-  bool get statusBarHidden => inputWindow?.fullscreen ?? false;
+  /// The surfaces the compositor places on its own that show over the apps:
+  /// an input method's popup and the menus of X11 apps.
+  List<DenialWindow> get mobilePopupSurfaces =>
+      lockLayerVisible || launchTransitionActive || overviewVisible
+      ? const <DenialWindow>[]
+      : positionedPopupSurfaces;
+
+  /// The app on screen asked for full screen: the status bar and the gesture
+  /// pills step aside.
+  bool get statusBarHidden =>
+      (activeSplitFullscreenWindow ?? inputWindow)?.fullscreen ?? false;
+
+  /// The status bar is out of sight over a full-screen app: touches at the
+  /// top go to the app, and a swipe down from the edge only brings the bar
+  /// back ([statusBarRevealed]). A swipe on it then pulls the shade down.
+  bool get statusBarTucked => statusBarHidden && !statusBarRevealed;
 
   /// Over a full-screen app the gesture pills step aside with the status
   /// bar, as Android's immersive mode: touches at the bottom go to the app,
@@ -370,11 +393,94 @@ class ReferenceShellState {
   Map<int, List<DenialWindow>> get deckWindowsByApp =>
       _deckCache.deckWindowsByApp(openAppWindows, openAppWindowsByObjectId);
 
+  /// The cards the phone's deck shows: standalone apps and composite split
+  /// groups, each with one stable card ID (positive objectId for standalone,
+  /// negative `-splitGroupId` for split groups).
+  List<MobileDeckCard> get deckCards => _deckCache.deckCards(
+    openAppWindows,
+    openAppWindowsByObjectId,
+    splitDividers,
+  );
+
+  Map<int, MobileDeckCard> get deckCardsById => _deckCache.deckCardsById(
+    openAppWindows,
+    openAppWindowsByObjectId,
+    splitDividers,
+  );
+
+  /// The deck card ID containing [objectId] (negative `-splitGroupId` when
+  /// part of a multi-pane split, else the standalone root's objectId).
+  int? deckCardIdOf(int? objectId) {
+    final rootId = deckAppOf(objectId);
+    if (rootId == null) return null;
+    final root = openAppWindowsByObjectId[rootId];
+    if (root != null && root.inSplitGroup) {
+      final splitId = splitCardIdForGroup(root.splitGroupId);
+      if (deckCardsById.containsKey(splitId)) {
+        return splitId;
+      }
+    }
+    return rootId;
+  }
+
+  /// The deck card containing [objectId], if any.
+  MobileDeckCard? deckCardOf(int? objectId) {
+    final id = deckCardIdOf(objectId);
+    return id == null ? null : deckCardsById[id];
+  }
+
+  /// The split group currently in front on mobile, or 0 when showing home or
+  /// a standalone app.
+  int get activeSplitGroupId {
+    final card = deckCardOf(primaryWindow?.objectId);
+    return card != null && card.isSplit ? card.splitGroupId : 0;
+  }
+
+  /// The tiled windows of the active split group, or empty when standalone.
+  List<DenialWindow> get activeSplitWindows {
+    final card = deckCardOf(primaryWindow?.objectId);
+    return card != null && card.isSplit ? card.windows : const <DenialWindow>[];
+  }
+
+  /// Internal dividers of the active split group, or empty when standalone.
+  List<DenialSplitDivider> get activeSplitDividers {
+    final card = deckCardOf(primaryWindow?.objectId);
+    return card != null && card.isSplit
+        ? card.dividers
+        : const <DenialSplitDivider>[];
+  }
+
+  /// True when the foreground presentation is a multi-pane mobile split view.
+  bool get inActiveSplit => activeSplitWindows.length >= 2;
+
+  /// A tile inside the active split group that requested fullscreen, if any.
+  DenialWindow? get activeSplitFullscreenWindow {
+    final tiles = activeSplitWindows;
+    if (tiles.isEmpty) return null;
+    final focused = primaryWindow;
+    if (focused != null &&
+        focused.fullscreen &&
+        tiles.any((window) => window.objectId == focused.objectId)) {
+      return focused;
+    }
+    for (final window in tiles) {
+      if (window.fullscreen) return window;
+    }
+    return null;
+  }
+
   /// The window a card brings to the front: the newest one riding on it, so
   /// an app comes back with its dialog, or the app.
-  DenialWindow? deckFocusOf(int objectId) =>
-      deckWindowsOver(objectId).lastOrNull ??
-      openAppWindowsByObjectId[objectId];
+  DenialWindow? deckFocusOf(int cardId) {
+    if (cardId < 0) {
+      final card = deckCardsById[cardId];
+      if (card == null || card.windows.isEmpty) return null;
+      final first = card.primaryWindow;
+      return deckWindowsOver(first.objectId).lastOrNull ?? first;
+    }
+    return deckWindowsOver(cardId).lastOrNull ??
+        openAppWindowsByObjectId[cardId];
+  }
 
   /// A sideways swipe of the bottom gesture has an app to bring in.
   bool get canSwitchApps {
@@ -385,7 +491,7 @@ class ReferenceShellState {
         quickSettingsEngaged) {
       return false;
     }
-    return deckApps.length > (foregroundWindow == null ? 0 : 1);
+    return deckCards.length > (foregroundWindow == null ? 0 : 1);
   }
 
   DenialWindow? adjacentOpenAppWindow(int direction) {
@@ -417,6 +523,75 @@ class _DeckCache {
   List<DenialWindow>? _deckApps;
   Map<int, DenialWindow>? _deckAppsByObjectId;
   Map<int, List<DenialWindow>>? _deckWindowsByApp;
+  List<MobileDeckCard>? _deckCards;
+  Map<int, MobileDeckCard>? _deckCardsById;
+
+  List<MobileDeckCard> deckCards(
+    List<DenialWindow> openAppWindows,
+    Map<int, DenialWindow> open,
+    List<DenialSplitDivider> splitDividers,
+  ) {
+    final cached = _deckCards;
+    if (cached != null) return cached;
+    final apps = deckApps(openAppWindows, open);
+    final grouped = <int, List<DenialWindow>>{};
+    for (final window in apps) {
+      if (window.inSplitGroup) {
+        (grouped[window.splitGroupId] ??= <DenialWindow>[]).add(window);
+      }
+    }
+    if (grouped.isEmpty || grouped.values.every((list) => list.length < 2)) {
+      return _deckCards = List<MobileDeckCard>.unmodifiable([
+        for (final window in apps) MobileDeckCard.single(window),
+      ]);
+    }
+    final dividersByGroup = <int, List<DenialSplitDivider>>{};
+    for (final divider in splitDividers) {
+      (dividersByGroup[divider.groupId] ??= <DenialSplitDivider>[]).add(
+        divider,
+      );
+    }
+    final cards = <MobileDeckCard>[];
+    final emittedGroups = <int>{};
+    for (final window in apps) {
+      final groupId = window.splitGroupId;
+      final members = groupId > 0 ? grouped[groupId] : null;
+      if (members != null && members.length >= 2) {
+        if (!emittedGroups.add(groupId)) continue;
+        final ordered = List<DenialWindow>.of(members)
+          ..sort((a, b) {
+            final dy = (a.geometryY - b.geometryY).abs();
+            if (dy > 8.0) return a.geometryY.compareTo(b.geometryY);
+            final dx = (a.geometryX - b.geometryX).abs();
+            if (dx > 8.0) return a.geometryX.compareTo(b.geometryX);
+            return a.objectId.compareTo(b.objectId);
+          });
+        cards.add(
+          MobileDeckCard.split(
+            groupId: groupId,
+            windows: ordered,
+            dividers: dividersByGroup[groupId] ?? const <DenialSplitDivider>[],
+          ),
+        );
+      } else {
+        cards.add(MobileDeckCard.single(window));
+      }
+    }
+    return _deckCards = List<MobileDeckCard>.unmodifiable(cards);
+  }
+
+  Map<int, MobileDeckCard> deckCardsById(
+    List<DenialWindow> openAppWindows,
+    Map<int, DenialWindow> open,
+    List<DenialSplitDivider> splitDividers,
+  ) {
+    final cached = _deckCardsById;
+    if (cached != null) return cached;
+    final cards = deckCards(openAppWindows, open, splitDividers);
+    return _deckCardsById = Map<int, MobileDeckCard>.unmodifiable({
+      for (final card in cards) card.id: card,
+    });
+  }
 
   List<DenialWindow> deckApps(
     List<DenialWindow> openAppWindows,

@@ -1,9 +1,13 @@
+import 'package:denial_desktop/src/state/mobile_split_state.dart';
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_presentation.dart';
 
-import 'package:denial_flutter_sdk/models.dart' show DenialWindow;
+import 'package:denial_flutter_sdk/models.dart'
+    show DenialSplitDivider, DenialWindow;
 import 'package:denial_flutter_sdk/rendering.dart' show FrostedBackdrop;
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
+import 'package:denial_flutter_sdk/system_services.dart'
+    show hapticsServiceProvider;
 
 import '../../widgets/overview/app_deck_layer.dart';
 import '../../widgets/shade/shade_progress.dart';
@@ -13,9 +17,11 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'mobile_primary_window_stage.dart';
+import 'mobile_split_window_stage.dart';
 import '../../state/phone_desk.dart';
 
-/// The app in front at rest. While the deck presents, it draws the apps.
+/// The app (or mobile split group) in front at rest. While the deck presents,
+/// it draws the cards instead.
 class MobilePrimaryWindowLayer extends ConsumerWidget {
   const MobilePrimaryWindowLayer({super.key});
 
@@ -27,6 +33,12 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
           window: state.primaryWindow,
           behind: state.windowsBehindPrimary,
           homeActive: state.homeTransitionActive,
+          splitGroupId: state.activeSplitGroupId,
+          splitWindows: state.activeSplitWindows,
+          splitDividers: state.activeSplitDividers,
+          splitFullscreen: state.activeSplitFullscreenWindow,
+          windowsOver: state.deckWindowsByApp,
+          focusedRootObjectId: state.deckAppOf(state.foregroundObjectId),
         ),
       ),
     );
@@ -41,12 +53,16 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
     // Leaving the app in the scene would composite it, and everything above
     // it, for every frame the shade moves or the app draws behind it.
     final shadeOccludes = shadeFrostOccludes(context, ref);
+    final inSplit = visual.splitWindows.length >= 2;
     return ValueListenableBuilder<bool>(
       valueListenable: deck.presenting,
       builder: (context, presenting, _) {
         final hidden = presenting || visual.homeActive;
         // An in-bundle app's widget tree can live in one place at a time.
-        if (window.isLocalFlutter && hidden) {
+        if (hidden &&
+            (window.isLocalFlutter ||
+                (inSplit &&
+                    visual.splitWindows.any((tile) => tile.isLocalFlutter)))) {
           return const SizedBox.shrink();
         }
         return ValueListenableBuilder<bool>(
@@ -59,12 +75,23 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
           ),
           child: Padding(
             padding: EdgeInsets.only(top: topInset),
-            child: MobilePrimaryWindowStage(
-              currentWindow: window,
-              behind: visual.behind,
-              opacity: hidden ? 0.0 : 1.0,
-              resizeApps: resizeApps,
-            ),
+            child: inSplit
+                ? MobileSplitWindowStage(
+                    groupId: visual.splitGroupId,
+                    windows: visual.splitWindows,
+                    dividers: visual.splitDividers,
+                    windowsOver: visual.windowsOver,
+                    focusedRootObjectId: visual.focusedRootObjectId,
+                    fullscreenWindow: visual.splitFullscreen,
+                    opacity: hidden ? 0.0 : 1.0,
+                    resizeApps: resizeApps,
+                  )
+                : MobilePrimaryWindowStage(
+                    currentWindow: window,
+                    behind: visual.behind,
+                    opacity: hidden ? 0.0 : 1.0,
+                    resizeApps: resizeApps,
+                  ),
           ),
         );
       },
@@ -94,20 +121,24 @@ class MobileAppDeckLayer extends ConsumerWidget {
       referenceShellProvider.select((state) => state.lockLayerVisible),
     );
     final controller = ref.read(referenceShellProvider.notifier);
-    final deskBeside = ref.watch(phoneDeskProvider) != null;
-    final deckWindows = ref.watch(
+    final haptics = ref.read(hapticsServiceProvider);
+    final phoneDesk = ref.watch(phoneDeskProvider);
+    final deskBeside = phoneDesk != null;
+    final sceneOrigin = phoneDesk?.phoneRect.topLeft ?? Offset.zero;
+    final deckState = ref.watch(
       referenceShellProvider.select(
-        (state) => _DeckWindows(
-          windows: state.deckApps,
+        (state) => _DeckCards(
+          cards: state.deckCards,
           windowsOver: state.deckWindowsByApp,
         ),
       ),
     );
     return AppDeckLayer(
       deck: controller.deck,
-      // The phone's apps; beside a desk the desk's stay off the deck.
-      windows: deckWindows.windows,
-      windowsOver: deckWindows.windowsOver,
+      // The phone's cards; beside a desk the desk's stay off the deck.
+      cards: deckState.cards,
+      windowsOver: deckState.windowsOver,
+      sceneOrigin: sceneOrigin,
       recents: recents,
       showSystemStats: !locked,
       statsOccluded: ref.watch(shadeCoversProvider),
@@ -123,10 +154,20 @@ class MobileAppDeckLayer extends ConsumerWidget {
       onPresentationChanged: onPresentationChanged,
       onProgressChanged: onProgressChanged,
       onCloseRecents: controller.closeOverview,
-      onLeaveWindow: controller.leaveRecents,
-      onDismissWindow: controller.dismissFromRecents,
-      onOpenWindow: controller.openFromRecents,
+      onLeaveCard: controller.leaveCardFromRecents,
+      onDismissCard: controller.dismissCardFromRecents,
+      onOpenCard: controller.openCardFromRecents,
       onMoveWindowToDesk: deskBeside ? controller.moveToDesk : null,
+      onBeginLiftFromSplit: controller.beginLiftFromSplit,
+      onJoinSplit: (dragged, target, direction) =>
+          controller.joinSplitGroup(dragged, target, direction: direction),
+      onLeaveSplit: (window, insertIndex) =>
+          controller.leaveSplitGroup(window, insertIndex: insertIndex),
+      onReorderCard: controller.reorderDeckCard,
+      onHoldPrewarm: haptics.prewarm,
+      onHoldActivated: haptics.pulse,
+      onDropTargetTick: haptics.tick,
+      onSplitCreatedHaptic: haptics.heavyClick,
     );
   }
 }
@@ -136,11 +177,23 @@ class _PrimaryWindowVisual {
     required this.window,
     required this.behind,
     required this.homeActive,
+    required this.splitGroupId,
+    required this.splitWindows,
+    required this.splitDividers,
+    required this.splitFullscreen,
+    required this.windowsOver,
+    required this.focusedRootObjectId,
   });
 
   final DenialWindow? window;
   final List<DenialWindow> behind;
   final bool homeActive;
+  final int splitGroupId;
+  final List<DenialWindow> splitWindows;
+  final List<DenialSplitDivider> splitDividers;
+  final DenialWindow? splitFullscreen;
+  final Map<int, List<DenialWindow>> windowsOver;
+  final int? focusedRootObjectId;
 
   @override
   bool operator ==(Object other) =>
@@ -148,27 +201,43 @@ class _PrimaryWindowVisual {
       other is _PrimaryWindowVisual &&
           other.window == window &&
           other.homeActive == homeActive &&
-          listEquals(other.behind, behind);
+          other.splitGroupId == splitGroupId &&
+          other.splitFullscreen == splitFullscreen &&
+          other.focusedRootObjectId == focusedRootObjectId &&
+          listEquals(other.behind, behind) &&
+          listEquals(other.splitWindows, splitWindows) &&
+          listEquals(other.splitDividers, splitDividers) &&
+          _sameWindowsOver(other.windowsOver, windowsOver);
 
   @override
-  int get hashCode => Object.hash(window, homeActive, Object.hashAll(behind));
+  int get hashCode => Object.hash(
+    window,
+    homeActive,
+    splitGroupId,
+    splitFullscreen,
+    focusedRootObjectId,
+    Object.hashAll(behind),
+    Object.hashAll(splitWindows),
+    Object.hashAll(splitDividers),
+    windowsOver.length,
+  );
 }
 
-class _DeckWindows {
-  const _DeckWindows({required this.windows, required this.windowsOver});
+class _DeckCards {
+  const _DeckCards({required this.cards, required this.windowsOver});
 
-  final List<DenialWindow> windows;
+  final List<MobileDeckCard> cards;
   final Map<int, List<DenialWindow>> windowsOver;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is _DeckWindows &&
-          listEquals(other.windows, windows) &&
+      other is _DeckCards &&
+          listEquals(other.cards, cards) &&
           _sameWindowsOver(other.windowsOver, windowsOver);
 
   @override
-  int get hashCode => Object.hash(Object.hashAll(windows), windowsOver.length);
+  int get hashCode => Object.hash(Object.hashAll(cards), windowsOver.length);
 }
 
 bool _sameWindowsOver(

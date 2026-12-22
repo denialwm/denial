@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use super::{
     KEY_ESCAPE, KEY_LEFT_ALT, KEY_LEFT_CTRL, KEY_LEFT_META, KEY_LEFT_SHIFT, KEY_RIGHT_ALT,
     KEY_RIGHT_CTRL, KEY_RIGHT_META, KEY_RIGHT_SHIFT, Modifier, ShortcutEngine, canonical_chord,
-    key_name,
+    key_name, needs_modifier,
 };
 
 /// How a recording ended.
@@ -82,6 +82,11 @@ impl ChordRecorder {
         if !self.listening {
             return RecorderKey::Pass;
         }
+        // The wheel and the middle button alone are no shortcut: they still
+        // scroll and paste.
+        if needs_modifier(evdev_keycode) && engine.active_modifiers() == 0 {
+            return RecorderKey::Pass;
+        }
         self.taken.insert(evdev_keycode);
         if is_super {
             self.super_alone = self
@@ -118,7 +123,7 @@ impl ChordRecorder {
 
 #[cfg(test)]
 mod tests {
-    use super::super::parse_key;
+    use super::super::{BTN_SIDE, WHEEL_DOWN, parse_key};
     use super::*;
 
     const KEY_F: u32 = 33;
@@ -177,6 +182,21 @@ mod tests {
         keyboard.recorder.listen();
         keyboard.press(KEY_LEFT_META);
         assert_eq!(keyboard.press(KEY_Q), chord("Super+Q"));
+    }
+
+    #[test]
+    fn records_the_wheel_and_the_side_buttons() {
+        let mut keyboard = Keyboard::new();
+        keyboard.recorder.listen();
+        assert_eq!(keyboard.press(WHEEL_DOWN), RecorderKey::Pass);
+        assert_eq!(keyboard.release(WHEEL_DOWN), RecorderKey::Pass);
+        keyboard.press(KEY_LEFT_META);
+        assert_eq!(keyboard.press(WHEEL_DOWN), chord("Super+WheelDown"));
+        assert_eq!(keyboard.release(WHEEL_DOWN), RecorderKey::Taken);
+        keyboard.release(KEY_LEFT_META);
+
+        keyboard.recorder.listen();
+        assert_eq!(keyboard.press(BTN_SIDE), chord("MouseBack"));
     }
 
     #[test]

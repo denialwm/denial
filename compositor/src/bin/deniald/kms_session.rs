@@ -27,6 +27,7 @@ pub(super) fn service_session_lifecycle(
 ) -> Result<(), Box<dyn Error>> {
     loop {
         if events.lifecycle.take_pause_pending() {
+            end_headset_leases(events);
             if drm.is_active() {
                 drm.pause();
             }
@@ -76,6 +77,12 @@ pub(super) fn service_session_lifecycle(
         )
     });
     resume.map_err(|error: Box<dyn Error>| KmsResumeError(error.to_string()).into())
+}
+
+fn end_headset_leases(events: &mut RuntimeState) {
+    if let Some(frontend) = events.wayland.as_mut() {
+        frontend.end_headset_leases();
+    }
 }
 
 /// Establishes a synchronous scanout baseline after the DRM event stream can
@@ -137,6 +144,7 @@ pub(super) fn recover_stalled_kms_presentation(
         }
 
         if events.lifecycle.take_pause_pending() {
+            end_headset_leases(events);
             if drm.is_active() {
                 drm.pause();
             }
@@ -157,6 +165,7 @@ pub(super) fn recover_stalled_kms_presentation(
                 // which is precisely the failure this path must recover from.
                 // The normal topology transaction will rescan and enable only
                 // hardware which is actually connected.
+                end_headset_leases(events);
                 drm.activate(true)?;
                 events.pending.clear();
                 events.completed_page_flips.clear();

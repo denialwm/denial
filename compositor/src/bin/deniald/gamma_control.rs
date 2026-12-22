@@ -2,11 +2,17 @@
 //! clients, the display's ICC calibration and the desktop grade.
 //!
 //! The LUT is the desktop grade's curves, then the client ramp (or a linear
-//! one), then the calibration curve of the display's ICC profile, then the
-//! dimmer level. With a calibration the inherited LUT is not used: it may be
-//! a calibration itself. The grade's matrix goes in the CRTC's `CTM`, which
-//! the display applies before the LUT: the order the grade is defined in.
+//! one), then night light's tint, then the calibration curve of the
+//! display's ICC profile, then the dimmer level. With a calibration the
+//! inherited LUT is not used: it may be a calibration itself. The grade's
+//! matrix goes in the CRTC's `CTM`, which the display applies before the LUT:
+//! the order the grade is defined in.
+//!
+//! Night light's switch also decides whether a client's ramp shows: with it
+//! off, the ramp is kept but not shown; with it on, the ramp shows as far as
+//! the switch has faded in, and Denial adds no tint of its own.
 
+use super::night_light::NightStage;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -14,6 +20,10 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 
 const MAX_GAMMA_LUT_ENTRIES: u32 = 65_536;
+/// At most this many replaced LUT blobs wait for a flip to show a newer one
+/// (`GammaController::flip_presented`); past it the oldest goes. Two seconds
+/// of fade steps, far longer than a queued flip waits.
+const RETIRED_BLOBS: usize = 64;
 const SOFTWARE_DIMMING_PACKET_BYTES: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +108,21 @@ struct OutputGamma {
     calibration: Option<Vec<u16>>,
     /// The desktop grade this CRTC shows (`output_color::crtc_grade`).
     grade: Option<color_grade::Grade>,
+    /// Night light as this output shows it.
+    night: NightStage,
+    /// The CRTC holds a LUT: ours or the inherited one.
+    lut_on_crtc: bool,
+    /// This pass hands the LUT to the output's flips instead of setting it
+    /// in a blocking ioctl: night light's fade steps, while the CRTC already
+    /// holds a LUT (so the change needs no new display resources).
+    by_flip: bool,
+    /// The blob the flips should carry, from a pass `by_flip`.
+    flip: Option<u64>,
+    /// The last pass set the LUT in a blocking ioctl.
+    set_now: bool,
+    /// Replaced blobs, oldest first: a queued flip may still name one, so
+    /// each stays until a flip showing a newer one reached the screen.
+    retired: Vec<u64>,
     /// The driver refused the last LUT.
     failed: bool,
     dirty: bool,
@@ -116,6 +141,8 @@ pub(super) struct GammaController {
     matrices: BTreeMap<OutputId, CrtcMatrix>,
     unsupported: BTreeMap<OutputId, crtc::Handle>,
     internal_levels: BTreeMap<OutputId, f64>,
+    /// Night light now, for every output.
+    night: NightStage,
     /// What `color.icc.get` reads changed since it was last published.
     unpublished: bool,
 }
@@ -124,6 +151,10 @@ pub(super) struct GammaController {
 pub(super) struct GammaApplyOutcome {
     pub(super) failed_external: Vec<OutputId>,
     pub(super) failed_outputs: BTreeSet<OutputId>,
+    /// LUTs for the outputs' flips to carry: `GAMMA_LUT` and the blob.
+    pub(super) flips: Vec<(OutputId, property::Handle, u64)>,
+    /// Outputs whose LUT was set at once: their flips stop carrying one.
+    pub(super) set_now: Vec<OutputId>,
 }
 
 impl GammaController {
@@ -231,18 +262,34 @@ impl GammaController {
         )
     }
 
+    /// Applies what changed. `flip`: the outputs whose LUT may change with
+    /// their flips this pass.
     pub(super) fn apply(
         &mut self,
         drm: &DrmDevice,
         external_changes: impl IntoIterator<Item = (OutputId, Option<Vec<u16>>)>,
         internal_requests: &[SoftwareDimmingRequest],
+        flip: impl Fn(OutputId) -> bool,
     ) -> GammaApplyOutcome {
         self.refresh_calibration(output_color::calibration);
         self.refresh_grade(output_color::crtc_grade);
+        self.refresh_night(|output| output_color::hdr_output(output).is_some());
         let changed = self.unpublished || self.outputs.values().any(|state| state.dirty);
-        let outcome = self.apply_with(external_changes, internal_requests, |state, level| {
+        for (&output, state) in &mut self.outputs {
+            state.by_flip = state.lut_on_crtc && flip(output);
+        }
+        let mut outcome = self.apply_with(external_changes, internal_requests, |state, level| {
             apply_output(drm, state, level)
         });
+        for (&output, state) in &mut self.outputs {
+            state.by_flip = false;
+            if let Some(blob) = state.flip.take() {
+                outcome.flips.push((output, state.property, blob));
+            }
+            if std::mem::take(&mut state.set_now) {
+                outcome.set_now.push(output);
+            }
+        }
         self.apply_matrices(drm);
         if changed {
             self.publish();
@@ -303,6 +350,28 @@ impl GammaController {
             }
             state.calibration_source = wanted;
             state.dirty = true;
+        }
+    }
+
+    /// Night light changed: every output shows the new stage at the next
+    /// apply.
+    pub(super) fn set_night(&mut self, stage: NightStage) {
+        self.night = stage;
+    }
+
+    /// Gives each output its share of night light: no tint of Denial's own
+    /// on an HDR output, whose LUT does not hold gamma 2.2 values.
+    fn refresh_night(&mut self, mut hdr: impl FnMut(OutputId) -> bool) {
+        for (&output, state) in &mut self.outputs {
+            let wanted = if hdr(output) {
+                self.night.untinted()
+            } else {
+                self.night
+            };
+            if state.night != wanted {
+                state.night = wanted;
+                state.dirty = true;
+            }
         }
     }
 
@@ -380,6 +449,38 @@ impl GammaController {
         outcome
     }
 
+    /// A flip showing `blob` reached output `output`'s screen: no flip
+    /// still queued names a blob replaced before it.
+    pub(super) fn flip_presented(&mut self, drm: &DrmDevice, output: OutputId, blob: u64) {
+        let Some(state) = self.outputs.get_mut(&output) else {
+            return;
+        };
+        let Some(older) = retired_before(&state.retired, state.installed_blob, blob) else {
+            return;
+        };
+        for retired in state.retired.drain(..older) {
+            if let Err(error) = drm.destroy_property_blob(retired) {
+                warn!(blob = retired, %error, "could not destroy replaced gamma LUT blob");
+            }
+        }
+    }
+
+    /// Sets the LUT a flip could not carry (its output presents nothing)
+    /// at once.
+    pub(super) fn set_now(&mut self, drm: &DrmDevice, output: OutputId) {
+        let Some(state) = self.outputs.get_mut(&output) else {
+            return;
+        };
+        let blob = state.installed_blob.unwrap_or(0);
+        if let Err(error) = drm.set_property(
+            state.crtc,
+            state.property,
+            property::Value::Blob(blob).into(),
+        ) {
+            warn!(?output, %error, "could not set the gamma LUT a flip could not carry");
+        }
+    }
+
     pub(super) fn internal_level(&self, output: OutputId) -> f64 {
         self.internal_levels
             .get(&output)
@@ -423,25 +524,35 @@ impl GammaController {
         }
     }
 
-    /// Puts each CRTC's share of the desktop grade in its `CTM`, and the
-    /// software dimming where the CRTC has no gamma LUT to carry it. A CRTC
-    /// that refuses its matrix gives up both: its output copies its scene for
-    /// the grade, and it cannot dim.
+    /// Puts each CRTC's share of the desktop grade in its `CTM`, and night
+    /// light and the software dimming where the CRTC has no gamma LUT to
+    /// carry them. A CRTC that refuses its matrix gives them all up: its
+    /// output copies its scene for the grade, and it cannot tint or dim.
     fn apply_matrices(&mut self, drm: &DrmDevice) {
         let Self {
             matrices,
             outputs,
             internal_levels,
+            night,
             ..
         } = self;
         for (&output, matrix) in matrices.iter_mut().filter(|(_, matrix)| !matrix.refused) {
             let grade = output_color::crtc_grade(output).map(|grade| grade.matrix());
-            let level = if outputs.contains_key(&output) {
-                1.0
+            let (level, gains) = if outputs.contains_key(&output) {
+                (1.0, [1.0; 3])
+            } else if output_color::hdr_output(output).is_some() {
+                (
+                    internal_levels.get(&output).copied().unwrap_or(1.0),
+                    [1.0; 3],
+                )
             } else {
-                internal_levels.get(&output).copied().unwrap_or(1.0)
+                (
+                    internal_levels.get(&output).copied().unwrap_or(1.0),
+                    night.gains,
+                )
             };
-            if let Err(error) = matrix.set(drm, dimmed_matrix(grade, level)) {
+            let wanted = dimmed_matrix(tinted_matrix(grade, gains), level);
+            if let Err(error) = matrix.set(drm, wanted) {
                 warn!(?output, %error, "the display refused the CTM; the GPU applies the grade instead and the output cannot dim");
                 output_color::refuse_crtc_grade(output);
                 matrix.refused = true;
@@ -480,13 +591,23 @@ impl GammaController {
     }
 }
 
+/// What a gamma pass leaves the caller: the dimmer states the shell asked
+/// for, LUTs for the outputs' flips to carry, and the outputs whose LUT was
+/// set at once.
+pub(super) struct GammaSync {
+    pub(super) states: Vec<SoftwareDimmingState>,
+    pub(super) flips: Vec<(OutputId, property::Handle, u64)>,
+    pub(super) set_now: Vec<OutputId>,
+}
+
 pub(super) fn synchronize_gamma_control(
     drm: &DrmDevice,
     scanouts: &[Scanout],
     events: &mut RuntimeState,
     internal_requests: &[SoftwareDimmingRequest],
     force_reapply: bool,
-) -> Vec<SoftwareDimmingState> {
+    flip: impl Fn(OutputId) -> bool,
+) -> GammaSync {
     let pending_controls = events
         .control
         .software_dimming
@@ -519,7 +640,7 @@ pub(super) fn synchronize_gamma_control(
             .gamma_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let outcome = controller.apply(drm, external_changes, &requests);
+        let outcome = controller.apply(drm, external_changes, &requests, flip);
         for scanout in scanouts.iter().filter(|scanout| !scanout.powered) {
             controller.prime_matrix(drm, scanout.output.id);
         }
@@ -574,7 +695,11 @@ pub(super) fn synchronize_gamma_control(
         }
     }
     states.truncate(internal_requests.len());
-    states
+    GammaSync {
+        states,
+        flips: outcome.flips,
+        set_now: outcome.set_now,
+    }
 }
 
 fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<dyn Error>> {
@@ -639,6 +764,12 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
         calibration_source: None,
         calibration: None,
         grade: None,
+        night: NightStage::OFF,
+        lut_on_crtc: original_blob != 0,
+        by_flip: false,
+        flip: None,
+        set_now: false,
+        retired: Vec::new(),
         failed: false,
         dirty: replace_inherited,
     })
@@ -660,13 +791,47 @@ fn decode_drm_lut(bytes: &[u8], size: u32) -> Option<Vec<u16>> {
 
 fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<(), String> {
     state.dirty = false;
-    let Some(mut bytes) = output_lut(state, level)? else {
-        return install_blob(drm, state, 0, None);
+    let blob = match output_lut(state, level)? {
+        Some(mut bytes) => {
+            let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                .map_err(|error| format!("creating GAMMA_LUT blob failed: {error}"))?;
+            u64::from(blob.blob_id)
+        }
+        None => 0,
     };
-    let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
-        .map_err(|error| format!("creating GAMMA_LUT blob failed: {error}"))?;
-    let blob = u64::from(blob.blob_id);
-    install_blob(drm, state, blob, Some(blob))
+    let owned = (blob != 0).then_some(blob);
+    if state.by_flip {
+        let previous = std::mem::replace(&mut state.installed_blob, owned);
+        retire_blob(drm, state, previous);
+        state.flip = Some(blob);
+        state.lut_on_crtc = blob != 0;
+        return Ok(());
+    }
+    install_blob(drm, state, blob, owned)
+}
+
+/// How many of the `retired` blobs (oldest first) no queued flip can name
+/// once a flip showing `shown` reached the screen: those up to and with it,
+/// or all when it is the newest, `installed`. None for a blob we do not know.
+fn retired_before(retired: &[u64], installed: Option<u64>, shown: u64) -> Option<usize> {
+    match retired.iter().position(|&blob| blob == shown) {
+        Some(index) => Some(index + 1),
+        None if installed == Some(shown) => Some(retired.len()),
+        None => None,
+    }
+}
+
+/// Keeps `previous` until a flip shows a newer blob, or `RETIRED_BLOBS`
+/// newer ones replaced it: the CRTC keeps its own reference to what it
+/// shows, but a queued flip names its blob only by its id.
+fn retire_blob(drm: &DrmDevice, state: &mut OutputGamma, previous: Option<u64>) {
+    state.retired.extend(previous);
+    while state.retired.len() > RETIRED_BLOBS {
+        let blob = state.retired.remove(0);
+        if let Err(error) = drm.destroy_property_blob(blob) {
+            warn!(blob, %error, "could not destroy replaced gamma LUT blob");
+        }
+    }
 }
 
 /// A CRTC's `CTM`, where the desktop grade's matrix goes.
@@ -770,6 +935,21 @@ fn dimmed_matrix(grade: Option<[f32; 9]>, level: f64) -> Option<[f32; 9]> {
     Some(grade.unwrap_or(IDENTITY).map(|value| value * level))
 }
 
+/// The grade's matrix with night light's channel gains after it: each row
+/// scaled by its channel's gain. Without a tint the grade stays as it is.
+fn tinted_matrix(grade: Option<[f32; 9]>, gains: [f64; 3]) -> Option<[f32; 9]> {
+    if gains == [1.0; 3] {
+        return grade;
+    }
+    let mut matrix = grade.unwrap_or(IDENTITY);
+    for (row, gain) in matrix.chunks_exact_mut(3).zip(gains) {
+        for value in row {
+            *value *= gain as f32;
+        }
+    }
+    Some(matrix)
+}
+
 /// What a CRTC holding `current` should hold for `wanted`: nothing stays
 /// nothing, and once it holds a matrix no grade is the identity.
 fn held_matrix(current: Option<[f32; 9]>, wanted: Option<[f32; 9]>) -> Option<[f32; 9]> {
@@ -810,9 +990,16 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
         .filter(|calibration| calibration.len() == expected);
     let curves = state.grade.map(|grade| grade.curves());
     let curves = curves.as_ref();
-    Ok(Some(match state.external_ramp.as_deref() {
+    let night = state.night;
+    // A client's ramp shows only while night light is on.
+    let external = state
+        .external_ramp
+        .as_deref()
+        .filter(|_| night.strength > 0.0);
+    Ok(Some(match external {
         Some(ramp) if ramp.len() == expected => {
-            compose_drm_lut(ramp, size, level, calibration, curves)
+            let ramp = faded_ramp(ramp, size, night.strength);
+            compose_drm_lut(&ramp, size, level, [1.0; 3], calibration, curves)
         }
         Some(ramp) => {
             return Err(format!(
@@ -820,24 +1007,54 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
                 ramp.len()
             ));
         }
-        None if calibration.is_some() => {
-            compose_drm_lut(&linear_ramp(state.size), size, level, calibration, curves)
-        }
+        None if calibration.is_some() => compose_drm_lut(
+            &linear_ramp(state.size),
+            size,
+            level,
+            night.gains,
+            calibration,
+            curves,
+        ),
         None => match state.original_ramp.as_deref() {
-            Some(ramp) => compose_drm_lut(ramp, size, level, None, curves),
-            None if level >= 1.0 && curves.is_none() => return Ok(None),
-            None => compose_drm_lut(&linear_ramp(state.size), size, level, None, curves),
+            Some(ramp) => compose_drm_lut(ramp, size, level, night.gains, None, curves),
+            None if level >= 1.0 && curves.is_none() && !night.tints() => return Ok(None),
+            None => compose_drm_lut(
+                &linear_ramp(state.size),
+                size,
+                level,
+                night.gains,
+                None,
+                curves,
+            ),
         },
     }))
 }
 
-/// The grade's `curves`, then `base`, then `calibration` (both channel after
-/// channel, `size` entries each), then scaled by the dimmer `level`, as
-/// `drm_color_lut` entries.
+/// A client's `ramp` shown `strength` of the way from a linear one.
+fn faded_ramp(ramp: &[u16], size: usize, strength: f64) -> std::borrow::Cow<'_, [u16]> {
+    if strength >= 1.0 {
+        return std::borrow::Cow::Borrowed(ramp);
+    }
+    let linear = linear_ramp(u32::try_from(size).unwrap_or(u32::MAX));
+    std::borrow::Cow::Owned(
+        ramp.iter()
+            .zip(linear)
+            .map(|(&client, linear)| {
+                let (client, linear) = (f64::from(client), f64::from(linear));
+                (linear + (client - linear) * strength).round() as u16
+            })
+            .collect(),
+    )
+}
+
+/// The grade's `curves`, then `base`, then night light's channel `gains`,
+/// then `calibration` (both channel after channel, `size` entries each), then
+/// scaled by the dimmer `level`, as `drm_color_lut` entries.
 fn compose_drm_lut(
     base: &[u16],
     size: usize,
     level: f64,
+    gains: [f64; 3],
     calibration: Option<&[u16]>,
     curves: Option<&color_grade::Curves>,
 ) -> Vec<u8> {
@@ -854,6 +1071,7 @@ fn compose_drm_lut(
                 ),
                 None => f64::from(base_curve[index]),
             };
+            value *= gains[channel];
             if let Some(calibration) = calibration {
                 value = lookup(&calibration[channel * size..(channel + 1) * size], value);
             }
@@ -905,11 +1123,11 @@ fn install_blob(
         state.dirty = true;
         return Err(format!("setting GAMMA_LUT failed: {error}"));
     }
-    if let Some(previous) = std::mem::replace(&mut state.installed_blob, owned_blob)
-        && let Err(error) = drm.destroy_property_blob(previous)
-    {
-        warn!(blob = previous, %error, "could not destroy replaced gamma LUT blob");
-    }
+    let previous = std::mem::replace(&mut state.installed_blob, owned_blob);
+    retire_blob(drm, state, previous);
+    state.lut_on_crtc = blob != 0;
+    state.flip = None;
+    state.set_now = true;
     Ok(())
 }
 
@@ -919,12 +1137,18 @@ fn restore_output(drm: &DrmDevice, state: &mut OutputGamma) -> Result<(), String
     // The LUT found at start returns, not the calibration made over it.
     state.calibration_source = None;
     state.calibration = None;
+    state.by_flip = false;
     let result = apply_output(drm, state, 1.0);
     // The CRTC holds its own reference to whatever LUT it shows; ours would only leak.
-    if let Some(blob) = state.installed_blob.take()
-        && let Err(error) = drm.destroy_property_blob(blob)
+    for blob in state
+        .installed_blob
+        .take()
+        .into_iter()
+        .chain(state.retired.drain(..))
     {
-        warn!(blob, %error, "could not release the compositor gamma LUT blob");
+        if let Err(error) = drm.destroy_property_blob(blob) {
+            warn!(blob, %error, "could not release the compositor gamma LUT blob");
+        }
     }
     result
 }
@@ -953,6 +1177,12 @@ mod tests {
                 calibration_source: None,
                 calibration: None,
                 grade: None,
+                night: NightStage::OFF,
+                lut_on_crtc: false,
+                by_flip: false,
+                flip: None,
+                set_now: false,
+                retired: Vec::new(),
                 failed: false,
                 dirty: false,
             },
@@ -994,6 +1224,12 @@ mod tests {
                 calibration_source: None,
                 calibration: None,
                 grade: None,
+                night: NightStage::OFF,
+                lut_on_crtc: false,
+                by_flip: false,
+                flip: None,
+                set_now: false,
+                retired: Vec::new(),
                 failed: false,
                 dirty: false,
             },
@@ -1106,6 +1342,12 @@ mod tests {
             calibration_source: None,
             calibration: None,
             grade: None,
+            night: NightStage::OFF,
+            lut_on_crtc: false,
+            by_flip: false,
+            flip: None,
+            set_now: false,
+            retired: Vec::new(),
             failed: false,
             dirty: false,
         };
@@ -1135,6 +1377,12 @@ mod tests {
             calibration_source: None,
             calibration,
             grade: None,
+            night: NightStage::OFF,
+            lut_on_crtc: false,
+            by_flip: false,
+            flip: None,
+            set_now: false,
+            retired: Vec::new(),
             failed: false,
             dirty: false,
         }
@@ -1157,6 +1405,7 @@ mod tests {
             assert!(lut[index].abs_diff(wanted) <= 1, "{lut:?}");
         }
         // A client ramp that halves every value takes the curves' output.
+        state.night = NightStage::new(1.0, 0.0);
         state.external_ramp = Some(vec![
             0, 16_384, 32_767, 0, 16_384, 32_767, 0, 16_384, 32_767,
         ]);
@@ -1277,6 +1526,7 @@ mod tests {
 
         // A client ramp goes through the calibration: full red, half green,
         // no blue.
+        state.night = NightStage::new(1.0, 0.0);
         state.external_ramp = Some(vec![
             65_535, 65_535, 65_535, 32_767, 32_767, 32_767, 0, 0, 0,
         ]);
@@ -1292,8 +1542,67 @@ mod tests {
     }
 
     #[test]
+    fn night_light_shows_or_hides_the_client_ramp_and_adds_nothing_to_it() {
+        let mut state = calibrated_state(None);
+        state.external_ramp = Some(vec![
+            0, 16_384, 32_767, 0, 16_384, 32_767, 0, 16_384, 32_767,
+        ]);
+        assert_eq!(output_lut(&state, 1.0), Ok(None), "off: the ramp is hidden");
+
+        state.night = NightStage::new(1.0, 1.0);
+        let bytes = output_lut(&state, 1.0).unwrap().unwrap();
+        assert_eq!(
+            decode_drm_lut(&bytes, 3),
+            Some([0, 16_384, 32_767].repeat(3)),
+            "on: the client's ramp, without Denial's tint"
+        );
+
+        state.night = NightStage::new(0.5, 1.0);
+        let bytes = output_lut(&state, 1.0).unwrap().unwrap();
+        let half = decode_drm_lut(&bytes, 3).unwrap();
+        assert_eq!(half[2], 49_151, "halfway between linear and the ramp");
+    }
+
+    #[test]
+    fn night_light_tints_before_the_calibration() {
+        let curve = [0, 10_000, 60_000];
+        let mut state = calibrated_state(Some([curve, curve, curve].concat()));
+        state.night = NightStage {
+            strength: 1.0,
+            gains: [1.0, 0.5, 0.0],
+        };
+        let bytes = output_lut(&state, 1.0).unwrap().unwrap();
+        assert_eq!(
+            decode_drm_lut(&bytes, 3),
+            Some(vec![0, 10_000, 60_000, 0, 5_000, 10_000, 0, 0, 0])
+        );
+        // Without a LUT to hold it, the tint goes in the matrix.
+        assert_eq!(tinted_matrix(None, [1.0; 3]), None);
+        assert_eq!(
+            tinted_matrix(None, [1.0, 0.5, 0.25]),
+            Some([1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.25])
+        );
+    }
+
+    #[test]
+    fn a_shown_flip_lets_only_older_blobs_go() {
+        let retired = [11, 12, 13];
+        assert_eq!(retired_before(&retired, Some(14), 12), Some(2));
+        assert_eq!(retired_before(&retired, Some(14), 14), Some(3));
+        assert_eq!(retired_before(&retired, Some(14), 99), None);
+        assert_eq!(retired_before(&[], None, 0), None);
+    }
+
+    #[test]
     fn internal_dimming_multiplies_every_external_gamma_channel() {
-        let bytes = compose_drm_lut(&[100, 200, 300, 400, 500, 600], 2, 0.5, None, None);
+        let bytes = compose_drm_lut(
+            &[100, 200, 300, 400, 500, 600],
+            2,
+            0.5,
+            [1.0; 3],
+            None,
+            None,
+        );
         assert_eq!(
             decode_drm_lut(&bytes, 2),
             Some(vec![50, 100, 150, 200, 250, 300]),

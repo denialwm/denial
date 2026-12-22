@@ -484,6 +484,19 @@ impl ClipboardManager {
     }
 
     pub fn set_text(&self, text: &str) -> Result<u64, ClipboardError> {
+        self.set_text_from(
+            text,
+            ClipboardOrigin::Flutter,
+            ClipboardSourceIdentity::bounded("denial", "Denial shell"),
+        )
+    }
+
+    pub fn set_text_from(
+        &self,
+        text: &str,
+        origin: ClipboardOrigin,
+        source: Option<ClipboardSourceIdentity>,
+    ) -> Result<u64, ClipboardError> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(ClipboardError::TooLarge);
         }
@@ -493,7 +506,7 @@ impl ClipboardManager {
         let representation =
             validate_representation("text/plain;charset=utf-8", text.as_bytes().to_vec())
                 .ok_or(ClipboardError::Unsupported)?;
-        self.set_managed_representation(representation, "Denial shell")
+        self.set_managed_representation(representation, origin, source)
     }
 
     pub fn set_image_png(&self, data: Vec<u8>) -> Result<u64, ClipboardError> {
@@ -502,13 +515,18 @@ impl ClipboardManager {
         }
         let representation =
             validate_representation("image/png", data).ok_or(ClipboardError::Unsupported)?;
-        self.set_managed_representation(representation, "Denial screenshot")
+        self.set_managed_representation(
+            representation,
+            ClipboardOrigin::Flutter,
+            ClipboardSourceIdentity::bounded("denial", "Denial screenshot"),
+        )
     }
 
     fn set_managed_representation(
         &self,
         representation: ClipboardRepresentation,
-        source_title: &str,
+        origin: ClipboardOrigin,
+        source: Option<ClipboardSourceIdentity>,
     ) -> Result<u64, ClipboardError> {
         let mut state = self.lock();
         if state.locked {
@@ -516,8 +534,8 @@ impl ClipboardManager {
         }
         let item = Arc::new(item_from_representations(
             state.new_item_id(),
-            ClipboardOrigin::Flutter,
-            ClipboardSourceIdentity::bounded("denial", source_title),
+            origin,
+            source,
             vec![representation],
             false,
         ));
@@ -942,6 +960,10 @@ fn item_from_representations(
         height,
         pinned,
     }
+}
+
+pub fn is_sensitive_selection_mime_types(mime_types: &[String]) -> bool {
+    is_sensitive_selection(mime_types)
 }
 
 fn is_sensitive_selection(mime_types: &[String]) -> bool {

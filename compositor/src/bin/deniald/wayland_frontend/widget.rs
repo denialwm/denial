@@ -3086,9 +3086,13 @@ impl Dispatch<DenialWidgetV1, WidgetResourceUserData> for RuntimeState {
                         .data_map
                         .insert_if_missing_threadsafe(|| WidgetSurfaceRoleOwner(data.instance_id.clone()));
                 });
-                if app_scale::leave_apps(&surface) {
-                    for entry in &frontend.outputs {
-                        entry.output.change_current_state(None, None, None, None);
+                if let Some(old_scale) = app_scale::leave_apps(&surface) {
+                    if let Some(client) = surface.client() {
+                        frontend.rescale_client_surfaces(&client, old_scale, 1.0);
+                    } else {
+                        for entry in &frontend.outputs {
+                            entry.output.change_current_state(None, None, None, None);
+                        }
                     }
                 }
                 let (monitor_id, width, height) = {

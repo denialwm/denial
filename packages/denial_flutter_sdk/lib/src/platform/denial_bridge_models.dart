@@ -122,6 +122,9 @@ class DenialTextInputState {
     this.textBeforeCursor,
     this.textBeforeCursorAtStart = false,
     this.enterAction = DenialTextInputEnterAction.standard,
+    this.selectionSerial = 0,
+    this.selectionEditable = false,
+    this.selectionRect,
   });
 
   final bool active;
@@ -145,6 +148,44 @@ class DenialTextInputState {
 
   /// Visual and semantic role of the software keyboard's Enter key.
   final DenialTextInputEnterAction enterAction;
+
+  /// Non-zero while the focused editor or client exposes a non-sensitive text
+  /// selection. Increments for each new selection.
+  final int selectionSerial;
+
+  /// True when the active selection belongs to an editable non-terminal field.
+  final bool selectionEditable;
+
+  /// Optional anchor rectangle in Flutter logical coordinates reported by a
+  /// Wayland `text-input-v3` editor's cursor rectangle.
+  final DenialSelectionRect? selectionRect;
+
+  bool get hasSelection => selectionSerial != 0;
+}
+
+class DenialSelectionRect {
+  const DenialSelectionRect({
+    required this.x,
+    required this.y,
+    required this.width,
+    required this.height,
+  });
+
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+
+  @override
+  bool operator ==(Object other) =>
+      other is DenialSelectionRect &&
+      other.x == x &&
+      other.y == y &&
+      other.width == width &&
+      other.height == height;
+
+  @override
+  int get hashCode => Object.hash(x, y, width, height);
 }
 
 /// Suggestions for the word the software keyboard is typing.

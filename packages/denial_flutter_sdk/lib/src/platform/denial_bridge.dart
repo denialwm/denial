@@ -7,6 +7,7 @@ import '../models/audio.dart';
 import '../models/denial_cursor_state.dart';
 import '../models/denial_drag_icon.dart';
 import '../models/denial_pet.dart';
+import '../models/denial_split_divider.dart';
 import '../models/denial_widget.dart';
 import '../models/denial_window.dart';
 import '../models/denial_window_event.dart';
@@ -39,6 +40,7 @@ export 'bridge/input_deck_client.dart' show InputDeckSnapshot;
 export 'bridge/weather_client.dart'
     show ShellWeatherCondition, ShellWeatherSnapshot;
 import 'bridge/platform_transport.dart';
+import 'bridge/rotation_client.dart';
 import 'bridge/session_client.dart';
 import 'bridge/settings_document_client.dart';
 import 'bridge/user_verification_client.dart';
@@ -79,6 +81,7 @@ class DenialBridge {
     _input = BridgeInputClient(_context);
     _inputDeck = BridgeInputDeckClient(_context);
     _weather = BridgeWeatherClient();
+    _rotation = BridgeRotationClient(_context);
     _inputMethodPanel = BridgeInputMethodPanelClient(_context);
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
@@ -99,6 +102,7 @@ class DenialBridge {
     platform.bind({
       'denial/input_deck_state': _inputDeck.handleState,
       'denial/weather_state': _weather.handleState,
+      BridgeRotationClient.offerChannel: _rotation.handleOffer,
       BridgeInputMethodPanelClient.stateChannel: _inputMethodPanel.handleState,
       'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
@@ -128,6 +132,7 @@ class DenialBridge {
   late final BridgeInputClient _input;
   late final BridgeInputDeckClient _inputDeck;
   late final BridgeWeatherClient _weather;
+  late final BridgeRotationClient _rotation;
   late final BridgeInputMethodPanelClient _inputMethodPanel;
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
@@ -226,6 +231,13 @@ class DenialBridge {
 
   ShellWeatherSnapshot get currentWeather => _weather.current;
   Stream<ShellWeatherSnapshot> get weatherStates => _weather.states;
+
+  /// Quarter turns, as the device was turned clockwise, that a rotation lock
+  /// keeps the screen from following; 0 when it is held as the screen shows.
+  Stream<int> get rotationOffers => _rotation.offers;
+
+  /// Turns the screen by [turns] of [rotationOffers] and keeps it locked.
+  void acceptRotationOffer(int turns) => _rotation.accept(turns);
 
   /// fcitx5's candidates while it composes in the focused editor.
   DenialInputMethodPanel get currentInputMethodPanel =>
@@ -495,6 +507,23 @@ class DenialBridge {
 
   void minimizeWindow(DenialWindow window) => _windows.minimizeWindow(window);
 
+  /// Joins [window] into a mobile split group with [target].
+  void joinSplitGroup(
+    DenialWindow window,
+    DenialWindow target, {
+    DenialSplitDirection? direction,
+  }) => _windows.joinSplitGroup(window, target, direction: direction);
+
+  /// Removes [window] from its mobile split group.
+  void leaveSplitGroup(DenialWindow window) => _windows.leaveSplitGroup(window);
+
+  /// Sets the split ratio for an internal mobile split divider.
+  void resizeSplitDivider({
+    required int groupId,
+    required int path,
+    required double ratio,
+  }) => _windows.resizeSplitDivider(groupId: groupId, path: path, ratio: ratio);
+
   void switchWorkspace({required int monitorId, required int workspaceId}) =>
       _windows.switchWorkspace(monitorId: monitorId, workspaceId: workspaceId);
 
@@ -624,6 +653,15 @@ class DenialBridge {
       });
   void acknowledgeInputDeckContactCancelled(int device) =>
       _inputDeck.send({'kind': 'cancel_contact', 'device': device});
+
+  /// Where palms rest beside the deck's controls, on the deck's output.
+  /// Contacts that land there are no fingers of a swipe.
+  void setInputDeckPalmRests(List<Rect> areas) => _inputDeck.send({
+    'kind': 'palm_rests',
+    'areas': [
+      for (final area in areas) [area.left, area.top, area.right, area.bottom],
+    ],
+  });
   void releaseInputDeck() => _inputDeck.send({'kind': 'release'});
 
   void sendKeyboardText(String text) => _input.sendKeyboardText(text);
@@ -634,6 +672,18 @@ class DenialBridge {
   /// Replaces [replaced], the text just before the cursor, with [text].
   void sendKeyboardReplace(String replaced, String text) =>
       _input.sendKeyboardReplace(replaced, text);
+
+  /// Copies the focused editor or client's active selection to the clipboard.
+  void sendKeyboardCopy() => _input.sendKeyboardCopy();
+
+  /// Cuts the focused editor's active selection to the clipboard.
+  void sendKeyboardCut() => _input.sendKeyboardCut();
+
+  /// Pastes the active clipboard contents into the focused editor or client.
+  void sendKeyboardPaste() => _input.sendKeyboardPaste();
+
+  /// Selects all text in the focused editor or client.
+  void sendKeyboardSelectAll() => _input.sendKeyboardSelectAll();
 
   /// Asks for suggestions for [word]; only the newest request is answered,
   /// on [textPredictions].
@@ -930,6 +980,7 @@ class DenialBridge {
     releaseInputDeck();
     _inputDeck.dispose();
     _weather.dispose();
+    _rotation.dispose();
     _inputMethodPanel.dispose();
     shellDrops.dispose();
     _context.platform.dispose();

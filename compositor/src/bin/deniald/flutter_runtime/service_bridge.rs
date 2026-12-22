@@ -82,6 +82,51 @@ impl FlutterRuntime {
         Ok(delivered)
     }
 
+    pub fn flutter_copy_selection(&self) -> Option<String> {
+        self.text_input.selected_text()
+    }
+
+    pub fn flutter_cut_selection(&mut self) -> Result<Option<String>, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let (selected, messages) = self.text_input.cut_selected();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(selected)
+    }
+
+    pub fn flutter_paste_text(&mut self, text: &str) -> Result<bool, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let messages = self.text_input.paste_text(text);
+        let delivered = !messages.is_empty();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(delivered)
+    }
+
+    pub fn flutter_select_all(&mut self) -> Result<bool, Box<dyn Error>> {
+        let engine = self
+            .host
+            .as_ref()
+            .expect("Flutter runtime is shutting down")
+            .engine();
+        let messages = self.text_input.select_all();
+        let delivered = !messages.is_empty();
+        for message in messages {
+            engine.send_platform_message(text_input::CHANNEL, message)?;
+        }
+        Ok(delivered)
+    }
+
     pub fn drain_notification_commands(
         &mut self,
     ) -> impl Iterator<Item = wire::NotificationCommand> + '_ {
@@ -822,6 +867,22 @@ impl FlutterRuntime {
             .engine()
             .send_platform_message(crate::fcitx_keyboard::STATE_CHANNEL, payload)?;
         Ok(())
+    }
+
+    /// Tells the shell which turn the rotation lock keeps back, when it
+    /// changed. The shell counts from none.
+    pub(crate) fn publish_rotation_offer(&mut self, turns: u8) -> Result<(), Box<dyn Error>> {
+        if turns != self.published_rotation_offer {
+            self.host()
+                .engine()
+                .send_platform_message(crate::orientation_sensor::OFFER_CHANNEL, &[turns])?;
+            self.published_rotation_offer = turns;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_accepted_rotation_offer(&mut self) -> Option<u8> {
+        self.accepted_rotation_offer.take()
     }
 
     pub(crate) fn publish_weather(

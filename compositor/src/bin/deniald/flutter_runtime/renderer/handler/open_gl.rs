@@ -1424,6 +1424,9 @@ impl OpenGlHandler for FlutterGlHandler {
         if texture_id == crate::flutter_runtime::cursor_scene::TEXTURE {
             return self.cursor_image_placement();
         }
+        if self.uses_native_window_texture(texture_id) {
+            return self.native_window_presentation(texture_id);
+        }
         let sources = lock(&self.external_texture_sources);
         let presentation = sources.get(&texture_id)?.presentation;
         (presentation.width > 0.0).then_some(presentation)

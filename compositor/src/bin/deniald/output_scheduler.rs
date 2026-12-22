@@ -903,6 +903,32 @@ struct OutputPipeline {
     vrr_retry_at: Option<Instant>,
     /// When KMS last showed a frame here: a presented frame or an idle refresh.
     last_scanout_at: Instant,
+    /// A gamma LUT the next flips carry (`CrtcLut`).
+    crtc_lut: CrtcLut,
+}
+
+/// A gamma LUT that changes with the flips instead of in a blocking ioctl of
+/// its own: night light's fade steps. Each flip carries the newest LUT until
+/// one that carries it reaches the screen. Never with a refresh switch: msm
+/// takes a color change with a new mode as a modeset.
+#[derive(Debug, Default)]
+struct CrtcLut {
+    /// `GAMMA_LUT` and the blob the CRTC should show.
+    wanted: Option<(smithay::reexports::drm::control::property::Handle, u64)>,
+    /// The blob the commit in flight carries.
+    in_flight: Option<u64>,
+}
+
+impl CrtcLut {
+    /// A flip reached the screen. The blob it carried, if any: `wanted` is
+    /// done when that was it.
+    fn presented(&mut self) -> Option<u64> {
+        let blob = self.in_flight.take()?;
+        if self.wanted.is_some_and(|(_, wanted)| wanted == blob) {
+            self.wanted = None;
+        }
+        Some(blob)
+    }
 }
 
 /// Summary of a `Direct` frame's overlay contract for pipeline-level bypass
@@ -1942,6 +1968,9 @@ pub(super) struct OutputScheduler {
     refresh_announced: bool,
     /// Last settled cursor-sync inputs, to skip `plane_cursors()` when idle.
     last_cursor_sync: Option<CursorSyncSignature>,
+    /// Gamma LUT blobs flips showed, for the gamma controller to let older
+    /// ones go (`take_presented_luts`).
+    presented_luts: Vec<(OutputId, u64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2301,6 +2330,7 @@ impl OutputScheduler {
                     vrr_hold: vrr_hold(scanout),
                     vrr_retry_at: None,
                     last_scanout_at: Instant::now(),
+                    crtc_lut: CrtcLut::default(),
                 })
             })
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
@@ -2398,6 +2428,7 @@ impl OutputScheduler {
             refresh_changes: Vec::new(),
             refresh_announced: false,
             last_cursor_sync: None,
+            presented_luts: Vec::new(),
         })
     }
 
@@ -3052,6 +3083,7 @@ impl OutputScheduler {
                     let owns_output_slot = scheduled.frame.owns_output_slot;
                     let render_fence = scheduled.frame.render_fence.take();
                     drop(scheduled);
+                    p.crtc_lut.in_flight = None;
                     if let Some((_, switch)) = self
                         .refresh
                         .iter_mut()
@@ -3783,6 +3815,14 @@ impl OutputScheduler {
             } else {
                 submit_lead
             };
+            let lut = pipeline.crtc_lut.wanted.filter(|_| !switching);
+            if let Some((property, blob)) = lut {
+                request = Some(request.as_ref().unwrap_or(&base).with_crtc_property(
+                    scanout.output.crtc.into(),
+                    property,
+                    blob,
+                ));
+            }
             // A cover latched before its producer finished it, or a composed
             // frame whose GPU fence has not signaled yet: pass the fence on the
             // primary plane's IN_FENCE_FD so KMS waits right up to hardware latch.
@@ -3837,6 +3877,7 @@ impl OutputScheduler {
                 if switching && let Some(switch) = switch {
                     switch.queued();
                 }
+                pipeline.crtc_lut.in_flight = lut.map(|(_, blob)| blob);
                 let mut any_overlay_updated = false;
                 let mut any_overlay_on = false;
                 for (slot, next_on) in overlay_on_next.into_iter().enumerate() {
@@ -4007,6 +4048,9 @@ impl OutputScheduler {
             };
             events.pending.remove(&completion.crtc);
             let output_id = pipeline.output_id;
+            if let Some(blob) = pipeline.crtc_lut.presented() {
+                self.presented_luts.push((output_id, blob));
+            }
             let mut switched_blanking = None;
             if let Some(mode) = self
                 .refresh
@@ -4514,6 +4558,48 @@ impl OutputScheduler {
         Ok(())
     }
 
+    /// Shows `blob` in output `output`'s `GAMMA_LUT` with its next flips.
+    /// False when the output presents nothing to carry it.
+    pub(super) fn queue_crtc_lut(
+        &mut self,
+        output: OutputId,
+        property: smithay::reexports::drm::control::property::Handle,
+        blob: u64,
+    ) -> bool {
+        let Some(pipeline) = self
+            .pipelines
+            .iter_mut()
+            .find(|pipeline| pipeline.output_id == output && !pipeline.powering_off)
+        else {
+            return false;
+        };
+        pipeline.crtc_lut.wanted = Some((property, blob));
+        true
+    }
+
+    /// The LUT blobs flips showed since the last call, per output.
+    pub(super) fn take_presented_luts(&mut self) -> Vec<(OutputId, u64)> {
+        std::mem::take(&mut self.presented_luts)
+    }
+
+    /// Whether output `output`'s flips still carry a LUT to the screen.
+    pub(super) fn crtc_lut_pending(&self, output: OutputId) -> bool {
+        self.pipelines
+            .iter()
+            .any(|pipeline| pipeline.output_id == output && pipeline.crtc_lut.wanted.is_some())
+    }
+
+    /// The LUT went in by other means: the flips stop carrying one.
+    pub(super) fn clear_crtc_lut(&mut self, output: OutputId) {
+        for pipeline in self
+            .pipelines
+            .iter_mut()
+            .filter(|pipeline| pipeline.output_id == output)
+        {
+            pipeline.crtc_lut = CrtcLut::default();
+        }
+    }
+
     /// Outputs that are on, whose frames a capture can wait for.
     pub(super) fn screen_outputs(&self) -> impl Iterator<Item = OutputId> + '_ {
         self.pipelines
@@ -4532,6 +4618,17 @@ impl OutputScheduler {
             .all(|pipeline| {
                 pipeline.scanning_cursor.serves(wants_cursor) && pipeline.scanning_direct.is_none()
             })
+    }
+
+    /// Whether `output` rests on a direct frame: its screen shows a client's
+    /// buffer, which no capture can read, and nothing newer is on its way.
+    pub(super) fn rests_on_direct_frame(&self, output: OutputId) -> bool {
+        self.pipelines.iter().any(|pipeline| {
+            pipeline.output_id == output
+                && !pipeline.powering_off
+                && pipeline.scanning_direct.is_some()
+                && !pipeline.frames.has_work()
+        })
     }
 
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
@@ -4618,6 +4715,7 @@ impl OutputScheduler {
             vrr_hold: vrr_hold(output),
             vrr_retry_at: None,
             last_scanout_at: Instant::now(),
+            crtc_lut: CrtcLut::default(),
         });
         self.last_cursor_sync = None;
         let _ = runtime;

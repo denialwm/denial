@@ -21,6 +21,10 @@ pub(super) struct ShortcutRecording {
 }
 
 impl ShortcutRecording {
+    pub(super) fn listening(&self) -> bool {
+        self.recorder.listening()
+    }
+
     /// Takes a key transition `engine` has already observed, while a
     /// recording listens or for the releases of the keys it took. True when
     /// the key goes nowhere else.

@@ -1255,6 +1255,34 @@ fn next_layout_decodes_without_a_payload() {
     assert!(bridge.pending_keyboard_commands.is_empty());
 }
 
+#[test]
+fn clipboard_selection_keyboard_commands_decode_without_a_payload() {
+    let mut bridge = bridge();
+    let cases = [
+        (fb::KeyboardCommandKind::Copy, KeyboardCommand::Copy),
+        (fb::KeyboardCommandKind::Cut, KeyboardCommand::Cut),
+        (fb::KeyboardCommandKind::Paste, KeyboardCommand::Paste),
+        (fb::KeyboardCommandKind::SelectAll, KeyboardCommand::SelectAll),
+    ];
+    for (kind, expected) in cases {
+        bridge
+            .handle(&keyboard_command(kind, None, None, 0))
+            .unwrap();
+        assert_eq!(
+            bridge.pending_keyboard_commands.pop_front().unwrap(),
+            expected
+        );
+        for (text, key, flags) in [(Some("a"), None, 0), (None, Some("a"), 0), (None, None, 1)] {
+            assert!(
+                bridge
+                    .handle(&keyboard_command(kind, text, key, flags))
+                    .is_err()
+            );
+        }
+    }
+    assert!(bridge.pending_keyboard_commands.is_empty());
+}
+
 fn keyboard_command(
     kind: fb::KeyboardCommandKind,
     text: Option<&str>,
@@ -1685,6 +1713,7 @@ fn scene_window(id: u64) -> WindowDescription {
         keyboard_inset: false,
         client_title_bar: false,
         wants_attention: false,
+        split_group_id: 0,
     }
 }
 
@@ -1917,6 +1946,8 @@ fn reset_width_shortcut_schema_decodes_and_encodes_without_changing_height_id() 
     assert_eq!(fb::ShortcutActionKind::CyclePresetWindowWidth.0, 60);
     assert_eq!(fb::ShortcutActionKind::FocusNextMonitor.0, 61);
     assert_eq!(fb::ShortcutActionKind::FocusPreviousMonitor.0, 62);
+    assert_eq!(fb::ShortcutActionKind::ScrollLayoutUp.0, 63);
+    assert_eq!(fb::ShortcutActionKind::ScrollLayoutDown.0, 64);
     let mut bridge = bridge();
     let mut builder = FlatBufferBuilder::new();
     let text = builder.create_string("Super+R");
@@ -3077,4 +3108,204 @@ fn widget_events_snapshot_deltas_and_shared_touch_flag_round_trip() {
     let decoded_layout = bridge.take_input_layout_update().unwrap();
     assert_eq!(decoded_layout.windows.len(), 1);
     assert!(decoded_layout.windows[0].shared_touch());
+}
+
+#[test]
+fn mobile_split_requests_and_divider_snapshots_round_trip() {
+    let mut bridge = bridge();
+
+    let encode_split_request = |args: fb::WindowRequestArgs<'_>, sequence: u64| {
+        let mut builder = FlatBufferBuilder::new();
+        let req = fb::WindowRequest::create(&mut builder, &args);
+        let env = fb::Envelope::create(
+            &mut builder,
+            &fb::EnvelopeArgs {
+                protocol_version: PROTOCOL_VERSION,
+                sequence,
+                request_id: 0,
+                payload_type: fb::Payload::WindowRequest,
+                payload: Some(req.as_union_value()),
+            },
+        );
+        fb::finish_envelope_buffer(&mut builder, env);
+        builder.finished_data().to_vec()
+    };
+
+    // JoinSplitGroup decodes window_id, target_window_id, and direction flags.
+    let join_msg = encode_split_request(
+        fb::WindowRequestArgs {
+            kind: fb::WindowRequestKind::JoinSplitGroup,
+            window_id: 11,
+            target_window_id: 22,
+            flags: 2,
+            ..Default::default()
+        },
+        10,
+    );
+    bridge.handle(&join_msg).unwrap();
+    assert_eq!(
+        bridge.drain_window_commands().collect::<Vec<_>>(),
+        vec![WindowCommand::JoinSplitGroup {
+            window_id: 11,
+            target_window_id: 22,
+            direction: Some(denial_window_layout::LayoutDirection::Right),
+        }]
+    );
+
+    // Self-join is rejected.
+    let bad_join = encode_split_request(
+        fb::WindowRequestArgs {
+            kind: fb::WindowRequestKind::JoinSplitGroup,
+            window_id: 11,
+            target_window_id: 11,
+            ..Default::default()
+        },
+        11,
+    );
+    assert!(bridge.handle(&bad_join).is_err());
+
+    // LeaveSplitGroup decodes window_id.
+    let leave_msg = encode_split_request(
+        fb::WindowRequestArgs {
+            kind: fb::WindowRequestKind::LeaveSplitGroup,
+            window_id: 11,
+            ..Default::default()
+        },
+        12,
+    );
+    bridge.handle(&leave_msg).unwrap();
+    assert_eq!(
+        bridge.drain_window_commands().collect::<Vec<_>>(),
+        vec![WindowCommand::LeaveSplitGroup { window_id: 11 }]
+    );
+
+    // ResizeSplitDivider decodes group_id, path, and ratio.
+    let resize_msg = encode_split_request(
+        fb::WindowRequestArgs {
+            kind: fb::WindowRequestKind::ResizeSplitDivider,
+            split_group_id: 3,
+            split_path: 0,
+            split_ratio: 0.625,
+            ..Default::default()
+        },
+        13,
+    );
+    bridge.handle(&resize_msg).unwrap();
+    assert_eq!(
+        bridge.drain_window_commands().collect::<Vec<_>>(),
+        vec![WindowCommand::ResizeSplitDivider {
+            group_id: 3,
+            path: 0,
+            ratio: 0.625,
+        }]
+    );
+
+    // Out-of-range divider ratio is rejected.
+    let bad_resize = encode_split_request(
+        fb::WindowRequestArgs {
+            kind: fb::WindowRequestKind::ResizeSplitDivider,
+            split_group_id: 3,
+            split_path: 0,
+            split_ratio: 1.5,
+            ..Default::default()
+        },
+        14,
+    );
+    assert!(bridge.handle(&bad_resize).is_err());
+
+    // Snapshot encodes split_group_id and split_dividers and omits unchanged dividers on delta.
+    let mut win_a = scene_window(11);
+    win_a.split_group_id = 3;
+    let mut win_b = scene_window(22);
+    win_b.split_group_id = 3;
+    let divider = SplitDividerDescription {
+        group_id: 3,
+        path: 0,
+        axis: 1,
+        ratio: 0.5,
+        rect: WindowGeometry {
+            x: 8.0,
+            y: 620.0,
+            width: 396.0,
+            height: 12.0,
+        },
+        bounds: WindowGeometry {
+            x: 8.0,
+            y: 56.0,
+            width: 396.0,
+            height: 1140.0,
+        },
+        first_window_id: 11,
+        second_window_id: 22,
+    };
+    let empty_restored = BTreeSet::new();
+    let first = bridge
+        .update_windows_widgets_and_dividers(
+            1,
+            vec![win_a.clone(), win_b.clone()],
+            vec![],
+            vec![divider.clone()],
+            &empty_restored,
+        )
+        .unwrap()
+        .0
+        .unwrap()
+        .to_vec();
+    let first_snap = fb::root_as_envelope(&first)
+        .unwrap()
+        .payload_as_window_snapshot()
+        .unwrap();
+    assert!(first_snap.split_dividers_included());
+    assert_eq!(first_snap.windows().unwrap().get(0).split_group_id(), 3);
+    let encoded_dividers = first_snap.split_dividers().unwrap();
+    assert_eq!(encoded_dividers.len(), 1);
+    let encoded_divider = encoded_dividers.get(0);
+    assert_eq!(encoded_divider.group_id(), 3);
+    assert_eq!(encoded_divider.axis(), 1);
+    assert!((encoded_divider.ratio() - 0.5).abs() < 1e-9);
+    assert_eq!(encoded_divider.first_window_id(), 11);
+    assert_eq!(encoded_divider.second_window_id(), 22);
+
+    // Delta snapshot skips unchanged dividers.
+    bridge.window_deltas = true;
+    let mut win_a_moved = win_a.clone();
+    win_a_moved.title = "Updated".into();
+    let delta_msg = bridge
+        .update_windows_widgets_and_dividers(
+            2,
+            vec![win_a_moved.clone(), win_b.clone()],
+            vec![],
+            vec![divider.clone()],
+            &empty_restored,
+        )
+        .unwrap()
+        .0
+        .unwrap()
+        .to_vec();
+    let delta_snap = fb::root_as_envelope(&delta_msg)
+        .unwrap()
+        .payload_as_window_snapshot()
+        .unwrap();
+    assert!(!delta_snap.split_dividers_included());
+    assert!(delta_snap.split_dividers().is_none());
+
+    // Clearing dividers marks split_dividers_included = true with empty vector.
+    let cleared_msg = bridge
+        .update_windows_widgets_and_dividers(
+            3,
+            vec![win_a_moved, win_b],
+            vec![],
+            vec![],
+            &empty_restored,
+        )
+        .unwrap()
+        .0
+        .unwrap()
+        .to_vec();
+    let cleared_snap = fb::root_as_envelope(&cleared_msg)
+        .unwrap()
+        .payload_as_window_snapshot()
+        .unwrap();
+    assert!(cleared_snap.split_dividers_included());
+    assert_eq!(cleared_snap.split_dividers().unwrap().len(), 0);
 }

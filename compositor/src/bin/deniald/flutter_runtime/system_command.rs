@@ -74,6 +74,8 @@ const APPLICATION_ENVIRONMENT_REMOVALS: &[&str] = &[
     "SYSTEMD_EXEC_PID",
     "DENIAL_NO_RT",
     "DENIAL_NO_VULKAN",
+    "DENIAL_GPU_CACHE_DIR",
+    "DENIAL_INTERNAL_MESA_SHADER_CACHE",
     "DENIAL_LAUNCH_REQUEST_ID",
     "DENIA_LAUNCH_REQUEST_ID",
     "DENIAL_SOCKET",
@@ -769,11 +771,15 @@ fn launch_application(
         .desktop_file_id
         .unwrap_or(&launch.arguments[0])
         .to_owned();
+    let strip_internal_mesa_shader_cache =
+        std::env::var_os("DENIAL_INTERNAL_MESA_SHADER_CACHE")
+            .is_some_and(|value| !value.is_empty() && value != "0");
     let mut command = application_command(
         launch,
         session,
         std::env::var_os("QT_QPA_PLATFORMTHEME").as_deref(),
         discovered_xmodifiers.as_deref().map(OsStr::new),
+        strip_internal_mesa_shader_cache,
     );
     let child = command.spawn().map_err(DispatchError::Spawn)?;
     let pid = child.id();
@@ -889,6 +895,7 @@ mod startup_launch_tests {
             &session,
             None,
             None,
+            false,
         );
         let output = command.stdout(Stdio::piped()).output();
         // SAFETY: restores this thread's own mask saved above.
@@ -932,6 +939,7 @@ mod startup_launch_tests {
             &session,
             None,
             None,
+            false,
         );
         let child = match command.stdout(Stdio::piped()).spawn() {
             Ok(child) => child,
@@ -954,6 +962,48 @@ mod startup_launch_tests {
         assert_eq!(fields[3], pid, "session");
         assert_eq!(fields[4], "0", "controlling terminal");
     }
+
+    #[test]
+    fn application_command_strips_denial_gpu_cache_and_internal_mesa_cache_only() {
+        let arguments = [String::from("true")];
+        let session = SessionEnvironment {
+            wayland_display: OsStr::new("wayland-test"),
+            x11_display: None,
+            output_control_socket: None,
+            cursor_size: 24,
+            application: Default::default(),
+        };
+        let launch = ApplicationLaunch {
+            arguments: &arguments,
+            desktop_file_id: None,
+            launch_request_id: None,
+            activation_token: None,
+        };
+
+        let internal = application_command(
+            ApplicationLaunch { ..launch },
+            &session,
+            None,
+            None,
+            true,
+        );
+        let internal_envs = internal
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
+            .collect::<Vec<_>>();
+        assert!(internal_envs.contains(&(OsString::from("DENIAL_GPU_CACHE_DIR"), None)));
+        assert!(internal_envs.contains(&(OsString::from("DENIAL_INTERNAL_MESA_SHADER_CACHE"), None)));
+        assert!(internal_envs.contains(&(OsString::from("MESA_SHADER_CACHE_DIR"), None)));
+
+        let explicit = application_command(launch, &session, None, None, false);
+        let explicit_envs = explicit
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
+            .collect::<Vec<_>>();
+        assert!(explicit_envs.contains(&(OsString::from("DENIAL_GPU_CACHE_DIR"), None)));
+        assert!(explicit_envs.contains(&(OsString::from("DENIAL_INTERNAL_MESA_SHADER_CACHE"), None)));
+        assert!(!explicit_envs.iter().any(|(key, _)| key == "MESA_SHADER_CACHE_DIR"));
+    }
 }
 
 fn application_command(
@@ -961,6 +1011,7 @@ fn application_command(
     session: &SessionEnvironment<'_>,
     qt_platform_theme: Option<&OsStr>,
     discovered_xmodifiers: Option<&OsStr>,
+    strip_internal_mesa_shader_cache: bool,
 ) -> Command {
     let ApplicationLaunch {
         arguments,
@@ -999,6 +1050,12 @@ fn application_command(
         .stderr(Stdio::null());
     for variable in APPLICATION_ENVIRONMENT_REMOVALS {
         command.env_remove(variable);
+    }
+    if strip_internal_mesa_shader_cache {
+        // denial-session redirected Mesa's shader cache to an unencrypted
+        // compositor cache directory for deniald. Keep launched user apps on
+        // their own encrypted $HOME/.cache after unlock.
+        command.env_remove("MESA_SHADER_CACHE_DIR");
     }
     if let Some(display) = x11_display {
         command.env("DISPLAY", display);

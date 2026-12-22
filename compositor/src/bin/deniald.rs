@@ -74,6 +74,8 @@ mod local_windows;
 use denial_platform::loop_wake;
 #[path = "deniald/native_shortcut.rs"]
 mod native_shortcut;
+#[path = "deniald/night_light.rs"]
+mod night_light;
 #[path = "deniald/notification_server.rs"]
 mod notification_server;
 #[path = "deniald/options.rs"]
@@ -260,9 +262,9 @@ use output_control::{
     ShellControlCommand, SystemControlCommand, SystemControlWaitKind,
 };
 use output_topology::{
-    ConfiguredOutputs, ConnectedConnector, RuntimeOutputConfiguration, configured_outputs,
-    connected_outputs, scan_connected_connectors, stage_output_vrr, topology_for_outputs,
-    update_topology_for_outputs,
+    ConfiguredOutputs, ConnectedConnector, ConnectorScanner, RuntimeOutputConfiguration,
+    configured_outputs, connected_outputs, scan_connected_connectors, stage_output_vrr,
+    topology_for_outputs, update_topology_for_outputs,
 };
 use output_topology::{
     configuration_from_output_request, output_control_state, output_request_changes_only_transforms,

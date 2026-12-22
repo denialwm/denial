@@ -376,9 +376,10 @@ fn layer_damage_shows_where_the_layer_is_drawn_in_the_window() {
     let plan = firefox_plan();
     let root = &plan.layers[0];
     // Buffer pixels at scale 2, half a logical pixel wider on each side.
-    let damage = plan
+    let (damage, strip) = plan
         .window_damage(root, Some([126.0, 123.0, 200.0, 100.0]))
         .unwrap();
+    assert_eq!(strip, None);
     let expected = [36.5 / 1678.0, 38.0 / 1130.0, 101.0 / 1678.0, 51.0 / 1130.0];
     for (actual, expected) in damage.into_iter().zip(expected) {
         assert!((actual - expected).abs() < 1e-9, "{damage:?} != {expected:?}");
@@ -388,8 +389,54 @@ fn layer_damage_shows_where_the_layer_is_drawn_in_the_window() {
     // A layer changed whole changes where it shows.
     assert_eq!(
         plan.window_damage(&plan.layers[1], None),
-        Some([0.0, 0.0, 1.0, 1.0])
+        Some(([0.0, 0.0, 1.0, 1.0], None))
     );
+}
+
+#[test]
+fn mobile_inset_plan_projects_content_below_status_strip() {
+    let content = ClientRect::new(24.0, 24.0, 610.0, 1308.0).unwrap();
+    let frame = ClientRect::new(24.0, -24.0, 610.0, 1356.0).unwrap();
+    let plan = NativeWindowPlan::new_with_inset(
+        7,
+        frame,
+        Some(content),
+        2.0,
+        &[
+            surface(1, content, [1220, 2616]),
+            surface(2, content, [1220, 2617]),
+        ],
+    )
+    .unwrap();
+    assert_eq!((plan.width, plan.height), (1220, 2616));
+    assert_eq!(plan.presented_dimensions(), (1220, 2712, 1220.0, 2712.0));
+    let presentation = plan.presentation.expect("mobile inset presentation");
+    assert_eq!(presentation.width, 1220.0);
+    assert_eq!(presentation.height, 2712.0);
+    assert_eq!(presentation.source, [0.0, 0.0, 1220.0, 2616.0]);
+    assert_eq!(presentation.destination, [0.0, 96.0, 1220.0, 2616.0]);
+    assert_eq!(presentation.background, [0.0, 0.0, 1220.0, 96.0]);
+
+    let adapted = plan.presentation_for_buffer([1220, 2617]).unwrap();
+    assert_eq!(adapted.source, [0.0, 0.0, 1220.0, 2617.0]);
+
+    // Damage in the middle of the page maps into the content destination without
+    // dirtying the status strip.
+    let (mid, mid_strip) = plan
+        .window_damage(&plan.layers[1], Some([100.0, 500.0, 200.0, 100.0]))
+        .unwrap();
+    assert_eq!(mid_strip, None);
+    assert!(mid[1] > 96.0 / 2712.0);
+
+    // Damage touching the top-left sample texel also dirties the status strip.
+    let (_, top_strip) = plan
+        .window_damage(&plan.layers[1], Some([0.0, 0.0, 40.0, 40.0]))
+        .unwrap();
+    let strip = top_strip.expect("top-left damage invalidates backing strip");
+    assert!((strip[0] - 0.0).abs() < 1e-9);
+    assert!((strip[1] - 0.0).abs() < 1e-9);
+    assert!((strip[2] - 1.0).abs() < 1e-9);
+    assert!((strip[3] - 96.0 / 2712.0).abs() < 1e-9);
 }
 
 #[test]

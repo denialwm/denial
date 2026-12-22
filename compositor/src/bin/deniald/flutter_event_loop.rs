@@ -306,7 +306,7 @@ struct Session<'a, 'event_loop> {
     swapchain: &'a mut RenderSwapchains,
     scanouts: &'a mut Vec<Scanout>,
     restore_state: &'a mut RestoreState,
-    drm_scanner: &'a mut DrmScanner<SimpleCrtcMapper>,
+    drm_scanner: &'a mut ConnectorScanner,
     allocator: &'a mut GbmAllocator<DrmDeviceFd>,
     scanout_allocator: &'a mut ScanoutAllocator,
     topology: &'a mut TopologyManager,
@@ -334,6 +334,9 @@ struct Session<'a, 'event_loop> {
     pending_output_confirmation_success: VecDeque<PendingOutputConfirmation>,
     active_output_confirmation: Option<ActiveOutputConfirmation>,
     pending_sensor_rotation: OutputTransform,
+    /// The turn the user took while rotation is locked, until the lock holds it.
+    taken_rotation: Option<OutputTransform>,
+    turn_frame: orientation_sensor::TurnFrame,
     sensors: services::Sensors,
     outputs_disconnected: bool,
     deadline: Option<Instant>,
@@ -506,9 +509,13 @@ impl Session<'_, '_> {
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
         timeout = events.wake_orientation.limit_dispatch_timeout(now, timeout);
+        timeout = self.turn_frame.limit_dispatch_timeout(now, timeout);
         timeout = self.heap_trim.limit_dispatch_timeout(now, timeout);
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
+        }
+        if let Some(wake_deadline) = events.frontend().resize_wake_deadline() {
+            timeout = timeout.min(wake_deadline.saturating_duration_since(now));
         }
         if let Some(expiry) = events
             .control
@@ -582,6 +589,7 @@ impl Session<'_, '_> {
                     || ui_development_due
                     || interactive_service_work_pending(&self.events, iteration_now),
             );
+            self.events.update_sleep_hold();
             let background_maintenance_due = self.background.maintenance.turn(
                 iteration_now,
                 self.events
@@ -599,6 +607,7 @@ impl Session<'_, '_> {
             if self.acknowledge_render_events()? {
                 continue;
             }
+            self.synchronize_rotation_offer()?;
             self.apply_pending_sensor_orientation(iteration_now)?;
             self.events.fingerprint.synchronize_sensor_transform(
                 self.events.authentication.as_deref(),
@@ -606,6 +615,7 @@ impl Session<'_, '_> {
             );
             self.synchronize_sensors();
             self.apply_pending_lid_position();
+            self.apply_phone_screen_setting();
             self.expire_output_confirmation(iteration_now);
             let current_output_snapshot = self.publish_output_control_updates()?;
             if let Some(reason) = self.events.lifecycle.shutdown_reason() {
@@ -722,6 +732,9 @@ impl Session<'_, '_> {
                     }
                 }
             }
+            self.events
+                .frontend_mut()
+                .synchronize_headset_leases(self.drm, self.drm_scanner.headsets());
             if self.events.output_control_dirty {
                 continue;
             }
@@ -812,6 +825,7 @@ impl Session<'_, '_> {
                 &self.events,
                 &cursor_demand,
             );
+            self.compose_for_waiting_captures();
             frames::collect_flutter_output_damage_tracked(
                 self.flutter,
                 &mut self.frame_scheduler,
@@ -871,6 +885,12 @@ impl Session<'_, '_> {
             {
                 frontend.release_idle_capture_snapshots(self.renderer, background_started)?;
             }
+            if frontend
+                .resize_wake_deadline()
+                .is_some_and(|deadline| background_started >= deadline)
+            {
+                frontend.expire_resize_wakes(background_started);
+            }
 
             if self.begin_pending_screenshot_selection()? {
                 continue;
@@ -910,6 +930,7 @@ impl Session<'_, '_> {
                 .map(|confirmation| confirmation.deadline)
                 .into_iter()
                 .chain(self.flutter_launcher.ui_development_deadline(now))
+                .chain(self.events.night_light.deadline(now))
             {
                 dispatch_timeout = dispatch_timeout.min(deadline.saturating_duration_since(now));
             }
@@ -1089,7 +1110,7 @@ pub(super) struct FlutterEventLoopContext<'a, 'event_loop> {
     pub(super) swapchain: &'a mut RenderSwapchains,
     pub(super) scanouts: &'a mut Vec<Scanout>,
     pub(super) restore_state: &'a mut RestoreState,
-    pub(super) drm_scanner: &'a mut DrmScanner<SimpleCrtcMapper>,
+    pub(super) drm_scanner: &'a mut ConnectorScanner,
     pub(super) allocator: &'a mut GbmAllocator<DrmDeviceFd>,
     pub(super) scanout_allocator: &'a mut ScanoutAllocator,
     pub(super) topology: &'a mut TopologyManager,
@@ -1296,6 +1317,8 @@ pub(super) fn run_flutter_event_loop(
         pending_output_confirmation_success: VecDeque::new(),
         active_output_confirmation: None,
         pending_sensor_rotation,
+        taken_rotation: None,
+        turn_frame: orientation_sensor::TurnFrame::default(),
         sensors,
         outputs_disconnected: false,
         deadline,

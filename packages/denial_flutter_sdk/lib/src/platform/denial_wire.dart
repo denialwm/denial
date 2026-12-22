@@ -18,6 +18,7 @@ import '../models/keyboard_configuration.dart';
 import '../models/shortcut_configuration.dart';
 import '../models/system_tray_item.dart' as tray_model;
 import '../models/denial_pet.dart';
+import '../models/denial_split_divider.dart';
 import '../models/denial_widget.dart';
 import '../models/denial_window.dart';
 import '../models/denial_window_event.dart';
@@ -41,6 +42,7 @@ const int denialWireMaxLocalAppIdBytes = 256;
 const int denialWireMaxLocalWindowTitleBytes = 1024;
 const int denialWireMaxSettingsDocumentBytes = 256 * 1024;
 const int denialWireMaxWidgets = 256;
+const int denialWireMaxSplitDividers = 512;
 const int denialWireMaxWidgetSizes = 16;
 const int denialWireMaxWidgetGestureRegions = 64;
 const int denialWireMaxWidgetIdBytes = 128;
@@ -108,6 +110,8 @@ class DenialWireCodec {
   Map<int, DenialWindow>? _publishedWindows;
   List<DenialWindow>? _publishedWindowList;
   List<DenialWidget> _publishedWidgets = const <DenialWidget>[];
+  List<DenialSplitDivider> _publishedSplitDividers =
+      const <DenialSplitDivider>[];
   int _lastWindowSequence = 0;
   int _nextSequence = 1;
   int _lastPlacementSequence = 0;
@@ -635,6 +639,10 @@ class DenialWireCodec {
     Rect? placeShare,
     DenialWindowFrameMargins? frameMargins,
     DenialWindowFrameMargins? maximizedFrameMargins,
+    int targetWindowId = 0,
+    int splitGroupId = 0,
+    int splitPath = 0,
+    double splitRatio = 0.5,
   }) {
     return _encodeEnvelope(
       generated.PayloadTypeId.WindowRequest,
@@ -658,8 +666,58 @@ class DenialWireCodec {
         maximizedFrameMargins: maximizedFrameMargins == null
             ? null
             : _insetsBuilder(maximizedFrameMargins),
+        targetWindowId: targetWindowId,
+        splitGroupId: splitGroupId,
+        splitPath: splitPath,
+        splitRatio: splitRatio,
       ),
       requestId: requestId,
+    );
+  }
+
+  Uint8List? encodeJoinSplitGroup({
+    required int windowId,
+    required int targetWindowId,
+    DenialSplitDirection? direction,
+  }) {
+    if (windowId <= 0 || targetWindowId <= 0 || windowId == targetWindowId) {
+      return null;
+    }
+    return encodeWindowRequest(
+      generated.WindowRequestKind.JoinSplitGroup,
+      windowId: windowId,
+      targetWindowId: targetWindowId,
+      flags: direction?.wireFlags ?? 0,
+    );
+  }
+
+  Uint8List? encodeLeaveSplitGroup(int windowId) {
+    if (windowId <= 0) {
+      return null;
+    }
+    return encodeWindowRequest(
+      generated.WindowRequestKind.LeaveSplitGroup,
+      windowId: windowId,
+    );
+  }
+
+  Uint8List? encodeResizeSplitDivider({
+    required int groupId,
+    required int path,
+    required double ratio,
+  }) {
+    if (groupId <= 0 ||
+        path < 0 ||
+        !ratio.isFinite ||
+        ratio <= 0.0 ||
+        ratio >= 1.0) {
+      return null;
+    }
+    return encodeWindowRequest(
+      generated.WindowRequestKind.ResizeSplitDivider,
+      splitGroupId: groupId,
+      splitPath: path,
+      splitRatio: ratio,
     );
   }
 
@@ -1031,6 +1089,42 @@ class DenialWireCodec {
       generated.PayloadTypeId.KeyboardCommand,
       generated.KeyboardCommandObjectBuilder(
         kind: generated.KeyboardCommandKind.NextLayout,
+      ),
+    );
+  }
+
+  Uint8List encodeKeyboardCopy() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.Copy,
+      ),
+    );
+  }
+
+  Uint8List encodeKeyboardCut() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.Cut,
+      ),
+    );
+  }
+
+  Uint8List encodeKeyboardPaste() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.Paste,
+      ),
+    );
+  }
+
+  Uint8List encodeKeyboardSelectAll() {
+    return _encodeEnvelope(
+      generated.PayloadTypeId.KeyboardCommand,
+      generated.KeyboardCommandObjectBuilder(
+        kind: generated.KeyboardCommandKind.SelectAll,
       ),
     );
   }
@@ -2233,6 +2327,7 @@ class DenialWireCodec {
         geometryHeight: window.geometryHeight,
         monitorId: window.monitorId,
         workspaceId: window.workspaceId,
+        splitGroupId: window.splitGroupId,
         transientParentObjectId: transientParentId == 0
             ? null
             : transientParentId,
@@ -2427,6 +2522,85 @@ class DenialWireCodec {
       );
     }
     return _publishedWidgets = List<DenialWidget>.unmodifiable(decoded);
+  }
+
+  List<DenialSplitDivider>? decodeSplitDividers(
+    generated.WindowSnapshot snapshot, {
+    int sequence = 0,
+  }) {
+    if (sequence > 0 && sequence < _lastWindowSequence) {
+      return _publishedSplitDividers;
+    }
+    if (!snapshot.splitDividersIncluded) {
+      return _publishedSplitDividers;
+    }
+    final source = snapshot.splitDividers ?? const <generated.SplitDivider>[];
+    if (source.length > denialWireMaxSplitDividers) {
+      rejectedStructuredMessages += 1;
+      return null;
+    }
+    final decoded = <DenialSplitDivider>[];
+    for (final divider in source) {
+      final rawRect = divider.rect;
+      final rawBounds = divider.bounds;
+      if (divider.groupId <= 0 ||
+          divider.path < 0 ||
+          (divider.axis != 0 && divider.axis != 1) ||
+          !divider.ratio.isFinite ||
+          divider.ratio <= 0.0 ||
+          divider.ratio >= 1.0 ||
+          divider.firstWindowId <= 0 ||
+          divider.secondWindowId <= 0 ||
+          rawRect == null ||
+          rawBounds == null) {
+        rejectedStructuredMessages += 1;
+        return null;
+      }
+      final rect = Rect.fromLTWH(
+        rawRect.x,
+        rawRect.y,
+        rawRect.width,
+        rawRect.height,
+      );
+      final bounds = Rect.fromLTWH(
+        rawBounds.x,
+        rawBounds.y,
+        rawBounds.width,
+        rawBounds.height,
+      );
+      if (!rect.left.isFinite ||
+          !rect.top.isFinite ||
+          !rect.width.isFinite ||
+          !rect.height.isFinite ||
+          rect.width <= 0.0 ||
+          rect.height <= 0.0 ||
+          !bounds.left.isFinite ||
+          !bounds.top.isFinite ||
+          !bounds.width.isFinite ||
+          !bounds.height.isFinite ||
+          bounds.width <= 0.0 ||
+          bounds.height <= 0.0) {
+        rejectedStructuredMessages += 1;
+        return null;
+      }
+      decoded.add(
+        DenialSplitDivider(
+          groupId: divider.groupId,
+          path: divider.path,
+          axis: divider.axis == 0
+              ? DenialSplitAxis.horizontal
+              : DenialSplitAxis.vertical,
+          ratio: divider.ratio,
+          rect: rect,
+          bounds: bounds,
+          firstWindowId: divider.firstWindowId,
+          secondWindowId: divider.secondWindowId,
+        ),
+      );
+    }
+    return _publishedSplitDividers = List<DenialSplitDivider>.unmodifiable(
+      decoded,
+    );
   }
 
   DenialWidgetEvent? decodeWidgetEvent(generated.WidgetEvent event) {

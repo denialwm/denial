@@ -10,6 +10,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,6 +19,7 @@ import '../../state/input_deck.dart';
 import 'input_deck_keyboard.dart';
 import 'input_deck_surface.dart';
 import 'input_deck_touchpad.dart';
+import 'input_deck_typing.dart';
 
 class InputDeckLayer extends ConsumerWidget {
   const InputDeckLayer({super.key});
@@ -70,8 +72,29 @@ class _InputDeckPanelState extends ConsumerState<_InputDeckPanel> {
   static const _headerHeight = 40.0;
   static const _headerGap = 14.0;
   static const _touchpadGap = 18.0;
+  static const _padding = EdgeInsets.fromLTRB(20, 16, 20, 20);
 
+  final _typing = InputDeckTyping();
   late DenialBridge _bridge;
+  List<Rect> _palmRests = const [];
+
+  /// Tells the compositor where nothing can be touched below the keyboard:
+  /// on both sides of the touchpad, and under it when it is not full height.
+  void _publishPalmRests(Size panel, Rect touchpad, double keyboardBottom) {
+    final areas = [
+      Rect.fromLTRB(0, keyboardBottom, touchpad.left, panel.height),
+      Rect.fromLTRB(touchpad.right, keyboardBottom, panel.width, panel.height),
+      Rect.fromLTRB(
+        touchpad.left,
+        touchpad.bottom,
+        touchpad.right,
+        panel.height,
+      ),
+    ];
+    if (listEquals(areas, _palmRests)) return;
+    _palmRests = areas;
+    _bridge.setInputDeckPalmRests(areas);
+  }
 
   @override
   void initState() {
@@ -106,7 +129,7 @@ class _InputDeckPanelState extends ConsumerState<_InputDeckPanel> {
           removeBottom: true,
           child: BackdropGroup(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+              padding: _padding,
               child: LayoutBuilder(
                 builder: (context, constraints) {
                   final available = math.max(
@@ -120,6 +143,23 @@ class _InputDeckPanelState extends ConsumerState<_InputDeckPanel> {
                   final width = math.min(
                     constraints.maxWidth,
                     InputDeckKeyboard.maximumWidth(keyboardHeight),
+                  );
+                  final keyboardBottom =
+                      _padding.top +
+                      _headerHeight +
+                      _headerGap +
+                      keyboardHeight;
+                  final touchpadWidth = width * settings.touchpadWidth;
+                  _publishPalmRests(
+                    _padding.inflateSize(constraints.biggest),
+                    Rect.fromLTWH(
+                      _padding.left +
+                          (constraints.maxWidth - touchpadWidth) / 2,
+                      keyboardBottom + _touchpadGap,
+                      touchpadWidth,
+                      (available - keyboardHeight) * settings.touchpadHeight,
+                    ),
+                    keyboardBottom,
                   );
                   return Column(
                     children: [
@@ -136,19 +176,23 @@ class _InputDeckPanelState extends ConsumerState<_InputDeckPanel> {
                       SizedBox(
                         width: width,
                         height: keyboardHeight,
-                        child: InputDeckKeyboard(bridge: _bridge),
+                        child: InputDeckKeyboard(
+                          bridge: _bridge,
+                          onTyped: _typing.typed,
+                        ),
                       ),
                       const SizedBox(height: _touchpadGap),
                       Expanded(
                         child: Align(
                           alignment: Alignment.topCenter,
                           child: SizedBox(
-                            width: width * settings.touchpadWidth,
+                            width: touchpadWidth,
                             child: FractionallySizedBox(
                               heightFactor: settings.touchpadHeight,
                               child: InputDeckTouchpad(
                                 bridge: _bridge,
                                 settings: settings,
+                                typing: _typing,
                               ),
                             ),
                           ),

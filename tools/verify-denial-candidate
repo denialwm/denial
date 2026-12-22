@@ -176,6 +176,9 @@ for package in "${packages[@]}"; do
       grep -Fxq \
         'provides = denial-flutter-engine-abi=3.50.3.denial1' \
         <<<"$package_info"
+      grep -Fxq \
+        "provides = denial-flutter-dart=$(tools/read-denial-flutter-dart)" \
+        <<<"$package_info"
       bsdtar -tf "$package" \
         | grep -Fxq \
           usr/lib/denial/flutter/lib/libflutter_engine.so
@@ -384,6 +387,9 @@ for package in "${apk_packages[@]}"; do
         "denial-flutter-engine-${apk_version}-r${PACKAGE_RELEASE}.apk"
       grep -Fxq \
         'provides = denial-flutter-engine-abi-3.50.3.denial1' \
+        <<<"$package_info"
+      grep -Fxq \
+        "provides = denial-flutter-dart=$(tools/read-denial-flutter-dart)" \
         <<<"$package_info"
       ;;
     denial-plugin-manager)

@@ -1574,6 +1574,45 @@ impl WaylandFrontend {
         target_offset
     }
 
+    fn wayland_surface_origin_global(&self, surface: &WlSurface) -> Option<Point<i32, Logical>> {
+        let (root, root_origin) = match self.owning_toplevel_surface(surface) {
+            Some(root) => {
+                let window = self.window_for_root_surface(&root)?;
+                let origin = saturating_point_sub(
+                    self.window_geometry_target(&window).loc,
+                    window.geometry().loc,
+                );
+                (root, origin)
+            }
+            // An editor in a layer surface, such as a launcher.
+            None => self.layer_surface_origin(surface)?,
+        };
+        let surface_offset = self.surface_tree_offset(&root, surface)?;
+        Some(saturating_point_add(root_origin, surface_offset))
+    }
+
+    pub(super) fn wayland_selection_rectangle_flutter(&self) -> Option<[i32; 4]> {
+        let (surface, rect) = self.text_input.wayland_cursor_rectangle()?;
+        let origin = self.wayland_surface_origin_global(&surface)?;
+        let global = saturating_point_add(origin, rect.loc);
+        let atlas_x = self
+            .atlas_origin
+            .x
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        let atlas_y = self
+            .atlas_origin
+            .y
+            .round()
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        Some([
+            global.x.saturating_sub(atlas_x),
+            global.y.saturating_sub(atlas_y),
+            rect.size.w,
+            rect.size.h,
+        ])
+    }
+
     pub(super) fn input_method_editor_rectangle_global(&self) -> Option<Rectangle<i32, Logical>> {
         let editor = self.input_method.active_editor()?;
         let rectangle = editor.cursor_rectangle.unwrap_or_default();
@@ -1589,20 +1628,7 @@ impl WaylandFrontend {
                     .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
             )),
             EditorEndpoint::Wayland { surface, .. } => {
-                let (root, root_origin) = match self.owning_toplevel_surface(&surface) {
-                    Some(root) => {
-                        let window = self.window_for_root_surface(&root)?;
-                        let origin = saturating_point_sub(
-                            self.window_geometry_target(&window).loc,
-                            window.geometry().loc,
-                        );
-                        (root, origin)
-                    }
-                    // An editor in a layer surface, such as a launcher.
-                    None => self.layer_surface_origin(&surface)?,
-                };
-                let surface_offset = self.surface_tree_offset(&root, &surface)?;
-                saturating_point_add(root_origin, surface_offset)
+                self.wayland_surface_origin_global(&surface)?
             }
         };
         Some(Rectangle::new(
@@ -1670,6 +1696,7 @@ impl WaylandFrontend {
         (
             Vec<WindowDescription>,
             Vec<crate::wire::WidgetDescription>,
+            Vec<crate::wire::SplitDividerDescription>,
             Vec<ExternalTextureFrame>,
         ),
         Box<dyn Error>,
@@ -1749,6 +1776,19 @@ impl WaylandFrontend {
                     windows.push(previous.clone());
                 }
                 windows[window_count].minimized = self.surface_is_minimized(&surface.id());
+                let split_group_id = self.mobile_split_group_id_for_surface(&surface.id());
+                windows[window_count].split_group_id = split_group_id;
+                if split_group_id != 0 {
+                    let geometry = self.window_geometry_target(window);
+                    if geometry.size.w > 0 && geometry.size.h > 0 {
+                        windows[window_count].geometry_x =
+                            f64::from(geometry.loc.x) - self.atlas_origin.x;
+                        windows[window_count].geometry_y =
+                            f64::from(geometry.loc.y) - self.atlas_origin.y;
+                        windows[window_count].geometry_width = f64::from(geometry.size.w);
+                        windows[window_count].geometry_height = f64::from(geometry.size.h);
+                    }
+                }
                 window_count += 1;
                 continue;
             }
@@ -1860,6 +1900,64 @@ impl WaylandFrontend {
                 texture.hidden = !expects_sample;
             }
 
+            let window_opacity = protocol_facts.opacity;
+            let tree_opacity_class = if layers.len() > 1
+                && window_opacity == 1.0
+                && content.size.w > 0
+                && content.size.h > 0
+            {
+                let mut combined_opaque = Vec::new();
+                for layer in &layers {
+                    if layer.popup_root_surface_id != 0
+                        || layer.texture_id == 0
+                        || layer.opacity != 1.0
+                    {
+                        continue;
+                    }
+                    let left = layer.surface_x.ceil() as i32;
+                    let top = layer.surface_y.ceil() as i32;
+                    let right = (layer.surface_x + layer.surface_width).floor() as i32;
+                    let bottom = (layer.surface_y + layer.surface_height).floor() as i32;
+                    if right <= left || bottom <= top {
+                        continue;
+                    }
+                    let layer_rect = Rectangle::new(
+                        (left, top).into(),
+                        (right.saturating_sub(left), bottom.saturating_sub(top)).into(),
+                    );
+                    if layer.opaque {
+                        combined_opaque.push(layer_rect);
+                        continue;
+                    }
+                    let origin = Point::from((
+                        layer.surface_x.round() as i32,
+                        layer.surface_y.round() as i32,
+                    ));
+                    if let Some(child_surface) = self.surfaces_by_id.get(&layer.surface_id) {
+                        with_renderer_surface_state(child_surface, |state| {
+                            if let Some(regions) = state.opaque_regions() {
+                                for rect in regions {
+                                    let translated = Rectangle::new(
+                                        saturating_point_add(origin, rect.loc),
+                                        rect.size,
+                                    );
+                                    if let Some(clipped) = translated.intersection(layer_rect) {
+                                        combined_opaque.push(clipped);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                if combined_opaque.is_empty() {
+                    WindowOpacityClass::ContentTranslucent
+                } else {
+                    classify_window_opacity(content, content, Some(&combined_opaque), 1.0)
+                }
+            } else {
+                WindowOpacityClass::ContentTranslucent
+            };
+
             let frame = self.project_mobile_inset(window, content, &mut layers, &mut textures);
 
             for layer in &layers {
@@ -1938,7 +2036,6 @@ impl WaylandFrontend {
             let presentation = self.managed_window_presentation(window);
             let suppress_animations = protocol_facts.x11 && !presentation.server_side_decorated;
             let server_side_decorated = presentation.server_side_decorated;
-            let window_opacity = protocol_facts.opacity;
             if window_opacity < 1.0 {
                 for layer in &mut layers {
                     layer.opacity *= window_opacity;
@@ -1957,34 +2054,18 @@ impl WaylandFrontend {
                 )
             })
             .unwrap_or(WindowOpacityClass::ContentTranslucent);
-            // An invisible carrier root can have opaque child content. Prove
-            // coverage from the complete tree so such windows do not request
-            // backdrop work merely because the root itself is transparent.
-            if layers.len() > 1 && content.size.w > 0 && content.size.h > 0 {
-                let opaque_children = layers
-                    .iter()
-                    .filter(|layer| {
-                        layer.popup_root_surface_id == 0
-                            && layer.texture_id != 0
-                            && layer.opaque
-                            && layer.opacity == 1.0
-                    })
-                    .filter_map(|layer| {
-                        let left = layer.surface_x.ceil() as i32;
-                        let top = layer.surface_y.ceil() as i32;
-                        let right = (layer.surface_x + layer.surface_width).floor() as i32;
-                        let bottom = (layer.surface_y + layer.surface_height).floor() as i32;
-                        (right > left && bottom > top).then(|| {
-                            Rectangle::new(
-                                (left, top).into(),
-                                (right.saturating_sub(left), bottom.saturating_sub(top)).into(),
-                            )
-                        })
-                    });
-                if content.subtract_rects(opaque_children).is_empty() {
-                    opacity_class = WindowOpacityClass::FullyOpaque;
+            // An invisible carrier root can have opaque child content (or
+            // child content with rounded-corner border alpha only). Combine
+            // the tree's declared opaque regions so multi-surface apps do not
+            // request backdrop blur merely because the root is transparent.
+            opacity_class = match (opacity_class, tree_opacity_class) {
+                (WindowOpacityClass::FullyOpaque, _) | (_, WindowOpacityClass::FullyOpaque) => {
+                    WindowOpacityClass::FullyOpaque
                 }
-            }
+                (WindowOpacityClass::BorderAlphaOnly, _)
+                | (_, WindowOpacityClass::BorderAlphaOnly) => WindowOpacityClass::BorderAlphaOnly,
+                _ => WindowOpacityClass::ContentTranslucent,
+            };
             // App-specific: a Chromium browser that declares no opaque
             // region is opaque all the same (`app_specific`).
             if opacity_class != WindowOpacityClass::FullyOpaque
@@ -2053,6 +2134,7 @@ impl WaylandFrontend {
                     || self.resizes_above_keyboard(&surface),
                 client_title_bar: presentation.client_title_bar,
                 wants_attention: self.wants_attention(window),
+                split_group_id: self.mobile_split_group_id_for_surface(&surface.id()),
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -2169,6 +2251,7 @@ impl WaylandFrontend {
                 keyboard_inset: false,
                 client_title_bar: false,
                 wants_attention: false,
+                split_group_id: 0,
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -2338,6 +2421,7 @@ impl WaylandFrontend {
                     geometry_height: f64::from(layer_geometry.size.h),
                     monitor_id: i64::try_from(output.id.0).unwrap_or(-1),
                     workspace_id: -1,
+                    split_group_id: 0,
                     transient_parent_id: 0,
                     minimized: false,
                     fullscreen: false,
@@ -2497,6 +2581,7 @@ impl WaylandFrontend {
                     geometry_height: f64::from(geometry.size.h),
                     monitor_id,
                     workspace_id: 1,
+                    split_group_id: 0,
                     transient_parent_id: 0,
                     minimized: false,
                     fullscreen: false,
@@ -2534,6 +2619,7 @@ impl WaylandFrontend {
             &mut widget_surfaces,
             &mut textures,
         );
+        let split_dividers = self.mobile_split_dividers();
         self.scene_popups_scratch = popups;
         std::mem::swap(&mut self.scene_surface_windows, &mut surface_windows);
         self.scene_surface_windows_scratch = surface_windows;
@@ -2544,7 +2630,7 @@ impl WaylandFrontend {
         self.scene_layer_surface_roots_scratch = layer_surface_roots;
         std::mem::swap(&mut self.scene_surface_widgets, &mut widget_surfaces);
         self.scene_surface_widgets_scratch = widget_surfaces;
-        Ok((windows, widgets, textures))
+        Ok((windows, widgets, split_dividers, textures))
     }
 
     pub fn recycle_flutter_scene(

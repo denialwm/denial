@@ -1181,6 +1181,13 @@ class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
     }
     addItem(
       const QuickSettingsGridItem(
+        id: MobileQuickTileIds.nightLight,
+        span: QuickTileSpan.square,
+        child: _NightLightQuickTile(),
+      ),
+    );
+    addItem(
+      const QuickSettingsGridItem(
         id: MobileQuickTileIds.airplaneMode,
         span: QuickTileSpan.square,
         child: _AirplaneModeQuickTile(),
@@ -1431,6 +1438,48 @@ class _DndQuickTile extends LiveGatedConsumerWidget {
       active: doNotDisturb,
       enabled: loaded,
       onTap: notificationController.toggleDoNotDisturb,
+    );
+  }
+}
+
+/// Night light's switch. deniald does the tint and its schedule; the
+/// subtitle says when it shows. Held, it opens Settings on the Display page.
+class _NightLightQuickTile extends LiveGatedConsumerWidget {
+  const _NightLightQuickTile();
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
+    final nightLight = ref.watch(
+      shellSettingsProvider.select((settings) => settings.display.nightLight),
+    );
+    final loaded = ref.watch(
+      shellSettingsSyncStatusProvider.select(
+        (status) => status.phase == ShellSettingsSyncPhase.ready,
+      ),
+    );
+    final l10n = context.l10n;
+    final subtitle = !loaded
+        ? l10n.commonLoading
+        : !nightLight.enabled
+        ? l10n.commonOff
+        : switch (nightLight.schedule) {
+            ShellNightLightSchedule.always => l10n.commonOn,
+            ShellNightLightSchedule.times =>
+              '${nightLight.from}\u2013${nightLight.to}',
+            ShellNightLightSchedule.sun => l10n.quickSettingsNightLightSun,
+          };
+    return QuickTile(
+      icon: nightLight.enabled
+          ? Icons.nightlight_rounded
+          : Icons.nightlight_outlined,
+      title: l10n.quickSettingsNightLight,
+      subtitle: subtitle,
+      active: nightLight.enabled,
+      enabled: loaded,
+      onTap: () => ref
+          .read(shellSettingsProvider.notifier)
+          .setNightLight(!nightLight.enabled),
+      onLongPress: () => openDenialSettingsPage(ref, 'display'),
     );
   }
 }

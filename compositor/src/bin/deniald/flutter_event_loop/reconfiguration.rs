@@ -71,15 +71,24 @@ impl Session<'_, '_> {
             outputs, selection, ..
         } = connected_outputs(drm_scanner, drm, max_outputs, output_configuration)?;
         policy_journal.record(&selection);
-        // The DPMS debounce judges connectors. A fallback output and the panels
-        // under a closed lid are lit or dark by policy, so they are left out: a
-        // monitor which drops its connector while asleep must not light the
-        // fallback in its place, and closing the lid needs no debounce.
+        // The DPMS debounce judges connectors. A fallback output and covered
+        // panels are lit or dark by policy, so they are left out: a monitor
+        // which drops its connector while asleep must not light the fallback
+        // in its place, and closing the lid needs no debounce. A panel that a
+        // monitor kept dark lights only because the monitor's connector went
+        // away, so it waits with the monitor's removal.
+        let cover = &output_configuration.cover;
         let connector_decided = |name: &str| !selection.policy.overrides(name);
+        let waits_for_debounce = |name: &str| {
+            cover.panel_waits_for_debounce(
+                name,
+                scanouts.iter().any(|scanout| scanout.output.name == name),
+            )
+        };
         let observed_output_changed = output_properties_changed(
-            outputs
-                .iter()
-                .filter(|output| connector_decided(&output.name)),
+            outputs.iter().filter(|output| {
+                connector_decided(&output.name) && !waits_for_debounce(&output.name)
+            }),
             scanouts,
         );
         let dpms_debounce_bypassed = scanout_rebased
@@ -103,7 +112,9 @@ impl Session<'_, '_> {
                     .map(|scanout| scanout.output.id),
                 outputs
                     .iter()
-                    .filter(|output| connector_decided(&output.name))
+                    .filter(|output| {
+                        connector_decided(&output.name) && !waits_for_debounce(&output.name)
+                    })
                     .map(|output| output.id),
             )
         };
@@ -128,6 +139,23 @@ impl Session<'_, '_> {
         } else {
             false
         };
+
+        if !topology_deferred {
+            // A deferred removal leaves the panels as they are until it is
+            // final.
+            if let Some(frontend) = events.wayland.as_mut() {
+                frontend.set_dark_panels(selection.dark_panels());
+            }
+            // A monitor whose removal is final waits for its first frame again
+            // when it returns.
+            output_configuration
+                .cover
+                .monitors
+                .retain_connected(|name| {
+                    selection.lit.contains(name)
+                        || selection.unlit.iter().any(|unlit| unlit == name)
+                });
+        }
 
         if outputs.is_empty() && !topology_deferred {
             if !*outputs_disconnected {

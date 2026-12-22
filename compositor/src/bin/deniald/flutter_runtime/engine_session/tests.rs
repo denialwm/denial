@@ -106,3 +106,63 @@ fn prepared_blit_pool_requires_the_same_render_allocation() {
     );
     assert!(prepared.validate(&config(pool(None))).is_err());
 }
+
+#[test]
+fn gpu_cache_dir_prefers_denial_gpu_cache_dir_then_xdg_then_home() {
+    assert_eq!(
+        gpu_cache_dir_from(
+            Some(OsStr::new("/var/cache/denial")),
+            Some(OsStr::new("/xdg/cache")),
+            Some(OsStr::new("/home/user")),
+        ),
+        Some(PathBuf::from("/var/cache/denial"))
+    );
+    assert_eq!(
+        gpu_cache_dir_from(
+            Some(OsStr::new("relative/gpu")),
+            Some(OsStr::new("/xdg/cache")),
+            Some(OsStr::new("/home/user")),
+        ),
+        Some(PathBuf::from("/xdg/cache/denial"))
+    );
+    assert_eq!(
+        gpu_cache_dir_from(
+            Some(OsStr::new("")),
+            Some(OsStr::new("relative/xdg")),
+            Some(OsStr::new("/home/user")),
+        ),
+        Some(PathBuf::from("/home/user/.cache/denial"))
+    );
+    assert_eq!(gpu_cache_dir_from(None, None, None), None);
+}
+
+#[test]
+fn prepare_impeller_cache_dir_creates_directory_and_degrades_on_failure() {
+    let root = std::env::temp_dir().join(format!(
+        "denial-impeller-cache-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let created = prepare_impeller_cache_dir(Some(root.as_os_str()), None, None);
+    let expected = root.join("impeller");
+    assert_eq!(created.as_deref(), Some(expected.as_path()));
+    assert!(expected.is_dir());
+
+    // Calling again on an existing directory succeeds cleanly.
+    assert_eq!(
+        prepare_impeller_cache_dir(Some(root.as_os_str()), None, None).as_deref(),
+        Some(expected.as_path())
+    );
+
+    // When the target path is blocked by a regular file, creation degrades to None.
+    let blocked_root = root.join("blocked-parent");
+    std::fs::write(&blocked_root, b"not a directory").unwrap();
+    assert_eq!(
+        prepare_impeller_cache_dir(Some(blocked_root.as_os_str()), None, None),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

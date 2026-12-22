@@ -65,6 +65,29 @@ pub(super) fn select_rotation(
     locked.unwrap_or(latest)
 }
 
+/// One byte: the quarter turns a rotation lock keeps back, 0 for none.
+pub(super) const OFFER_CHANNEL: &std::ffi::CStr = c"denial/rotation_offer";
+/// One byte: the offer the user took.
+pub(super) const ACCEPT_CHANNEL: &str = "denial/rotation_accept";
+
+/// Quarter turns from the [applied] rotation to the way the device is [held]
+/// that a rotation lock keeps back. The shell offers them as one tap.
+pub(super) fn offered_turns(applied: OutputTransform, held: OutputTransform, locked: bool) -> u8 {
+    const fn turns(rotation: OutputTransform) -> u8 {
+        match rotation {
+            OutputTransform::Rotate90 => 1,
+            OutputTransform::Rotate180 => 2,
+            OutputTransform::Rotate270 => 3,
+            _ => 0,
+        }
+    }
+    if locked {
+        (turns(held) + 4 - turns(applied)) % 4
+    } else {
+        0
+    }
+}
+
 /// How long a panel's wake waits for the device's orientation at most.
 const WAKE_BOUND: Duration = Duration::from_millis(150);
 
@@ -138,6 +161,40 @@ impl WakeOrientation {
     }
 }
 
+/// How long a turn waits for a composed frame at most.
+const COMPOSE_BOUND: Duration = Duration::from_millis(150);
+
+/// A turn draws the old screen turning out, which takes a frame composed
+/// whole. An output that rests on a direct frame has none (its wallpaper or
+/// window is on a plane of its own), so the turn first asks for one and
+/// waits for it, at most COMPOSE_BOUND.
+#[derive(Debug, Default)]
+pub(super) struct TurnFrame {
+    until: Option<Instant>,
+}
+
+impl TurnFrame {
+    /// Whether the turn still waits, `direct` while an output that turns
+    /// rests on a direct frame.
+    pub(super) fn waits(&mut self, now: Instant, direct: bool) -> bool {
+        direct && now < *self.until.get_or_insert(now + COMPOSE_BOUND)
+    }
+
+    /// The turn began, or none is asked for any more. Whether one waited.
+    pub(super) fn end(&mut self) -> bool {
+        self.until.take().is_some()
+    }
+
+    pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
+        match self.until {
+            // Past the bound the turn waits for a frame in flight, whose
+            // flip wakes the loop.
+            Some(until) if now < until => timeout.min(until.duration_since(now)),
+            _ => timeout,
+        }
+    }
+}
+
 impl Reading for Orientation {
     const SENSOR: &'static str = "orientation";
     const PRESENT: &'static str = "HasOrientation";
@@ -164,6 +221,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_turn_waits_for_a_composed_frame_within_its_bound() {
+        let now = Instant::now();
+        let mut frame = TurnFrame::default();
+        // A composed frame shows: the turn begins at once.
+        assert!(!frame.waits(now, false));
+        assert!(!frame.end());
+
+        assert!(frame.waits(now, true));
+        let later = now + COMPOSE_BOUND / 2;
+        assert!(frame.waits(later, true));
+        assert_eq!(
+            frame.limit_dispatch_timeout(later, Duration::from_secs(1)),
+            COMPOSE_BOUND / 2
+        );
+        // The composed frame came.
+        assert!(!frame.waits(later, false));
+        assert!(frame.end());
+
+        // None came: the turn begins without it.
+        assert!(frame.waits(now, true));
+        assert!(!frame.waits(now + COMPOSE_BOUND, true));
+        assert_eq!(
+            frame.limit_dispatch_timeout(now + COMPOSE_BOUND, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+        assert!(frame.end());
+        assert_eq!(
+            frame.limit_dispatch_timeout(now, Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
     fn rotation_lock_coalescing_keeps_valid_reading_before_service_loss() {
         let mut pending = None;
         Orientation::Undefined.update_pending(&mut pending);
@@ -186,6 +276,18 @@ mod tests {
         assert_eq!(select_rotation(latest, None), OutputTransform::Rotate270);
         Orientation::Normal.update_rotation(&mut latest);
         assert_eq!(select_rotation(latest, None), OutputTransform::Normal);
+    }
+
+    #[test]
+    fn a_lock_offers_the_turn_from_the_screen_to_the_hand() {
+        use OutputTransform::{Normal, Rotate90, Rotate180, Rotate270};
+        assert_eq!(offered_turns(Normal, Normal, true), 0);
+        assert_eq!(offered_turns(Normal, Rotate90, true), 1);
+        assert_eq!(offered_turns(Normal, Rotate270, true), 3);
+        assert_eq!(offered_turns(Rotate90, Normal, true), 3);
+        assert_eq!(offered_turns(Rotate270, Rotate90, true), 2);
+        assert_eq!(offered_turns(Rotate90, Rotate180, true), 1);
+        assert_eq!(offered_turns(Normal, Rotate90, false), 0);
     }
 
     #[test]

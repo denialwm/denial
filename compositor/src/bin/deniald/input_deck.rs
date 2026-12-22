@@ -41,6 +41,11 @@ pub(super) enum Command {
     CancelContact {
         device: i32,
     },
+    /// Where palms rest: rectangles on the deck's output, each left, top,
+    /// right and bottom. Replaces the ones before.
+    PalmRests {
+        areas: Vec<[f64; 4]>,
+    },
     Release,
 }
 
@@ -62,6 +67,9 @@ impl Command {
                     || (125..=127).contains(keycode)
             }
             Self::CancelContact { device } => *device > 0,
+            Self::PalmRests { areas } => {
+                areas.len() <= 8 && areas.iter().flatten().all(|edge| edge.is_finite())
+            }
             _ => true,
         }
     }
@@ -96,6 +104,8 @@ pub(super) struct Snapshot {
 #[derive(Default)]
 pub(super) struct Controller {
     pub(super) screen_gestures: ScreenGestures,
+    /// From the panel, for as long as it keeps its output.
+    pub(super) palm_rests: Vec<[f64; 4]>,
     pub(super) scrolling: bool,
     pub(super) keys: BTreeSet<u32>,
     pub(super) buttons: BTreeSet<(u32, u8)>,
@@ -104,6 +114,14 @@ pub(super) struct Controller {
 }
 
 impl Controller {
+    /// A contact that lands at `x`, `y` on the deck's output is a palm at
+    /// rest. It never counts as a finger of a swipe, nor keeps one captured.
+    pub(super) fn on_palm_rest(&self, x: f64, y: f64) -> bool {
+        self.palm_rests.iter().any(|&[left, top, right, bottom]| {
+            (left..right).contains(&x) && (top..bottom).contains(&y)
+        })
+    }
+
     pub(super) fn button_transition(
         &mut self,
         button: u32,
@@ -155,6 +173,33 @@ mod tests {
         ] {
             enqueue(&mut queue, packet.as_bytes());
         }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn only_a_contact_inside_a_palm_rest_is_a_palm() {
+        let mut queue = VecDeque::new();
+        enqueue(
+            &mut queue,
+            br#"{"kind":"palm_rests","areas":[[0,600,300,1000],[1200,600,1500,1000]]}"#,
+        );
+        let Some(Command::PalmRests { areas }) = queue.pop_front() else {
+            panic!("the areas were refused");
+        };
+        let controller = Controller {
+            palm_rests: areas,
+            ..Controller::default()
+        };
+        assert!(controller.on_palm_rest(120.0, 800.0));
+        assert!(controller.on_palm_rest(1200.0, 600.0));
+        assert!(!controller.on_palm_rest(300.0, 800.0));
+        assert!(!controller.on_palm_rest(750.0, 800.0));
+        assert!(!controller.on_palm_rest(120.0, 400.0));
+        assert!(!Controller::default().on_palm_rest(120.0, 800.0));
+        enqueue(
+            &mut queue,
+            br#"{"kind":"palm_rests","areas":[[0,0,1,1],[0,0,1,1],[0,0,1,1],[0,0,1,1],[0,0,1,1],[0,0,1,1],[0,0,1,1],[0,0,1,1],[0,0,1,1]]}"#,
+        );
         assert!(queue.is_empty());
     }
 

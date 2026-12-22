@@ -1568,6 +1568,9 @@ impl CompositorHandler for RuntimeState {
                 {
                     frontend.configure_mobile_window(window);
                 }
+                if root_committed && frontend.mobile_shell {
+                    frontend.fit_enlarged_app(window);
+                }
                 frontend.reconcile_committed_window_geometry(window);
                 if root_committed {
                     if buffer_removed {
@@ -1950,8 +1953,11 @@ impl SeatHandler for RuntimeState {
             .shortcut_recording_focus_changed(focused_process);
         self.frontend_mut()
             .cpu_floor_focus(focused_surface.as_ref(), focused_process);
-        set_data_device_focus(&display_handle, seat, client);
+        set_data_device_focus(&display_handle, seat, client.clone());
+        set_primary_focus(&display_handle, seat, client);
         {
+            super::clipboard_io::cancel_primary_copy(self);
+            self.frontend_mut().primary_selection.clear();
             super::clipboard_io::release_deferred_clipboard_capture(self, focused_surface.as_ref());
         }
     }
@@ -2014,20 +2020,32 @@ impl SelectionHandler for RuntimeState {
         if self.secure_session_locked() {
             return;
         }
-        if selection != SelectionTarget::Clipboard {
-            return;
-        }
         let mime_types = source
             .as_ref()
             .map(SelectionSource::mime_types)
             .unwrap_or_default();
-        clipboard_io::observe_selection(self, clipboard_io::CaptureOwner::Wayland, &mime_types);
+        match selection {
+            SelectionTarget::Clipboard => {
+                clipboard_io::observe_selection(
+                    self,
+                    clipboard_io::CaptureOwner::Wayland,
+                    &mime_types,
+                );
+            }
+            SelectionTarget::Primary => {
+                clipboard_io::observe_primary_selection(
+                    self,
+                    clipboard_io::CaptureOwner::Wayland,
+                    &mime_types,
+                );
+            }
+        }
         if let Err(error) = self
             .frontend_mut()
             .xwayland
             .publish_selection(selection, source.map(|_| mime_types))
         {
-            warn!(%error, "could not publish Wayland clipboard to Xwayland");
+            warn!(%error, ?selection, "could not publish Wayland selection to Xwayland");
         }
     }
 
@@ -2042,10 +2060,9 @@ impl SelectionHandler for RuntimeState {
         if self.secure_session_locked() {
             return;
         }
-        if selection != SelectionTarget::Clipboard {
-            return;
-        }
-        if let Some(item_id) = user_data.history_item_id() {
+        if selection == SelectionTarget::Clipboard
+            && let Some(item_id) = user_data.history_item_id()
+        {
             clipboard_io::send_retained_selection(self, item_id, &mime_type, fd);
             return;
         }
@@ -2054,7 +2071,7 @@ impl SelectionHandler for RuntimeState {
             .xwayland
             .send_selection(selection, mime_type, fd)
         {
-            warn!(%error, "could not transfer Xwayland clipboard data to Wayland");
+            warn!(%error, ?selection, "could not transfer Xwayland selection data to Wayland");
         }
     }
 }
@@ -2062,6 +2079,12 @@ impl SelectionHandler for RuntimeState {
 impl DataDeviceHandler for RuntimeState {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.frontend_mut().data_device_state
+    }
+}
+
+impl PrimarySelectionHandler for RuntimeState {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.frontend_mut().primary_selection_state
     }
 }
 

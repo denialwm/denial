@@ -133,7 +133,11 @@ impl NativeSnapshot {
         let index = self.presentations.iter().position(Option::is_some)?;
         let presentation = self.presentations[index].as_ref()?;
         let (width, height) = source.pixel_size();
-        self.shown()
+        let shown = self.shown();
+        if shown.presentation.is_some() && [width, height] != [shown.width, shown.height] {
+            return None;
+        }
+        shown
             .fills_window(index, presentation, [width, height])
             .then_some((*texture_id, source))
     }
@@ -349,8 +353,55 @@ impl FlutterGlHandler {
         changed: &mut Vec<i64>,
     ) {
         let scene = crate::output_color::scene_encoding();
-        let mut state = lock(&self.native_clients);
         let mut frame_indices: Option<HashMap<i64, usize>> = None;
+        // Incremental and frozen windows omit `frame.presentation` (retaining
+        // the slot's last presentation). Snapshot any non-crop retained layer
+        // presentations before locking `native_clients` so lock ordering stays
+        // strictly flat.
+        let retained_non_crop = {
+            let mut need_retained = false;
+            for window in windows.iter() {
+                if window.content_kind != wire::WindowContentKind::SurfaceTree {
+                    continue;
+                }
+                let indices = frame_indices.get_or_insert_with(|| {
+                    let mut map = HashMap::with_capacity(frames.len());
+                    for (index, frame) in frames.iter().enumerate() {
+                        map.entry(frame.texture_id).or_insert(index);
+                    }
+                    map
+                });
+                if window.surfaces.iter().any(|surface| {
+                    surface.popup_root_surface_id == 0
+                        && surface.texture_id > 0
+                        && indices
+                            .get(&(surface.texture_id as i64))
+                            .is_none_or(|&idx| frames[idx].presentation.is_none())
+                }) {
+                    need_retained = true;
+                    break;
+                }
+            }
+            if need_retained {
+                let sources = lock(&self.external_texture_sources);
+                let mut map = HashSet::new();
+                for (&id, slot) in sources.iter() {
+                    if !reproduces_presentation(slot.desired_presentation())
+                        || slot
+                            .current
+                            .as_ref()
+                            .and_then(ExternalTextureSource::color)
+                            .is_some_and(|color| color.needs_pass(scene))
+                    {
+                        map.insert(id);
+                    }
+                }
+                map
+            } else {
+                HashSet::new()
+            }
+        };
+        let mut state = lock(&self.native_clients);
         for window in windows {
             window.client_texture = None;
             if !state.is_enabled()
@@ -359,7 +410,7 @@ impl FlutterGlHandler {
             {
                 continue;
             }
-            let Some(canvas) = ClientRect::new(
+            let Some(frame_rect) = ClientRect::new(
                 window.surface_x,
                 window.surface_y,
                 window.surface_width,
@@ -367,9 +418,19 @@ impl FlutterGlHandler {
             ) else {
                 continue;
             };
-            let Some(plan) =
-                NativeWindowPlan::new(window.window_id, canvas, scale, &window.surfaces)
-            else {
+            let content_rect = ClientRect::new(
+                window.content_x,
+                window.content_y,
+                window.content_width,
+                window.content_height,
+            );
+            let Some(plan) = NativeWindowPlan::new_with_inset(
+                window.window_id,
+                frame_rect,
+                content_rect,
+                scale,
+                &window.surfaces,
+            ) else {
                 continue;
             };
             if state.disabled.contains(&plan.texture_id) {
@@ -385,16 +446,20 @@ impl FlutterGlHandler {
             // The pass maps crops only and copies pixels as they are: other
             // canvases and converted pixels need the engine.
             if plan.layers.iter().any(|layer| {
-                frame_indices
+                match frame_indices
                     .get(&layer.texture_id)
                     .map(|&index| &frames[index])
-                    .is_some_and(|frame| {
-                        frame
-                            .presentation
-                            .as_ref()
-                            .is_some_and(|presentation| !reproduces_presentation(presentation))
+                {
+                    Some(frame) => {
+                        let bad_presentation = match frame.presentation.as_ref() {
+                            Some(presentation) => !reproduces_presentation(presentation),
+                            None => retained_non_crop.contains(&layer.texture_id),
+                        };
+                        bad_presentation
                             || frame.color().is_some_and(|color| color.needs_pass(scene))
-                    })
+                    }
+                    None => retained_non_crop.contains(&layer.texture_id),
+                }
             }) {
                 continue;
             }
@@ -410,17 +475,29 @@ impl FlutterGlHandler {
                     frames[index].layer = Some(layer.placement());
                 }
             }
+            let (width, height, source_width, source_height) = plan.presented_dimensions();
             window.client_texture = Some(wire::ClientTextureDescription {
                 texture_id: plan.texture_id as u64,
-                width: plan.width,
-                height: plan.height,
-                source_width: plan.canvas.width * plan.scale,
-                source_height: plan.canvas.height * plan.scale,
+                width,
+                height,
+                source_width,
+                source_height,
             });
             if previous != Some(versioned.revision) && !changed.contains(&plan.texture_id) {
                 changed.push(plan.texture_id);
             }
         }
+    }
+
+    pub(super) fn native_window_presentation(
+        &self,
+        texture_id: i64,
+    ) -> Option<denial_flutter_engine::ExternalTexturePresentation> {
+        lock(&self.native_clients)
+            .registry
+            .get(texture_id)?
+            .plan
+            .presentation
     }
     pub(in crate::flutter_runtime) fn stage_cursor_plan(&self, plan: Option<NativeWindowPlan>) {
         let mut state = lock(&self.native_clients);
@@ -635,14 +712,26 @@ impl FlutterGlHandler {
             }
             match taken.get(&layer.texture_id) {
                 Some(Some((changed, [width, height]))) => {
-                    rects.extend(changed.iter().filter_map(|[x, y, w, h]| {
-                        plan.window_damage(
+                    for [x, y, w, h] in changed {
+                        if let Some((content_rect, strip_rect)) = plan.window_damage(
                             layer,
                             Some([x * width, y * height, w * width, h * height]),
-                        )
-                    }));
+                        ) {
+                            rects.push(content_rect);
+                            if let Some(strip_rect) = strip_rect {
+                                rects.push(strip_rect);
+                            }
+                        }
+                    }
                 }
-                Some(None) => rects.extend(plan.window_damage(layer, None)),
+                Some(None) => {
+                    if let Some((content_rect, strip_rect)) = plan.window_damage(layer, None) {
+                        rects.push(content_rect);
+                        if let Some(strip_rect) = strip_rect {
+                            rects.push(strip_rect);
+                        }
+                    }
+                }
                 None => {
                     let slot = sources.get(&layer.texture_id)?;
                     if slot.current.is_none() || slot.has_unreported_damage() {
@@ -1029,8 +1118,8 @@ impl FlutterGlHandler {
         let mut drawn = [false; MAX_STACK_LAYERS];
         let (drawn_count, drawn_index) =
             compute_drawn_stack(&shown.layers, &current[..count], &mut drawn[..count]);
-        if drawn_count != 1 {
-            return Err("replay native window requires multiple layers");
+        if drawn_count == 0 {
+            return Err("replay native window has no layers");
         }
         // If any covered subsurface also holds a current buffer, fall back to
         // Flutter so its sample/feedback credit stays exact.
@@ -1039,36 +1128,133 @@ impl FlutterGlHandler {
                 return Err("replay native window has covered subsurface");
             }
         }
-        let slot = slots[drawn_index].ok_or("replay native window missing slot")?;
-        let source = slot.current.as_ref().ok_or("replay native window missing source")?;
-        let (width, height) = source.pixel_size();
-        if !shown.fills_window(drawn_index, &slot.presentation, [width, height]) {
-            return Err("replay native window does not fill window");
-        }
-        let owned_native = matches!(
-            source,
-            ExternalTextureSource::Dmabuf {
-                buffer_guard: Some(guard),
-                ..
-            } if guard.owned_native().is_some()
-        );
-        if owned_native {
-            return Err("replay native window requires GLES conversion");
-        }
-        let input = shown.layers[drawn_index].texture_id;
-        let source = source.clone();
-        drop(sources);
-        let placement = Placement::new(bounds, (width, height), None)
-            .ok_or("replay native window placement")?;
-        let grade = self.composer_grade(texture_id, &source);
-        Ok(Client::Image {
-            look: grade.and_then(|grade| grade.look),
-            placement,
-            sampled: SampledClient {
-                texture_id: input,
-                generation: source.generation(),
+        if drawn_count == 1
+            && let Some(slot) = slots[drawn_index]
+            && let Some(source) = slot.current.as_ref()
+            && {
+                let (width, height) = source.pixel_size();
+                shown.fills_window(drawn_index, &slot.presentation, [width, height])
+            }
+        {
+            let owned_native = matches!(
                 source,
+                ExternalTextureSource::Dmabuf {
+                    buffer_guard: Some(guard),
+                    ..
+                } if guard.owned_native().is_some()
+            );
+            if owned_native {
+                return Err("replay native window requires GLES conversion");
+            }
+            let (width, height) = source.pixel_size();
+            let input = shown.layers[drawn_index].texture_id;
+            let source = source.clone();
+            let presentation = shown.presentation_for_buffer([width, height]);
+            drop(sources);
+            let placement = Placement::new(bounds, (width, height), presentation.as_ref())
+                .ok_or("replay native window placement")?;
+            let grade = self.composer_grade(texture_id, &source);
+            return Ok(Client::Image {
+                look: grade.and_then(|grade| grade.look),
+                placement,
+                sampled: SampledClient {
+                    texture_id: input,
+                    generation: source.generation(),
+                    source,
+                },
+            });
+        }
+        if !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT {
+            return Err("replay native window requires multiple layers");
+        }
+        let scene = crate::output_color::scene_encoding();
+        let size = (shown.width, shown.height);
+        let mut layers = Vec::with_capacity(drawn_count);
+        for index in 0..count {
+            if !drawn[index] {
+                continue;
+            }
+            let slot = slots[index].ok_or("replay native window missing slot")?;
+            let source = slot
+                .current
+                .as_ref()
+                .ok_or("replay native window missing source")?;
+            let owned_native = matches!(
+                source,
+                ExternalTextureSource::Dmabuf {
+                    buffer_guard: Some(guard),
+                    ..
+                } if guard.owned_native().is_some()
+            );
+            if owned_native {
+                return Err("replay native window requires GLES conversion");
+            }
+            if !reproduces_presentation(&slot.presentation) {
+                return Err("replay native window presentation");
+            }
+            if source.color().is_some_and(|color| {
+                color.transform(scene).is_some() || color.alpha != Default::default()
+            }) {
+                return Err("replay native window color conversion");
+            }
+            let layer = &shown.layers[index];
+            let source_rect = layer.source;
+            let [x, y, width, height] = crate::wayland_frontend::canvas_rect_to_buffer(
+                Some(&slot.presentation),
+                [
+                    source_rect.x,
+                    source_rect.y,
+                    source_rect.width,
+                    source_rect.height,
+                ],
+            );
+            let presented_layer = NativeWindowLayer {
+                source: ClientRect::new(x, y, width, height)
+                    .ok_or("replay native window presentation")?,
+                ..layer.clone()
+            };
+            let (bw, bh) = source.pixel_size();
+            let buffer = [bw, bh];
+            let (Some(vertices), Some(limits)) = (
+                shown.vertices(&presented_layer, buffer),
+                presented_layer.sample_limits(buffer),
+            ) else {
+                return Err("replay native window layer placement");
+            };
+            let [upper_left, upper_right, lower_left, lower_right] = vertices;
+            let source = source.clone();
+            layers.push(super::stagecraft::MergedLayer {
+                sampled: SampledClient {
+                    texture_id: layer.texture_id,
+                    generation: source.generation(),
+                    source,
+                },
+                quad: [
+                    upper_left.position[0],
+                    upper_left.position[1],
+                    lower_right.position[0],
+                    lower_right.position[1],
+                ],
+                uv: [upper_left.uv, upper_right.uv, lower_left.uv],
+                limits,
+                opacity: presented_layer.opacity,
+                history: DamageHistory::default(),
+            });
+        }
+        let presentation = shown.presentation;
+        drop(sources);
+        let placement = Placement::new(bounds, size, presentation.as_ref())
+            .ok_or("replay native window placement")?;
+        Ok(Client::Merged {
+            placement,
+            merged: super::stagecraft::MergedClient {
+                texture_id,
+                app: self.texture_app(texture_id),
+                size,
+                layers,
+                unseen: Vec::new(),
             },
+            look: self.app_look(texture_id),
         })
     }
 
@@ -1130,6 +1316,8 @@ impl FlutterGlHandler {
             {
                 let input = shown.layers[drawn_index].texture_id;
                 let source = source.clone();
+                let (width, height) = source.pixel_size();
+                let presentation = shown.presentation_for_buffer([width, height]);
                 let mut covered = Vec::new();
                 for index in 0..count {
                     if !drawn[index]
@@ -1148,7 +1336,7 @@ impl FlutterGlHandler {
                 // they can be.
                 self.finish_native_samples(covered);
                 let grade = self.composer_grade(texture_id, &source);
-                return self.composer_sampled(input, source, None, grade, bounds);
+                return self.composer_sampled(input, source, presentation.as_ref(), grade, bounds);
             }
             let scene = crate::output_color::scene_encoding();
             let size = (shown.width, shown.height);
@@ -1234,9 +1422,11 @@ impl FlutterGlHandler {
                     },
                 });
             }
+            let presentation = shown.presentation;
             drop(sources);
             return Ok(Client::Merged {
-                placement: Placement::new(bounds, size, None).ok_or("native window placement")?,
+                placement: Placement::new(bounds, size, presentation.as_ref())
+                    .ok_or("native window placement")?,
                 merged: MergedClient {
                     texture_id,
                     app: self.texture_app(texture_id),
@@ -1252,13 +1442,16 @@ impl FlutterGlHandler {
             .ok_or("native window plan")?;
         if let Some((input, source)) = snapshot.direct() {
             let source = source.clone();
+            let (width, height) = source.pixel_size();
+            let presentation = snapshot.shown().presentation_for_buffer([width, height]);
             // Nothing reads the buffers it covers: they are shown as far as
             // they can be.
             self.finish_native_samples(Self::native_samples(&snapshot.covered));
             let grade = self.composer_grade(texture_id, &source);
-            return self.composer_sampled(input, source, None, grade, bounds);
+            return self.composer_sampled(input, source, presentation.as_ref(), grade, bounds);
         }
-        self.composer_merged_from_snapshot(texture_id, bounds, None, snapshot)
+        let presentation = snapshot.shown().presentation;
+        self.composer_merged_from_snapshot(texture_id, bounds, presentation, snapshot)
     }
 
     fn composer_merged_from_snapshot(

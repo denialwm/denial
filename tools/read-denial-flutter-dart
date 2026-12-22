@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Prints the Dart version of the pinned Flutter Engine, from its manifests.
+#
+# denial-flutter-engine provides it as `denial-flutter-dart` in every package
+# format. A Flutter app built against another embedder depends on that, not
+# on the engine generation: its compiled Dart runs on any engine with the same
+# Dart, so Denial's own engine changes never ask for its rebuild.
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+manifests=(
+  "$ROOT/packaging/arch/flutter-engine/manifest.json"
+  "$ROOT/packaging/arch/flutter-engine/manifest.aarch64.json"
+)
+
+version=''
+for manifest in "${manifests[@]}"; do
+  # Plain sed, no jq: release jobs that verify published packages
+  # run this in containers that carry only their own tools. The manifests are
+  # written by tools/refresh-denial-engine-manifests, one key a line.
+  found="$(
+    sed -En 's/^ *"dart_version": "([0-9]+[.][0-9]+[.][0-9]+)",?$/\1/p' \
+      "$manifest"
+  )"
+  [[ "$found" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || {
+    printf 'read-denial-flutter-dart: no single Dart version in %s\n' "$manifest" >&2
+    exit 1
+  }
+  [[ -z "$version" || "$found" == "$version" ]] || {
+    printf 'read-denial-flutter-dart: engine manifests disagree on Dart: %s, %s\n' \
+      "$version" "$found" >&2
+    exit 1
+  }
+  version="$found"
+done
+printf '%s\n' "$version"

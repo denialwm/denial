@@ -38,10 +38,13 @@ const MAX_EXTRA_PLANE_PROPERTIES: usize = 11;
 /// hardware overlay bands for a direct frame.
 const MAX_PLANES: usize = 4;
 /// The planes and the CRTC, whose `MODE_ID` a seamless refresh switch sets
-/// (`PlaneCommit::with_mode`).
+/// (`PlaneCommit::with_mode`) and whose `GAMMA_LUT` a fade sets
+/// (`PlaneCommit::with_crtc_property`).
 const MAX_OBJECTS: usize = MAX_PLANES + 1;
-const MAX_REQUEST_PROPERTIES: usize =
-    MAX_ATOMIC_PLANE_PROPERTIES + MAX_EXTRA_PLANE_PROPERTIES * (MAX_PLANES - 1) + 1;
+const MAX_CRTC_PROPERTIES: usize = 2;
+const MAX_REQUEST_PROPERTIES: usize = MAX_ATOMIC_PLANE_PROPERTIES
+    + MAX_EXTRA_PLANE_PROPERTIES * (MAX_PLANES - 1)
+    + MAX_CRTC_PROPERTIES;
 /// Submit far enough ahead of the target for the driver to latch the atomic
 /// state for that edge.  The ioctl itself is cheap, and planes with
 /// `IN_FENCE_FD` let the kernel wait on the GPU fence up to hardware latch.
@@ -263,12 +266,38 @@ impl PlaneCommit {
     /// screen only in the vertical blank, which the driver applies with the
     /// flip, without a modeset (no `ALLOW_MODESET` is ever sent).
     pub fn with_mode(&self, crtc: RawResourceHandle, mode_id: property::Handle, blob: u64) -> Self {
+        self.with_crtc_property(crtc, mode_id, blob)
+    }
+
+    /// The request with `property` of `crtc` set to `value` with the flip,
+    /// after every plane: the CRTC is the request's last object, so its
+    /// properties stay together at the end.
+    pub fn with_crtc_property(
+        &self,
+        crtc: RawResourceHandle,
+        property: property::Handle,
+        value: u64,
+    ) -> Self {
         let mut request = self.clone();
-        let slot = request.planes();
-        request.objects[slot] = u32::from(crtc);
-        request.property_counts[slot] = 1;
-        request.properties[request.property_count] = u32::from(mode_id);
-        request.values[request.property_count] = blob;
+        let objects = request.planes();
+        let crtc = u32::from(crtc);
+        let slot = if objects > 0 && request.objects[objects - 1] == crtc {
+            objects - 1
+        } else {
+            assert!(
+                objects < MAX_OBJECTS,
+                "an atomic request names at most {MAX_OBJECTS} objects"
+            );
+            request.objects[objects] = crtc;
+            objects
+        };
+        assert!(
+            (request.property_counts[slot] as usize) < MAX_CRTC_PROPERTIES,
+            "a request sets at most {MAX_CRTC_PROPERTIES} CRTC properties"
+        );
+        request.property_counts[slot] += 1;
+        request.properties[request.property_count] = u32::from(property);
+        request.values[request.property_count] = value;
         request.property_count += 1;
         request
     }
@@ -1273,9 +1302,10 @@ mod submit_lead_tests {
                 in_fence: Some(Arc::clone(&overlay_fence)),
             })
             .with_in_fence(Arc::clone(&client_fence))
-            .with_mode(from_u32(60).unwrap(), property(61), 42);
+            .with_mode(from_u32(60).unwrap(), property(61), 42)
+            .with_crtc_property(from_u32(60).unwrap(), property(62), 43);
 
-        assert_eq!(commit.property_counts, [13, 11, 11, 11, 1]);
+        assert_eq!(commit.property_counts, [13, 11, 11, 11, 2]);
         assert_eq!(commit.property_count, MAX_REQUEST_PROPERTIES);
         assert_eq!(commit.in_fence_value(), client_fence.as_raw_fd() as u64);
         assert_eq!(commit.plane_in_fence_value(1), u64::MAX);
@@ -1391,6 +1421,14 @@ mod submit_lead_tests {
         let mode_only = primary.with_mode(crtc, property(31), 42);
         assert_eq!(mode_only.property_counts[1], 1);
         assert!(!mode_only.is_optional_or_cursor_rejection());
+
+        // A second CRTC property joins the CRTC's object, at the end.
+        let with_lut = mode_only.with_crtc_property(crtc, property(32), 43);
+        assert_eq!(with_lut.planes(), 2);
+        assert_eq!(with_lut.property_counts[1], 2);
+        let count = with_lut.property_count;
+        assert_eq!(with_lut.properties[count - 2..count], [31, 32]);
+        assert_eq!(with_lut.values[count - 2..count], [42, 43]);
 
         let cursor_plane = CursorPlane {
             object: from_u32(9).unwrap(),

@@ -16,11 +16,14 @@ import 'package:denial_flutter_sdk/motion.dart'
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 
+import '../features/mobile/mobile_split_window_stage.dart';
 import '../launcher/home_grid_geometry.dart';
 import '../launcher/home_icon_locator.dart';
 import '../launcher/widgets/home_item_icon.dart';
 import '../launcher/widgets/launcher_icon.dart';
 import '../launcher/widgets/rect_follower.dart';
+import '../state/mobile_split_state.dart';
+import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
 import '../state/reference_shell_metrics.dart';
 import 'overview/overview_geometry.dart';
@@ -193,13 +196,23 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     return null;
   }
 
-  /// The flight a new launch continues: the same app still flying home.
+  /// The flight a new launch continues: the same app (or split group) still
+  /// flying home.
   _Flight? _rejoin(AppLaunchRequest request) {
+    final targetWindow = request.targetObjectId == null
+        ? null
+        : ref
+              .read(referenceShellProvider)
+              .windowByObjectId(request.targetObjectId);
     for (final flight in _flights) {
       if (flight.requestId != null || flight.handedOver) continue;
       final sameWindow =
           request.targetObjectId != null &&
-          flight.window?.objectId == request.targetObjectId;
+          (flight.window?.objectId == request.targetObjectId ||
+              (targetWindow != null &&
+                  targetWindow.inSplitGroup &&
+                  flight.homeOf ==
+                      splitCardIdForGroup(targetWindow.splitGroupId)));
       final sameIcon =
           request.sourceItemId != null && flight.itemId == request.sourceItemId;
       if (!sameWindow && !sameIcon) continue;
@@ -267,11 +280,25 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
 
   void _homeStarted() {
     final hero = _shell.deck.takeFlight();
-    final window = hero == null
-        ? null
-        : ref.read(referenceShellProvider).windowByObjectId(hero.objectId);
+    final state = ref.read(referenceShellProvider);
+    DenialWindow? window;
+    if (hero != null) {
+      if (hero.objectId < 0) {
+        final card = state.deckCardsById[hero.objectId];
+        if (card != null && card.windows.isNotEmpty) {
+          final remembered = _shell.lastFocusedWindowInSplit(card.splitGroupId);
+          final preferred = state.windowByObjectId(remembered);
+          window =
+              (preferred != null && card.containsWindow(preferred.objectId))
+              ? preferred
+              : card.primaryWindow;
+        }
+      } else {
+        window = state.windowByObjectId(hero.objectId);
+      }
+    }
     if (hero != null && window != null) {
-      _flyHome(window, hero.rect, hero.velocity);
+      _flyHome(window, hero.rect, hero.velocity, homeOf: hero.objectId);
     } else if (hero != null) {
       _shell.deck.flightLanded(hero.objectId);
     }
@@ -283,9 +310,15 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
 
   /// The deck hands over [window] where it draws it, at [rect], moving at
   /// [velocity] (centre x and y, width and height per second).
-  void _flyHome(DenialWindow window, Rect rect, List<double> velocity) {
+  void _flyHome(
+    DenialWindow window,
+    Rect rect,
+    List<double> velocity, {
+    required int homeOf,
+  }) {
     for (final flight in [..._flights]) {
-      if (flight.window?.objectId == window.objectId) {
+      if (flight.window?.objectId == window.objectId ||
+          flight.homeOf == homeOf) {
         _land(flight, notify: false);
       }
     }
@@ -304,7 +337,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
           : HomeItemIcon(item: target.item, rasterize: true),
       from: rect,
       window: window,
-    )..homeOf = window.objectId;
+    )..homeOf = homeOf;
     _add(flight);
     _head(flight, _Heading.home, velocity: velocity);
   }
@@ -586,6 +619,11 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     final riding = ref.watch(
       referenceShellProvider.select((state) => state.deckWindowsByApp),
     );
+    final deckCardsById = ref.watch(
+      referenceShellProvider.select((state) => state.deckCardsById),
+    );
+    final sceneOrigin =
+        ref.watch(phoneDeskProvider)?.phoneRect.topLeft ?? Offset.zero;
     if (_flights.isEmpty) return const SizedBox.expand();
     final glass = WindowBackdropCache.maybeOf(context);
     final shading = ShellTheme.of(context).windowGlassShading;
@@ -607,6 +645,10 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
                 },
                 child: _FlightView(
                   flight: flight,
+                  splitCard: _splitCardForFlight(flight, deckCardsById),
+                  windowsOver: riding,
+                  sceneOrigin: sceneOrigin,
+                  viewSize: _size,
                   over:
                       riding[flight.window?.objectId] ?? const <DenialWindow>[],
                   glass: glass == null
@@ -627,20 +669,44 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
       ),
     );
   }
+
+  MobileDeckCard? _splitCardForFlight(
+    _Flight flight,
+    Map<int, MobileDeckCard> deckCardsById,
+  ) {
+    if (flight.homeOf case final id? when id < 0) {
+      final card = deckCardsById[id];
+      if (card != null && card.isSplit) return card;
+    }
+    final window = flight.window;
+    if (window != null && window.inSplitGroup) {
+      final card = deckCardsById[splitCardIdForGroup(window.splitGroupId)];
+      if (card != null && card.isSplit) return card;
+    }
+    return null;
+  }
 }
 
-/// One flight: the window, then the glass a new app opens on, then the icon.
-/// The window draws under the glass so its first frame can fade in where
-/// the glass was without fading the window itself, which would allocate a
-/// layer for a rectangle that changes every frame.
+/// One flight: the window (or composite split group), then the glass a new app
+/// opens on, then the icon. The window draws under the glass so its first frame
+/// can fade in where the glass was without fading the window itself, which
+/// would allocate a layer for a rectangle that changes every frame.
 class _FlightView extends StatelessWidget {
   const _FlightView({
     required this.flight,
+    required this.splitCard,
+    required this.windowsOver,
+    required this.sceneOrigin,
+    required this.viewSize,
     required this.over,
     required this.glass,
   });
 
   final _Flight flight;
+  final MobileDeckCard? splitCard;
+  final Map<int, List<DenialWindow>> windowsOver;
+  final Offset sceneOrigin;
+  final Size viewSize;
 
   /// Windows riding on the flying app's card, such as its dialog.
   final List<DenialWindow> over;
@@ -651,6 +717,7 @@ class _FlightView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final window = flight.window;
+    final split = splitCard;
     final icon = flight.icon;
     return Stack(
       fit: StackFit.expand,
@@ -660,7 +727,15 @@ class _FlightView extends StatelessWidget {
             motion: flight.pose,
             child: PosedWindow(
               pose: flight.pose,
-              child: over.isEmpty
+              child: split != null
+                  ? MobileSplitCompositeSurface(
+                      windows: split.windows,
+                      dividers: split.dividers,
+                      windowsOver: windowsOver,
+                      sceneOrigin: sceneOrigin,
+                      viewSize: viewSize,
+                    )
+                  : over.isEmpty
                   ? WindowSurface(
                       window: window,
                       contentPadding: const EdgeInsets.only(

@@ -81,6 +81,9 @@ use smithay::wayland::selection::data_device::{
 use smithay::wayland::selection::ext_data_control::{
     DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
 };
+use smithay::wayland::selection::primary_selection::{
+    PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+};
 use smithay::wayland::selection::wlr_data_control::{
     DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
 };
@@ -154,6 +157,8 @@ mod frame_timeline;
 mod gamma_control;
 #[path = "wayland_frontend/handlers.rs"]
 mod handlers;
+#[path = "wayland_frontend/headset_lease.rs"]
+mod headset_lease;
 #[path = "wayland_frontend/idle_inhibit.rs"]
 mod idle_inhibit;
 #[path = "wayland_frontend/implicit_fence.rs"]
@@ -228,6 +233,8 @@ mod touch_gestures;
 #[path = "wayland_frontend/window_layout.rs"]
 mod window_layout_adapter;
 pub(crate) use window_layout_adapter::LayoutDropTarget;
+#[path = "wayland_frontend/mobile_splits.rs"]
+mod mobile_splits;
 #[path = "wayland_frontend/encrypted_home.rs"]
 mod encrypted_home;
 #[path = "wayland_frontend/session_apps.rs"]
@@ -267,7 +274,9 @@ mod workspace;
 mod xwayland;
 
 pub(super) use clipboard_io::DeferredClipboardCapture;
-pub(super) use clipboard_io::{apply_clipboard_actions, cancel_clipboard_captures};
+pub(super) use clipboard_io::{
+    apply_clipboard_actions, cancel_clipboard_captures, cancel_primary_copy,
+};
 use focus::{ClientSurface, KeyboardFocusTarget};
 use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
 use idle_inhibit::IdleInhibitors;
@@ -538,6 +547,7 @@ pub(super) struct WaylandFrontend {
     pub shm_state: ShmState,
     pub dmabuf_state: DmabufState,
     drm_syncobj_state: Option<DrmSyncobjState>,
+    headset_leases: headset_lease::HeadsetLeases,
     dmabuf_global: Option<DmabufGlobal>,
     dmabuf_render_node: Option<DrmNode>,
     pending_dmabuf_imports: Vec<(Dmabuf, ImportNotifier)>,
@@ -688,6 +698,8 @@ pub(super) struct WaylandFrontend {
     pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<RuntimeState>,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    primary_selection: clipboard_io::PrimarySelectionTracker,
     ext_data_control_state: ExtDataControlState,
     wlr_data_control_state: WlrDataControlState,
     pub popups: PopupManager,
@@ -707,6 +719,10 @@ pub(super) struct WaylandFrontend {
     widgets: widget::Widgets,
     ambient: ambient::AmbientSurfaces,
     mobile_shell: bool,
+    mobile_splits: mobile_splits::MobileSplitState,
+    /// Connected built-in panels the display policy keeps dark: covered by
+    /// the lid or a monitor, or left off by `disabled=`.
+    dark_panels: Vec<String>,
     /// The output under the last touch down or button press.
     last_press_output: Option<OutputId>,
     idle_inhibitors: IdleInhibitors,

@@ -450,6 +450,20 @@ impl WaylandFrontend {
                     .expect("managed window has no stable id")
                     .restore_geometry = Some(restore);
             }
+            // The desktop place a phone window returns to when the shell
+            // leaves the mobile presentation moves with the outputs too: when
+            // the phone's panel goes dark beside a monitor, it lies on the
+            // monitor.
+            if let Some((intent, _)) = self
+                .window_record_for_surface_mut(&surface_id)
+                .and_then(|record| record.mobile_restore.as_mut())
+            {
+                intent.target = migrate_window_geometry(
+                    intent.target,
+                    &old_output_geometries,
+                    &new_output_geometries,
+                );
+            }
 
             let target = if record.fullscreen || record.maximized {
                 let previous_output =

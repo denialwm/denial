@@ -879,6 +879,8 @@ struct TypedSettings {
     resize_apps_above_keyboard: bool,
     /// `automation.protocols`, read on every virtual pointer event.
     automation_protocols: bool,
+    /// `power.phoneScreenWithMonitor`, read on every event-loop iteration.
+    phone_screen_with_monitor: bool,
     window_layout_kind: WindowLayoutKind,
     scrolling_layout_default_column_width: f64,
     workspace_settings: WorkspaceSettings,
@@ -1376,6 +1378,12 @@ impl SettingsManager {
         self.typed.automation_protocols
     }
 
+    /// The phone's built-in panel stays on beside a monitor. Off, a monitor
+    /// that shows the desktop covers the panel as a closed lid does.
+    pub(super) fn phone_screen_with_monitor(&self) -> bool {
+        self.typed.phone_screen_with_monitor
+    }
+
     pub(super) fn cursor_size(&self) -> u32 {
         parse_cursor_size(&self.document).unwrap_or(DEFAULT_CURSOR_SIZE)
     }
@@ -1458,6 +1466,15 @@ impl SettingsManager {
             .and_then(|display| display.get("automaticBrightness"))
             .and_then(Value::as_bool)
             .unwrap_or(false)
+    }
+
+    /// Night light (`display.nightLight`): off by default.
+    pub(super) fn night_light(&self) -> super::night_light::NightLightSettings {
+        super::night_light::NightLightSettings::from_document(
+            self.document
+                .get("display")
+                .and_then(|display| display.get("nightLight")),
+        )
     }
 
     /// The desktop entry of the calls app, the one app whose call window may
@@ -1726,6 +1743,7 @@ impl SettingsManager {
         let focus_follows_cursor = parse_focus_follows_cursor(&incoming)?;
         let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&incoming)?;
         let automation_protocols = parse_automation_protocols(&incoming)?;
+        let phone_screen_with_monitor = parse_phone_screen_with_monitor(&incoming)?;
         let (prediction_languages, active_prediction_language) =
             parse_prediction_languages(&incoming)?;
         self.prepare_against(
@@ -1736,6 +1754,7 @@ impl SettingsManager {
                 focus_follows_cursor,
                 resize_apps_above_keyboard,
                 automation_protocols,
+                phone_screen_with_monitor,
                 window_layout_kind,
                 scrolling_layout_default_column_width,
                 workspace_settings,
@@ -1746,6 +1765,29 @@ impl SettingsManager {
             },
             self.persisted_bytes.clone(),
             layers,
+        )
+    }
+
+    /// Moves the rotation lock to `rotation`, as the device is held now.
+    pub(super) fn prepare_locked_rotation(
+        &self,
+        rotation: OutputTransform,
+    ) -> Result<PreparedSettingsUpdate, SettingsError> {
+        let mut document = self.document.clone();
+        document.insert("revision".to_owned(), Value::from(self.next_revision()?));
+        document.insert(
+            "rotationLock".to_owned(),
+            serde_json::json!({
+                "enabled": true,
+                "orientation": rotation_degrees(rotation),
+            }),
+        );
+        self.prepare(
+            document,
+            TypedSettings {
+                locked_sensor_rotation: Some(rotation),
+                ..self.typed.clone()
+            },
         )
     }
 
@@ -2436,6 +2478,7 @@ fn parse_document_map(
     let focus_follows_cursor = parse_focus_follows_cursor(&document)?;
     let resize_apps_above_keyboard = parse_resize_apps_above_keyboard(&document)?;
     let automation_protocols = parse_automation_protocols(&document)?;
+    let phone_screen_with_monitor = parse_phone_screen_with_monitor(&document)?;
     migrate_idle_timeouts(&mut document);
     let migrated = version != SETTINGS_SCHEMA_VERSION
         || !document.contains_key("revision")
@@ -2485,6 +2528,7 @@ fn parse_document_map(
             focus_follows_cursor,
             resize_apps_above_keyboard,
             automation_protocols,
+            phone_screen_with_monitor,
             window_layout_kind: window_layout,
             scrolling_layout_default_column_width,
             workspace_settings,
@@ -2669,6 +2713,7 @@ fn default_document(mobile: bool) -> (Map<String, Value>, u64, TypedSettings) {
         focus_follows_cursor: false,
         resize_apps_above_keyboard: false,
         automation_protocols: false,
+        phone_screen_with_monitor: true,
         window_layout_kind: WindowLayoutKind::Stacking,
         scrolling_layout_default_column_width: DEFAULT_SCROLLING_COLUMN_FRACTION,
         workspace_settings: WorkspaceSettings::default(),
@@ -2980,6 +3025,21 @@ fn parse_focus_follows_cursor(document: &Map<String, Value>) -> Result<bool, Set
         None => Ok(false),
         Some(value) => value.as_bool().ok_or_else(|| {
             SettingsError::Document("layout.focusFollowsCursor must be a boolean".to_owned())
+        }),
+    }
+}
+
+/// `power.phoneScreenWithMonitor`: on when absent, so the phone's screen
+/// turns off beside a monitor only when someone asks for it.
+fn parse_phone_screen_with_monitor(document: &Map<String, Value>) -> Result<bool, SettingsError> {
+    match document
+        .get("power")
+        .and_then(Value::as_object)
+        .and_then(|power| power.get("phoneScreenWithMonitor"))
+    {
+        None => Ok(true),
+        Some(value) => value.as_bool().ok_or_else(|| {
+            SettingsError::Document("power.phoneScreenWithMonitor must be a boolean".to_owned())
         }),
     }
 }

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
 fail() {
   printf 'verify-denial-published-apk-packages: %s\n' "$*" >&2
   exit 1
@@ -110,6 +112,10 @@ for package in "${packages[@]}"; do
         'provides = denial-flutter-engine-abi-3.50.3.denial1' \
         <<<"$package_info" \
         || fail 'engine APK does not provide the expected ABI'
+      grep -Fqx \
+        "provides = denial-flutter-dart=$("$ROOT/tools/read-denial-flutter-dart")" \
+        <<<"$package_info" \
+        || fail 'engine APK does not provide its Dart version'
       ;;
     denial-plugin-manager)
       plugin_manager_package="$package"

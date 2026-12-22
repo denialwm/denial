@@ -372,14 +372,18 @@ impl WaylandFrontend {
                             continue;
                         }
                         // A window the composer hides whole draws frames nobody sees:
-                        // it gets one a second, as long as it stays hidden.
-                        if surfaces_hidden_in(&views, &self.surfaces, |each| {
-                            window.with_surfaces(|surface, _| each(surface))
-                        }) && self.surfaces.hidden_frame_waits(
-                            root.id(),
-                            tick.render_deadline,
-                            HIDDEN_FRAME_INTERVAL,
-                        ) {
+                        // it gets one a second, as long as it stays hidden, unless
+                        // briefly woken to paint a new Recents layout size.
+                        if !self.resize_wake_active(&root.id())
+                            && surfaces_hidden_in(&views, &self.surfaces, |each| {
+                                window.with_surfaces(|surface, _| each(surface))
+                            })
+                            && self.surfaces.hidden_frame_waits(
+                                root.id(),
+                                tick.render_deadline,
+                                HIDDEN_FRAME_INTERVAL,
+                            )
+                        {
                             continue;
                         }
                         self.pending_frame_callback_windows.remove(&root.id());

@@ -135,13 +135,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   /// Opening or closing faster than this decides on release.
   static const double _drawerFlick = 600;
 
-  late final HomeWidgetRegionsNotifier _widgetRegionsNotifier = ref.read(
-    homeWidgetRegionsProvider.notifier,
-  );
+  /// Read while mounted: dispose clears the regions, where `ref` throws.
+  late final HomeWidgetRegionsNotifier _widgetRegions;
 
   @override
   void initState() {
     super.initState();
+    _widgetRegions = ref.read(homeWidgetRegionsProvider.notifier);
     _locator.attach(_iconFor);
     drag.drag.addListener(_scheduleWidgetSync);
     resize.target.addListener(_scheduleWidgetSync);
@@ -174,7 +174,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   @override
   void dispose() {
     _locator.detach(_iconFor);
-    Future.microtask(_widgetRegionsNotifier.clear);
+    Future.microtask(_widgetRegions.clear);
     drag.drag.removeListener(_scheduleWidgetSync);
     resize.target.removeListener(_scheduleWidgetSync);
     folders.open.removeListener(_scheduleWidgetSync);
