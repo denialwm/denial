@@ -409,106 +409,6 @@ pub(crate) fn trim_allocator_heap() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn trim_allocator_heap() {}
 
-#[cfg(target_os = "linux")]
-fn executable_hugepage_ranges(maps: &str, exe_path: &str) -> Vec<(usize, usize)> {
-    const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
-    let exe_clean = exe_path.strip_suffix(" (deleted)").unwrap_or(exe_path);
-    let mut ranges = Vec::new();
-    for line in maps.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let Some(range) = fields.next() else {
-            continue;
-        };
-        let Some(perms) = fields.next() else {
-            continue;
-        };
-        if perms != "r-xp" {
-            continue;
-        }
-        // Skip offset, dev, and inode fields.
-        let _ = (fields.next(), fields.next(), fields.next());
-        let Some(path_first) = fields.next() else {
-            continue;
-        };
-        let path_offset = path_first.as_ptr() as usize - line.as_ptr() as usize;
-        let raw_path = line[path_offset..].trim();
-        let path = raw_path.strip_suffix(" (deleted)").unwrap_or(raw_path);
-        if path != exe_clean {
-            continue;
-        }
-        let Some((start_hex, end_hex)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start_hex, 16),
-            usize::from_str_radix(end_hex, 16),
-        ) else {
-            continue;
-        };
-        let Some(aligned_start) = start
-            .checked_add(HUGE_PAGE_SIZE - 1)
-            .map(|v| v & !(HUGE_PAGE_SIZE - 1))
-        else {
-            continue;
-        };
-        let aligned_end = end & !(HUGE_PAGE_SIZE - 1);
-        if aligned_end > aligned_start {
-            ranges.push((aligned_start, aligned_end - aligned_start));
-        }
-    }
-    ranges
-}
-
-/// Advises Linux to back `deniald`'s own 2 MiB-aligned executable `.text`
-/// mappings with transparent huge pages to cut iTLB misses. Disabled only when
-/// `DENIAL_NO_TEXT_HUGEPAGE=1` is set.
-#[cfg(target_os = "linux")]
-fn advise_hot_text_hugepages() {
-    if std::env::var_os("DENIAL_NO_TEXT_HUGEPAGE").as_deref() == Some(OsStr::new("1")) {
-        debug!("skipping MADV_HUGEPAGE for executable text (DENIAL_NO_TEXT_HUGEPAGE=1)");
-        return;
-    }
-    let Ok(exe) = std::fs::read_link("/proc/self/exe") else {
-        return;
-    };
-    let Some(exe_str) = exe.to_str() else {
-        return;
-    };
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        return;
-    };
-    let ranges = executable_hugepage_ranges(&maps, exe_str);
-    let mut advised_regions = 0usize;
-    let mut advised_bytes = 0usize;
-    for (addr, len) in ranges {
-        // SAFETY: `[addr, addr + len)` is a 2 MiB-aligned sub-range of this
-        // process's own read-only `r-xp` mapping from `/proc/self/maps`.
-        // `MADV_HUGEPAGE` is purely advisory and never unmaps or alters pages.
-        let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_HUGEPAGE) };
-        if rc == 0 {
-            advised_regions += 1;
-            advised_bytes += len;
-        } else {
-            debug!(
-                addr,
-                len,
-                error = %std::io::Error::last_os_error(),
-                "MADV_HUGEPAGE on executable text mapping failed"
-            );
-        }
-    }
-    if advised_regions > 0 {
-        debug!(
-            regions = advised_regions,
-            bytes = advised_bytes,
-            "advised executable text mappings for 2 MiB huge pages"
-        );
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn advise_hot_text_hugepages() {}
-
 fn main() {
     configure_allocator();
     #[cfg(feature = "xwayland")]
@@ -563,15 +463,6 @@ fn main() {
 fn denial_main() -> Result<(), Box<dyn Error>> {
     install_legacy_denial_environment_aliases();
     let options = Options::parse()?;
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if let Some(version) = mimalloc_version() {
-        info!(
-            version,
-            "using preloaded mimalloc allocator; glibc heap tuning disabled"
-        );
-    }
-    advise_hot_text_hugepages();
-
     if options.software_rendering {
         // SAFETY: option parsing happens on the process's only thread, before
         // libseat, Mesa, Flutter, or any Denial worker is initialized. Mesa
@@ -630,7 +521,6 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
             "using preloaded mimalloc allocator; glibc heap tuning disabled"
         );
     }
-    advise_hot_text_hugepages();
 
     if options.software_rendering {
         info!(driver = "kms_swrast", "using Mesa software rendering");
@@ -685,26 +575,5 @@ fn install_legacy_denial_environment_aliases() {
         for (legacy, value) in aliases {
             std::env::set_var(legacy, value);
         }
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::executable_hugepage_ranges;
-
-    #[test]
-    fn parses_and_aligns_executable_text_hugepage_ranges() {
-        let maps = "\
-555555400000-555555600000 r--p 00000000 08:02 1234 /usr/bin/deniald
-555555650000-555556a20000 r-xp 00250000 08:02 1234 /usr/bin/deniald
-555556a20000-555556b00000 r--p 01620000 08:02 1234 /usr/bin/deniald
-7f0000000000-7f0000800000 r-xp 00000000 08:02 9999 /usr/lib/libc.so.6
-555557000000-555557100000 r-xp 00000000 08:02 1234 /usr/bin/deniald (deleted)
-";
-        let ranges = executable_hugepage_ranges(maps, "/usr/bin/deniald");
-        // 0x555555650000 aligned up to 2 MiB -> 0x555555800000
-        // 0x555556a20000 aligned down to 2 MiB -> 0x555556a00000
-        // Length = 0x1200000 = 18 MiB; second r-xp is only 1 MiB so skipped.
-        assert_eq!(ranges, vec![(0x5555_5580_0000, 0x0120_0000)]);
     }
 }
