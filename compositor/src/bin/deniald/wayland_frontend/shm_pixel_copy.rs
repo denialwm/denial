@@ -515,22 +515,55 @@ pub(super) unsafe fn copy_shm_8888(
     let pixels = {
         let mut remaining = pixels;
         use std::arch::aarch64::{
-            vdupq_n_u8, vgetq_lane_u8, vld1q_u8, vorrq_u8, vqtbl1q_u8, vst1q_u8,
+            vbslq_u8, vdupq_n_u8, vdupq_n_u32, vgetq_lane_u8, vld1q_u8, vorrq_u8,
+            vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u16_u8, vrev32q_u16,
+            vst1q_u8,
         };
-        // AArch64's baseline SIMD handles four pixels without alignment
-        // requirements. XRGB's undefined alpha byte must become 0xff.
-        let shuffle = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
-        let opaque = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
-        // SAFETY: both local arrays contain sixteen initialized bytes.
-        let (shuffle, opaque) = unsafe { (vld1q_u8(shuffle.as_ptr()), vld1q_u8(opaque.as_ptr())) };
+        // AArch64 baseline NEON: swap R/B using rev32.8h + bsl instead of tbl
+        // so both narrow in-order cores (Cortex-A520) and out-of-order cores
+        // (Cortex-A720) run at full SIMD throughput. XRGB alpha becomes 0xff.
+        // SAFETY: AArch64 guarantees baseline NEON for this target.
+        let (keep_ga, opaque) = unsafe {
+            (
+                vreinterpretq_u8_u32(vdupq_n_u32(0xff00_ff00)),
+                vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000)),
+            )
+        };
         if track_alpha {
             // SAFETY: AArch64 guarantees baseline NEON for this target.
             let mut all_channels = unsafe { vdupq_n_u8(0) };
+            while remaining >= 8 {
+                // SAFETY: eight complete pixels remain inside the caller's row.
+                unsafe {
+                    let a0 = vld1q_u8(source);
+                    let a1 = vld1q_u8(source.add(16));
+                    let r0 = vbslq_u8(
+                        keep_ga,
+                        a0,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a0))),
+                    );
+                    let r1 = vbslq_u8(
+                        keep_ga,
+                        a1,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a1))),
+                    );
+                    all_channels = vorrq_u8(all_channels, vorrq_u8(r0, r1));
+                    vst1q_u8(destination, r0);
+                    vst1q_u8(destination.add(16), r1);
+                    source = source.add(32);
+                    destination = destination.add(32);
+                }
+                remaining -= 8;
+            }
             while remaining >= 4 {
                 // SAFETY: four complete pixels remain inside the caller's row.
-                // Unaligned vector accesses are supported; no padding is read.
                 unsafe {
-                    let converted = vqtbl1q_u8(vld1q_u8(source), shuffle);
+                    let a = vld1q_u8(source);
+                    let converted = vbslq_u8(
+                        keep_ga,
+                        a,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))),
+                    );
                     all_channels = vorrq_u8(all_channels, converted);
                     vst1q_u8(destination, converted);
                     source = source.add(16);
@@ -545,33 +578,119 @@ pub(super) unsafe fn copy_shm_8888(
                     | vgetq_lane_u8::<11>(all_channels)
                     | vgetq_lane_u8::<15>(all_channels)
             };
-        } else {
-            while remaining >= 8 {
-                // SAFETY: eight complete pixels remain inside the caller's row.
+        } else if force_opaque {
+            while remaining >= 16 {
+                // SAFETY: sixteen complete pixels remain inside the caller's row.
                 unsafe {
-                    let first = vqtbl1q_u8(vld1q_u8(source), shuffle);
-                    let second = vqtbl1q_u8(vld1q_u8(source.add(16)), shuffle);
-                    let (first, second) = if force_opaque {
-                        (vorrq_u8(first, opaque), vorrq_u8(second, opaque))
-                    } else {
-                        (first, second)
-                    };
-                    vst1q_u8(destination, first);
-                    vst1q_u8(destination.add(16), second);
-                    source = source.add(32);
-                    destination = destination.add(32);
+                    let a0 = vld1q_u8(source);
+                    let a1 = vld1q_u8(source.add(16));
+                    let a2 = vld1q_u8(source.add(32));
+                    let a3 = vld1q_u8(source.add(48));
+                    let r0 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a0,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a0))),
+                        ),
+                        opaque,
+                    );
+                    let r1 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a1,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a1))),
+                        ),
+                        opaque,
+                    );
+                    let r2 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a2,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a2))),
+                        ),
+                        opaque,
+                    );
+                    let r3 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a3,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a3))),
+                        ),
+                        opaque,
+                    );
+                    vst1q_u8(destination, r0);
+                    vst1q_u8(destination.add(16), r1);
+                    vst1q_u8(destination.add(32), r2);
+                    vst1q_u8(destination.add(48), r3);
+                    source = source.add(64);
+                    destination = destination.add(64);
                 }
-                remaining -= 8;
+                remaining -= 16;
             }
             while remaining >= 4 {
                 // SAFETY: four complete pixels remain inside the caller's row.
                 unsafe {
-                    let converted = vqtbl1q_u8(vld1q_u8(source), shuffle);
-                    let converted = if force_opaque {
-                        vorrq_u8(converted, opaque)
-                    } else {
-                        converted
-                    };
+                    let a = vld1q_u8(source);
+                    let converted = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))),
+                        ),
+                        opaque,
+                    );
+                    vst1q_u8(destination, converted);
+                    source = source.add(16);
+                    destination = destination.add(16);
+                }
+                remaining -= 4;
+            }
+        } else {
+            while remaining >= 16 {
+                // SAFETY: sixteen complete pixels remain inside the caller's row.
+                unsafe {
+                    let a0 = vld1q_u8(source);
+                    let a1 = vld1q_u8(source.add(16));
+                    let a2 = vld1q_u8(source.add(32));
+                    let a3 = vld1q_u8(source.add(48));
+                    let r0 = vbslq_u8(
+                        keep_ga,
+                        a0,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a0))),
+                    );
+                    let r1 = vbslq_u8(
+                        keep_ga,
+                        a1,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a1))),
+                    );
+                    let r2 = vbslq_u8(
+                        keep_ga,
+                        a2,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a2))),
+                    );
+                    let r3 = vbslq_u8(
+                        keep_ga,
+                        a3,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a3))),
+                    );
+                    vst1q_u8(destination, r0);
+                    vst1q_u8(destination.add(16), r1);
+                    vst1q_u8(destination.add(32), r2);
+                    vst1q_u8(destination.add(48), r3);
+                    source = source.add(64);
+                    destination = destination.add(64);
+                }
+                remaining -= 16;
+            }
+            while remaining >= 4 {
+                // SAFETY: four complete pixels remain inside the caller's row.
+                unsafe {
+                    let a = vld1q_u8(source);
+                    let converted = vbslq_u8(
+                        keep_ga,
+                        a,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))),
+                    );
                     vst1q_u8(destination, converted);
                     source = source.add(16);
                     destination = destination.add(16);

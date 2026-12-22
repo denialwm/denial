@@ -160,37 +160,135 @@ pub fn copy_shm_as_rgba8(src: &[u8], dst: &mut [u8], format: ShmPixelFormat) {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
-        use std::arch::aarch64::{vld1q_u8, vorrq_u8, vqtbl1q_u8, vst1q_u8};
-        let shuffle_arr = [2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
-        let opaque_arr = [0u8, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
-        // SAFETY: local arrays hold 16 initialized bytes; AArch64 guarantees NEON.
-        let (shuffle, opaque) =
-            unsafe { (vld1q_u8(shuffle_arr.as_ptr()), vld1q_u8(opaque_arr.as_ptr())) };
-        if swap_rb {
-            while pixels >= 8 {
-                // SAFETY: 8 pixels (32 bytes) remain in both non-overlapping slices.
+        use std::arch::aarch64::{
+            vbslq_u8, vdupq_n_u32, vld1q_u8, vorrq_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+            vreinterpretq_u16_u8, vrev32q_u16, vst1q_u8,
+        };
+        // Swap R and B inside [B, G, R, A] using rev32.8h ([R, A, B, G]) + bsl
+        // with mask [0x00, 0xff, 0x00, 0xff]. Unlike vqtbl1q_u8 (tbl), both
+        // rev32 and bsl run at full SIMD throughput on narrow in-order cores
+        // (Cortex-A520) and out-of-order cores (Cortex-A720) alike.
+        // SAFETY: AArch64 guarantees baseline NEON.
+        let (keep_ga, opaque) = unsafe {
+            (
+                vreinterpretq_u8_u32(vdupq_n_u32(0xff00_ff00)),
+                vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000)),
+            )
+        };
+        if swap_rb && !force_opaque {
+            while pixels >= 16 {
+                // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
                 unsafe {
-                    let mut v0 = vqtbl1q_u8(vld1q_u8(s), shuffle);
-                    let mut v1 = vqtbl1q_u8(vld1q_u8(s.add(16)), shuffle);
-                    if force_opaque {
-                        v0 = vorrq_u8(v0, opaque);
-                        v1 = vorrq_u8(v1, opaque);
-                    }
-                    vst1q_u8(d, v0);
-                    vst1q_u8(d.add(16), v1);
-                    s = s.add(32);
-                    d = d.add(32);
+                    let a0 = vld1q_u8(s);
+                    let a1 = vld1q_u8(s.add(16));
+                    let a2 = vld1q_u8(s.add(32));
+                    let a3 = vld1q_u8(s.add(48));
+                    let r0 = vbslq_u8(
+                        keep_ga,
+                        a0,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a0))),
+                    );
+                    let r1 = vbslq_u8(
+                        keep_ga,
+                        a1,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a1))),
+                    );
+                    let r2 = vbslq_u8(
+                        keep_ga,
+                        a2,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a2))),
+                    );
+                    let r3 = vbslq_u8(
+                        keep_ga,
+                        a3,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a3))),
+                    );
+                    vst1q_u8(d, r0);
+                    vst1q_u8(d.add(16), r1);
+                    vst1q_u8(d.add(32), r2);
+                    vst1q_u8(d.add(48), r3);
+                    s = s.add(64);
+                    d = d.add(64);
                 }
-                pixels -= 8;
+                pixels -= 16;
             }
             while pixels >= 4 {
                 // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
                 unsafe {
-                    let mut v = vqtbl1q_u8(vld1q_u8(s), shuffle);
-                    if force_opaque {
-                        v = vorrq_u8(v, opaque);
-                    }
-                    vst1q_u8(d, v);
+                    let a = vld1q_u8(s);
+                    let r = vbslq_u8(
+                        keep_ga,
+                        a,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))),
+                    );
+                    vst1q_u8(d, r);
+                    s = s.add(16);
+                    d = d.add(16);
+                }
+                pixels -= 4;
+            }
+        } else if swap_rb {
+            while pixels >= 16 {
+                // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let a0 = vld1q_u8(s);
+                    let a1 = vld1q_u8(s.add(16));
+                    let a2 = vld1q_u8(s.add(32));
+                    let a3 = vld1q_u8(s.add(48));
+                    let r0 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a0,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a0))),
+                        ),
+                        opaque,
+                    );
+                    let r1 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a1,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a1))),
+                        ),
+                        opaque,
+                    );
+                    let r2 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a2,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a2))),
+                        ),
+                        opaque,
+                    );
+                    let r3 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a3,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a3))),
+                        ),
+                        opaque,
+                    );
+                    vst1q_u8(d, r0);
+                    vst1q_u8(d.add(16), r1);
+                    vst1q_u8(d.add(32), r2);
+                    vst1q_u8(d.add(48), r3);
+                    s = s.add(64);
+                    d = d.add(64);
+                }
+                pixels -= 16;
+            }
+            while pixels >= 4 {
+                // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let a = vld1q_u8(s);
+                    let r = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))),
+                        ),
+                        opaque,
+                    );
+                    vst1q_u8(d, r);
                     s = s.add(16);
                     d = d.add(16);
                 }
@@ -198,17 +296,21 @@ pub fn copy_shm_as_rgba8(src: &[u8], dst: &mut [u8], format: ShmPixelFormat) {
             }
         } else {
             // Rgbx8: preserve RGB, force alpha = 0xff in 128-bit bursts.
-            while pixels >= 8 {
-                // SAFETY: 8 pixels (32 bytes) remain in both non-overlapping slices.
+            while pixels >= 16 {
+                // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
                 unsafe {
                     let v0 = vorrq_u8(vld1q_u8(s), opaque);
                     let v1 = vorrq_u8(vld1q_u8(s.add(16)), opaque);
+                    let v2 = vorrq_u8(vld1q_u8(s.add(32)), opaque);
+                    let v3 = vorrq_u8(vld1q_u8(s.add(48)), opaque);
                     vst1q_u8(d, v0);
                     vst1q_u8(d.add(16), v1);
-                    s = s.add(32);
-                    d = d.add(32);
+                    vst1q_u8(d.add(32), v2);
+                    vst1q_u8(d.add(48), v3);
+                    s = s.add(64);
+                    d = d.add(64);
                 }
-                pixels -= 8;
+                pixels -= 16;
             }
             while pixels >= 4 {
                 // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
