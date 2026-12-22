@@ -45,6 +45,8 @@ pub(super) const FEATURE_COLOR: u32 = 0x800;
 pub(super) const FEATURE_SHAPED: u32 = 0x1000;
 pub(super) const FEATURE_OVERLAY: u32 = 0x2000;
 pub(super) const FEATURE_BOUNDS: u32 = 0x4000;
+/// A colour grade of a layered window's own layer.
+pub(super) const FEATURE_LAYER_GRADE: u32 = 0x8000;
 /// Every case: the program as built, without specialization.
 pub(super) const FEATURES_ALL: u32 = u32::MAX;
 
@@ -776,6 +778,27 @@ impl ClientGrade {
         }
     }
 
+    /// How a draw record names the grade (`window.glsl`), with its
+    /// `ColorGrade` record, if any, interned into `grades`.
+    fn mode(self, grades: &mut Vec<ColorGrade>) -> f32 {
+        match self {
+            Self::None => GRADE_NONE,
+            Self::Straight => GRADE_STRAIGHT,
+            Self::LookOnly => GRADE_LOOK,
+            Self::Full(record) => {
+                let index = match grades.iter().position(|existing| existing == &record) {
+                    Some(index) => index,
+                    None => {
+                        let index = grades.len();
+                        grades.push(record);
+                        index
+                    }
+                };
+                (index + 1) as f32
+            }
+        }
+    }
+
     pub(super) fn is_none(self) -> bool {
         matches!(self, Self::None)
     }
@@ -797,22 +820,7 @@ impl Draw {
     /// Applies a native Vulkan color grade (`window.glsl`), interning any
     /// `ColorGrade` record into `grades`.
     pub(super) fn with_grade(mut self, grade: ClientGrade, grades: &mut Vec<ColorGrade>) -> Self {
-        self.params[3] = match grade {
-            ClientGrade::None => GRADE_NONE,
-            ClientGrade::Straight => GRADE_STRAIGHT,
-            ClientGrade::LookOnly => GRADE_LOOK,
-            ClientGrade::Full(record) => {
-                let index = match grades.iter().position(|existing| existing == &record) {
-                    Some(index) => index,
-                    None => {
-                        let index = grades.len();
-                        grades.push(record);
-                        index
-                    }
-                };
-                (index + 1) as f32
-            }
-        };
+        self.params[3] = grade.mode(grades);
         self
     }
 
@@ -2485,6 +2493,31 @@ impl Draw {
     /// Names where the records `layered` returned for this draw are stored.
     pub(super) fn set_layers(&mut self, first: u32) {
         self.layers_first = first;
+    }
+
+    /// `features` of a layered draw stored among `draws`: also what its
+    /// layers' own grades need.
+    pub(super) fn layered_features(&self, draws: &[Self], clips: &[ClipRecord]) -> u32 {
+        let first = self.layers_first as usize;
+        let further = &draws[first..first + DRAW_LAYERS - 1];
+        let graded =
+            further[0].params[1] != GRADE_NONE || further.iter().any(|r| r.params[0] != GRADE_NONE);
+        self.features(clips) | if graded { FEATURE_LAYER_GRADE } else { 0 }
+    }
+}
+
+/// Grades the layer a layered draw samples in `slot`, 0 the lowest, in the
+/// `further` records `layered` returned for the draw.
+pub(super) fn grade_layer(
+    further: &mut [Draw; DRAW_LAYERS - 1],
+    slot: usize,
+    grade: ClientGrade,
+    grades: &mut Vec<ColorGrade>,
+) {
+    let mode = grade.mode(grades);
+    match slot {
+        0 => further[0].params[1] = mode,
+        _ => further[slot - 1].params[0] = mode,
     }
 }
 
@@ -6315,6 +6348,52 @@ pub(super) mod tests {
         assert!(!layer(full.quad, full.uv, 0.5).fills(size));
         assert!(!layer([0.0, 0.0, 199.0, 100.0], full.uv, 1.0).fills(size));
         assert!(!layer(full.quad, [[0.0, 0.0], [2.0, 0.0], [0.0, 1.0]], 1.0).fills(size));
+    }
+
+    /// A layer's own grade lies in the record its slot names, and only a
+    /// draw with one asks for the program that grades layers.
+    #[test]
+    fn a_layered_draw_names_its_layers_grades() {
+        let size = (200, 100);
+        let full = layer(
+            [0.0, 0.0, 200.0, 100.0],
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            0.5,
+        );
+        for slot in 0..DRAW_LAYERS {
+            let mut draw = Draw::default();
+            let mut grades = vec![ColorGrade::default()];
+            let (mut further, _) = layered(&mut draw, size, &[full; DRAW_LAYERS], None).unwrap();
+            grade_layer(&mut further, slot, ClientGrade::None, &mut grades);
+            let plain = [vec![draw], further.to_vec()].concat();
+            draw.set_layers(1);
+            assert_eq!(
+                draw.layered_features(&plain, &[]) & FEATURE_LAYER_GRADE,
+                0
+            );
+            let grade = ColorGrade {
+                params: [1.0; 4],
+                ..ColorGrade::default()
+            };
+            grade_layer(&mut further, slot, ClientGrade::Full(grade), &mut grades);
+            // As window.glsl's WIN_LAYER_GRADES and WIN_LAYER_OPACITY read them.
+            let modes = [
+                further[0].params[1],
+                further[0].params[0],
+                further[1].params[0],
+                further[2].params[0],
+            ];
+            let mut expected = [GRADE_NONE; DRAW_LAYERS];
+            expected[slot] = 2.0;
+            assert_eq!(modes, expected);
+            assert_eq!(further[0].params[3], 0.5);
+            assert!(further.iter().all(|record| record.params[2] == 0.5));
+            let graded = [vec![draw], further.to_vec()].concat();
+            assert_ne!(
+                draw.layered_features(&graded, &[]) & FEATURE_LAYER_GRADE,
+                0
+            );
+        }
     }
 
     /// Where the records of its further layers sit in the frame is not

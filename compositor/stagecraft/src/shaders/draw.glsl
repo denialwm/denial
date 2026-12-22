@@ -43,7 +43,8 @@ struct Draw {
   float strip_v;
   // A layered draw (the LAYERED programs): the first of the three records
   // that hold its further layers. Each gives a layer's uv_x, uv_y, limits,
-  // coverage and, in params.z, opacity; the first one's params.w is the
+  // coverage and, in params, x grade mode (as this draw's params.w) and z
+  // opacity; the first one's params.y and params.w are the grade mode and the
   // opacity of this draw's own layer, the lowest.
   uint layers_first;
 };

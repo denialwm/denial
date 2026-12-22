@@ -2161,7 +2161,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, 0, &mut uploads, &sampled, &mut copy, true)
+        .client_image(&mut state, 0, &mut uploads, &sampled, &mut copy)
         .expect("not declined");
     assert!(
         matches!(&resolved, super::Resolved::Copied(image) if Arc::ptr_eq(image, &composer.placeholder))
@@ -2173,7 +2173,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, 0, &mut uploads, &sampled, &mut unreadable, true)
+        .client_image(&mut state, 0, &mut uploads, &sampled, &mut unreadable)
         .expect("not declined");
     assert!(matches!(resolved, super::Resolved::Unreadable));
 }
@@ -2253,7 +2253,7 @@ fn a_native_window_is_staged_from_its_layers() {
     )
     .expect("texture draw");
     let (layers, _) = client
-        .layer(&mut draw, &mut staged.draws, None)
+        .layer(&mut draw, &mut staged.draws, &mut staged.grades, None)
         .expect("not declined");
     let layers = layers.expect("a layered draw");
     assert_eq!(staged.draws.len(), 3, "the records of the further layers");
@@ -8811,5 +8811,354 @@ fn chained_group_anchor_survives_the_cull() {
     assert!(
         max_diff <= 3,
         "tiles sharing a chained anchor's frost must match the reference (max_diff={max_diff})"
+    );
+}
+
+/// A linear `W`x`H` YCbCr buffer, NV12 or P010, as a video decoder makes
+/// it: `color` gives 8-bit Y, Cb, Cr, the chroma read at every second pixel.
+fn video_dmabuf(
+    gbm: &GbmDevice<DrmDeviceFd>,
+    fourcc: Fourcc,
+    color: impl Fn(u32, u32) -> [u8; 3],
+) -> smithay::backend::allocator::dmabuf::Dmabuf {
+    use smithay::backend::allocator::Buffer;
+    use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+    let bytes = if fourcc == Fourcc::P010 { 2 } else { 1 };
+    let rows = H + H / 2;
+    let bo = gbm
+        .create_buffer_object_with_modifiers::<()>(
+            W * bytes,
+            rows,
+            Fourcc::R8,
+            [Modifier::Linear].into_iter(),
+        )
+        .expect("linear R8 buffer");
+    let mut buffer = GbmBuffer::from_bo(bo, false);
+    buffer
+        .map_mut(0, 0, W * bytes, rows, |mapping| {
+            let stride = mapping.stride() as usize;
+            let out = mapping.buffer_mut();
+            // P010 keeps its samples in the high bits.
+            let mut put = |row: u32, sample: u32, value: u8| {
+                let at = row as usize * stride + (sample * bytes + bytes - 1) as usize;
+                out[at] = value;
+                if bytes == 2 {
+                    out[at - 1] = 0;
+                }
+            };
+            for y in 0..H {
+                for x in 0..W {
+                    let [luma, cb, cr] = color(x, y);
+                    put(y, x, luma);
+                    if x % 2 == 0 && y % 2 == 0 {
+                        put(H + y / 2, x, cb);
+                        put(H + y / 2, x + 1, cr);
+                    }
+                }
+            }
+        })
+        .expect("map video");
+    let plane = buffer.export().expect("export video");
+    let (offset, stride) = (
+        plane.offsets().next().unwrap(),
+        plane.strides().next().unwrap(),
+    );
+    let mut builder = Dmabuf::builder(
+        (W as i32, H as i32),
+        fourcc,
+        Modifier::Linear,
+        DmabufFlags::empty(),
+    );
+    for start in [offset, offset + stride * H] {
+        let handle = plane.handles().next().unwrap().try_clone_to_owned().unwrap();
+        assert!(builder.add_plane(handle, start, stride));
+    }
+    let video = builder.build().expect("video buffer");
+    assert_eq!(video.format().code, fourcc);
+    video
+}
+
+/// Stages `client` whole over an opaque background, submits it and reads
+/// the target: the pixels, how many windows were drawn from their layers and
+/// how many clients GLES copied.
+fn render_client(
+    composer: &super::SceneComposer,
+    target: &GbmBuffer,
+    client: super::Client,
+) -> (Vec<[u8; 4]>, u32, u32) {
+    let mut copy = CopyAs {
+        image: None,
+        calls: 0,
+    };
+    let mut staged = empty_staged(-1);
+    staged.output_from_scene = Matrix3::IDENTITY;
+    let mut merge_keys = Vec::new();
+    {
+        let mut state = super::lock(&composer.state);
+        let mut resolved = composer
+            .resolved_image(
+                &mut state,
+                &mut staged,
+                &mut merge_keys,
+                client,
+                true,
+                &mut copy,
+            )
+            .expect("not declined")
+            .expect("a client");
+        let mut draw = record::texture(
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &record::ndc_from_target(W, H),
+            &resolved.placement,
+            resolved.size,
+        )
+        .expect("texture draw")
+        .with_grade(resolved.grade, &mut staged.grades);
+        let (layers, _) = resolved
+            .layer(&mut draw, &mut staged.draws, &mut staged.grades, None)
+            .expect("layers");
+        let first = staged.draws.len() as u32;
+        staged.draws.push(draw);
+        staged.steps.push(Step::Draws(Batch {
+            image: resolved.image,
+            look: Arc::clone(&composer.no_look),
+            nearest: false,
+            first,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers,
+        }));
+    }
+    let layered = staged.layered as u32;
+    let whole = [denial_flutter_engine::sys::FlutterRect {
+        left: 0.0,
+        top: 0.0,
+        right: f64::from(W),
+        bottom: f64::from(H),
+    }];
+    let damage = super::FrameDamage {
+        frame: &whole,
+        buffer: &whole,
+    };
+    let submitted = composer
+        .submit(&mut staged, 1, damage, None)
+        .expect("submit");
+    if let Some(done) = submitted.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
+    }
+    let pixels = target
+        .map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            (0..H as usize)
+                .flat_map(|y| (0..W as usize).map(move |x| y * stride + x * 4))
+                .map(|at| bytes[at..at + 4].try_into().unwrap())
+                .collect()
+        })
+        .expect("map target");
+    (pixels, layered, copy.calls)
+}
+
+/// Videos in a native window drawn from its layers sample their decoder's
+/// buffers through their conversions and their own HDR grades: SDR, HLG and
+/// PQ, under the window's own surface, between two surfaces and beside each
+/// other. The pixels are those of the video drawn as a window of its own,
+/// nothing is copied, and each stack's second frame, on its specialized
+/// pipeline, is the first.
+#[test]
+#[ignore = "needs a GPU"]
+fn video_layers_draw_without_a_copy() {
+    use denial_color::color_space::{
+        AlphaMode, DescriptionRecord, ImageDescription, RenderIntent, SurfaceColor,
+        TransferFunction, tf,
+    };
+    let (composer, target) = composer_with_target();
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()))).unwrap();
+    let whole = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let placement = || record::Placement::new(whole, (W, H), None).expect("placement");
+    let color = |transfer: Option<u32>, matrix: u32| {
+        Some(Arc::new(SurfaceColor {
+            description: transfer.map(|transfer| {
+                let mut description = ImageDescription::windows_bt2100();
+                description.tf = TransferFunction::Named(transfer);
+                (
+                    DescriptionRecord::new(description, false),
+                    RenderIntent::Perceptual,
+                )
+            }),
+            alpha: AlphaMode::PremultipliedElectrical,
+            ycbcr: Some((matrix, 2)),
+        }))
+    };
+    let video = |texture_id: i64, fourcc, color| super::SampledClient {
+        texture_id,
+        generation: 1,
+        source: crate::ExternalTextureSource::Dmabuf {
+            // Luma and chroma ramps within the limited range.
+            dmabuf: video_dmabuf(&gbm, fourcc, |x, y| {
+                [(16 + (x + y) / 2) as u8, (64 + y) as u8, (64 + x / 2) as u8]
+            }),
+            buffer_guard: None,
+            revision: 1,
+            feedback: None,
+            color,
+            opaque: false,
+        },
+    };
+    let surface = |texture_id: i64, color: &dyn Fn(u32, u32) -> [u8; 4]| super::SampledClient {
+        texture_id,
+        generation: 1,
+        source: crate::ExternalTextureSource::Shm(shm_frame(1, color)),
+    };
+    // Each layer covers the window, or only its right half.
+    let layer = |sampled: &super::SampledClient, left: f32| super::MergedLayer {
+        sampled: super::SampledClient {
+            texture_id: sampled.texture_id,
+            generation: sampled.generation,
+            source: sampled.source.clone(),
+        },
+        quad: [left, 0.0, W as f32, H as f32],
+        uv: [[left / W as f32, 0.0], [1.0, 0.0], [left / W as f32, 1.0]],
+        limits: [
+            0.5 / W as f32,
+            0.5 / H as f32,
+            1.0 - 0.5 / W as f32,
+            1.0 - 0.5 / H as f32,
+        ],
+        opacity: 1.0,
+        history: Default::default(),
+    };
+    let window = |layers: Vec<super::MergedLayer>| super::Client::Merged {
+        placement: placement(),
+        merged: super::MergedClient {
+            texture_id: 100,
+            app: None,
+            size: (W, H),
+            layers,
+            unseen: Vec::new(),
+        },
+        look: None,
+    };
+    let alone = |sampled: &super::SampledClient| {
+        let (pixels, layered, copies) = render_client(
+            &composer,
+            &target,
+            super::Client::Image {
+                placement: placement(),
+                sampled: super::SampledClient {
+                    texture_id: sampled.texture_id,
+                    generation: sampled.generation,
+                    source: sampled.source.clone(),
+                },
+                look: None,
+                unseen: Vec::new(),
+            },
+        );
+        assert_eq!((layered, copies), (0, 0));
+        pixels
+    };
+    // A bar, half of it translucent, over a clear surface.
+    let bar = |x: u32, y: u32| match (y < H / 4, x < W / 4) {
+        (true, true) => [40, 80, 120, 255],
+        (true, false) => [20, 40, 60, 128],
+        (false, _) => [0; 4],
+    };
+    let ui = surface(1, &bar);
+    let page = surface(2, &|x, y| pattern(x, y));
+    let clear = surface(6, &|_, _| [0; 4]);
+    let videos = [
+        ("SDR", video(3, Fourcc::Nv12, color(None, 1))),
+        ("HLG", video(4, Fourcc::P010, color(Some(tf::HLG), 9))),
+        ("PQ", video(5, Fourcc::P010, color(Some(tf::ST2084_PQ), 9))),
+    ];
+    let references: Vec<_> = videos.iter().map(|(_, video)| alone(video)).collect();
+    assert_ne!(references[1], references[2], "the grades differ");
+
+    let blend = |above: [u8; 4], below: [u8; 4]| -> [i32; 4] {
+        let clear = 1.0 - f32::from(above[3]) / 255.0;
+        std::array::from_fn(|c| {
+            (f32::from(above[c]) + f32::from(below[c]) * clear).round() as i32
+        })
+    };
+    let check = |name: &str, layers: &dyn Fn() -> Vec<super::MergedLayer>, below: &dyn Fn(u32, u32) -> [u8; 4]| {
+        for pass in ["first", "specialized"] {
+            let (pixels, layered, copies) = render_client(&composer, &target, window(layers()));
+            let one_draw = layers().len() <= record::DRAW_LAYERS;
+            assert_eq!(
+                (layered, copies),
+                (u32::from(one_draw), 0),
+                "{name}, {pass}: layered, copied"
+            );
+            for row in 0..H {
+                for x in 0..W {
+                    // Target row y is memory row H - 1 - y.
+                    let y = H - 1 - row;
+                    let want = blend(bar(x, y), below(x, row));
+                    let got = pixels[(row * W + x) as usize];
+                    assert!(
+                        (0..4).all(|c| (i32::from(got[c]) - want[c]).abs() <= 2),
+                        "{name}, {pass}: ({x}, {y}) is {got:?}, not {want:?}"
+                    );
+                }
+            }
+            composer.gpu.pipelines().wait_idle();
+        }
+    };
+    let at = |reference: &[[u8; 4]], x: u32, row: u32| reference[(row * W + x) as usize];
+    for ((name, video), reference) in videos.iter().zip(&references) {
+        check(
+            &format!("{name} under the window"),
+            &|| vec![layer(video, 0.0), layer(&ui, 0.0)],
+            &|x, row| at(reference, x, row),
+        );
+        check(
+            &format!("{name} between two surfaces"),
+            &|| vec![layer(&page, 0.0), layer(video, W as f32 / 2.0), layer(&ui, 0.0)],
+            &|x, row| match x < W / 2 {
+                true => pattern(x, H - 1 - row),
+                false => at(reference, x, row),
+            },
+        );
+    }
+    let [sdr, hlg, pq] = &videos;
+    check(
+        "three videos",
+        &|| {
+            vec![
+                layer(&sdr.1, 0.0),
+                layer(&pq.1, W as f32 / 4.0),
+                layer(&hlg.1, W as f32 / 2.0),
+                layer(&ui, 0.0),
+            ]
+        },
+        &|x, row| {
+            let shown = match x {
+                x if x < W / 4 => 0,
+                x if x < W / 2 => 2,
+                _ => 1,
+            };
+            at(&references[shown], x, row)
+        },
+    );
+    // Too many layers for one draw: merged, the video still not copied.
+    check(
+        "SDR in a merged window",
+        &|| {
+            let mut layers = vec![layer(&page, 0.0), layer(&sdr.1, W as f32 / 2.0)];
+            layers.extend((0..3).map(|_| layer(&clear, 0.0)));
+            layers.push(layer(&ui, 0.0));
+            layers
+        },
+        &|x, row| match x < W / 2 {
+            true => pattern(x, H - 1 - row),
+            false => at(&references[0], x, row),
+        },
     );
 }

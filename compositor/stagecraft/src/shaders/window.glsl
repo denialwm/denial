@@ -23,6 +23,11 @@
        draws[DRAW_RECORD.layers_first].params.z,                       \
        draws[DRAW_RECORD.layers_first + 1u].params.z,                  \
        draws[DRAW_RECORD.layers_first + 2u].params.z)
+#define WIN_LAYER_GRADES                                               \
+  vec4(draws[DRAW_RECORD.layers_first].params.y,                       \
+       draws[DRAW_RECORD.layers_first].params.x,                       \
+       draws[DRAW_RECORD.layers_first + 1u].params.x,                  \
+       draws[DRAW_RECORD.layers_first + 2u].params.x)
 #endif
 #elif !defined(WIN_PARAMS)
 #define WIN_PARAMS v_params
@@ -128,15 +133,10 @@ vec3 sampleLook(vec3 rgb) {
 }
 
 // Grades a client sample as GLES `SCANOUT_FRAGMENT_SHADER` does:
-// WIN_PARAMS.w == 0.0: ungraded passthrough.
-// WIN_PARAMS.w == -1.0: straight alpha only (no SSBO read).
-// WIN_PARAMS.w == -2.0: premultiplied app look only (no SSBO read).
-// WIN_PARAMS.w >= 1.0: full ColorGrade at color_grades[uint(WIN_PARAMS.w) - 1u].
-mediump vec4 graded(vec4 color) {
-  const float mode = WIN_PARAMS.w;
-  if (UNLESS_FEATURE(FEATURE_GRADE, mode == 0.0)) {
-    return color;
-  }
+// mode == -1.0: straight alpha only (no SSBO read).
+// mode == -2.0: premultiplied app look only (no SSBO read).
+// mode >= 1.0: full ColorGrade at color_grades[uint(mode) - 1u].
+mediump vec4 gradedAs(vec4 color, float mode) {
   const float alpha = color.a;
   if (mode < 0.0) {
     if (mode > -1.5) {
@@ -166,6 +166,15 @@ mediump vec4 graded(vec4 color) {
   }
   rgb *= alpha;
   return vec4(rgb, alpha);
+}
+
+// A client sample through the draw's own grade, WIN_PARAMS.w; 0.0: none.
+mediump vec4 graded(vec4 color) {
+  const float mode = WIN_PARAMS.w;
+  if (UNLESS_FEATURE(FEATURE_GRADE, mode == 0.0)) {
+    return color;
+  }
+  return gradedAs(color, mode);
 }
 
 // Local units per target pixel, from how the window's frame maps to the
@@ -236,40 +245,58 @@ bool inCoverage(vec2 uv) {
 // not have has no opacity; its binding holds a stand-in.
 layout(set = 1, binding = 3) uniform sampler2D layer_textures[3];
 
-// One layer where it covers: its buffer within its limits, times its
-// opacity; transparent elsewhere, as a quad of its own would leave it.
-mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, mediump float opacity) {
+// One layer where it covers: its buffer within its limits through its own
+// grade (0.0: none), times its opacity; transparent elsewhere, as a quad of
+// its own would leave it.
+mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, mediump float opacity,
+                        float grade) {
   if (opacity > 0.0 && all(greaterThanEqual(uv, coverage.xy)) &&
       all(lessThanEqual(uv, coverage.zw))) {
-    return textureLod(image, clamp(uv, limits.xy, limits.zw), 0.0) * opacity;
+    const vec4 color = textureLod(image, clamp(uv, limits.xy, limits.zw), 0.0);
+    if (WHEN_FEATURE(FEATURE_LAYER_GRADE, grade != 0.0)) {
+      return gradedAs(color, grade) * opacity;
+    }
+    // YCbCr converts to colors past black and white, which a layer above
+    // would blend with where a buffer of RGB holds none.
+    return clamp(color, 0.0, 1.0) * opacity;
   }
   return vec4(0.0);
 }
 
 // The window's layers over each other, premultiplied: what a merge of
-// them into one image would hold at these coordinates.
+// them into one image would hold at these coordinates. Constant indices: a
+// YCbCr layer samples through its own binding's immutable sampler.
 mediump vec4 layeredClientAt(vec2 uv0, vec2 uv1, vec2 uv2, vec2 uv3) {
   const mediump vec4 opacities = WIN_LAYER_OPACITY;
-  mediump vec4 color = layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x);
+  const vec4 grades = WIN_LAYER_GRADES;
+  mediump vec4 color =
+      layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x, grades.x);
   mediump vec4 above = layerColor(layer_textures[0], uv1, WIN_LAYER_LIMITS(0),
-                                  WIN_LAYER_COVERAGE(0), opacities.y);
+                                  WIN_LAYER_COVERAGE(0), opacities.y, grades.y);
   color = above + color * (1.0 - above.a);
   above = layerColor(layer_textures[1], uv2, WIN_LAYER_LIMITS(1),
-                     WIN_LAYER_COVERAGE(1), opacities.z);
+                     WIN_LAYER_COVERAGE(1), opacities.z, grades.z);
   color = above + color * (1.0 - above.a);
   above = layerColor(layer_textures[2], uv3, WIN_LAYER_LIMITS(2),
-                     WIN_LAYER_COVERAGE(2), opacities.w);
+                     WIN_LAYER_COVERAGE(2), opacities.w, grades.w);
   return above + color * (1.0 - above.a);
 }
 
 // The window's layers at this fragment, or their composite backing strip fill
-// when the fragment lies in the presentation's strip (`v_local`).
+// when the fragment lies in the presentation's strip (`v_local`). The layers
+// are sampled at one place in the program: every copy carries their grades.
 mediump vec4 layeredClient() {
+  vec2 uv0 = v_uv;
+  vec2 uv1 = v_layer_uv[0];
+  vec2 uv2 = v_layer_uv[1];
+  vec2 uv3 = v_layer_uv[2];
   if (WHEN_FEATURE(FEATURE_STRIP, inStrip(v_local))) {
-    return layeredClientAt(WIN_STRIP_TEXEL, WIN_LAYER_STRIP_TEXEL(0),
-                           WIN_LAYER_STRIP_TEXEL(1), WIN_LAYER_STRIP_TEXEL(2));
+    uv0 = WIN_STRIP_TEXEL;
+    uv1 = WIN_LAYER_STRIP_TEXEL(0);
+    uv2 = WIN_LAYER_STRIP_TEXEL(1);
+    uv3 = WIN_LAYER_STRIP_TEXEL(2);
   }
-  return layeredClientAt(v_uv, v_layer_uv[0], v_layer_uv[1], v_layer_uv[2]);
+  return layeredClientAt(uv0, uv1, uv2, uv3);
 }
 
 // The layers under the window's look and surface opacity.

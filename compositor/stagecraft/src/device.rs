@@ -237,7 +237,7 @@ impl Program {
         const CLIPS: u32 = FEATURE_CLIP | FEATURE_CLIPS | FEATURE_PATH | FEATURE_RRECT;
         const GLASS: u32 = FEATURE_GLASS | FEATURE_DISPERSION | FEATURE_COLOR;
         match self {
-            Self::Compose | Self::ComposeSingle | Self::ComposeLayered => {
+            Self::Compose | Self::ComposeSingle => {
                 FEATURE_SLICE
                     | FEATURE_WINDOW
                     | CLIPS
@@ -245,10 +245,12 @@ impl Program {
                     | FEATURE_STRIP
                     | FEATURE_FRAME
             }
+            Self::ComposeLayered => Self::ComposeSingle.feature_mask() | FEATURE_LAYER_GRADE,
             Self::Glass => CLIPS | GLASS | FEATURE_SHAPED | FEATURE_OVERLAY,
-            Self::WindowGlass | Self::WindowGlassOpaque | Self::WindowGlassLayered => {
+            Self::WindowGlass | Self::WindowGlassOpaque => {
                 CLIPS | FEATURE_GRADE | FEATURE_STRIP | FEATURE_FRAME | GLASS | FEATURE_BOUNDS
             }
+            Self::WindowGlassLayered => Self::WindowGlass.feature_mask() | FEATURE_LAYER_GRADE,
             _ => 0,
         }
     }
@@ -754,26 +756,52 @@ pub(super) struct Ycbcr {
     pub(super) layout: vk::PipelineLayout,
 }
 
-/// The image set's bindings: the sampled image, with `immutable` as its
-/// sampler when given; a window's frost; the client's look; a layered
-/// window's further layers.
-fn image_bindings(immutable: Option<&[vk::Sampler]>) -> [vk::DescriptorSetLayoutBinding<'_>; 4] {
-    let sampled = |binding: u32| {
-        vk::DescriptorSetLayoutBinding::default()
+/// The layouts of a layered draw with a YCbCr image among its further
+/// layers: every layer's sampler is immutable, as one array binding holds
+/// them all.
+struct LayeredLayout {
+    /// The conversion samplers of the draw's own image and its further
+    /// layers; null where the image is RGB.
+    samplers: [vk::Sampler; 1 + LAYERS],
+    image_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+}
+
+/// The samplers an image set layout carries itself, rather than its
+/// descriptors.
+#[derive(Clone, Copy, Default)]
+struct ImmutableSamplers<'a> {
+    /// The sampled image's, one.
+    image: Option<&'a [vk::Sampler]>,
+    /// Those of a layered window's further layers, `LAYERS`.
+    layers: Option<&'a [vk::Sampler]>,
+}
+
+/// The image set's bindings: the sampled image; a window's frost; the
+/// client's look; a layered window's further layers.
+fn image_bindings(immutable: ImmutableSamplers<'_>) -> [vk::DescriptorSetLayoutBinding<'_>; 4] {
+    let sampled = |binding: u32, count: usize, immutable: Option<&'_ [vk::Sampler]>| {
+        let set = vk::DescriptorSetLayoutBinding::default()
             .binding(binding)
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-    };
-    let first = match immutable {
-        Some(samplers) => sampled(0).immutable_samplers(samplers),
-        None => sampled(0),
+            .descriptor_count(count as u32)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT);
+        match immutable {
+            Some(samplers) => {
+                assert_eq!(samplers.len(), count);
+                vk::DescriptorSetLayoutBinding {
+                    p_immutable_samplers: samplers.as_ptr(),
+                    ..set
+                }
+            }
+            None => set,
+        }
     };
     [
-        first,
-        sampled(1),
-        sampled(2),
-        sampled(3).descriptor_count(LAYERS as u32),
+        sampled(0, 1, immutable.image),
+        sampled(1, 1, None),
+        sampled(2, 1, None),
+        sampled(3, LAYERS, immutable.layers),
     ]
 }
 
@@ -1390,6 +1418,8 @@ pub(super) struct GpuInner {
     ycbcr_conversion: bool,
     /// Conversions made so far, kept for the device's life.
     ycbcr: Mutex<Vec<(YcbcrKey, Ycbcr)>>,
+    /// Made on first use; as few as there are ways windows stack videos.
+    layered_layouts: Mutex<Vec<LayeredLayout>>,
     modifiers: Mutex<FastHashMap<vk::Format, Vec<ModifierSupport>>>,
     /// Largest importable extent per format, modifier and usage; None when
     /// the combination cannot be imported.
@@ -1452,6 +1482,11 @@ impl Drop for GpuInner {
                 std::mem::replace(&mut *lock(&self.sample_pipeline), vk::Pipeline::null());
             self.device.destroy_pipeline(sample_pipeline, None);
             self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            for layered in lock(&self.layered_layouts).drain(..) {
+                self.device.destroy_pipeline_layout(layered.layout, None);
+                self.device
+                    .destroy_descriptor_set_layout(layered.image_layout, None);
+            }
             for (_, ycbcr) in lock(&self.ycbcr).drain(..) {
                 self.device.destroy_pipeline_layout(ycbcr.layout, None);
                 self.device
@@ -1895,6 +1930,7 @@ impl Gpu {
             pipelines: PipelineStore::new(),
             ycbcr_conversion,
             ycbcr: Mutex::new(Vec::new()),
+            layered_layouts: Mutex::new(Vec::new()),
             modifiers: Mutex::new(FastHashMap::default()),
             extents: Mutex::new(FastHashMap::default()),
             allocator: Mutex::new(None),
@@ -2129,7 +2165,7 @@ impl GpuInner {
     /// `self.device` and `self.draws_layout` are live.
     unsafe fn create_image_pipeline_layout(
         &self,
-        immutable: Option<&[vk::Sampler]>,
+        immutable: ImmutableSamplers<'_>,
     ) -> std::result::Result<(vk::DescriptorSetLayout, vk::PipelineLayout), vk::Result> {
         let d = &self.device;
         let bindings = image_bindings(immutable);
@@ -2220,7 +2256,7 @@ impl GpuInner {
                 )
                 .map_err(|e| vk_error("draw set layout", e))?;
             let (image_layout, layout) = self
-                .create_image_pipeline_layout(None)
+                .create_image_pipeline_layout(ImmutableSamplers::default())
                 .map_err(|e| vk_error("pipeline layout", e))?;
             self.image_layout = image_layout;
             self.layout = layout;
@@ -2494,7 +2530,7 @@ impl GpuInner {
         })
     }
 
-    /// The pipeline of `program` specialized for draws that need
+    /// The pipeline of `program` on `layout` specialized for draws that need
     /// `features` (`record::Draw::features`), when it is built. None means
     /// draw with the unspecialized pipeline, which draws them the same: the
     /// set compiles on the compile thread meanwhile, or nothing can be left
@@ -2503,6 +2539,7 @@ impl GpuInner {
         &self,
         program: Program,
         format: vk::Format,
+        layout: vk::PipelineLayout,
         features: u32,
     ) -> Option<vk::Pipeline> {
         let features = program.feature_set(features);
@@ -2512,7 +2549,7 @@ impl GpuInner {
         self.pipelines.ready(PipelineKey {
             program,
             format,
-            layout: self.program_layout(program),
+            layout,
             features,
         })
     }
@@ -2613,20 +2650,53 @@ impl GpuInner {
         )
     }
 
-    /// The pipeline of `program` that samples `image` at binding 0: through
-    /// its YCbCr conversion when it has one.
-    pub(super) fn pipeline_for(
-        &self,
-        program: Program,
-        format: vk::Format,
-        image: &Image,
-    ) -> Result<vk::Pipeline> {
-        self.pipeline_in(program, format, self.layout_for(image))
-    }
-
-    /// The pipeline layout that samples `image` at binding 0.
+    /// The pipeline layout that samples `image` at binding 0: through its
+    /// YCbCr conversion when it has one.
     pub(super) fn layout_for(&self, image: &Image) -> vk::PipelineLayout {
         image.ycbcr.map_or(self.layout, |ycbcr| ycbcr.layout)
+    }
+
+    /// `layout_for` a draw that samples `layers` beside `image`, each YCbCr
+    /// one through its own conversion.
+    fn layered_layout(&self, image: &Image, layers: &Layers) -> Result<vk::PipelineLayout> {
+        if layers.iter().all(|layer| layer.ycbcr.is_none()) {
+            return Ok(self.layout_for(image));
+        }
+        let conversion = |image: &Image| {
+            image
+                .ycbcr
+                .map_or(vk::Sampler::null(), |ycbcr| ycbcr.sampler)
+        };
+        let samplers: [vk::Sampler; 1 + LAYERS] = std::array::from_fn(|slot| match slot {
+            0 => conversion(image),
+            _ => conversion(&layers[slot - 1]),
+        });
+        let mut made = lock(&self.layered_layouts);
+        if let Some(own) = made.iter().find(|own| own.samplers == samplers) {
+            return Ok(own.layout);
+        }
+        // One binding's samplers are all immutable or none: its RGB layers
+        // take the linear one, which reads a texel's centre as the nearest.
+        let further: [vk::Sampler; LAYERS] = std::array::from_fn(|layer| {
+            match samplers[1 + layer] {
+                sampler if sampler == vk::Sampler::null() => self.samplers[1],
+                sampler => sampler,
+            }
+        });
+        // SAFETY: the samplers live as long as the device.
+        let (image_layout, layout) = unsafe {
+            self.create_image_pipeline_layout(ImmutableSamplers {
+                image: image.ycbcr.is_some().then_some(&samplers[..1]),
+                layers: Some(&further),
+            })
+        }
+        .map_err(|error| vk_error("layered YCbCr layout", error))?;
+        made.push(LayeredLayout {
+            samplers,
+            image_layout,
+            layout,
+        });
+        Ok(layout)
     }
 
     fn pipeline_in(
@@ -2681,7 +2751,11 @@ impl GpuInner {
                 ycbcr.sampler =
                     d.create_sampler(&sampler_info(key.filter).push_next(&mut info), None)?;
                 let samplers = [ycbcr.sampler];
-                let (image_layout, layout) = self.create_image_pipeline_layout(Some(&samplers))?;
+                let (image_layout, layout) =
+                    self.create_image_pipeline_layout(ImmutableSamplers {
+                        image: Some(&samplers),
+                        layers: None,
+                    })?;
                 ycbcr.image_layout = image_layout;
                 ycbcr.layout = layout;
                 Ok(())
@@ -4061,9 +4135,9 @@ struct FormatPipelines<'a> {
     gpu: &'a GpuInner,
     format: vk::Format,
     cache: [vk::Pipeline; Program::ALL.len()],
-    /// Program, feature set and what draws them in this submission: the
-    /// specialized pipeline, or the unspecialized one while it compiles.
-    sets: [(Program, u32, vk::Pipeline); SUBMISSION_SETS],
+    /// Program, layout, feature set and what draws them in this submission:
+    /// the specialized pipeline, or the unspecialized one while it compiles.
+    sets: [(Program, vk::PipelineLayout, u32, vk::Pipeline); SUBMISSION_SETS],
     set_count: usize,
 }
 
@@ -4073,32 +4147,47 @@ impl<'a> FormatPipelines<'a> {
             gpu,
             format,
             cache: [vk::Pipeline::null(); Program::ALL.len()],
-            sets: [(Program::Compose, 0, vk::Pipeline::null()); SUBMISSION_SETS],
+            sets: [(
+                Program::Compose,
+                vk::PipelineLayout::null(),
+                0,
+                vk::Pipeline::null(),
+            ); SUBMISSION_SETS],
             set_count: 0,
         }
     }
 
-    /// `program` for draws that need `features`: its specialized pipeline
-    /// when built, else the unspecialized one. Never waits for a
+    /// `program` on `layout` for draws that need `features`: its specialized
+    /// pipeline when built, else the unspecialized one. Never waits for a
     /// specialized compile.
-    fn get_for(&mut self, program: Program, features: u32) -> Result<vk::Pipeline> {
+    fn get_for(
+        &mut self,
+        program: Program,
+        layout: vk::PipelineLayout,
+        features: u32,
+    ) -> Result<vk::Pipeline> {
         let features = program.feature_set(features);
-        if features == FEATURES_ALL {
+        let shared = layout == self.gpu.program_layout(program);
+        if shared && features == FEATURES_ALL {
             return self.get(program);
         }
         let known = &self.sets[..self.set_count];
-        if let Some(&(_, _, pipeline)) = known
+        if let Some(&(_, _, _, pipeline)) = known
             .iter()
-            .find(|&&(p, f, _)| p == program && f == features)
+            .find(|&&(p, l, f, _)| p == program && l == layout && f == features)
         {
             return Ok(pipeline);
         }
-        let pipeline = match self.gpu.specialized(program, self.format, features) {
+        let specialized = self
+            .gpu
+            .specialized(program, self.format, layout, features);
+        let pipeline = match specialized {
             Some(pipeline) => pipeline,
-            None => self.get(program)?,
+            None if shared => self.get(program)?,
+            None => self.gpu.pipeline_in(program, self.format, layout)?,
         };
         if self.set_count < SUBMISSION_SETS {
-            self.sets[self.set_count] = (program, features, pipeline);
+            self.sets[self.set_count] = (program, layout, features, pipeline);
             self.set_count += 1;
         }
         Ok(pipeline)
@@ -4237,7 +4326,7 @@ unsafe fn record_merges(
     merges: &[Merge],
     pipeline: vk::Pipeline,
     barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
-) {
+) -> Result<()> {
     let d = &gpu.device;
     let fill_barriers = |barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>, to_draw: bool| {
         barriers.clear();
@@ -4277,7 +4366,7 @@ unsafe fn record_merges(
     unsafe {
         fill_barriers(barriers, true);
         image_barriers(d, command, barriers.as_slice());
-        d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+        let mut bound = vk::Pipeline::null();
         for merge in merges {
             let (width, height) = merge.image.size;
             // The clear and the draws stay within the render area.
@@ -4302,6 +4391,16 @@ unsafe fn record_merges(
                 [0.0; 4],
             );
             for batch in &merge.batches {
+                let wanted = match batch.image.ycbcr {
+                    Some(ycbcr) => {
+                        gpu.pipeline_in(Program::Compose, merge.image.format, ycbcr.layout)?
+                    }
+                    None => pipeline,
+                };
+                if bound != wanted {
+                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, wanted);
+                    bound = wanted;
+                }
                 push_images(gpu, command, &batch.image, batch.nearest, Some(&batch.look), None);
                 d.cmd_draw(command, 4, batch.count, 0, batch.first);
             }
@@ -4310,6 +4409,7 @@ unsafe fn record_merges(
         fill_barriers(barriers, false);
         image_barriers(d, command, barriers.as_slice());
     }
+    Ok(())
 }
 
 /// What a composition records, in paint order.
@@ -6267,7 +6367,7 @@ impl Frame {
                     merges,
                     merge_pipeline,
                     &mut self.scratch.merge_barriers,
-                );
+                )?;
             }
             stamps.stamp(Some(gpu_timing::MERGES));
             stamps.stamp(Some(gpu_timing::CLEAR));
@@ -8129,9 +8229,23 @@ impl<'a> PassRecorder<'a> {
         nearest: bool,
         look: Option<&Image>,
         frost: Option<&Image>,
-        layers: Option<&Layers>,
     ) {
         let layout = self.gpu.layout_for(image);
+        // SAFETY: upheld by caller.
+        unsafe { self.ensure_images_in(layout, image, nearest, look, frost, None) }
+    }
+
+    /// `ensure_images` with a layered draw's further layers, in the `layout`
+    /// `layered_layout` gives for them.
+    unsafe fn ensure_images_in(
+        &mut self,
+        layout: vk::PipelineLayout,
+        image: &Image,
+        nearest: bool,
+        look: Option<&Image>,
+        frost: Option<&Image>,
+        layers: Option<&Layers>,
+    ) {
         if self.bound_layout != layout {
             self.invalidate_descriptors();
             self.bound_layout = layout;
@@ -8220,7 +8334,6 @@ impl<'a> PassRecorder<'a> {
                 batch.nearest,
                 need_look.then_some(&batch.look),
                 None,
-                batch.layers.as_ref(),
             );
         }
     }
@@ -8252,27 +8365,19 @@ impl<'a> PassRecorder<'a> {
     /// (`record::FEATURE_*`): the pipeline specialized for them once built.
     unsafe fn use_program_with(&mut self, program: Program, features: u32) -> Result<()> {
         let layout = self.gpu.program_layout(program);
-        let wanted = self.pipelines.get_for(program, features)?;
         // SAFETY: upheld by caller.
-        unsafe { self.use_pipeline(wanted, layout) };
-        Ok(())
+        unsafe { self.use_program_in(program, layout, features) }
     }
 
-    /// `use_program_with` sampling `image` at binding 0. A YCbCr image's
-    /// pipelines are not specialized: they are rare, and their layout is
-    /// its conversion's.
-    unsafe fn use_program_for(
+    /// `use_program_with` on the `layout` that samples the draw's images,
+    /// which carries the conversions of its YCbCr ones.
+    unsafe fn use_program_in(
         &mut self,
         program: Program,
-        image: &Image,
+        layout: vk::PipelineLayout,
         features: u32,
     ) -> Result<()> {
-        let layout = self.gpu.layout_for(image);
-        let wanted = if image.ycbcr.is_some() {
-            self.gpu.pipeline_for(program, self.into.format, image)?
-        } else {
-            self.pipelines.get_for(program, features)?
-        };
+        let wanted = self.pipelines.get_for(program, layout, features)?;
         // SAFETY: upheld by caller.
         unsafe { self.use_pipeline(wanted, layout) };
         Ok(())
@@ -8386,7 +8491,7 @@ impl<'a> PassRecorder<'a> {
         let command = self.command;
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            self.ensure_images(image, false, None, None, None);
+            self.ensure_images(image, false, None, None);
             if !flat_rects.is_empty() {
                 self.use_program(flat_program)?;
                 self.push(flat_pass.as_ref().unwrap());
@@ -8434,9 +8539,20 @@ impl<'a> PassRecorder<'a> {
         });
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            if batch.layers.is_some() {
-                self.use_program_with(Program::ComposeLayered, features)?;
-                self.ensure_bound_image(batch, true);
+            if let Some(layers) = &batch.layers {
+                let features = (first..first + count).fold(0, |features, i| {
+                    features | scene.draws[i as usize].layered_features(scene.draws, scene.clips)
+                });
+                let layout = gpu.layered_layout(&batch.image, layers)?;
+                self.use_program_in(Program::ComposeLayered, layout, features)?;
+                self.ensure_images_in(
+                    layout,
+                    &batch.image,
+                    batch.nearest,
+                    Some(&batch.look),
+                    None,
+                    Some(layers),
+                );
                 for draw_index in first..first + count {
                     self.push(&draw_index);
                     d.cmd_draw(command, 4, 1, 0, draw_index);
@@ -8452,8 +8568,8 @@ impl<'a> PassRecorder<'a> {
                 if count == 1 {
                     let d0 = &scene.draws[first as usize];
                     match batch.image.ycbcr {
-                        Some(_) => {
-                            self.use_program_for(Program::ComposeSingle, &batch.image, features)?;
+                        Some(ycbcr) => {
+                            self.use_program_in(Program::ComposeSingle, ycbcr.layout, features)?;
                             self.push(&first);
                         }
                         None if d0.is_simple_slice() => {
@@ -8514,8 +8630,8 @@ impl<'a> PassRecorder<'a> {
                             self.push(&first);
                         }
                     }
-                } else if batch.image.ycbcr.is_some() {
-                    self.use_program_for(Program::Compose, &batch.image, features)?;
+                } else if let Some(ycbcr) = batch.image.ycbcr {
+                    self.use_program_in(Program::Compose, ycbcr.layout, features)?;
                 } else if (first..first + count)
                     .all(|i| scene.draws[i as usize].is_simple_slice())
                 {
@@ -8734,7 +8850,7 @@ impl<'a> PassRecorder<'a> {
                     // sample the glyph atlas with linear filtering there.
                     let run_nearest = nearest
                         && !matches!(prog, Program::DirectTexBlur | Program::DirectTexBlurClipped);
-                    this.ensure_images(image, run_nearest, None, None, None);
+                    this.ensure_images(image, run_nearest, None, None);
                 },
             )
         }
@@ -8969,7 +9085,7 @@ impl<'a> PassRecorder<'a> {
         // SAFETY: recording outside any active render pass; handles are retained.
         unsafe {
             self.begin_rendering(inner_vk, vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]);
-            self.ensure_images(&frost.tile, false, None, None, None);
+            self.ensure_images(&frost.tile, false, None, None);
             let flat_pass = self.glass_flat_pass(material.record);
             self.push(&flat_pass);
             self.use_program(Program::GlassFlatOpaque)?;
@@ -9042,9 +9158,14 @@ impl<'a> PassRecorder<'a> {
         };
         let win_bounds = self.vk_rect(d_win.bounds(size));
         let win_push = [material.record, window.draw];
+        let layout = match &window.layers {
+            Some(layers) => gpu.layered_layout(&window.image, layers)?,
+            None => gpu.layout_for(&window.image),
+        };
         // SAFETY: recording inside an active render pass; handles are retained.
         unsafe {
-            self.ensure_images(
+            self.ensure_images_in(
+                layout,
                 &window.image,
                 window.nearest,
                 Some(&window.look),
@@ -9053,11 +9174,13 @@ impl<'a> PassRecorder<'a> {
             );
             if window.layers.is_some() || window.image.ycbcr.is_some() {
                 self.push(&win_push);
-                if window.layers.is_some() {
-                    self.use_program_with(Program::WindowGlassLayered, features)?;
+                let (program, features) = if window.layers.is_some() {
+                    let layered = d_win.layered_features(scene.draws, scene.clips);
+                    (Program::WindowGlassLayered, features | layered)
                 } else {
-                    self.use_program_for(Program::WindowGlass, &window.image, features)?;
-                }
+                    (Program::WindowGlass, features)
+                };
+                self.use_program_in(program, layout, features)?;
                 for &mat_area in vis_areas {
                     self.set_scissor(mat_area);
                     d.cmd_draw(command, 4, 1, 0, window.draw);

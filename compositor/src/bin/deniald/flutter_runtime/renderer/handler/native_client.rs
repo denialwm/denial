@@ -1178,7 +1178,6 @@ impl FlutterGlHandler {
         if !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT {
             return Err("replay native window requires multiple layers");
         }
-        let scene = crate::output_color::scene_encoding();
         let size = (shown.width, shown.height);
         let mut layers = Vec::with_capacity(drawn_count);
         for index in 0..count {
@@ -1202,11 +1201,6 @@ impl FlutterGlHandler {
             }
             if !reproduces_presentation(&slot.presentation) {
                 return Err("replay native window presentation");
-            }
-            if source.color().is_some_and(|color| {
-                color.transform(scene).is_some() || color.alpha != Default::default()
-            }) {
-                return Err("replay native window color conversion");
             }
             let layer = &shown.layers[index];
             let source_rect = layer.source;
@@ -1367,7 +1361,6 @@ impl FlutterGlHandler {
                 }
                 return Ok(client);
             }
-            let scene = crate::output_color::scene_encoding();
             let size = (shown.width, shown.height);
             let needs_history = !self.composer_layered || drawn_count > LAYERED_DRAW_LIMIT;
             let mut layers = Vec::with_capacity(drawn_count);
@@ -1407,11 +1400,6 @@ impl FlutterGlHandler {
                         .ok_or("native window presentation")?,
                     ..layer.clone()
                 };
-                if source.color().is_some_and(|color| {
-                    color.transform(scene).is_some() || color.alpha != Default::default()
-                }) {
-                    return Err("color conversion");
-                }
                 let buffer = match &source {
                     ExternalTextureSource::Dmabuf { dmabuf, .. } => {
                         [dmabuf.width() as u32, dmabuf.height() as u32]
@@ -1505,7 +1493,6 @@ impl FlutterGlHandler {
         if presented.layers.len() != inputs.len() {
             return Err("native window inputs");
         }
-        let scene = crate::output_color::scene_encoding();
         let size = (presented.width, presented.height);
         let mut layers = Vec::with_capacity(inputs.len());
         // A covered layer waits for no sample: its buffer counts as shown.
@@ -1520,11 +1507,6 @@ impl FlutterGlHandler {
         let mut histories = histories.into_iter();
         for (layer, (input_id, source)) in presented.layers.iter().zip(inputs) {
             let history = histories.next().unwrap_or_default();
-            if source.color().is_some_and(|color| {
-                color.transform(scene).is_some() || color.alpha != Default::default()
-            }) {
-                return Err("color conversion");
-            }
             let buffer = match &source {
                 ExternalTextureSource::Dmabuf { dmabuf, .. } => {
                     [dmabuf.width() as u32, dmabuf.height() as u32]

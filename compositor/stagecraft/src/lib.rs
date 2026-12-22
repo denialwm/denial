@@ -372,6 +372,7 @@ struct TrackedLayerSpec {
     uv: [[f32; 2]; 3],
     limits: [f32; 4],
     opacity: f32,
+    grade: record::ClientGrade,
     size: (u32, u32),
     opaque: bool,
     ycbcr: bool,
@@ -420,6 +421,7 @@ struct RetainedLayerState {
     uv: [[f32; 2]; 3],
     limits: [f32; 4],
     opacity: f32,
+    grade: record::ClientGrade,
     size: (u32, u32),
     opaque: bool,
     ycbcr: bool,
@@ -2903,6 +2905,7 @@ impl SceneComposer {
                                 uv: layer.uv,
                                 limits: layer.limits,
                                 opacity: layer.opacity,
+                                grade: layer.grade,
                                 size: layer.size,
                                 opaque: layer.opaque,
                                 ycbcr: layer.ycbcr,
@@ -3295,6 +3298,7 @@ impl SceneComposer {
                             || layer.uv != exp.uv
                             || layer.limits != exp.limits
                             || layer.opacity != exp.opacity
+                            || layer.color_grade() != exp.grade
                             || layer.sampled.source.pixel_size() != exp.size
                         {
                             return Ok(ReplayOutcome::Fallback);
@@ -3621,7 +3625,9 @@ impl SceneComposer {
                         let mut iter = imported_layers.into_iter();
                         let lowest = iter.next().expect("non-empty layers");
                         let further: [Arc<Image>; device::LAYERS] =
-                            std::array::from_fn(|_| iter.next().unwrap_or_else(|| Arc::clone(&lowest)));
+                            std::array::from_fn(|_| {
+                                iter.next().unwrap_or_else(|| Arc::clone(&self.placeholder))
+                            });
                         replay_scratch
                             .updates
                             .push(ReplayClientUpdate::Layered(layer_updates, unseen_textures));
@@ -6158,6 +6164,19 @@ pub enum Client {
     },
 }
 
+/// How a buffer's own colors, and its app's look when it `has_look`, become
+/// the scene's.
+fn source_grade(source: &crate::ExternalTextureSource, has_look: bool) -> record::ClientGrade {
+    let color = source.color();
+    let transform = color
+        .as_deref()
+        .and_then(|color| color.transform(denial_color::output_color::scene_encoding()));
+    let alpha = color
+        .as_deref()
+        .map_or_else(Default::default, |color| color.alpha);
+    record::ClientGrade::from_parts(transform, alpha, has_look)
+}
+
 impl Client {
     /// One buffer sampled as it is: the engine's frame damage reports what
     /// a new buffer changed (anything it cannot tell changes whole).
@@ -6169,16 +6188,7 @@ impl Client {
     /// `Client::Converted` was already graded by GLES.
     fn color_grade(&self) -> record::ClientGrade {
         match self {
-            Self::Image { sampled, look, .. } => {
-                let color = sampled.source.color();
-                let transform = color.as_deref().and_then(|color| {
-                    color.transform(denial_color::output_color::scene_encoding())
-                });
-                let alpha = color
-                    .as_deref()
-                    .map_or_else(Default::default, |color| color.alpha);
-                record::ClientGrade::from_parts(transform, alpha, look.is_some())
-            }
+            Self::Image { sampled, look, .. } => source_grade(&sampled.source, look.is_some()),
             Self::Merged { look, .. } => record::ClientGrade::from_parts(
                 None,
                 denial_color::color_space::AlphaMode::PremultipliedElectrical,
@@ -6186,6 +6196,13 @@ impl Client {
             ),
             Self::Missing | Self::Omitted(_) | Self::Converted { .. } => record::ClientGrade::None,
         }
+    }
+
+    /// Its colors are changed as it is drawn, which no plane would do.
+    fn graded(&self) -> bool {
+        !self.color_grade().is_none()
+            || matches!(self, Self::Merged { merged, .. }
+                if merged.layers.iter().any(|layer| !layer.color_grade().is_none()))
     }
 
     /// What the client's image holds: equal values, equal pixels.
@@ -6206,6 +6223,7 @@ impl Client {
             Self::Merged { merged, look, .. } => {
                 for layer in &merged.layers {
                     layer.sampled.hash_content(&mut content);
+                    layer.color_grade().hash_into(&mut content);
                     let values = layer.quad.iter().chain(layer.uv.iter().flatten());
                     for value in values.chain(&layer.limits).chain([&layer.opacity]) {
                         content.write_u32(value.to_bits());
@@ -6245,6 +6263,7 @@ pub trait Resolve {
 
 struct LayeredTrackInput {
     sampled_texture_id: i64,
+    grade: record::ClientGrade,
     opaque: bool,
     generation: u64,
     backing: Backing,
@@ -6279,13 +6298,14 @@ struct ResolvedClient {
 
 impl ResolvedClient {
     /// Makes `draw`, which samples the client whole, sample a layered
-    /// client's layers: stores the records of its further layers in `draws`
-    /// and returns their images plus optional retained-replay metadata. None
+    /// client's layers: stores the records of its further layers in `draws`,
+    /// with the layers' grades in `grades`, and returns their images plus optional retained-replay metadata. None
     /// for a client that is one image.
     fn layer(
         &mut self,
         draw: &mut Draw,
         draws: &mut Vec<Draw>,
+        grades: &mut Vec<record::ColorGrade>,
         strip_local: Option<[f32; 4]>,
     ) -> Result<(Option<Layers>, Option<TrackedClientKind>), Decline> {
         let Some(ResolvedLayers {
@@ -6302,7 +6322,7 @@ impl ResolvedClient {
             (None, _) => None,
         };
         let total_layers = layers.len();
-        let (further, kept) =
+        let (mut further, kept) =
             record::layered(draw, self.size, &layers, strip).ok_or("layered window")?;
         let mut tracked_layers = Vec::with_capacity(total_layers);
         let mut kept_images = Vec::with_capacity(total_layers);
@@ -6315,12 +6335,14 @@ impl ResolvedClient {
             if !is_kept {
                 continue;
             }
+            record::grade_layer(&mut further, kept_images.len(), track.grade, grades);
             tracked_layers.push(TrackedLayerSpec {
                 sampled_texture_id: track.sampled_texture_id,
                 quad: placed.quad,
                 uv: placed.uv,
                 limits: placed.limits,
                 opacity: placed.opacity,
+                grade: track.grade,
                 size: image.size,
                 opaque: track.opaque,
                 ycbcr: image.ycbcr.is_some(),
@@ -6330,14 +6352,15 @@ impl ResolvedClient {
             kept_images.push(image);
         }
         let mut kept_iter = kept_images.into_iter();
-        // A window none of whose layers shows samples a stand-in, with no
-        // opacity.
+        // The placeholder stands in, with no opacity, for layers the window
+        // does not have, or for all of them when none shows. Never the lowest
+        // layer: a YCbCr one would ask for its sampler in every binding.
+        let stand_in = Arc::clone(&self.image);
         if let Some(lowest) = kept_iter.next() {
             self.image = lowest;
         }
-        let stand_in = &self.image;
         let images: [Arc<Image>; device::LAYERS] =
-            std::array::from_fn(|_| kept_iter.next().unwrap_or_else(|| Arc::clone(stand_in)));
+            std::array::from_fn(|_| kept_iter.next().unwrap_or_else(|| Arc::clone(&stand_in)));
         draw.set_layers(draws.len() as u32);
         draws.extend(further);
         let tracked = (!tracked_layers.is_empty()).then_some(TrackedClientKind::Layered {
@@ -6397,6 +6420,11 @@ pub struct MergedLayer {
 }
 
 impl MergedLayer {
+    /// The grade of the layer's own colors; the window's look follows it.
+    fn color_grade(&self) -> record::ClientGrade {
+        source_grade(&self.sampled.source, false)
+    }
+
     /// The image pixels that show `rects` of the client's buffer, as bounds
     /// `[left, top, right, bottom]` one pixel wider, for filtering, and
     /// within the quad; None when the mapping is degenerate.
@@ -6603,29 +6631,9 @@ fn resolved_once(staged: &Staged, sampled: &SampledClient) -> Result<(), Decline
 impl SceneComposer {
     /// The image showing a client's pixels: its DMA-BUF imported, or its
     /// SHM pixels copied into an image of the texture's own (queued in
-    /// `uploads` unless the image holds them already).
-    ///
-    /// A YCbCr buffer samples through its conversion only where `converts`:
-    /// a draw of its own. Layered and merged draws share one layout for
-    /// every layer, so there GLES copies it to RGB.
+    /// `uploads` unless the image holds them already). A YCbCr buffer's
+    /// image samples through its conversion.
     fn client_image(
-        &self,
-        state: &mut State,
-        view_id: i64,
-        uploads: &mut Vec<Upload>,
-        sampled: &SampledClient,
-        resolve: &mut dyn Resolve,
-        converts: bool,
-    ) -> Result<Resolved, Decline> {
-        match self.client_image_any(state, view_id, uploads, sampled, resolve)? {
-            Resolved::Read(image) if image.ycbcr.is_some() && !converts => {
-                Self::copied(resolve, sampled)
-            }
-            resolved => Ok(resolved),
-        }
-    }
-
-    fn client_image_any(
         &self,
         state: &mut State,
         view_id: i64,
@@ -6775,7 +6783,6 @@ impl SceneComposer {
                     &mut staged.uploads,
                     &sampled,
                     resolve,
-                    true,
                 )? {
                     Resolved::Read(image) => {
                         let unseen_textures = unseen.iter().map(|c| c.texture_id).collect();
@@ -6852,7 +6859,6 @@ impl SceneComposer {
             &mut staged.uploads,
             &sampled,
             resolve,
-            false,
         )? {
                 Resolved::Read(image) => (image, false),
                 Resolved::Copied(image) => (image, true),
@@ -6908,6 +6914,7 @@ impl SceneComposer {
             let sampled_texture_id = layer.sampled.texture_id;
             let generation = layer.sampled.generation;
             let backing = Backing::of(&layer.sampled.source);
+            let grade = layer.color_grade();
             let (image, layer_opaque) =
                 self.resolve_layer_image(state, staged, layer.sampled, resolve)?;
             let placed = record::Layer {
@@ -6921,6 +6928,7 @@ impl SceneComposer {
             layers.push(placed);
             track_inputs.push(LayeredTrackInput {
                 sampled_texture_id,
+                grade,
                 opaque: layer_opaque,
                 generation,
                 backing,
@@ -6959,6 +6967,10 @@ impl SceneComposer {
         merged: MergedClient,
         resolve: &mut dyn Resolve,
     ) -> Result<Arc<Image>, Decline> {
+        // A merged image holds the scene's colors in 8 bits.
+        if merged.layers.iter().any(|layer| !layer.color_grade().is_none()) {
+            return Err("color conversion");
+        }
         keys.clear();
         keys.extend(merged.layers.iter().map(MergeKey::new));
         // Shown twice in one frame: the first resolution stands.
@@ -7298,8 +7310,7 @@ impl SceneComposer {
                         };
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let has_grade = !client.color_grade().is_none();
-                        let plane = (observing && !has_grade)
+                        let plane = (observing && !client.graded())
                             .then(|| plane_candidates::source(&client))
                             .flatten();
                         let prev_converted = staged.converted;
@@ -7338,8 +7349,12 @@ impl SceneComposer {
                                 strip.destination.bottom,
                             ]
                         });
-                        let (layers, layered_track) =
-                            client.layer(&mut draw, &mut staged.draws, strip_local)?;
+                        let (layers, layered_track) = client.layer(
+                            &mut draw,
+                            &mut staged.draws,
+                            &mut staged.grades,
+                            strip_local,
+                        )?;
                         let unseen_textures = std::mem::take(&mut client.unseen_textures);
                         let image = client.image;
                         let shown_local = [
@@ -7475,8 +7490,7 @@ impl SceneComposer {
                         };
                         let content = client.content();
                         let tracked = client.damage_tracked();
-                        let has_grade = !client.color_grade().is_none();
-                        let plane = (observing && !has_grade)
+                        let plane = (observing && !client.graded())
                             .then(|| plane_candidates::source(&client))
                             .flatten();
                         let prev_converted = staged.converted;
@@ -7519,9 +7533,12 @@ impl SceneComposer {
                             record::window_strip(texture_transform, &client.placement)
                         });
                         let (layers, layered_track) = match &mut client {
-                            Some(client) => {
-                                client.layer(&mut draw, &mut staged.draws, strip_local)?
-                            }
+                            Some(client) => client.layer(
+                                &mut draw,
+                                &mut staged.draws,
+                                &mut staged.grades,
+                                strip_local,
+                            )?,
                             None => (None, None),
                         };
                         let unseen_textures = client
@@ -10639,6 +10656,7 @@ mod retained_scene_tests {
                         uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
                         limits: [0.0, 0.0, 1.0, 1.0],
                         opacity: 1.0,
+                        grade: record::ClientGrade::None,
                         size: (2, 2),
                         opaque: false,
                         ycbcr: false,
@@ -10651,6 +10669,7 @@ mod retained_scene_tests {
                         uv: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
                         limits: [0.0, 0.0, 1.0, 1.0],
                         opacity: 1.0,
+                        grade: record::ClientGrade::None,
                         size: (2, 2),
                         opaque: false,
                         ycbcr: false,

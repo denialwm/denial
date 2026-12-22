@@ -273,6 +273,16 @@ case the same, while the `stagecraft-pso` thread compiles the set; later
 frames use it. `DENIAL_COMPOSER_UNSPECIALIZED=1` keeps every batch on the
 unspecialized programs, for comparisons.
 
+A YCbCr buffer samples through an immutable sampler, which is part of the
+pipeline layout, so each conversion has pipelines of its own, specialized
+the same way. A window drawn from its layers takes the layout with its
+video's sampler at the video's place in the stack; with further layers of
+YCbCr above the lowest one, every sampler of their binding is immutable and
+each such stack has its own layout (`GpuInner::layered_layout`). These
+layouts are made as videos appear, so their pipelines are not listed below:
+the first video of a kind waits for its unspecialized one, from the
+pipeline cache after the first time.
+
 The pipelines a GPU drew with, unspecialized and specialized, are listed
 beside the pipeline cache in
 `~/.cache/denial/stagecraft-pipelines-VENDOR-DEVICE.txt` (this session's

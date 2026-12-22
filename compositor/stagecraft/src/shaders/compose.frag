@@ -52,17 +52,24 @@ void main() {
           ? drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, flags.y, v_scene.xy / v_scene.z)
           : 1.0;
 #endif
+#ifdef LAYERED
+  // A native window's layers, drawn as one texture or as a window.
+  const bool whole =
+      UNLESS_FEATURE(FEATURE_WINDOW, WHEN_FEATURE(FEATURE_SLICE, flags.x == kTexture));
+  float outer = 1.0;
+  float inner = 1.0;
+  if (!whole) {
+    windowCoverage(v_local, outer, inner);
+  }
+  mediump vec4 surface = vec4(0.0);
+  if (whole || (inner > 0.0 && flags.z != 0u)) {
+    surface = graded(layeredClient()) * (whole ? 1.0 : params.z);
+  }
+#else
   // No discard: derivatives stay defined for the whole quad, and a
   // transparent premultiplied result leaves the target unchanged.
   const vec4 limits = WIN_LIMITS;
   const vec2 uv = v_uv;
-#ifdef LAYERED
-  if (WHEN_FEATURE(FEATURE_SLICE, flags.x == kTexture)) {
-    // A native window's layers drawn as one texture.
-    frag_color = graded(layeredClient()) * params.y * clip;
-    return;
-  }
-#endif
   // Without windows every draw is a slice or texture; without those,
   // every draw is a window.
   if (UNLESS_FEATURE(FEATURE_WINDOW,
@@ -86,6 +93,7 @@ void main() {
   float inner;
   windowCoverage(v_local, outer, inner);
   const mediump vec4 surface = windowSurface(uv, inner);
+#endif
   const mediump vec4 frame_color = WIN_FRAME;
   const mediump float in_cov = inner;
   const mediump float frame_cov = outer - inner;
