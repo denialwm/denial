@@ -1818,7 +1818,7 @@ impl WaylandFrontend {
 
     pub fn flutter_scene(
         &mut self,
-        dirty_windows: Option<&HashSet<u64>>,
+        dirty_windows: Option<&denial_stagecraft::fast_map::FastHashSet<u64>>,
         previous_windows: &[WindowDescription],
     ) -> Result<
         (

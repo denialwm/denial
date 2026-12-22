@@ -365,7 +365,7 @@ impl FlutterGlHandler {
                     continue;
                 }
                 let indices = frame_indices.get_or_insert_with(|| {
-                    let mut map = HashMap::with_capacity(frames.len());
+                    let mut map = map_with_capacity(frames.len());
                     for (index, frame) in frames.iter().enumerate() {
                         map.entry(frame.texture_id).or_insert(index);
                     }
@@ -384,7 +384,7 @@ impl FlutterGlHandler {
             }
             if need_retained {
                 let sources = lock(&self.external_texture_sources);
-                let mut map = HashSet::new();
+                let mut map = HashSet::default();
                 for (&id, slot) in sources.iter() {
                     if !reproduces_presentation(slot.desired_presentation())
                         || slot
@@ -398,7 +398,7 @@ impl FlutterGlHandler {
                 }
                 map
             } else {
-                HashSet::new()
+                HashSet::default()
             }
         };
         let mut state = lock(&self.native_clients);
@@ -437,7 +437,7 @@ impl FlutterGlHandler {
                 continue;
             }
             let frame_indices = frame_indices.get_or_insert_with(|| {
-                let mut map = HashMap::with_capacity(frames.len());
+                let mut map = map_with_capacity(frames.len());
                 for (index, frame) in frames.iter().enumerate() {
                     map.entry(frame.texture_id).or_insert(index);
                 }

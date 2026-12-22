@@ -8,6 +8,7 @@
 //! scene below it changed), one submit, one semaphore export. Imports,
 //! pipelines and descriptor sets are made once and reused.
 
+use ash::vk::Handle as _;
 use ash::{Entry, vk};
 use denial_kms::drm_vulkan::DrmInstance;
 use gpu_allocator::{
@@ -16,7 +17,6 @@ use gpu_allocator::{
 };
 use smithay::backend::allocator::{Buffer, Fourcc, Modifier, dmabuf::Dmabuf, format::FormatSet};
 use std::{
-    collections::HashMap,
     ffi::CStr,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
     sync::{
@@ -24,6 +24,8 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use super::fast_map::{FastHashMap, crc32c_u64_u32};
 
 use super::material::{self, Frost};
 use super::memory_ledger::{self, MemoryLedger};
@@ -932,7 +934,7 @@ pub(super) fn sampled_client_formats(
         drm_node_version(instance, physical, device_number, &extensions).is_some()
     });
     let filtered = physical.map(|physical| {
-        let mut support: HashMap<vk::Format, Vec<ModifierSupport>> = HashMap::new();
+        let mut support: FastHashMap<vk::Format, Vec<ModifierSupport>> = FastHashMap::default();
         formats
             .iter()
             .filter(|format| {
@@ -1024,11 +1026,29 @@ pub(super) fn with_async_upload_disabled<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[derive(Clone, Copy, Default)]
+struct BindlessBucket {
+    generation: u16,
+    slot: u16,
+}
+
 /// Flat per-frame table deduplicating `(ImageView, ImageLayout)` pairs into
 /// dense bindless slot indices (`0..capacity`).
-struct BindlessTable {
-    entries: Vec<(vk::ImageView, vk::ImageLayout)>,
+///
+/// Uses a 1-entry MRU hit cache followed by a generation-stamped open-address
+/// hash table (512 four-byte buckets = 2 KiB for default 256-slot capacity)
+/// so both deduplication and per-frame `clear()` run in O(1) with zero
+/// per-frame table memset.
+pub struct BindlessTable {
+    pub(super) entries: Vec<(vk::ImageView, vk::ImageLayout)>,
+    buckets: Box<[BindlessBucket]>,
+    mask: usize,
     capacity: usize,
+    generation: u16,
+    last_view: vk::ImageView,
+    last_layout: vk::ImageLayout,
+    last_slot: u32,
+    last_generation: u16,
 }
 
 impl Default for BindlessTable {
@@ -1038,45 +1058,114 @@ impl Default for BindlessTable {
 }
 
 impl BindlessTable {
-    fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
+        assert!(
+            capacity <= usize::from(u16::MAX) + 1,
+            "BindlessTable capacity {capacity} exceeds u16 slot limit"
+        );
+        let table_len = if capacity == 0 {
+            0
+        } else {
+            capacity.saturating_mul(2).next_power_of_two().max(16)
+        };
         Self {
-            entries: Vec::new(),
+            entries: Vec::with_capacity(capacity.min(BINDLESS_SLOTS as usize)),
+            buckets: vec![BindlessBucket::default(); table_len].into_boxed_slice(),
+            mask: table_len.saturating_sub(1),
             capacity,
+            generation: 1,
+            last_view: vk::ImageView::null(),
+            last_layout: vk::ImageLayout::UNDEFINED,
+            last_slot: 0,
+            last_generation: 0,
         }
     }
 
-    fn clear(&mut self) {
+    #[inline]
+    pub fn clear(&mut self) {
         self.entries.clear();
+        self.last_generation = 0;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.buckets.fill(BindlessBucket::default());
+            self.generation = 1;
+        }
     }
 
-    fn is_empty(&self) -> bool {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    #[inline]
+    pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[(vk::ImageView, vk::ImageLayout)] {
+        &self.entries
     }
 
     /// Registers `(view, layout)` and returns its slot index, deduplicating
     /// within the frame. Returns `None` if the table is at capacity.
-    fn register(&mut self, view: vk::ImageView, layout: vk::ImageLayout) -> Option<u32> {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|&(v, l)| v == view && l == layout)
+    #[inline]
+    pub fn register(&mut self, view: vk::ImageView, layout: vk::ImageLayout) -> Option<u32> {
+        if self.last_generation == self.generation
+            && self.last_view == view
+            && self.last_layout == layout
         {
-            return Some(pos as u32);
+            return Some(self.last_slot);
         }
-        if self.entries.len() >= self.capacity {
+        if self.capacity == 0 {
             return None;
         }
-        let slot = self.entries.len() as u32;
-        self.entries.push((view, layout));
-        Some(slot)
+        let hash = crc32c_u64_u32(view.as_raw(), layout.as_raw() as u32);
+        let mask = self.mask;
+        let generation = self.generation;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            // SAFETY: `self.capacity > 0` guarantees `self.buckets.len()` is a
+            // non-zero power of two and `mask == self.buckets.len() - 1`, so
+            // `idx <= mask < self.buckets.len()`.
+            let bucket = unsafe { *self.buckets.get_unchecked(idx) };
+            if bucket.generation != generation {
+                if self.entries.len() >= self.capacity {
+                    return None;
+                }
+                let slot = self.entries.len() as u32;
+                self.entries.push((view, layout));
+                // SAFETY: `idx < self.buckets.len()` as guaranteed above.
+                unsafe {
+                    *self.buckets.get_unchecked_mut(idx) = BindlessBucket {
+                        generation,
+                        slot: slot as u16,
+                    };
+                }
+                self.last_view = view;
+                self.last_layout = layout;
+                self.last_slot = slot;
+                self.last_generation = generation;
+                return Some(slot);
+            }
+            let slot_idx = usize::from(bucket.slot);
+            // SAFETY: Every bucket matching `self.generation` was inserted in
+            // this generation with `slot < self.entries.len()`.
+            let &(v, l) = unsafe { self.entries.get_unchecked(slot_idx) };
+            if v == view && l == layout {
+                let slot = u32::from(bucket.slot);
+                self.last_view = view;
+                self.last_layout = layout;
+                self.last_slot = slot;
+                self.last_generation = generation;
+                return Some(slot);
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
-    fn pack_slot(slot: u32, nearest: bool) -> u32 {
+    #[inline]
+    pub fn pack_slot(slot: u32, nearest: bool) -> u32 {
         debug_assert!(slot < BINDLESS_NEAREST_BIT);
         slot | if nearest { BINDLESS_NEAREST_BIT } else { 0 }
     }
@@ -1205,6 +1294,8 @@ impl UploadQueue {
     }
 }
 
+type ExtentCache = FastHashMap<(vk::Format, u64, vk::ImageUsageFlags), Option<(u32, u32)>>;
+
 pub(super) struct GpuInner {
     vulkan: DrmInstance,
     physical: vk::PhysicalDevice,
@@ -1299,10 +1390,10 @@ pub(super) struct GpuInner {
     ycbcr_conversion: bool,
     /// Conversions made so far, kept for the device's life.
     ycbcr: Mutex<Vec<(YcbcrKey, Ycbcr)>>,
-    modifiers: Mutex<HashMap<vk::Format, Vec<ModifierSupport>>>,
+    modifiers: Mutex<FastHashMap<vk::Format, Vec<ModifierSupport>>>,
     /// Largest importable extent per format, modifier and usage; None when
     /// the combination cannot be imported.
-    extents: Mutex<HashMap<(vk::Format, u64, vk::ImageUsageFlags), Option<(u32, u32)>>>,
+    extents: Mutex<ExtentCache>,
     /// Memory of private images: blocks bound once, images placed in them.
     /// A dedicated allocation maps its memory through the kernel every
     /// time (a quarter millisecond for a frost on a Moto), and frosts and
@@ -1804,8 +1895,8 @@ impl Gpu {
             pipelines: PipelineStore::new(),
             ycbcr_conversion,
             ycbcr: Mutex::new(Vec::new()),
-            modifiers: Mutex::new(HashMap::new()),
-            extents: Mutex::new(HashMap::new()),
+            modifiers: Mutex::new(FastHashMap::default()),
+            extents: Mutex::new(FastHashMap::default()),
             allocator: Mutex::new(None),
             last_shell_queue_gen: AtomicU64::new(shell_queue::generation()),
             transfer_pool: Mutex::new(Vec::new()),
@@ -2280,7 +2371,7 @@ impl GpuInner {
                     .map_err(|e| vk_error("bindless descriptor pool", e))?;
             }
             let unique = &mut self.unique_modules;
-            let mut by_name: HashMap<&'static str, vk::ShaderModule> = HashMap::new();
+            let mut by_name: FastHashMap<&'static str, vk::ShaderModule> = FastHashMap::default();
             let mut module = |name: &'static str, bytes: &'static [u8]| -> Result<vk::ShaderModule> {
                 if let Some(&existing) = by_name.get(name) {
                     return Ok(existing);
@@ -9996,6 +10087,80 @@ mod ycbcr_tests {
         table.clear();
         assert!(table.is_empty());
         assert_eq!(table.register(v3, ro), Some(0));
+    }
+
+    #[test]
+    fn bindless_table_zero_capacity_mru_wraparound_and_differential() {
+        use ash::vk::Handle;
+
+        // Capacity 0 always returns None and survives clear().
+        let mut empty = BindlessTable::new(0);
+        let v0 = vk::ImageView::from_raw(1);
+        let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let general = vk::ImageLayout::GENERAL;
+        assert_eq!(empty.register(v0, ro), None);
+        assert!(empty.is_empty());
+        empty.clear();
+        assert_eq!(empty.register(v0, ro), None);
+
+        // MRU hit path and clear invalidation across 70,000 clear() cycles
+        // (exercising full u16::MAX -> 0 -> 1 generation wraparound).
+        let mut wrap = BindlessTable::new(16);
+        let va = vk::ImageView::from_raw(0x7f00_0000_0040);
+        let vb = vk::ImageView::from_raw(0x7f00_0000_0080);
+        for frame in 0u32..70_000 {
+            let first = vk::ImageView::from_raw(0x1000 + u64::from(frame & 31) * 64);
+            let s0 = wrap.register(first, ro);
+            assert_eq!(s0, Some(0), "frame {frame} first insert");
+            // Immediate repeat exercises the MRU cache hit.
+            assert_eq!(wrap.register(first, ro), Some(0), "frame {frame} MRU hit");
+            if frame % 997 == 0 {
+                assert_eq!(wrap.register(va, general), Some(1));
+                assert_eq!(wrap.register(vb, ro), Some(2));
+                assert_eq!(wrap.register(va, general), Some(1));
+            }
+            wrap.clear();
+            assert!(wrap.is_empty());
+        }
+        // After wraparound, stale entries from earlier generations must not hit.
+        assert_eq!(wrap.register(va, general), Some(0));
+        assert_eq!(wrap.register(vb, ro), Some(1));
+
+        // Differential test against a naive Vec::position reference at default
+        // capacity (256) and non-default larger capacity (300).
+        for capacity in [16usize, 256, 300] {
+            let mut fast = BindlessTable::new(capacity);
+            let mut reference: Vec<(vk::ImageView, vk::ImageLayout)> = Vec::new();
+            let mut rng = 0x1234_5678_9abc_def0_u64;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            for _frame in 0..8 {
+                fast.clear();
+                reference.clear();
+                for _draw in 0..(capacity * 4) {
+                    let id = (next_u64() % (capacity as u64 + 32)) + 1;
+                    let view = vk::ImageView::from_raw(0x7f80_0000_0000 + id * 64);
+                    let layout = if (next_u64() & 3) == 0 { general } else { ro };
+                    let expected = if let Some(pos) =
+                        reference.iter().position(|&(v, l)| v == view && l == layout)
+                    {
+                        Some(pos as u32)
+                    } else if reference.len() >= capacity {
+                        None
+                    } else {
+                        let slot = reference.len() as u32;
+                        reference.push((view, layout));
+                        Some(slot)
+                    };
+                    assert_eq!(fast.register(view, layout), expected);
+                }
+                assert_eq!(fast.entries(), reference.as_slice());
+            }
+        }
     }
 
     #[test]

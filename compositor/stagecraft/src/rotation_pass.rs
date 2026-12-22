@@ -55,7 +55,7 @@ pub(crate) struct RotationPass {
     layout: vk::PipelineLayout,
     vertex: vk::ShaderModule,
     fragment: vk::ShaderModule,
-    pipelines: HashMap<vk::Format, vk::Pipeline>,
+    pipelines: FastHashMap<vk::Format, vk::Pipeline>,
     slots: Vec<Slot>,
     next: usize,
 }
@@ -76,7 +76,7 @@ impl RotationPass {
             layout: vk::PipelineLayout::null(),
             vertex: vk::ShaderModule::null(),
             fragment: vk::ShaderModule::null(),
-            pipelines: HashMap::new(),
+            pipelines: FastHashMap::default(),
             slots: Vec::with_capacity(SLOTS),
             next: 0,
         };

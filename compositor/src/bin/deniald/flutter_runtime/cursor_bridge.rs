@@ -25,7 +25,7 @@ impl FlutterRuntime {
         mut frames: Vec<ExternalTextureFrame>,
         output: Option<OutputId>,
     ) -> Result<(wire::CursorStateDescription, Vec<ExternalTextureFrame>), Box<dyn Error>> {
-        let mut desired = HashSet::with_capacity(frames.len());
+        let mut desired = set_with_capacity(frames.len());
         for frame in &frames {
             if frame.texture_id <= 0
                 || !desired.insert(frame.texture_id)
@@ -93,7 +93,7 @@ impl FlutterRuntime {
         &mut self,
         mut frames: Vec<ExternalTextureFrame>,
     ) -> Result<Vec<ExternalTextureFrame>, Box<dyn Error>> {
-        let mut seen = HashSet::with_capacity(frames.len());
+        let mut seen = set_with_capacity(frames.len());
         for frame in &frames {
             if frame.texture_id <= 0
                 || !self.cursor_texture_ids.contains(&frame.texture_id)
@@ -202,18 +202,18 @@ mod tests {
     #[test]
     fn cursor_textures_retire_only_after_their_presented_epoch() {
         let mut retirements =
-            BTreeMap::from([(2, HashSet::from([11, 12])), (3, HashSet::from([12, 13]))]);
+            BTreeMap::from([(2, HashSet::from_iter([11, 12])), (3, HashSet::from_iter([12, 13]))]);
 
         let (acknowledged, retained_later) =
             take_acknowledged_cursor_retirements(&mut retirements, 1);
         assert!(acknowledged.is_empty());
-        assert_eq!(retained_later, HashSet::from([11, 12, 13]));
+        assert_eq!(retained_later, HashSet::from_iter([11, 12, 13]));
         assert_eq!(retirements.len(), 2);
 
         let (acknowledged, retained_later) =
             take_acknowledged_cursor_retirements(&mut retirements, 2);
-        assert_eq!(acknowledged, HashSet::from([11, 12]));
-        assert_eq!(retained_later, HashSet::from([12, 13]));
-        assert_eq!(retirements, BTreeMap::from([(3, HashSet::from([12, 13]))]));
+        assert_eq!(acknowledged, HashSet::from_iter([11, 12]));
+        assert_eq!(retained_later, HashSet::from_iter([12, 13]));
+        assert_eq!(retirements, BTreeMap::from([(3, HashSet::from_iter([12, 13]))]));
     }
 }

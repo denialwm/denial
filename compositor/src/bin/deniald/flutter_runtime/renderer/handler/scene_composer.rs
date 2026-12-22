@@ -1047,7 +1047,7 @@ impl FlutterGlHandler {
         }
         let mut resolver = ReplayResolver {
             handler: self,
-            slots: HashMap::new(),
+            slots: HashMap::default(),
         };
         let outcome = composer.replay_retained(
             view_id,
