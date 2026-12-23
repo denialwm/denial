@@ -249,9 +249,10 @@ pub(super) struct DeferredMoveRestore {
 /// Computes the content rectangle for a snapped or maximized window once a drag
 /// pulls it back to its free size.
 ///
-/// The pointer keeps its horizontal fraction across the outer frame and its
-/// vertical offset from the top of the outer frame (clamped inside the restored
-/// frame), so the cursor stays anchored on the title bar.
+/// The outer frame is centered on the pointer horizontally, wherever the wider
+/// window was held. The pointer keeps its vertical offset from the top of the
+/// outer frame (clamped inside the restored frame), so it stays on the title
+/// bar.
 pub(super) fn anchored_restored_content_geometry(
     current_content: Rectangle<i32, Logical>,
     current_margins: super::wayland_frontend::ShellFrame,
@@ -272,12 +273,6 @@ pub(super) fn anchored_restored_content_geometry(
             .saturating_add(normal_margins.height())
             .max(1),
     ));
-    let ratio_x = if current_frame.size.w > 0 && pointer_start.x.is_finite() {
-        ((pointer_start.x - f64::from(current_frame.loc.x)) / f64::from(current_frame.size.w))
-            .clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
     let offset_y = if pointer_start.y.is_finite() {
         (pointer_start.y - f64::from(current_frame.loc.y))
             .clamp(0.0, f64::from(restored_frame_size.h.saturating_sub(1)))
@@ -286,7 +281,7 @@ pub(super) fn anchored_restored_content_geometry(
     };
     let frame_x = if pointer_current.x.is_finite() {
         round_to_i32_saturating(
-            pointer_current.x - ratio_x * f64::from(restored_frame_size.w),
+            pointer_current.x - 0.5 * f64::from(restored_frame_size.w),
             current_frame.loc.x,
         )
     } else {
@@ -1393,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn anchored_restored_geometry_keeps_pointer_on_title_bar_ratio() {
+    fn anchored_restored_geometry_centers_the_title_bar_on_the_pointer() {
         let title_bar = super::super::wayland_frontend::ShellFrame {
             left: 0,
             top: 40,
@@ -1409,7 +1404,10 @@ mod tests {
             Point::from((1440.0, 52.0)),
             Point::from((1440.0, 57.0)),
         );
-        assert_eq!(restored, Rectangle::new((840, 77).into(), (800, 600).into()));
+        assert_eq!(
+            restored,
+            Rectangle::new((1040, 77).into(), (800, 600).into())
+        );
     }
 
     #[test]
@@ -1424,7 +1422,10 @@ mod tests {
             Point::from((1200.0, 50.0)),
             Point::from((1195.0, 50.0)),
         );
-        assert_eq!(restored, Rectangle::new((995, 32).into(), (800, 600).into()));
+        assert_eq!(
+            restored,
+            Rectangle::new((795, 32).into(), (800, 600).into())
+        );
 
         // A SUPER+LMB grab near the bottom of a tall snapped window keeps the
         // restored frame covering the pointer rather than leaving it detached.
