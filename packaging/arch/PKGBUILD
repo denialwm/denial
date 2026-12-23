@@ -75,7 +75,6 @@ source=(
   'denial-session'
   "denial-session.target::file://$startdir/../denial-session.target"
   "denial-suspend-mode::file://$startdir/../denial-suspend-mode"
-  "denial-fingerprint.rules::file://$startdir/../denial-fingerprint.rules"
   "denial-protect-session::file://$startdir/../denial-protect-session"
   "denial-protect@.service::file://$startdir/../denial-protect@.service"
   "denial-protect.rules::file://$startdir/../denial-protect.rules"
@@ -93,7 +92,6 @@ sha256sums=(
   '6377995ff92fd1d76a06f2ac52a4e60deab2dc4691c3acf559cd726b242418db'
   '8b1c2b2dfa189319666cf4aaefa0c1cceab8940e795240baf2201f4e04bb0a84'
   '57c146e3579dd87e12c332a180cca32c17602c823fcd39767a7c737f2688fc71'
-  'd48446ddc4b6e040c3b76b8a3b3cee63cb1faaa5e81c4d13b0960b310f04cde7'
   'f91cd64ddc1dcb0532daf25b068a22557b132d4fba29917ce055e292b0a9b901'
   'e761dc694c39813cb928ab506a0aa8023d36b264838395ba6ca40f06e7e79bb5'
   'd81aee0d0318c1fee1839bd13922b71ea13634992ccb86eb826d77fb9973540e'
@@ -219,8 +217,6 @@ package() {
     "$pkgdir/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.denial.service"
   install -Dm644 "$srcdir/xdg-desktop-portal-wlr-Denial" \
     "$pkgdir/etc/xdg/xdg-desktop-portal-wlr/Denial"
-  install -Dm644 "$srcdir/denial-fingerprint.rules" \
-    "$pkgdir/usr/share/polkit-1/rules.d/50-denial-fingerprint.rules"
   install -Dm755 "$srcdir/denial-protect-session" \
     "$pkgdir/usr/lib/denial/denial-protect-session"
   install -Dm644 "$srcdir/denial-protect@.service" \
