@@ -261,9 +261,14 @@ class ReferenceShellMetrics {
     );
   }
 
+  /// The strip a system overlay keeps empty at its bottom for the home
+  /// gesture, as Denial's apps do (`mobile::GESTURE_INSET` in denial-look).
+  static const double systemOverlayGestureStrip = 37.0;
+
   /// Where a system overlay of `surface`'s size sits on a phone: a sheet
   /// on the screen's bottom edge, or on the keyboard as far as it is open,
-  /// centred across, never above the status bar.
+  /// centred across, never above the status bar. The strip it keeps empty
+  /// for the home gesture goes under the keyboard, which is drawn over it.
   static Rect systemOverlayRect(
     Size viewSize,
     Size surface,
@@ -277,10 +282,11 @@ class ReferenceShellMetrics {
       shortcuts: shortcuts,
       shape: shape,
     ).top;
+    final under = systemOverlayGestureStrip * keyboardProgress.clamp(0.0, 1.0);
     final top = statusBarHeight.clamp(0.0, bottom).toDouble();
     return Rect.fromLTWH(
       (viewSize.width - surface.width) / 2.0,
-      (bottom - surface.height).clamp(top, double.infinity).toDouble(),
+      (bottom + under - surface.height).clamp(top, double.infinity).toDouble(),
       surface.width,
       surface.height,
     );
@@ -288,14 +294,19 @@ class ReferenceShellMetrics {
 
   /// The part of a system overlay at `rect` that takes touches: all of it
   /// but the home gesture's strip along the screen's bottom edge, which a
-  /// sheet there runs on under and which stays the shell's.
-  static Rect systemOverlayInputRect(Size viewSize, Rect rect) {
-    final home = gestureRect(viewSize).top;
+  /// sheet there runs on under and which stays the shell's, and what is
+  /// under the keyboard, whose upper edge is at `keyboardTop`.
+  static Rect systemOverlayInputRect(
+    Size viewSize,
+    Rect rect, {
+    required double keyboardTop,
+  }) {
+    final home = math.min(gestureRect(viewSize).top, keyboardTop);
     return Rect.fromLTRB(
       rect.left,
       rect.top,
       rect.right,
-      rect.bottom.clamp(rect.top, home).toDouble(),
+      rect.bottom.clamp(rect.top, math.max(rect.top, home)).toDouble(),
     );
   }
 
