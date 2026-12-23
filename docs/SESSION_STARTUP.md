@@ -485,8 +485,11 @@ provisioning is performed by the build.
 
 ## Renderer selection
 
-Denial engines are Slimpeller builds: deniald always runs Flutter on Impeller
-GLES, and Skia's Ganesh and Graphite renderers are not compiled.
+Denial renders the shell and composes output frames with Vulkan, or does both
+with GLES on a GPU Vulkan cannot open ([Stagecraft](STAGECRAFT.md)).
+`DENIAL_NO_VULKAN=1` selects GLES on any GPU, for diagnostics; software
+rendering always uses GLES. The Flutter engine is a Slimpeller build: Skia's
+Ganesh and Graphite renderers are not compiled in.
 
 Denial environment variables use the `DENIAL_*` prefix. The former `DENIA_*`
 spellings remain compatibility aliases during the transition; when both forms
@@ -500,8 +503,8 @@ DENIAL_DRM_DEVICE=/dev/dri/card0
 DENIAL_RENDER_DEVICE=/dev/dri/renderD128
 ```
 
-Denial keeps KMS and scanout on `DENIAL_DRM_DEVICE`; GBM allocation, EGL, and
-Flutter rendering use `DENIAL_RENDER_DEVICE`. When the render override is
+Denial keeps KMS and scanout on `DENIAL_DRM_DEVICE`; GBM allocation and shell
+rendering use `DENIAL_RENDER_DEVICE`. When the render override is
 unset, both paths continue to use the KMS device.
 
 When the effective render device uses the VMware `vmwgfx` kernel driver, the

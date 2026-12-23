@@ -3,8 +3,9 @@
 The Flutter scene device and the KMS output owner are independent. For the
 current single-card KMS backend, select them with `--render-device` and
 `--device`, respectively. The packaged session accepts `DENIAL_RENDER_DEVICE`
-and `DENIAL_DRM_DEVICE`. These select devices, not Flutter rendering APIs:
-Flutter continues using GLES.
+and `DENIAL_DRM_DEVICE`. These select devices, not rendering APIs. The routes below were built and
+measured with GLES rendering; [Stagecraft](STAGECRAFT.md) describes the Vulkan
+one.
 
 This first implementation supplies the native transfer boundary. Multi-card
 KMS discovery and the independent persistent compositor/application GPU policy

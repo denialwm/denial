@@ -21,7 +21,7 @@ competition.
 
 The upstream repository identifies its images as CC BY-SA 4.0. Denial
 distributes this derivative under the same license. The complete license text
-is in [`LICENSES/CC-BY-SA-4.0.txt`](../../../LICENSES/CC-BY-SA-4.0.txt).
+is in [`LICENSES/CC-BY-SA-4.0.txt`](../../../../LICENSES/CC-BY-SA-4.0.txt).
 
 ### Denial modifications
 

@@ -70,11 +70,13 @@ buffer, so outputs are clocked and backpressured independently. Output views are
 A build without the Flutter feature allocates one desktop-wide atlas instead,
 with each CRTC scanning a distinct source rectangle of it.
 
-Denial's Flutter engine is a Slimpeller build: it runs Impeller GLES, while
-Skia's Ganesh and Graphite renderers are disabled at engine-generation time.
-The locked engine fork connects Impeller directly to the rotating
-compositor-owned FBOs, preserves each buffer's damage, and keeps external
-client textures alive through native GPU fences.
+Denial renders with Vulkan: the locked engine fork stages each frame as an
+ordered list, and Stagecraft draws it into the output's buffer together with the
+client windows. On a GPU Vulkan cannot open, both sides use GLES, and the fork
+connects Impeller directly to the rotating compositor-owned FBOs. Either way the
+frame path preserves each buffer's damage and keeps external client textures
+alive through native GPU fences. The engine is a Slimpeller build: Skia's Ganesh
+and Graphite renderers are disabled at engine-generation time.
 
 Atomic presentation synchronization lives in the in-tree
 `denial_core::volition` library module at `compositor/core/src/volition/`. Volition
