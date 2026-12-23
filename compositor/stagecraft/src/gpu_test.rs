@@ -2252,8 +2252,8 @@ fn a_native_window_is_staged_from_its_layers() {
         client.size,
     )
     .expect("texture draw");
-    let (layers, _) = client
-        .layer(&mut draw, &mut staged.draws, &mut staged.grades, None)
+    let (layers, _, _) = client
+        .layer(&mut draw, &mut staged.draws, &mut staged.grades, None, (W, H))
         .expect("not declined");
     let layers = layers.expect("a layered draw");
     assert_eq!(staged.draws.len(), 3, "the records of the further layers");
@@ -8918,8 +8918,8 @@ fn render_client(
         )
         .expect("texture draw")
         .with_grade(resolved.grade, &mut staged.grades);
-        let (layers, _) = resolved
-            .layer(&mut draw, &mut staged.draws, &mut staged.grades, None)
+        let (layers, _, _) = resolved
+            .layer(&mut draw, &mut staged.draws, &mut staged.grades, None, (W, H))
             .expect("layers");
         let first = staged.draws.len() as u32;
         staged.draws.push(draw);

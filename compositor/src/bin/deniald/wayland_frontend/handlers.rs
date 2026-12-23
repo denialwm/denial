@@ -185,6 +185,7 @@ impl WaylandClientBudget {
             peer_pid: None,
             peer_uid: None,
             chromium_browser: false,
+            gecko_browser: false,
             own_dialog: false,
             security_context: None,
         })
@@ -261,6 +262,8 @@ pub(super) struct DenialClientState {
     pub(super) peer_uid: Option<u32>,
     /// A Chromium-based browser: see `app_specific`.
     pub(super) chromium_browser: bool,
+    /// A Gecko-based browser: see `app_specific`.
+    pub(super) gecko_browser: bool,
     /// One of Denial's own dialogs: see `own_dialogs`.
     pub(super) own_dialog: bool,
     /// Attached when the client connected through a `wp_security_context_v1`
@@ -285,6 +288,7 @@ impl Default for DenialClientState {
             peer_pid: None,
             peer_uid: None,
             chromium_browser: false,
+            gecko_browser: false,
             own_dialog: false,
             security_context: None,
         }

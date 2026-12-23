@@ -1103,6 +1103,60 @@ impl Draw {
         self.quad = [0.0; 4];
     }
 
+    /// Stagecraft bottom-up target pixel bounds of one layer (`quad` in window
+    /// image pixels) of this draw, called before `layered` overwrites `uv_x`
+    /// and `uv_y`. When `strip` is `Some((strip_local, [sx, sy]))` and the
+    /// layer covers `[sx, sy]`, unions the backing strip's target bounds too.
+    pub(super) fn layer_target_bounds(
+        &self,
+        target: (u32, u32),
+        image_size: (u32, u32),
+        quad: [f32; 4],
+        strip: Option<([f32; 4], [f32; 2])>,
+    ) -> [i32; 4] {
+        const SLACK: f32 = 1e-3;
+        let round_out = |[l, t, r, b]: [f32; 4]| {
+            [
+                (l + SLACK).floor() as i32,
+                (t + SLACK).floor() as i32,
+                (r - SLACK).ceil() as i32,
+                (b - SLACK).ceil() as i32,
+            ]
+        };
+        let (w, h) = (image_size.0 as f32, image_size.1 as f32);
+        let x0 = quad[0].max(0.0);
+        let y0 = quad[1].max(0.0);
+        let x1 = quad[2].min(w);
+        let y1 = quad[3].min(h);
+        if !(x1 > x0 && y1 > y0 && w > 0.0 && h > 0.0) {
+            return [0; 4];
+        }
+        let norm = [x0 / w, y0 / h, x1 / w, y1 / h];
+        let Some(local) = invert_axis_aligned_rect(
+            [self.uv_x[0], self.uv_x[1], self.uv_x[2]],
+            [self.uv_y[0], self.uv_y[1], self.uv_y[2]],
+            norm,
+        ) else {
+            return self.bounds(target);
+        };
+        let Some(rect) = self.target_rect(local, target) else {
+            return self.bounds(target);
+        };
+        let mut bounds = round_out(rect);
+        if let Some((strip_local, [sx, sy])) = strip
+            && sx >= x0
+            && sx <= x1
+            && sy >= y0
+            && sy <= y1
+        {
+            match self.target_rect(strip_local, target) {
+                Some(srect) => bounds = pixels_union(bounds, round_out(srect)),
+                None => return self.bounds(target),
+            }
+        }
+        bounds
+    }
+
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
     pub(super) fn kind(&self) -> u32 {
         self.flags[0]

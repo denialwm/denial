@@ -286,27 +286,39 @@ mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, me
 }
 
 // The window's layers over each other, premultiplied: what a merge of
-// them into one image would hold at these coordinates. Constant indices: a
-// YCbCr layer samples through its own binding's immutable sampler.
+// them into one image would hold at these coordinates. Front-to-back
+// compositing stops once an opaque upper layer (such as a browser's
+// WebRender subsurface) reaches full alpha, skipping texture fetches for
+// covered lower layers. Constant indices: a YCbCr layer samples through
+// its own binding's immutable sampler.
 mediump vec4 layeredClientAt(vec2 uv0, vec2 uv1, vec2 uv2, vec2 uv3) {
   const mediump vec4 opacities = WIN_LAYER_OPACITY;
   const vec4 grades = WIN_LAYER_GRADES;
-  mediump vec4 color =
-      layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x, grades.x,
-                 layer_textures[0], uv1, WIN_LAYER_LIMITS(0), opacities.y, grades.y);
-  mediump vec4 above = layerColor(layer_textures[0], uv1, WIN_LAYER_LIMITS(0),
-                                  WIN_LAYER_COVERAGE(0), opacities.y, grades.y,
-                                  layer_textures[1], uv2, WIN_LAYER_LIMITS(1), opacities.z,
-                                  grades.z);
-  color = above + color * (1.0 - above.a);
-  above = layerColor(layer_textures[1], uv2, WIN_LAYER_LIMITS(1),
-                     WIN_LAYER_COVERAGE(1), opacities.z, grades.z,
-                     layer_textures[2], uv3, WIN_LAYER_LIMITS(2), opacities.w, grades.w);
-  color = above + color * (1.0 - above.a);
-  above = layerColor(layer_textures[2], uv3, WIN_LAYER_LIMITS(2),
-                     WIN_LAYER_COVERAGE(2), opacities.w, grades.w,
-                     layer_textures[2], uv3, WIN_LAYER_LIMITS(2), 0.0, 0.0);
-  return above + color * (1.0 - above.a);
+  const mediump float opaque_alpha = 1.0 - 1.0 / 1024.0;
+  mediump vec4 color = layerColor(layer_textures[2], uv3, WIN_LAYER_LIMITS(2),
+                                  WIN_LAYER_COVERAGE(2), opacities.w, grades.w,
+                                  layer_textures[2], uv3, WIN_LAYER_LIMITS(2), 0.0, 0.0);
+  if (color.a < opaque_alpha) {
+    mediump vec4 under = layerColor(layer_textures[1], uv2, WIN_LAYER_LIMITS(1),
+                                    WIN_LAYER_COVERAGE(1), opacities.z, grades.z,
+                                    layer_textures[2], uv3, WIN_LAYER_LIMITS(2), opacities.w,
+                                    grades.w);
+    color += under * (1.0 - color.a);
+  }
+  if (color.a < opaque_alpha) {
+    mediump vec4 under = layerColor(layer_textures[0], uv1, WIN_LAYER_LIMITS(0),
+                                    WIN_LAYER_COVERAGE(0), opacities.y, grades.y,
+                                    layer_textures[1], uv2, WIN_LAYER_LIMITS(1), opacities.z,
+                                    grades.z);
+    color += under * (1.0 - color.a);
+  }
+  if (color.a < opaque_alpha) {
+    mediump vec4 under =
+        layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x, grades.x,
+                   layer_textures[0], uv1, WIN_LAYER_LIMITS(0), opacities.y, grades.y);
+    color += under * (1.0 - color.a);
+  }
+  return color;
 }
 
 // The window's layers at this fragment, or their composite backing strip fill

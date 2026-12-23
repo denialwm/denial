@@ -2236,20 +2236,22 @@ impl WaylandFrontend {
                 | (_, WindowOpacityClass::BorderAlphaOnly) => WindowOpacityClass::BorderAlphaOnly,
                 _ => WindowOpacityClass::ContentTranslucent,
             };
-            // App-specific: a Chromium browser that declares no opaque
-            // region is opaque all the same (`app_specific`).
+            // App-specific: Chromium browsers that declare no opaque region
+            // and Gecko/Firefox browsers with GTK3 CSD chrome are opaque all
+            // the same (`app_specific`).
             if opacity_class != WindowOpacityClass::FullyOpaque
                 && opacity * window_opacity == 1.0
-                && surface
-                    .client()
-                    .and_then(|client| {
-                        client
-                            .get_data::<handlers::DenialClientState>()
-                            .map(|state| state.chromium_browser)
-                    })
-                    .unwrap_or(false)
-                && with_renderer_surface_state(&surface, |state| state.opaque_regions().is_none())
-                    .unwrap_or(false)
+                && let Some((chromium_browser, gecko_browser)) = surface.client().and_then(|client| {
+                    client
+                        .get_data::<handlers::DenialClientState>()
+                        .map(|state| (state.chromium_browser, state.gecko_browser))
+                })
+                && (gecko_browser
+                    || (chromium_browser
+                        && with_renderer_surface_state(&surface, |state| {
+                            state.opaque_regions().is_none()
+                        })
+                        .unwrap_or(false)))
             {
                 opacity_class = WindowOpacityClass::FullyOpaque;
             }

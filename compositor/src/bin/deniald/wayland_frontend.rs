@@ -1267,6 +1267,7 @@ impl WaylandFrontend {
             client_state.peer_uid = Some(credentials.uid);
         }
         client_state.chromium_browser = app_specific::is_chromium_browser(client_state.peer_pid);
+        client_state.gecko_browser = app_specific::is_gecko_browser(client_state.peer_pid);
         client_state.own_dialog =
             security_context.is_none() && own_dialogs::is_dialog_program(client_state.peer_pid);
         client_state.security_context = security_context;

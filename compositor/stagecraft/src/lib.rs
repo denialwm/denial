@@ -365,6 +365,18 @@ pub enum ReplayOutcome {
     Fallback,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LayerRegion {
+    pub(crate) bounds: [i32; 4],
+    pub(crate) content: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LayerRegions {
+    pub(crate) items: [LayerRegion; record::DRAW_LAYERS],
+    pub(crate) count: u8,
+}
+
 #[derive(Clone)]
 struct TrackedLayerSpec {
     sampled_texture_id: i64,
@@ -374,6 +386,7 @@ struct TrackedLayerSpec {
     opacity: f32,
     grade: record::ClientGrade,
     size: (u32, u32),
+    target_bounds: [i32; 4],
     opaque: bool,
     ycbcr: bool,
     /// The matrix of a layer sampled as its planes (`device::Chroma`).
@@ -425,6 +438,7 @@ struct RetainedLayerState {
     opacity: f32,
     grade: record::ClientGrade,
     size: (u32, u32),
+    target_bounds: [i32; 4],
     opaque: bool,
     ycbcr: bool,
     planes: Option<u32>,
@@ -501,6 +515,7 @@ enum RetainedStepBinding {
 #[derive(Clone)]
 struct RetainedDirect {
     cover_client_idx: usize,
+    cover_layer_idx: Option<usize>,
     serial: u64,
     template: plane_candidates::Direct,
 }
@@ -854,6 +869,10 @@ pub struct Staged {
     missing_textures: Vec<(i64, Rect)>,
     /// Per-client-draw specs recorded during `stage` for scene retention.
     tracked_clients: Vec<TrackedClientSpec>,
+    /// Per-layer target bounds and content hashes for layered draws, keyed by
+    /// draw index (`batch.first`), used by `overlay_key_in_band` so scrolling
+    /// a sub-layer below an overlay strip keeps the strip's overlay key intact.
+    pub(crate) layer_regions: Vec<(u32, LayerRegions)>,
 }
 
 impl Staged {
@@ -908,6 +927,7 @@ impl Staged {
             direct,
             missing_textures,
             tracked_clients,
+            layer_regions,
         } = self;
         *view_id = 0;
         *output_from_scene = Matrix3::default();
@@ -956,6 +976,7 @@ impl Staged {
         *direct = None;
         missing_textures.clear();
         tracked_clients.clear();
+        layer_regions.clear();
     }
 
     /// Populates `flat_covers` once per glass record if not already computed.
@@ -1221,6 +1242,7 @@ struct ResolvedReplayLayer {
     sampled: SampledClient,
     declared_opaque: bool,
     backing: Backing,
+    content: u64,
 }
 
 enum ResolvedReplayKind {
@@ -1245,7 +1267,7 @@ struct ResolvedReplayClient {
 /// Reusable scratch buffers for `SceneComposer::replay_retained`.
 #[derive(Default)]
 struct ReplayScratch {
-    client_images: Vec<(Arc<Image>, Option<Layers>, Arc<Image>, u64)>,
+    client_images: Vec<(Arc<Image>, Option<Layers>, Arc<Image>, u64, Option<LayerRegions>)>,
     updates: Vec<ReplayClientUpdate>,
     frame_damage: Vec<sys::FlutterRect>,
 }
@@ -2910,6 +2932,7 @@ impl SceneComposer {
                                 opacity: layer.opacity,
                                 grade: layer.grade,
                                 size: layer.size,
+                                target_bounds: layer.target_bounds,
                                 opaque: layer.opaque,
                                 ycbcr: layer.ycbcr,
                                 planes: layer.planes,
@@ -2945,6 +2968,18 @@ impl SceneComposer {
                     step_reject = Some("cap_direct_untracked");
                     return None;
                 };
+                let cover_layer_idx = match (direct.cover_layer, &retained.clients[cover_client_idx].kind) {
+                    (None, RetainedClientKind::Single { .. }) => None,
+                    (Some(raw_idx), RetainedClientKind::Layered { kept, .. })
+                        if kept.get(raw_idx) == Some(&true) =>
+                    {
+                        Some(kept[..raw_idx].iter().filter(|&&k| k).count())
+                    }
+                    _ => {
+                        step_reject = Some("cap_direct_untracked");
+                        return None;
+                    }
+                };
                 let serial = plane_candidates::serial(staged.view_id);
                 if serial == 0 {
                     step_reject = Some("cap_direct_untracked");
@@ -2955,6 +2990,7 @@ impl SceneComposer {
                 template.kept = false;
                 retained.direct = Some(RetainedDirect {
                     cover_client_idx,
+                    cover_layer_idx,
                     serial,
                     template,
                 });
@@ -3312,10 +3348,12 @@ impl SceneComposer {
                             || layer.sampled.generation != exp.last_generation
                             || backing != exp.last_backing;
                         let layer_declared_opaque = layer.sampled.source.opaque();
+                        let layer_content = merged_layer_content(&layer);
                         kept_layers.push(ResolvedReplayLayer {
                             sampled: layer.sampled,
                             declared_opaque: layer_declared_opaque,
                             backing,
+                            content: layer_content,
                         });
                     }
                     if expected_iter.next().is_some() || kept_layers.is_empty() {
@@ -3399,8 +3437,16 @@ impl SceneComposer {
                 {
                     fallback = true;
                     None
-                } else if let Some(cover_entry) = resolved.get(ret_direct.cover_client_idx)
-                    && let ResolvedReplayKind::Single { sampled: cover_sampled, .. } = &cover_entry.kind
+                } else if let Some(cover_sampled) =
+                    resolved.get(ret_direct.cover_client_idx).and_then(|cover_entry| {
+                        match (&cover_entry.kind, ret_direct.cover_layer_idx) {
+                            (ResolvedReplayKind::Single { sampled, .. }, None) => Some(sampled),
+                            (ResolvedReplayKind::Layered { layers }, Some(layer_idx)) => {
+                                layers.get(layer_idx).map(|layer| &layer.sampled)
+                            }
+                            _ => None,
+                        }
+                    })
                     && let crate::ExternalTextureSource::Dmabuf {
                         dmabuf,
                         buffer_guard: Some(guard),
@@ -3562,6 +3608,7 @@ impl SceneComposer {
                             None,
                             look_image,
                             entry.content,
+                            None,
                         ));
                     }
                     (
@@ -3573,6 +3620,7 @@ impl SceneComposer {
                     ) => {
                         let mut imported_layers = Vec::with_capacity(record::DRAW_LAYERS);
                         let mut layer_updates = Vec::with_capacity(layers.len());
+                        let mut regions = LayerRegions::default();
                         let mut layer_ok = layers.len() == expected_layers.len();
                         if layer_ok {
                             for (layer, exp) in layers.into_iter().zip(expected_layers) {
@@ -3597,6 +3645,13 @@ impl SceneComposer {
                                 {
                                     layer_ok = false;
                                     break;
+                                }
+                                if (regions.count as usize) < record::DRAW_LAYERS {
+                                    regions.items[regions.count as usize] = LayerRegion {
+                                        bounds: exp.target_bounds,
+                                        content: layer.content,
+                                    };
+                                    regions.count += 1;
                                 }
                                 layer_updates.push((
                                     layer.sampled.texture_id,
@@ -3648,6 +3703,7 @@ impl SceneComposer {
                             Some(Arc::new(further)),
                             look_image,
                             entry.content,
+                            (regions.count > 0).then_some(regions),
                         ));
                     }
                     _ => {
@@ -3665,20 +3721,23 @@ impl SceneComposer {
                             step_idx,
                             client_idx,
                         } => {
-                            let (image, layers, look_image, content) =
+                            let (image, layers, look_image, content, regions) =
                                 &replay_scratch.client_images[client_idx];
                             if let Some(Step::Draws(batch)) = staged.steps.get_mut(step_idx) {
                                 batch.image = Arc::clone(image);
                                 batch.layers = layers.clone();
                                 batch.look = Arc::clone(look_image);
                                 batch.content = *content;
+                                if let Some(regions) = *regions {
+                                    staged.layer_regions.push((batch.first, regions));
+                                }
                             }
                         }
                         RetainedStepBinding::Window {
                             step_idx,
                             client_idx,
                         } => {
-                            let (image, layers, look_image, content) =
+                            let (image, layers, look_image, content, regions) =
                                 &replay_scratch.client_images[client_idx];
                             if let Some(Step::Material(material)) = staged.steps.get_mut(step_idx)
                                 && let Some(window) = material.window.as_mut()
@@ -3687,6 +3746,9 @@ impl SceneComposer {
                                 window.layers = layers.clone();
                                 window.look = Arc::clone(look_image);
                                 window.content = *content;
+                                if let Some(regions) = *regions {
+                                    staged.layer_regions.push((window.draw, regions));
+                                }
                             }
                         }
                     }
@@ -3696,12 +3758,16 @@ impl SceneComposer {
                         &staged,
                         direct.cover,
                         direct.strip,
+                        direct.cover_over_material,
                         direct.overlay_rects(),
                         direct.transparent,
                         target_size,
                     );
                     direct.key =
                         plane_candidates::combine_band_keys(direct.overlay_rects(), direct.band_keys);
+                    direct.kept = direct.overlay.is_some()
+                        && direct.key.is_some()
+                        && plane_candidates::overlay_matches(view_id, direct.key);
                     staged.direct = Some(direct);
                 }
             }
@@ -3782,6 +3848,44 @@ impl SceneComposer {
         };
         buffer_damage.extend_from_slice(existing_damage);
         buffer_damage.extend_from_slice(&replay_scratch.frame_damage);
+
+        if let Some(undrawn) = staged.direct.as_ref()
+            && (undrawn.overlay.is_none() || undrawn.kept)
+            && undrawn.underlay.is_none()
+        {
+            let kept = undrawn.kept;
+            if let Some(retained) = state.retained.get_mut(&view_id) {
+                apply_replay_updates(&mut retained.clients, replay_scratch.updates.drain(..));
+            }
+            state.partly_drawn(view_id);
+            if !kept {
+                plane_candidates::overlay_lost(view_id);
+            }
+            state.tally.retained_replays = state.tally.retained_replays.saturating_add(1);
+            let frame_damage = std::mem::take(&mut replay_scratch.frame_damage);
+            let shows_cursor = staged.shows_cursor();
+            let clients = std::mem::take(&mut staged.clients);
+            let credits = std::mem::take(&mut staged.credits);
+            let direct = staged.direct.take();
+            replay_scratch.clear_handles();
+            state.replay_scratch = replay_scratch;
+            staged.clear();
+            state.staged_scratch = Some(staged);
+            drop(state);
+            self.reap_vulkan();
+            return Ok(ReplayOutcome::Submitted {
+                submitted: Submitted {
+                    completion: None,
+                    added: None,
+                },
+                clients,
+                credits,
+                frame_damage,
+                buffer_damage,
+                shows_cursor,
+                direct,
+            });
+        }
 
         let existing_gles_wait = match state.last_gles_fence.as_ref().and_then(share) {
             Some(fence) => Some(fence),
@@ -4132,6 +4236,13 @@ impl SceneComposer {
         let unaccounted = state.unaccounted.contains(&view_id);
         scratch.frame_damage.clear();
         scratch.frame_damage.extend(to_target(damage.frame));
+        let cover_over_material = staged
+            .direct
+            .as_ref()
+            .is_some_and(|direct| {
+                direct.transparent && direct.underlay.is_none() && direct.cover_over_material
+            });
+        let frost_from = if cover_over_material { 0 } else { from };
         if !frosts_resolved {
             let frame_damage = std::mem::take(&mut scratch.frame_damage);
             let res = Self::resolve_frosts_with_scratch(
@@ -4139,7 +4250,7 @@ impl SceneComposer {
                 gpu,
                 staged,
                 size,
-                from,
+                frost_from,
                 &frame_damage,
                 scratch,
             );
@@ -4190,7 +4301,7 @@ impl SceneComposer {
                     _ => None,
                 }),
         );
-        let mut above = from == 0 && from_step == 0;
+        let mut above = (from == 0 && from_step == 0) || cover_over_material;
         for (step_idx, step) in staged.steps.iter().enumerate() {
             if from_step > 0 && step_idx >= from_step {
                 above = true;
@@ -4435,7 +4546,11 @@ impl SceneComposer {
             .direct
             .as_ref()
             .filter(|direct| direct.transparent && direct.underlay.is_none())
-            .and_then(|direct| direct.strip.map(|rect| (direct.cover, rect)));
+            .and_then(|direct| {
+                direct
+                    .strip
+                    .map(|rect| (direct.cover, rect, direct.cover_over_material))
+            });
         let underlay_pass = underlay_img.as_ref().map(|image| device::UnderlayPass {
             image,
             split_step: from_step,
@@ -6273,12 +6388,70 @@ pub trait Resolve {
     fn copy(&mut self, sampled: &SampledClient) -> Result<Option<Arc<Image>>, Decline>;
 }
 
+fn merged_layer_content(layer: &MergedLayer) -> u64 {
+    let mut content = record::FastHasher::new();
+    layer.sampled.hash_content(&mut content);
+    layer.color_grade().hash_into(&mut content);
+    let values = layer.quad.iter().chain(layer.uv.iter().flatten());
+    for value in values.chain(&layer.limits).chain([&layer.opacity]) {
+        content.write_u32(value.to_bits());
+    }
+    content.finish()
+}
+
+fn layers_cover_whole(layers: &[(bool, record::Layer)], size: (u32, u32)) -> bool {
+    if layers.iter().any(|&(opaque, ref placed)| opaque && placed.fills(size)) {
+        return true;
+    }
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let mut full_opaque = [[0.0f32; 4]; record::DRAW_LAYERS];
+    let mut count = 0usize;
+    for &(opaque, ref placed) in layers {
+        if !opaque || placed.opacity != 1.0 || count >= record::DRAW_LAYERS {
+            continue;
+        }
+        let [a, b, c] = placed.uv;
+        let d = [b[0] + c[0] - a[0], b[1] + c[1] - a[1]];
+        if ![a, b, c, d]
+            .iter()
+            .flatten()
+            .all(|value| (0.0..=1.0).contains(value))
+        {
+            continue;
+        }
+        full_opaque[count] = placed.quad;
+        count += 1;
+    }
+    for i in 0..count {
+        for j in (i + 1)..count {
+            let (a, b) = (full_opaque[i], full_opaque[j]);
+            let vertical = a[0] <= 0.0
+                && a[2] >= w
+                && b[0] <= 0.0
+                && b[2] >= w
+                && ((a[1] <= 0.0 && b[3] >= h && b[1] <= a[3])
+                    || (b[1] <= 0.0 && a[3] >= h && a[1] <= b[3]));
+            let horizontal = a[1] <= 0.0
+                && a[3] >= h
+                && b[1] <= 0.0
+                && b[3] >= h
+                && ((a[0] <= 0.0 && b[2] >= w && b[0] <= a[2])
+                    || (b[0] <= 0.0 && a[2] >= w && a[0] <= b[2]));
+            if vertical || horizontal {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct LayeredTrackInput {
     sampled_texture_id: i64,
     grade: record::ClientGrade,
     opaque: bool,
     generation: u64,
     backing: Backing,
+    content: u64,
 }
 
 struct ResolvedLayers {
@@ -6327,14 +6500,15 @@ impl ResolvedClient {
         draws: &mut Vec<Draw>,
         grades: &mut Vec<record::ColorGrade>,
         strip_local: Option<[f32; 4]>,
-    ) -> Result<(Option<Layers>, Option<TrackedClientKind>), Decline> {
+        target_size: (u32, u32),
+    ) -> Result<(Option<Layers>, Option<TrackedClientKind>, Option<LayerRegions>), Decline> {
         let Some(ResolvedLayers {
             images,
             layers,
             track_inputs,
         }) = self.layers.take()
         else {
-            return Ok((None, None));
+            return Ok((None, None, None));
         };
         let strip = match (&self.placement.strip, strip_local) {
             (Some(strip), Some(local)) => Some((local, [strip.texel[0] + 0.5, strip.texel[1] + 0.5])),
@@ -6342,6 +6516,10 @@ impl ResolvedClient {
             (None, _) => None,
         };
         let total_layers = layers.len();
+        let mut layer_bounds = Vec::with_capacity(total_layers);
+        for placed in &layers {
+            layer_bounds.push(draw.layer_target_bounds(target_size, self.size, placed.quad, strip));
+        }
         let mut slots = Vec::with_capacity(record::DRAW_LAYERS);
         for (image, layer) in images.iter().zip(&layers) {
             slots.push(*layer);
@@ -6355,10 +6533,12 @@ impl ResolvedClient {
         let mut kept = [false; record::DRAW_LAYERS];
         let mut tracked_layers = Vec::with_capacity(total_layers);
         let mut kept_images = Vec::with_capacity(slots.len());
-        for (index, ((image, placed), track)) in images
+        let mut regions = LayerRegions::default();
+        for (index, (((image, placed), track), target_bounds)) in images
             .into_iter()
             .zip(layers)
             .zip(track_inputs)
+            .zip(layer_bounds)
             .enumerate()
         {
             let is_kept = kept_slots.next().unwrap_or(false);
@@ -6370,6 +6550,13 @@ impl ResolvedClient {
                 continue;
             }
             kept[index] = true;
+            if (regions.count as usize) < record::DRAW_LAYERS {
+                regions.items[regions.count as usize] = LayerRegion {
+                    bounds: target_bounds,
+                    content: track.content,
+                };
+                regions.count += 1;
+            }
             record::grade_layer(&mut further, kept_images.len(), track.grade, grades);
             let planes = image.chroma.as_ref().map(|chroma| chroma.matrix);
             if let Some(matrix) = planes {
@@ -6383,6 +6570,7 @@ impl ResolvedClient {
                 opacity: placed.opacity,
                 grade: track.grade,
                 size: image.size,
+                target_bounds,
                 opaque: track.opaque,
                 ycbcr: image.ycbcr.is_some(),
                 planes,
@@ -6408,7 +6596,11 @@ impl ResolvedClient {
             kept,
             layers: tracked_layers,
         });
-        Ok((Some(Arc::new(images)), tracked))
+        Ok((
+            Some(Arc::new(images)),
+            tracked,
+            (regions.count > 0).then_some(regions),
+        ))
     }
 }
 
@@ -6969,8 +7161,9 @@ impl SceneComposer {
         let mut images = Vec::with_capacity(merged.layers.len());
         let mut layers = Vec::with_capacity(merged.layers.len());
         let mut track_inputs = Vec::with_capacity(merged.layers.len());
-        let mut opaque = false;
+        let mut coverage = Vec::with_capacity(merged.layers.len());
         for layer in merged.layers {
+            let layer_content = merged_layer_content(&layer);
             let sampled_texture_id = layer.sampled.texture_id;
             let generation = layer.sampled.generation;
             let backing = Backing::of(&layer.sampled.source);
@@ -6983,7 +7176,7 @@ impl SceneComposer {
                 limits: layer.limits,
                 opacity: layer.opacity,
             };
-            opaque |= layer_opaque && placed.fills(merged.size);
+            coverage.push((layer_opaque, placed));
             images.push(image);
             layers.push(placed);
             track_inputs.push(LayeredTrackInput {
@@ -6992,8 +7185,10 @@ impl SceneComposer {
                 opaque: layer_opaque,
                 generation,
                 backing,
+                content: layer_content,
             });
         }
+        let opaque = layers_cover_whole(&coverage, merged.size);
         for hidden in &merged.unseen {
             resolved_once(staged, hidden)?;
         }
@@ -7409,11 +7604,12 @@ impl SceneComposer {
                                 strip.destination.bottom,
                             ]
                         });
-                        let (layers, layered_track) = client.layer(
+                        let (layers, layered_track, layer_regions) = client.layer(
                             &mut draw,
                             &mut staged.draws,
                             &mut staged.grades,
                             strip_local,
+                            (width, height),
                         )?;
                         let unseen_textures = std::mem::take(&mut client.unseen_textures);
                         let image = client.image;
@@ -7433,6 +7629,7 @@ impl SceneComposer {
                                 Some(shown_local),
                                 strip_local,
                                 true,
+                                false,
                                 cover,
                                 staged.draws.len() as u32,
                                 staged.glasses.len() as u32,
@@ -7452,6 +7649,9 @@ impl SceneComposer {
                             );
                         }
                         let index = staged.draws.len() as u32;
+                        if let Some(regions) = layer_regions {
+                            staged.layer_regions.push((index, regions));
+                        }
                         staged
                             .client_draws
                             .push((crate::native_window::surface_texture(texture_id), index));
@@ -7592,14 +7792,15 @@ impl SceneComposer {
                         let strip_local = client.as_ref().and_then(|client| {
                             record::window_strip(texture_transform, &client.placement)
                         });
-                        let (layers, layered_track) = match &mut client {
+                        let (layers, layered_track, layer_regions) = match &mut client {
                             Some(client) => client.layer(
                                 &mut draw,
                                 &mut staged.draws,
                                 &mut staged.grades,
                                 strip_local,
+                                (width, height),
                             )?,
-                            None => (None, None),
+                            None => (None, None, None),
                         };
                         let unseen_textures = client
                             .as_mut()
@@ -7643,21 +7844,29 @@ impl SceneComposer {
                             record::window_strip(texture_transform, placement)
                         });
                         let opaque_strip = opaque.then_some(strip_local).flatten();
-                        // An opaque client covering the whole window content at
-                        // full surface_opacity never enters window_glass.frag's
-                        // frost branch, so skip the material and its frost pass.
-                        let behind = if layers.is_none()
-                            && surface.is_some_and(|surf| {
-                                draw.opaque_covers_window_content(surf, opaque_strip)
-                            })
-                        {
+                        // An opaque client (single or layered) covering the
+                        // whole window content at full surface_opacity never
+                        // enters window_glass.frag's frost branch, so skip the
+                        // material and its frost pass.
+                        let behind = if surface.is_some_and(|surf| {
+                            draw.opaque_covers_window_content(surf, opaque_strip)
+                        }) {
                             None
                         } else {
                             behind
                         };
+                        let sub_cover_over_material = behind.is_some()
+                            && layers.is_some()
+                            && plane.as_ref().is_some_and(|p| p.has_sub_cover());
                         let cover =
                             staged.note_cover(&draw, (width, height), || match (&image, &behind) {
                                 (None, _) => Some("window without a client image"),
+                                (Some(_), Some(_)) if sub_cover_over_material => {
+                                    let shown = image.as_ref().and_then(|(_, placement)| {
+                                        record::window_surface(texture_transform, placement)
+                                    });
+                                    draw.why_no_cover(true, shown, strip_local, (width, height))
+                                }
                                 (Some(_), Some(_)) => Some("window over a material"),
                                 (Some(_), None) => draw.why_no_cover(
                                     opaque,
@@ -7679,6 +7888,7 @@ impl SceneComposer {
                                 shown,
                                 strip_local,
                                 upright,
+                                sub_cover_over_material,
                                 cover,
                                 staged.draws.len() as u32,
                                 staged.glasses.len() as u32,
@@ -7697,6 +7907,9 @@ impl SceneComposer {
                             );
                         }
                         let draw_index = staged.draws.len() as u32;
+                        if let Some(regions) = layer_regions {
+                            staged.layer_regions.push((draw_index, regions));
+                        }
                         if let Some((img, placement)) = &image {
                             staged.client_draws.push((
                                 crate::native_window::surface_texture(texture_id),
@@ -10718,6 +10931,7 @@ mod retained_scene_tests {
                         opacity: 1.0,
                         grade: record::ClientGrade::None,
                         size: (2, 2),
+                        target_bounds: [0, 0, 2, 2],
                         opaque: false,
                         ycbcr: false,
                         planes: None,
@@ -10732,6 +10946,7 @@ mod retained_scene_tests {
                         opacity: 1.0,
                         grade: record::ClientGrade::None,
                         size: (2, 2),
+                        target_bounds: [0, 0, 2, 2],
                         opaque: false,
                         ycbcr: false,
                         planes: None,
@@ -10747,6 +10962,48 @@ mod retained_scene_tests {
         assert!(layered_client.tracks_texture(61));
         assert!(layered_client.tracks_texture(62));
         assert!(!layered_client.tracks_texture(99));
+    }
+
+    #[test]
+    fn layers_cover_whole_recognizes_tiling_opaque_pairs() {
+        let uv = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let limits = [0.0, 0.0, 1.0, 1.0];
+        let layer = |quad: [f32; 4], opacity: f32| record::Layer {
+            quad,
+            uv,
+            limits,
+            opacity,
+        };
+        let size = (1220, 2712);
+        // Single full-window opaque layer covers whole.
+        assert!(layers_cover_whole(
+            &[(true, layer([0.0, 0.0, 1220.0, 2712.0], 1.0))],
+            size,
+        ));
+        // Two vertically tiling opaque layers (top chrome + WebRender page) cover whole.
+        assert!(layers_cover_whole(
+            &[
+                (true, layer([0.0, 0.0, 1220.0, 190.0], 1.0)),
+                (true, layer([0.0, 190.0, 1220.0, 2712.0], 1.0)),
+            ],
+            size,
+        ));
+        // Gap between the two layers does not cover whole.
+        assert!(!layers_cover_whole(
+            &[
+                (true, layer([0.0, 0.0, 1220.0, 180.0], 1.0)),
+                (true, layer([0.0, 190.0, 1220.0, 2712.0], 1.0)),
+            ],
+            size,
+        ));
+        // Non-opaque top layer + opaque bottom layer does not cover whole.
+        assert!(!layers_cover_whole(
+            &[
+                (false, layer([0.0, 0.0, 1220.0, 2712.0], 1.0)),
+                (true, layer([0.0, 190.0, 1220.0, 2712.0], 1.0)),
+            ],
+            size,
+        ));
     }
 
     #[test]

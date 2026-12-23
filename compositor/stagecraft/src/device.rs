@@ -5629,7 +5629,7 @@ impl Frame {
             area,
             None,
             from,
-            cover_strip,
+            cover_strip.map(|(cover, rect)| (cover, rect, false)),
             None,
             backdrop,
             repair,
@@ -5661,7 +5661,7 @@ impl Frame {
         area: [i32; 4],
         extra_area: Option<[i32; 4]>,
         from: u32,
-        cover_strip: Option<(u32, [i32; 4])>,
+        cover_strip: Option<(u32, [i32; 4], bool)>,
         underlay: Option<UnderlayPass<'_>>,
         backdrop: Option<(&Arc<Image>, [i32; 4])>,
         repair: Option<Repair<'_>>,
@@ -9403,7 +9403,7 @@ impl<'a> PassRecorder<'a> {
         into: &'a Image,
         from: u32,
         from_step: usize,
-        cover_strip: Option<(u32, [i32; 4])>,
+        cover_strip: Option<(u32, [i32; 4], bool)>,
         frosts: bool,
         preserve_existing: bool,
         area: vk::Rect2D,
@@ -9491,12 +9491,51 @@ impl<'a> PassRecorder<'a> {
             let mut pass_area = area;
             let mut rendering = true;
             // For a transparent overlay over an inset direct-scanout client,
-            // paint only the cover's backing strip scissored to its strip rect
-            // so the primary client body stays alpha=0 underneath.
-            if let Some((cover_idx, strip_rect)) = cover_strip {
+            // paint only the cover's backing strip (or steps 0..=cover when
+            // the cover's top bar draws over a backdrop material) scissored to
+            // its strip rect so the primary client body stays alpha=0 underneath.
+            if let Some((cover_idx, strip_rect, over_material)) = cover_strip {
                 let strip_scissor = intersect_rect(self.vk_rect(strip_rect), pass_area);
-                if !is_empty_rect(strip_scissor)
-                    && let Some(batch) = steps.iter().find_map(|step| match step {
+                if !is_empty_rect(strip_scissor) {
+                    if over_material {
+                        if let Some(cover_step) = steps.iter().position(|step| {
+                            matches!(
+                                step,
+                                Step::Material(m)
+                                    if m.window.as_ref().is_some_and(|w| w.draw == cover_idx)
+                            )
+                        }) {
+                            self.set_scissor(strip_scissor);
+                            for step in &steps[..=cover_step] {
+                                match step {
+                                    Step::Draws(batch) => {
+                                        self.draw_batch_range(
+                                            batch,
+                                            batch.first,
+                                            batch.count,
+                                            strip_scissor,
+                                        )?;
+                                    }
+                                    Step::Shapes { first, count } => {
+                                        self.draw_shapes_step(*first, *count)?;
+                                    }
+                                    Step::TexQuads {
+                                        image,
+                                        nearest,
+                                        first,
+                                        count,
+                                        ..
+                                    } => {
+                                        self.draw_tex_quads_step(image, *nearest, *first, *count)?;
+                                    }
+                                    Step::Material(material) => {
+                                        self.draw_material_step(material, strip_scissor)?;
+                                    }
+                                }
+                            }
+                            self.set_scissor(pass_area);
+                        }
+                    } else if let Some(batch) = steps.iter().find_map(|step| match step {
                         Step::Draws(batch)
                             if batch.first <= cover_idx
                                 && cover_idx < batch.first + batch.count =>
@@ -9504,27 +9543,36 @@ impl<'a> PassRecorder<'a> {
                             Some(batch)
                         }
                         _ => None,
-                    })
-                {
-                    self.set_scissor(strip_scissor);
-                    self.draw_batch_range(batch, cover_idx, 1, strip_scissor)?;
-                    self.set_scissor(pass_area);
+                    }) {
+                        self.set_scissor(strip_scissor);
+                        self.draw_batch_range(batch, cover_idx, 1, strip_scissor)?;
+                        self.set_scissor(pass_area);
+                    }
                 }
             }
             // A transparent overlay draws from draw `from` / step `from_step`
             // up: whatever lies below, materials included, shows on another
-            // plane. Materials count from the cover's batch on.
+            // plane. Materials count from the cover's batch (or window draw) on.
             let mut reached = self.from == 0;
             let mut skip_until = self.from_step;
             for (step_index, step) in steps.iter().enumerate() {
-                if let Step::Draws(batch) = step {
-                    reached |= batch.first + batch.count >= self.from;
+                match step {
+                    Step::Draws(batch) => reached |= batch.first + batch.count >= self.from,
+                    Step::Material(m) => {
+                        if m.window.as_ref().is_some_and(|w| w.draw + 1 >= self.from) {
+                            reached = true;
+                        }
+                    }
+                    _ => {}
                 }
                 if step_index < skip_until {
                     continue;
                 }
                 match step {
                     Step::Draws(batch) if batch.first + batch.count <= self.from => continue,
+                    Step::Material(m) if m.window.as_ref().is_some_and(|w| w.draw < self.from) => {
+                        continue;
+                    }
                     Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. }
                         if !reached =>
                     {
