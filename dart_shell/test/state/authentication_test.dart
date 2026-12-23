@@ -161,8 +161,17 @@ void main() {
     );
     expect(container.read(authenticationProvider).fingerprintSensor, isNull);
 
+    // Too many wrong fingers leave only the PIN.
+    service.emit(
+      _credential(pinLength: 4, payload: '{"fingerprint_exhausted":true}'),
+    );
+    state = container.read(authenticationProvider);
+    expect(state.fingerprintExhausted, isTrue);
+    expect(state.fingerprintReader, isFalse);
+
     service.emit(_credential(pinLength: 4));
     state = container.read(authenticationProvider);
+    expect(state.fingerprintExhausted, isFalse);
     expect(state.fingerprintReader, isFalse);
     expect(state.fingerprintAvailable, isFalse);
     expect(state.fingerprintSensor, isNull);

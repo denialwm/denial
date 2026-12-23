@@ -14,8 +14,9 @@ shows on the lock screen and the ambient display.
 - `ready` is sent each time the reader arms, `rejected` after a finger that
   did not match; the reader then listens again.
 - `done(match)` ends it after a match that passed PAM account validation.
-  `done(unavailable)` ends it when the reader fails before it listens, or
-  when deniald runs without authentication.
+  `done(unavailable)` ends it when the reader fails before it listens, when
+  too many wrong fingers leave only the PIN or password, or when deniald runs
+  without authentication.
 - Destroying the verification stops the reader and removes the mark.
 
 While the session is locked, the reader serves the lock screen and a pending

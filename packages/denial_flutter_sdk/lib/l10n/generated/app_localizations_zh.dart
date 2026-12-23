@@ -4901,6 +4901,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get lockPinAfterRestart => '重启后需输入 PIN 码';
 
   @override
+  String get lockPinAfterFingerprints => '指纹错误次数过多，需输入 PIN 码';
+
+  @override
   String get lockEnterPin => '输入 PIN 码';
 
   @override

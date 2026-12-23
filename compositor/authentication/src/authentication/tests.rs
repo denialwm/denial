@@ -610,6 +610,7 @@ fn fingerprints_wait_for_the_first_typed_unlock_after_a_locked_start() {
         assert!(state.fingerprint_after_typed());
         let event = credential_event(&controller.shared, &state);
         assert!(event.message.contains("fingerprint_after_typed"));
+        state.fingerprint_rejections = FINGERPRINT_LIMIT;
     }
     controller.begin(true);
     let prompt = wait_for_event(&controller, |event| {
