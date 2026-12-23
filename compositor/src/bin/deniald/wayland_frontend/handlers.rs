@@ -1174,7 +1174,7 @@ mod decoration_mode_tests {
     }
 
     #[test]
-    fn every_other_client_gets_the_shell_title_bar() {
+    fn every_other_negotiating_client_gets_the_shell_title_bar() {
         assert!(!client_draws_title_bar(Some(XdgDecorationMode::ServerSide)));
         assert!(!client_draws_title_bar(None));
     }
@@ -2723,7 +2723,8 @@ const fn shell_decoration_mode() -> XdgDecorationMode {
 /// Whether a client that asked for `requested` draws its own title bar: one
 /// that asks for client-side decorations, as a browser with its tabs in the
 /// title bar does. The shell then leaves its title bar out and keeps the
-/// rest of its frame.
+/// rest of its frame. A client that never uses xdg-decoration does not get
+/// here: it draws its own too (`ClientTitleBar`).
 const fn client_draws_title_bar(requested: Option<XdgDecorationMode>) -> bool {
     matches!(requested, Some(XdgDecorationMode::ClientSide))
 }

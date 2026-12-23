@@ -302,8 +302,9 @@ class DenialWindow {
   final bool keyboardInset;
 
   /// The client draws its own title bar (it asked for client-side
-  /// decorations). A decorated window's frame then leaves its title bar out
-  /// and keeps the rest: its top edge is as wide as its side ones.
+  /// decorations, or negotiated none). A decorated window's frame then leaves
+  /// its title bar out and keeps the rest: its top edge is as wide as its side
+  /// ones.
   final bool clientTitleBar;
 
   /// The app asked for the user while another window had the focus, and this
