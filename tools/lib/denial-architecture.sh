@@ -167,10 +167,6 @@ denial_rust_profile_configure() {
   pgo_flags="$(denial_rust_pgo_flags)" || return
   if ! ((DENIAL_CROSS)); then
     if [[ "${DENIAL_ARCH:-}" == aarch64 ]]; then
-      local aarch64_features="${DENIAL_AARCH64_TARGET_FEATURES-+lse}"
-      if [[ -n "$aarch64_features" ]]; then
-        denial_append_rustflags_var RUSTFLAGS "-C target-feature=$aarch64_features"
-      fi
       if [[ -n "${DENIAL_AARCH64_RUSTFLAGS:-}" ]]; then
         denial_append_rustflags_var RUSTFLAGS "$DENIAL_AARCH64_RUSTFLAGS"
       fi
@@ -186,7 +182,6 @@ denial_rust_profile_configure() {
 denial_cross_configure_rust() {
   ((DENIAL_CROSS)) || return 0
   local sysroot="${DENIAL_ARM64_SYSROOT:-}"
-  local aarch64_features="${DENIAL_AARCH64_TARGET_FEATURES-+lse}"
   local pgo_flags
   local rustflags
 
@@ -212,12 +207,10 @@ denial_cross_configure_rust() {
   # The root's own library directory goes first: the cross compiler's built-in
   # one holds linker scripts that name the build machine's /lib. The link
   # uses LLVM's lld, as native x86_64 Rust links by default: GNU ld links
-  # deniald on one thread. All supported Denial ARM64 targets are ARMv8.2+/v9
-  # with LSE atomics; override DENIAL_AARCH64_TARGET_FEATURES="" for ARMv8.0.
+  # deniald on one thread. No target features: one package serves every phone,
+  # ARMv8.0 ones (SM6225, SDM660) included, and Rust's atomics already pick
+  # LSE at run time where the CPU has it.
   rustflags="-C link-arg=-fuse-ld=lld -C link-arg=--sysroot=$sysroot -C link-arg=-L$sysroot/usr/lib -C link-arg=-Wl,-rpath-link,$sysroot/usr/lib"
-  if [[ -n "$aarch64_features" ]]; then
-    rustflags+=" -C target-feature=$aarch64_features"
-  fi
   if [[ -n "${DENIAL_AARCH64_RUSTFLAGS:-}" ]]; then
     rustflags+=" $DENIAL_AARCH64_RUSTFLAGS"
   fi
