@@ -62,7 +62,7 @@ if denial_flutter_engine_target invalid 2>/dev/null; then
   fail 'unsupported engine mode was accepted'
 fi
 
-# Test PGO and AArch64 target-feature helpers.
+# Test the PGO helper.
 [[ -z "$(DENIAL_PGO_GENERATE='' DENIAL_PGO_USE='' denial_rust_pgo_flags)" ]] \
   || fail 'empty PGO env vars produced flags'
 [[ "$(DENIAL_PGO_GENERATE=/tmp/pgo-gen DENIAL_PGO_USE='' denial_rust_pgo_flags)" == '-C profile-generate=/tmp/pgo-gen' ]] \
@@ -73,19 +73,27 @@ if DENIAL_PGO_GENERATE=/tmp/a DENIAL_PGO_USE=/tmp/b denial_rust_pgo_flags 2>/dev
   fail 'simultaneous PGO generate and use was accepted'
 fi
 
+# One AArch64 package serves every phone, ARMv8.0 ones included: neither the
+# native nor the cross build may raise the CPU baseline.
 (
   denial_arch_configure aarch64 aarch64
   RUSTFLAGS=''
   denial_rust_profile_configure
-  [[ "$RUSTFLAGS" == *'-C target-feature=+lse'* ]] \
-    || fail 'native aarch64 did not default to +lse'
+  [[ "$RUSTFLAGS" != *target-feature* && "$RUSTFLAGS" != *target-cpu* ]] \
+    || fail 'native aarch64 raised the CPU baseline'
 )
 (
-  denial_arch_configure aarch64 aarch64
-  RUSTFLAGS=''
-  DENIAL_AARCH64_TARGET_FEATURES='' denial_rust_profile_configure
-  [[ "$RUSTFLAGS" != *'+lse'* ]] \
-    || fail 'empty DENIAL_AARCH64_TARGET_FEATURES did not suppress +lse'
+  sysroot="$(mktemp -d)"
+  trap 'rm -rf -- "$sysroot"' EXIT
+  mkdir -p "$sysroot/usr/lib/pkgconfig"
+  aarch64-linux-gnu-gcc() { :; }
+  denial_arch_configure aarch64 x86_64
+  DENIAL_ARM64_SYSROOT="$sysroot" denial_cross_configure_rust
+  flags="$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"
+  [[ "$flags" == *"--sysroot=$sysroot"* ]] \
+    || fail 'cross aarch64 did not configure Rust'
+  [[ "$flags" != *target-feature* && "$flags" != *target-cpu* ]] \
+    || fail 'cross aarch64 raised the CPU baseline'
 )
 
 printf 'Architecture mappings passed.\n'
