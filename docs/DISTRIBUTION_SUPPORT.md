@@ -22,7 +22,7 @@ the same compositor, Flutter engine, and shell from source.
 | Omarchy 4.0 | ✅ | ✅ |
 | Debian 13 (trixie) | ✅ | ✅ |
 | Ubuntu 24.04 LTS (noble) | ✅ | ✅ |
-| Ubuntu 26.04 LTS (resolute) | Reported by users; not yet validated by us | Not yet tested |
+| Ubuntu 26.04 LTS (resolute) | ✅ (user reports) | ✅ |
 | Fedora 44 | ✅ | ✅ |
 | Fedora 45 | Installs; session not yet validated | ✅ |
 | openSUSE Tumbleweed | ✅ | ❌ |
@@ -46,8 +46,11 @@ remains reusable for other distributions.
 
 Ubuntu 26.04 LTS works according to user reports, including
 [daily use on an ARM64 tablet](https://github.com/denialwm/denial/issues/297)
-with the user's own build of Denial 0.6.8. The published packages have no
-26.04 suite and have not been tested there.
+with the user's own build of Denial 0.6.8, and an installation of the published
+packages through the official setup script. The script treats 26.04 as a Debian
+derivative on a best-effort basis and configures the Debian 13 suite, which
+serves the same package files as the Ubuntu 24.04 one. We have not run our own
+validation on 26.04 yet.
 
 Omarchy 4.0 was validated with Denial owning DRM/KMS and the Wayland session,
 including the optimized Flutter shell, a native Wayland client, Xwayland, and
