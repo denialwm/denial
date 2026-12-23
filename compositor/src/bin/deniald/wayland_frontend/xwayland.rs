@@ -1145,6 +1145,8 @@ fn set_x11_above(state: &mut RuntimeState, surface: &X11Surface, above: bool) {
     if surface.is_override_redirect() {
         return;
     }
+    // Before the pin, whose layout reconcile reads it for the frame.
+    let asks_changed = super::managed_window::note_x11_asks_above(surface, above);
     let window = window_for_x11(state, surface);
     let frontend = state.frontend_mut();
     let window_id = surface
@@ -1153,6 +1155,9 @@ fn set_x11_above(state: &mut RuntimeState, surface: &X11Surface, above: bool) {
     match (window, window_id) {
         (Some(window), Some(window_id)) => {
             if frontend.set_window_pinned(window_id, Some(&window), above, false) {
+                state.scene_sync.mark_dirty();
+            } else if asks_changed {
+                frontend.reconcile_window_layout(&window);
                 state.scene_sync.mark_dirty();
             }
         }
@@ -1305,6 +1310,7 @@ impl XWaylandShellHandler for RuntimeState {
     }
 
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        super::managed_window::note_x11_first_shown(&surface);
         super::managed_window::refresh_x11_own_shape(&surface);
         let frontend = self.frontend_mut();
         let stable_id = frontend.register_window(&wl_surface).get();
