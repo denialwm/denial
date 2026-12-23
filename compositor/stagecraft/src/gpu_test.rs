@@ -9218,3 +9218,229 @@ fn video_layers_draw_without_a_copy() {
         },
     );
 }
+
+/// A rounded translucent glass window with a 1-pixel frame border must fill
+/// right up to its inner rounded boundary without a 2-pixel unblurred gap or
+/// alpha-threshold dropout on antialiased corner pixels.
+#[test]
+#[ignore = "needs a GPU"]
+fn rounded_window_glass_meets_its_border_without_an_unblurred_gap() {
+    let mut rig = rig(2, false);
+    // Bright blue backdrop behind the window; dark gray 40%-alpha client.
+    fill_with(&mut rig.slices[0].0, |_, _| [20, 60, 240, 255]);
+    fill_with(&mut rig.slices[1].0, |_, _| [40, 40, 40, 102]);
+    let window_rect = Rect {
+        left: 20.0,
+        top: 16.0,
+        right: 236.0,
+        bottom: 112.0,
+    };
+    let content_rect = Rect {
+        left: 21.0,
+        top: 17.0,
+        right: 235.0,
+        bottom: 111.0,
+    };
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: window_rect,
+        content_bounds: content_rect,
+        material_bounds: None,
+        radius: 14.0,
+        frame_color: 0xff43464b,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(content_rect, client.size, None).expect("placement");
+    let draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+    // Dark-tinted glass with thick bevel (30px > 13px corner radius) and the
+    // default 0.2 alpha threshold (0.4 client alpha * 0.4 inner AA < 0.2).
+    let mut material = record::tests::glass_material(
+        [
+            content_rect.left,
+            content_rect.top,
+            content_rect.right,
+            content_rect.bottom,
+        ],
+        [[13.0; 2]; 4],
+    );
+    material.alpha_threshold = 0.2;
+    if let Some(glass) = material.glass.as_mut() {
+        glass.thickness = 30.0;
+        glass.refraction = 0.4;
+        glass.tint = 0xff000000;
+        glass.tint_strength = 1.0;
+        glass.light_intensity = 0.0;
+        glass.edge_strength = 0.0;
+    }
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let (draws, steps) = window_glass_scene(&rig, draw, behind.plan, &frost, true, &client, None);
+    submit_and_wait(&rig, &mut frame, &draws, &[behind.glass], &steps);
+
+    let at = |x: u32, y: u32| pixel(&rig.target_buffer, x, H - 1 - y);
+    // Outside the window: raw bright blue backdrop.
+    assert_eq!(at(10, 64), [20, 60, 240, 255], "outside stays raw backdrop");
+    // Straight border pixel at x=20, y=64: solid frame border.
+    assert_eq!(at(20, 64), [67, 70, 75, 255], "left border pixel is solid");
+    // First pixel inside the left border (x=21, y=64) and top border (x=128, y=17):
+    // must be covered by the dark glass + client (blue channel <= 50), not raw blue (240).
+    let left_in = at(21, 64);
+    let top_in = at(128, 17);
+    assert!(
+        left_in[2] <= 50,
+        "first pixel inside left border must not leak raw backdrop: {left_in:?}"
+    );
+    assert!(
+        top_in[2] <= 50,
+        "first pixel inside top border must not leak raw backdrop: {top_in:?}"
+    );
+    // Every pixel inside the rounded top-left corner (border + content) must stay
+    // free of unblurred bright-blue leaks along the inner border seam.
+    let cx = 34.0_f32;
+    let cy = 30.0_f32;
+    for y in 16..31 {
+        for x in 20..35 {
+            let d = ((x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy)) - 13.0;
+            if d <= 0.25 {
+                let px = at(x, y);
+                assert!(
+                    px[2] <= 80,
+                    "rounded corner pixel ({x},{y}, d={d:.2}) leaked raw backdrop: {px:?}"
+                );
+            }
+        }
+    }
+}
+
+/// When the glass bevel is wider than the corner radius (e.g. 30px bevel on a
+/// 13px rounded corner), refracted pixels must transition smoothly across the
+/// corner diagonal without a 45-degree crease or a pinch at the corner center,
+/// and narrow square bars must stay continuous across their center line.
+#[test]
+#[ignore = "needs a GPU"]
+fn thick_bevel_rounded_glass_corner_has_no_diagonal_crease_or_center_pinch() {
+    let mut rig = rig(1, false);
+    // Smooth horizontal/vertical gradient backdrop (distinct R vs B axes) so
+    // any sudden normal jump or zero-pinch shows up immediately as a color jump.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 255) / (W - 1)) as u8,
+            40,
+            ((y * 255) / (H - 1)) as u8,
+            255,
+        ]
+    });
+    let mut material =
+        record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[13.0; 2]; 4]);
+    material.sigma = [0.0, 0.0];
+    if let Some(glass) = material.glass.as_mut() {
+        glass.thickness = 30.0;
+        glass.refraction = 0.4;
+        glass.bevel_width_scale = 1.0;
+        glass.refraction_depth_scale = 1.1;
+        glass.tint = 0x00000000;
+        glass.tint_strength = 0.0;
+        glass.light_intensity = 0.0;
+        glass.edge_strength = 0.0;
+    }
+    let draw = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let (draws, steps) = steps_with(&rig, &draw, &frost, true);
+    submit_and_wait(&rig, &mut frame, &draws, &[draw.glass], &steps);
+
+    let at = |x: u32, y: u32| pixel(&rig.target_buffer, x, H - 1 - y);
+    let max_diff = |a: [u8; 4], b: [u8; 4]| {
+        a[0].abs_diff(b[0])
+            .max(a[1].abs_diff(b[1]))
+            .max(a[2].abs_diff(b[2]))
+    };
+    // Check anti-diagonal across the old corner-center singularity (13, 13)
+    // and deeper inside the corner core (18, 18).
+    for (cx, cy) in [(13_i32, 13_i32), (18_i32, 18_i32)] {
+        for i in -5..5 {
+            let p0 = at((cx + i) as u32, (cy - i) as u32);
+            let p1 = at((cx + i + 1) as u32, (cy - i - 1) as u32);
+            let jump = max_diff(p0, p1);
+            assert!(
+                jump <= 12,
+                "diagonal crease near ({cx},{cy}) at step {i}: {p0:?} -> {p1:?} (jump {jump})"
+            );
+        }
+    }
+    // Check along the main diagonal (8, 8)..(26, 26): no pinch back to unrefracted
+    // backdrop at (13, 13).
+    for d in 8..26 {
+        let p0 = at(d, d);
+        let p1 = at(d + 1, d + 1);
+        let jump = max_diff(p0, p1);
+        assert!(
+            jump <= 12,
+            "pinch along main diagonal at ({d},{d}): {p0:?} -> {p1:?} (jump {jump})"
+        );
+    }
+
+    // Narrow 48px square bar (R = 0, thickness = 24): continuous across y=23/24.
+    let mut bar = record::tests::glass_material([0.0, 0.0, W as f32, 48.0], [[0.0; 2]; 4]);
+    bar.sigma = [0.0, 0.0];
+    if let Some(glass) = bar.glass.as_mut() {
+        glass.thickness = 24.0;
+        glass.refraction = 0.4;
+        glass.bevel_width_scale = 1.0;
+        glass.refraction_depth_scale = 1.1;
+        glass.tint = 0x00000000;
+        glass.tint_strength = 0.0;
+        glass.light_intensity = 0.0;
+        glass.edge_strength = 0.0;
+    }
+    let bar_draw = record::material(
+        &bar,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported bar")
+    .expect("visible bar");
+    let bar_frost = Arc::new(Frost::new(&rig.gpu, bar_draw.plan).expect("bar frost"));
+    let (bar_draws, bar_steps) = steps_with(&rig, &bar_draw, &bar_frost, true);
+    submit_and_wait(&rig, &mut frame, &bar_draws, &[bar_draw.glass], &bar_steps);
+    for x in 2..40 {
+        let above = at(x, 23);
+        let below = at(x, 24);
+        let jump = max_diff(above, below);
+        assert!(
+            jump <= 10,
+            "center-line seam on narrow square bar at x={x}: {above:?} -> {below:?} (jump {jump})"
+        );
+    }
+}

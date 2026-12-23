@@ -61,12 +61,22 @@ float rrectClipCoverage(vec2 q, vec4 rect, vec4 radii_top, vec4 radii_bottom) {
   }
   float dist;
   if (radius.x > 0.0 && radius.y > 0.0) {
-    // Scaled circle distance to the corner's ellipse.
-    dist = (length((q - corner) / radius) - 1.0) * min(radius.x, radius.y);
+    // Gradient-normalized distance to the corner's ellipse, matching shape_rrect.
+    const vec2 e = (q - corner) / radius;
+    const float k0 = length(e);
+    if (k0 < 1e-6) {
+      dist = -min(radius.x, radius.y);
+    } else {
+      const float k1 = length(e / radius);
+      dist = k0 * (k0 - 1.0) / max(k1, 1e-6);
+    }
   } else {
     dist = max(max(rect.x - q.x, q.x - rect.z), max(rect.y - q.y, q.y - rect.w));
   }
-  return edge(dist);
+  // Euclidean gradient length keeps the 1-pixel AA fringe uniform around 45-degree
+  // corners (L1 fwidth widens it by sqrt(2) along the diagonal).
+  const float grad = max(length(vec2(dFdx(dist), dFdy(dist))), 0.00001);
+  return clamp(0.5 - dist / grad, 0.0, 1.0);
 }
 
 #endif

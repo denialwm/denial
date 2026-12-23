@@ -60,51 +60,113 @@ float cornerRadius(vec2 centered) {
   return centered.x < 0.0 ? GLASS_PUSHED.radii.w : GLASS_PUSHED.radii.z;
 }
 
-// Signed distance to the rounded surface, its outward normal, and how far
-// that normal can be trusted (it is undefined at a corner's centre).
-void roundedBoxField(vec2 position, vec2 half_size, out float signed_distance,
-                     out vec2 outward_normal, out float normal_confidence) {
+// Exact outer rounded-box signed distance (for crisp 1px edge AA and rim
+// positioning), plus a smooth normalized bevel depth `bevel_u` in [0, 1]
+// (0 in the flat interior, 1 on the outer boundary) and its smooth outward
+// gradient in material coordinates.
+void roundedBoxField(vec2 position, vec2 half_size, float bevel,
+                     out float signed_distance, out float bevel_u,
+                     out vec2 outward_grad) {
   const vec2 centered = position - half_size;
+  const vec2 abs_c = abs(centered);
   const float radius =
       clamp(cornerRadius(centered), 0.0, min(half_size.x, half_size.y));
-  const vec2 q = abs(centered) - (half_size - vec2(radius));
+  const vec2 q = abs_c - (half_size - vec2(radius));
   const vec2 outside = max(q, 0.0);
   signed_distance = length(outside) + min(max(q.x, q.y), 0.0) - radius;
-  outward_normal = vec2(0.0);
-  normal_confidence = 0.0;
+  bevel_u = 0.0;
+  outward_grad = vec2(0.0);
   // Below the bevel the surface is flat.
-  if (signed_distance <= -max(GLASS_PUSHED.thickness * GLASS_PUSHED.bevel_width_scale, 0.0001)) {
+  if (signed_distance <= -bevel) {
     return;
   }
   const vec2 side = vec2(centered.x < 0.0 ? -1.0 : 1.0,
                          centered.y < 0.0 ? -1.0 : 1.0);
-  if (outside.x > 0.0 && outside.y > 0.0) {
-    outward_normal = normalize(outside) * side;
-  } else if (outside.x > 0.0) {
-    outward_normal = vec2(side.x, 0.0);
-  } else if (outside.y > 0.0) {
-    outward_normal = vec2(0.0, side.y);
+  // When the bevel fits within the corner arc (bevel <= radius), every level
+  // set of the exact rounded-box SDF is a smooth concentric rounded rectangle
+  // with unit gradient and no medial-axis crease or corner-center singularity.
+  if (bevel <= radius) {
+    bevel_u = clamp((bevel + signed_distance) / bevel, 0.0, 1.0);
+    if (outside.x > 0.0 && outside.y > 0.0) {
+      outward_grad = normalize(outside) * side;
+    } else if (outside.x > 0.0) {
+      outward_grad = vec2(side.x, 0.0);
+    } else if (outside.y > 0.0) {
+      outward_grad = vec2(0.0, side.y);
+    }
+    return;
+  }
+  // When the bevel is wider than the corner radius (bevel > radius), the exact
+  // SDF creases at 45 degrees inside the corner core (q < 0) and has a point
+  // singularity at q = (0, 0). Parameterize the corner over the bevel square
+  // [0, bevel]^2 from the inner flat plateau corner: rays from (0, 0) to the
+  // exact outer rounded corner yield a smooth height field with exact outer
+  // boundary (u == 1), exact flat interior (u == 0), and no diagonal crease.
+  const vec2 ab = max(abs_c - (half_size - vec2(bevel)), 0.0);
+  if (ab.x <= 0.0 && ab.y <= 0.0) {
+    return;
+  }
+  const vec2 p = ab / bevel;
+  if (p.y <= 0.0) {
+    bevel_u = min(p.x, 1.0);
+    outward_grad = vec2(side.x, 0.0);
+    return;
+  }
+  if (p.x <= 0.0) {
+    bevel_u = min(p.y, 1.0);
+    outward_grad = vec2(0.0, side.y);
+    return;
+  }
+  const float rn = radius / bevel;
+  float u_sq = 0.0;
+  vec2 g_sq = vec2(0.0);
+  if (rn < 0.25) {
+    // Smooth square-corner bevel (u^2 = px^2 + py^2 - px^2 * py^2): C-infinity
+    // across the diagonal and zero perpendicular gradient on straight-edge
+    // joins and narrow-bar centre lines.
+    const vec2 uab = min(p, vec2(1.0));
+    const vec2 uab2 = uab * uab;
+    u_sq = sqrt(max(0.0, uab2.x + uab2.y - uab2.x * uab2.y));
+    const float inv_u = 1.0 / max(u_sq, 0.0001);
+    g_sq = vec2(uab.x * (1.0 - uab2.y), uab.y * (1.0 - uab2.x)) * inv_u;
+  }
+  if (radius <= 0.001) {
+    bevel_u = u_sq;
+    outward_grad = g_sq * side;
+    return;
+  }
+  const float cn = 1.0 - rn;
+  float u_rad;
+  vec2 g_rad;
+  if (p.y <= p.x * cn) {
+    u_rad = min(p.x, 1.0);
+    g_rad = vec2(1.0, 0.0);
+  } else if (p.x <= p.y * cn) {
+    u_rad = min(p.y, 1.0);
+    g_rad = vec2(0.0, 1.0);
   } else {
-    // Inside the corner core the exact field has no gradient on its medial
-    // axis: blend the two edge normals with a harmonic smooth-min instead,
-    // cancelled where the core crosses the centre lines.
-    const vec2 inward = max(-q, 0.0);
-    vec2 weights = vec2(inward.y * inward.y, inward.x * inward.x);
-    const vec2 core = max(half_size - vec2(radius), vec2(0.0001));
-    weights *= clamp(abs(centered) / core, 0.0, 1.0);
-    const float weight = length(weights);
-    outward_normal =
-        (weight > 0.0001 ? weights / weight : normalize(vec2(1.0))) * side;
+    const float r2 = dot(p, p);
+    const float diff = p.x - p.y;
+    const float rn2 = rn * rn;
+    const float cn2 = cn * cn;
+    const float s = sqrt(max(rn2 * r2 - cn2 * diff * diff, 1e-8));
+    const float denom = cn * (p.x + p.y) + s;
+    const float inv_denom = 1.0 / max(denom, 1e-6);
+    const float raw_u = r2 * inv_denom;
+    const float inv_s = 1.0 / s;
+    const vec2 d_denom = vec2(cn + (rn2 * p.x - cn2 * diff) * inv_s,
+                              cn + (rn2 * p.y + cn2 * diff) * inv_s);
+    u_rad = min(raw_u, 1.0);
+    g_rad = (2.0 * p - raw_u * d_denom) * inv_denom;
   }
-  normal_confidence = smoothstep(0.0, 1.0, length(q));
-}
-
-mediump float glassHeight(mediump float signed_distance, mediump float thickness) {
-  if (signed_distance < -thickness) {
-    return thickness;
+  if (rn < 0.25) {
+    const float blend = smoothstep(0.0, 0.25, rn);
+    bevel_u = mix(u_sq, u_rad, blend);
+    outward_grad = mix(g_sq, g_rad, blend) * side;
+  } else {
+    bevel_u = u_rad;
+    outward_grad = g_rad * side;
   }
-  const mediump float x = thickness + signed_distance;
-  return sqrt(max(0.0, thickness * thickness - x * x));
 }
 
 mediump vec3 straightRgb(mediump vec4 color) {
@@ -128,23 +190,28 @@ mediump vec3 highlightColor(mediump vec3 background) {
   return mix(vec3(1.0), colored, influence);
 }
 
-mediump vec3 rimLight(mediump vec3 normal, float signed_distance, float thickness,
-                      float height, mediump vec3 background) {
-  const mediump float shape = clamp((1.0 - float(height / thickness)) * 1.111, 0.0, 1.0);
+mediump vec3 rimLight(mediump vec2 outward_dir, float signed_distance,
+                      float thickness, mediump float u,
+                      mediump vec3 background) {
+  const mediump float shape = u * u;
   const mediump float thick = clamp((thickness - 5.0) * 0.5, 0.0, 1.0);
-  const mediump float rim_position = signed_distance / GLASS.rim_width;
-  const mediump float rim = 1.0 / (1.0 + GLASS.rim_falloff * rim_position * rim_position);
+  const mediump float rim_position =
+      min(signed_distance, 0.0) / max(GLASS.rim_width, 0.0001);
+  const mediump float rim =
+      1.0 / (1.0 + GLASS.rim_falloff * rim_position * rim_position);
   if (shape < 0.01 || thick < 0.01 || rim < 0.01 ||
       GLASS.light_intensity < 0.01 || GLASS.edge_strength < 0.01) {
     return vec3(0.0);
   }
   const mediump vec2 light = GLASS_PUSHED.half_size_light.zw;
-  const mediump float influence = max(0.0, dot(normal.xy, light)) +
-                                  max(0.0, dot(normal.xy, -light)) *
-                                      GLASS.opposite_light_strength;
-  const mediump float scale = 1.4 * influence * influence *
-                              GLASS.light_intensity * rim * thick * shape *
-                              GLASS.edge_strength;
+  const mediump float influence =
+      max(0.0, dot(outward_dir, light)) +
+      max(0.0, dot(outward_dir, -light)) * GLASS.opposite_light_strength;
+  // Subtle ambient Fresnel rim around corners perpendicular to the key light,
+  // rising smoothly to the directional specular highlight along the light axis.
+  const mediump float directional = mix(0.12, 1.0, influence * influence);
+  const mediump float scale = 0.42 * directional * GLASS.light_intensity *
+                              rim * thick * shape * GLASS.edge_strength;
   return highlightColor(background) * scale;
 }
 
@@ -171,33 +238,53 @@ mediump vec4 glass(vec2 target) {
     glass_coverage = 1.0;
     return shadeInterior(sampleFrost(target));
   }
+  const float thickness = max(GLASS_PUSHED.thickness, 0.0001);
+  const float bevel = max(thickness * GLASS_PUSHED.bevel_width_scale, 0.0001);
   float signed_distance;
-  vec2 outward_normal;
-  float normal_confidence;
-  roundedBoxField(pos, half_size, signed_distance, outward_normal,
-                  normal_confidence);
-  // The field's gradient in target pixels, where refraction and light act.
-  if (dot(outward_normal, outward_normal) > 0.0) {
-    outward_normal = normalize(GLASS_PUSHED.normal_transform.xy * outward_normal.x +
-                               GLASS_PUSHED.normal_transform.zw * outward_normal.y);
-  }
-  const mediump float coverage = 1.0 - smoothstep(-2.0, 0.0, signed_distance);
+  float bevel_u;
+  vec2 outward_grad;
+  roundedBoxField(pos, half_size, bevel, signed_distance, bevel_u, outward_grad);
+  // Exact 1-physical-pixel analytic edge antialiasing centered on the rounded
+  // boundary (d == 0), matching windowCoverage and shape_rrect.
+  const mediump float coverage = clamp(0.5 - signed_distance, 0.0, 1.0);
   glass_coverage = coverage;
-  if (coverage < 0.01) {
+#ifdef GLASS_WINDOW_MASKED
+  // Behind a window without material_bounds, windowCoverage's `inner` already
+  // masks the exact content rounded rect disjoint from its frame border.
+  const bool window_masked =
+      UNLESS_FEATURE(FEATURE_BOUNDS, GLASS.has_material_bounds == 0u);
+  if (!window_masked && coverage < 0.004) {
     return vec4(0.0);
   }
-  const float thickness = max(GLASS_PUSHED.thickness, 0.0001);
-  const float bevel = thickness * GLASS_PUSHED.bevel_width_scale;
-  if (signed_distance <= -bevel) {
-    return shadeInterior(sampleFrost(target)) * coverage;
+  const mediump float out_coverage = window_masked ? 1.0 : coverage;
+#else
+  if (coverage < 0.004) {
+    return vec4(0.0);
   }
-  const mediump float slope = clamp((bevel + signed_distance) / bevel, 0.0, 1.0) *
-                              normal_confidence;
+  const mediump float out_coverage = coverage;
+#endif
+  if (signed_distance <= -bevel || bevel_u <= 0.0) {
+    return shadeInterior(sampleFrost(target)) * out_coverage;
+  }
+  // Transform the outward bevel gradient into target pixels, where refraction
+  // and lighting act.
+  const float grad_len = length(outward_grad);
+  vec2 outward_dir = vec2(0.0);
+  if (grad_len > 0.0001) {
+    outward_dir = normalize(GLASS_PUSHED.normal_transform.xy * outward_grad.x +
+                            GLASS_PUSHED.normal_transform.zw * outward_grad.y);
+  }
+  // Smooth convex lens profile: C2-flat at the interior join (bevel_u == 0)
+  // and bounded tilt at the rim (kMaxSlope < 1), avoiding inner band seams
+  // and vertical-wall refraction spikes at the outer edge.
+  const mediump float kMaxSlope = 0.85;
+  const mediump float u = bevel_u;
+  const mediump float slope =
+      clamp(kMaxSlope * u * u * min(grad_len, 1.0), 0.0, kMaxSlope);
+  const mediump float nz = sqrt(max(0.0, 1.0 - slope * slope));
   const mediump vec3 normal =
-      normalize(vec3(outward_normal * (slope / GLASS_PUSHED.bevel_width_scale),
-                     sqrt(max(0.0, 1.0 - slope * slope))));
-  const mediump float height =
-      glassHeight(signed_distance / GLASS_PUSHED.bevel_width_scale, thickness);
+      normalize(vec3(outward_dir * (slope / GLASS_PUSHED.bevel_width_scale), nz));
+  const mediump float height = thickness * nz;
   // Closed-form refract(vec3(0, 0, -1), normal, eta) avoids general dot/vec3 overhead.
   const mediump float eta = 1.0 / max(GLASS.refractive_index, 1.0);
   const mediump float k = 1.0 - eta * eta * max(0.0, 1.0 - normal.z * normal.z);
@@ -220,12 +307,12 @@ mediump vec4 glass(vec2 target) {
   }
   const mediump vec3 background = rgb;
   rgb = tinted(rgb);
-  rgb += rimLight(normal, signed_distance, thickness, height, background);
+  rgb += rimLight(outward_dir, signed_distance, thickness, u, background);
   const mediump float sat = GLASS.saturation;
   const mediump float bright = GLASS.brightness;
   rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, sat);
   rgb += bright >= 0.0 ? bright * (1.0 - rgb) : bright * rgb;
   rgb = clamp(rgb, 0.0, 1.0);
-  return vec4(rgb * green.a, green.a) * coverage;
+  return vec4(rgb * green.a, green.a) * out_coverage;
 }
 
