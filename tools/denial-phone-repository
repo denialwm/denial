@@ -13,8 +13,10 @@ Usage:
 
 PACKAGE_DIR holds the phone packages Phonewave's image/pack built, all
 aarch64 or any, with a SHA256SUMS of them. The command signs each one and
-writes the Pacman repository denial-phone below OUTPUT_ROOT/aarch64, with its
-aliases as ordinary files.
+writes the Pacman repositories below OUTPUT_ROOT/aarch64, with their aliases
+as ordinary files: denial-featured of the packages in the group
+denial-featured, apps by other makers, and denial-phone of the rest. Without
+such a package there is no denial-featured.
 
 Required environment:
   DENIAL_RELEASE_SIGNING_PASSPHRASE
@@ -113,48 +115,82 @@ kill_agent() {
 }
 trap kill_agent EXIT
 
+phone_packages=()
+featured_packages=()
+featured_wanted=''
+for package in "${packages[@]}"; do
+  destination="$REPOSITORY_ROOT/$(basename -- "$package")"
+  if bsdtar -xOf "$package" .PKGINFO \
+    | grep -Fx 'group = denial-featured' >/dev/null; then
+    featured_packages+=("$destination")
+  else
+    phone_packages+=("$destination")
+  fi
+  if [[ "$(basename -- "$package")" == phonewave-system-* ]] \
+    && bsdtar -xOf "$package" etc/pacman.d/denial.conf \
+      | grep -Fx '[denial-featured]' >/dev/null; then
+    featured_wanted=1
+  fi
+done
+((${#phone_packages[@]} > 0)) || fail 'no package for denial-phone'
+# pacman refreshes nothing when one configured repository is missing.
+if [[ -n "$featured_wanted" ]] && ((${#featured_packages[@]} == 0)); then
+  fail 'phonewave-system lists denial-featured, and no package is in it'
+fi
+
 install -d -m 0755 "$REPOSITORY_ROOT"
-signed_packages=()
 for package in "${packages[@]}"; do
   destination="$REPOSITORY_ROOT/$(basename -- "$package")"
   cp --reflink=auto -- "$package" "$destination"
   gpg --batch --yes --local-user "$FINGERPRINT" --detach-sign \
     --output "$destination.sig" "$destination"
   gpg --batch --verify "$destination.sig" "$destination"
-  signed_packages+=("$destination")
 done
 
-repository_database="$REPOSITORY_ROOT/denial-phone.db.tar.zst"
-repo-add --sign --key "$FINGERPRINT" --include-sigs \
-  "$repository_database" "${signed_packages[@]}"
+write_repository() {
+  local repository="$1"
+  shift
+  local signed_packages=("$@")
+  local repository_database="$REPOSITORY_ROOT/$repository.db.tar.zst"
+  local alias target signed_database description
+  local descriptions=()
 
-# Pages-style hosts and rsync both want plain files, not repo-add's symlinks.
-for alias in denial-phone.db denial-phone.db.sig \
-  denial-phone.files denial-phone.files.sig; do
-  alias="$REPOSITORY_ROOT/$alias"
-  [[ -L "$alias" ]] || fail "repository alias is not a symlink: $alias"
-  target="$(readlink -- "$alias")"
-  [[ "$target" != */* && -f "$REPOSITORY_ROOT/$target" ]] \
-    || fail "repository alias has an unsafe target: $alias -> $target"
-  rm -- "$alias"
-  cp --reflink=auto -- "$REPOSITORY_ROOT/$target" "$alias"
-done
+  repo-add --sign --key "$FINGERPRINT" --include-sigs \
+    "$repository_database" "${signed_packages[@]}"
 
-for signed_database in \
-  "$REPOSITORY_ROOT/denial-phone.db.tar.zst" \
-  "$REPOSITORY_ROOT/denial-phone.files.tar.zst"; do
-  gpg --batch --verify "$signed_database.sig" "$signed_database"
-done
-mapfile -t descriptions < <(
-  bsdtar -tf "$repository_database" | awk '/\/desc$/ { print }'
-)
-((${#descriptions[@]} == ${#signed_packages[@]})) \
-  || fail 'the database package count does not match the signed set'
-for description in "${descriptions[@]}"; do
-  bsdtar -xOf "$repository_database" "$description" \
-    | grep -Fxq '%PGPSIG%' \
-    || fail "the database lacks the signature of $description"
-done
+  # Pages-style hosts and rsync both want plain files, not repo-add's symlinks.
+  for alias in "$repository.db" "$repository.db.sig" \
+    "$repository.files" "$repository.files.sig"; do
+    alias="$REPOSITORY_ROOT/$alias"
+    [[ -L "$alias" ]] || fail "repository alias is not a symlink: $alias"
+    target="$(readlink -- "$alias")"
+    [[ "$target" != */* && -f "$REPOSITORY_ROOT/$target" ]] \
+      || fail "repository alias has an unsafe target: $alias -> $target"
+    rm -- "$alias"
+    cp --reflink=auto -- "$REPOSITORY_ROOT/$target" "$alias"
+  done
 
-printf 'Signed %s phone packages into %s.\n' \
-  "${#signed_packages[@]}" "$REPOSITORY_ROOT"
+  for signed_database in \
+    "$repository_database" \
+    "$REPOSITORY_ROOT/$repository.files.tar.zst"; do
+    gpg --batch --verify "$signed_database.sig" "$signed_database"
+  done
+  mapfile -t descriptions < <(
+    bsdtar -tf "$repository_database" | awk '/\/desc$/ { print }'
+  )
+  ((${#descriptions[@]} == ${#signed_packages[@]})) \
+    || fail 'the database package count does not match the signed set'
+  for description in "${descriptions[@]}"; do
+    bsdtar -xOf "$repository_database" "$description" \
+      | grep -Fxq '%PGPSIG%' \
+      || fail "the database lacks the signature of $description"
+  done
+
+  printf 'Signed %s packages into %s in %s.\n' \
+    "${#signed_packages[@]}" "$repository" "$REPOSITORY_ROOT"
+}
+
+write_repository denial-phone "${phone_packages[@]}"
+if ((${#featured_packages[@]} > 0)); then
+  write_repository denial-featured "${featured_packages[@]}"
+fi

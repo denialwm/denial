@@ -24,7 +24,7 @@ repositories, the public key, the setup files and the setup script. The
 release-only files (downloads/, evidence/, RELEASE-*, SHA256SUMS*) stay on the
 GitHub Release.
 
-phone copies the denial-phone Pacman repository that
+phone copies the denial-phone and denial-featured Pacman repositories that
 tools/denial-phone-repository wrote to phone/. Each part leaves the other's
 files alone, and both leave gapps/, the phones' Google apps package, and
 images/, the phone images (Phonewave's image/publish), which are uploaded
@@ -46,7 +46,7 @@ if (($# != 3)) || [[ "$1" != release && "$1" != phone ]]; then
   exit 2
 fi
 
-for required_command in comm cp find grep install mktemp rm rsync sed sort ssh wc; do
+for required_command in comm cp curl find grep install mktemp rm rsync sed sort ssh wc; do
   command -v "$required_command" >/dev/null 2>&1 \
     || fail "missing command: $required_command"
 done
@@ -61,6 +61,13 @@ readonly KNOWN_HOSTS="$ROOT/packaging/packages.denialwm.org/known_hosts"
 if [[ "$PART" == phone ]]; then
   readonly REMOTE="packages@$HOST:phone/"
   indexes=(aarch64/denial-phone.db aarch64/denial-phone.db.sig)
+  # Once published it stays: phones list it, and pacman refreshes nothing
+  # when one repository is missing.
+  if [[ -f "$SIGNED_ROOT/aarch64/denial-featured.db" ]] \
+    || curl --silent --fail --head --output /dev/null \
+      https://packages.denialwm.org/phone/aarch64/denial-featured.db; then
+    indexes+=(aarch64/denial-featured.db aarch64/denial-featured.db.sig)
+  fi
 else
   readonly REMOTE="packages@$HOST:"
   indexes=(
