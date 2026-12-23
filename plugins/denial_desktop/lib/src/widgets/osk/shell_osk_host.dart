@@ -135,9 +135,14 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
 
     final String? layoutName;
     final VoidCallback? onNextLayout;
+    VoidCallback? onLanguageKeyHeld;
     if (osk.canCyclePredictionLanguage) {
       layoutName = osk.predictionLanguageLabel;
       onNextLayout = settingsController.cycleOskPredictionLanguage;
+      // The tap is taken by the languages: holding the key switches layouts.
+      if (keyboard.layouts.length > 1) {
+        onLanguageKeyHeld = activeBridge.nextKeyboardLayout;
+      }
     } else if (keyboard.layouts.length > 1) {
       layoutName = layout.label;
       onNextLayout = activeBridge.nextKeyboardLayout;
@@ -151,6 +156,7 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
       layout: oskLetterLayout(layout.layout, layout.variant),
       layoutName: layoutName,
       onNextLayout: onNextLayout,
+      onLanguageKeyHeld: onLanguageKeyHeld,
       onKeyDown: vibrate ? haptics.tick : null,
       onSwipeKey: vibrate && swipeVibrate ? haptics.textureTick : null,
       autocorrect: osk.autocorrect,

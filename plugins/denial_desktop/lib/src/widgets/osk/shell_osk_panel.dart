@@ -167,7 +167,8 @@ class ShellOskSwipe {
 ///
 /// The letters follow [layout]. With [onNextLayout] a language key beside
 /// the numbers key switches to the next layout, and the space bar names
-/// the current one, [layoutName].
+/// the current one, [layoutName]. Holding that key runs
+/// [onLanguageKeyHeld].
 class ShellOskPanel extends StatefulWidget {
   const ShellOskPanel({
     super.key,
@@ -175,6 +176,7 @@ class ShellOskPanel extends StatefulWidget {
     this.layout,
     this.layoutName,
     this.onNextLayout,
+    this.onLanguageKeyHeld,
     this.onKey,
     this.onSuperChanged,
     this.onKeyDown,
@@ -209,6 +211,10 @@ class ShellOskPanel extends StatefulWidget {
   final OskLetterLayout? layout;
   final String? layoutName;
   final VoidCallback? onNextLayout;
+
+  /// A long press on the language key, where a tap already switches something
+  /// else: the next layout while [onNextLayout] cycles prediction languages.
+  final VoidCallback? onLanguageKeyHeld;
 
   final ValueChanged<ShellOskKeyIntent>? onKey;
 
@@ -505,6 +511,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     }
     return widget.onNextLayout;
   }
+
+  /// The language key's long press. An input method brings its own layout,
+  /// so there is none to switch while one composes.
+  VoidCallback? get _onLanguageKeyHeld =>
+      _inputMethod == null ? widget.onLanguageKeyHeld : null;
 
   String? get _layoutName {
     final method = _inputMethod;
@@ -1108,6 +1119,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _handleControl(control!, key.spec);
       case _OskControl.symbols:
         touch.longPress = Timer(_longPress, () => _armCtrl(touch));
+      case _OskControl.language when _onLanguageKeyHeld != null:
+        touch.longPress = Timer(_longPress, () => _holdLanguageKey(touch));
       default:
         break;
     }
@@ -1549,6 +1562,15 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _shift = _Shift.off;
       _shiftAutomatic = false;
     });
+  }
+
+  void _holdLanguageKey(_Touch touch) {
+    touch.longPress = null;
+    final held = _onLanguageKeyHeld;
+    if (touch.done || held == null) return;
+    touch.done = true;
+    widget.onKeyDown?.call();
+    held();
   }
 
   void _setLayer(_OskLayer layer) {
