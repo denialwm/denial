@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use denial_flutter_engine::ExternalTexturePresentation;
 
+use crate::options::{MAX_OUTPUT_SCALE, MIN_OUTPUT_SCALE};
 use crate::wayland_frontend::canvas_rect_to_buffer;
 use crate::wire::SurfaceLayerDescription;
 pub(in crate::flutter_runtime) use denial_stagecraft::native_window::{
@@ -270,7 +271,7 @@ impl NativeWindowPlan {
         if window_id == 0
             || window_id >= NATIVE_WINDOW_TEXTURE_NAMESPACE
             || !scale.is_finite()
-            || !(1.0..=8.0).contains(&scale)
+            || !(MIN_OUTPUT_SCALE..=MAX_OUTPUT_SCALE).contains(&scale)
             || ClientRect::new(canvas.x, canvas.y, canvas.width, canvas.height).is_none()
         {
             return None;
