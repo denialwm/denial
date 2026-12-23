@@ -78,8 +78,14 @@ class DesktopLiveWindowPlacements {
   /// Ends a live session and returns its last uncommitted placement, if any.
   DenialWindowPlacementEvent? finish(int objectId) {
     final session = _sessions.remove(objectId);
+    if (session == null) {
+      // The place a snap asks for on release answers before the release frame
+      // is drawn, and ends a session that is already over. The release origin
+      // stays: the snap settles from it.
+      return null;
+    }
     final translation = _translations[objectId]?.value ?? Offset.zero;
-    if (session != null && translation != Offset.zero) {
+    if (translation != Offset.zero) {
       // Retain the paint offset after clearing the live render transform.
       // Every position widget following the window, its frame and anything
       // it holds, reads it as the origin of its settle tween, preserving
@@ -96,7 +102,7 @@ class DesktopLiveWindowPlacements {
       _settleTranslations.remove(objectId);
     }
     _setTranslation(objectId, Offset.zero);
-    return session?.latestEvent;
+    return session.latestEvent;
   }
 
   /// The release origin left by [finish] for this frame, if any. Each widget
