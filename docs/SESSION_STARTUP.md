@@ -409,10 +409,18 @@ Missing hardware, absent enrollment, denied authorization, and service failures
 leave password unlock available. While locked, unavailable-reader retries start
 after one second and back off to at most 30 seconds. This avoids a long initial
 delay when session authorization is still being established during startup.
-Rejected fingerprints use an increasing cooldown, up to 30 seconds. A rejected
-scan shows a localized “Fingerprint not recognized” banner for four seconds,
-including before the password panel is opened. This advisory event preserves
-the active password prompt and input focus; unlock clears the banner.
+Wrong fingers are counted from the last unlock, on the lock screen and for
+applications together, and locking again does not clear them. The fifth opens
+the PIN keypad, which says why, and from then on only the PIN or password
+unlocks. The lock screen still marks the sensor, but any finger, the right one
+too, only opens the keypad again and lights a dark screen for it. While the
+keypad is open, Denial keeps fprintd's device claimed without scanning, so no
+other client can try fingers on it. An application that asks once the session
+is unlocked hears that the reader is unavailable until the next typed unlock.
+Before the fifth, a rejected scan shows a localized “Fingerprint not
+recognized” banner for four seconds, including before the password panel is
+opened. This advisory event preserves the active password prompt and input
+focus; unlock clears the banner.
 
 The native authentication worker owns each verification and binds it to the
 current lock epoch and fprintd's unique bus owner. Unlock, re-lock, and shutdown
@@ -425,11 +433,10 @@ Changing fingers takes the lock PIN, since Denial's lock screen leaves the
 reader off without one: Settings checks it with `deniald --lock-pin check`,
 the PIN on the helper's input, never in its arguments or logs. Settings then
 claims fprintd's device as the session's user and calls `EnrollStart`,
-`DeleteEnrolledFinger` and `ListEnrolledFingers` itself. The package's polkit
-rule, `/usr/share/polkit-1/rules.d/50-denial-fingerprint.rules`, grants
-`net.reactivated.fprint.device.enroll` to the active local session, so the
-user's own fingers need no account password; another user's still take an
-administrator. Enrollment reports scan progress and supports cancellation.
+`DeleteEnrolledFinger` and `ListEnrolledFingers` itself. fprintd's own polkit
+action, `net.reactivated.fprint.device.enroll`, asks for the account password
+before it adds or removes a finger: the PIN check is Settings' own and binds
+no other program. Denial ships no rule that loosens it. Enrollment reports scan progress and supports cancellation.
 Leaving the section releases the device; the PIN is asked again after five
 minutes.
 

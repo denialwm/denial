@@ -803,9 +803,15 @@ BoxDecoration _desktopLockPanelDecoration({
 
 /// Independent feedback also appears before the password panel is opened.
 class _LockFingerprintFeedback extends StatelessWidget {
-  const _LockFingerprintFeedback({required this.visible});
+  const _LockFingerprintFeedback({
+    required this.visible,
+    required this.exhausted,
+  });
 
   final bool visible;
+
+  /// That finger was one too many: the PIN is next.
+  final bool exhausted;
 
   @override
   Widget build(BuildContext context) {
@@ -853,7 +859,9 @@ class _LockFingerprintFeedback extends StatelessWidget {
                             const SizedBox(width: 10),
                             Flexible(
                               child: Text(
-                                context.l10n.lockFingerprintNotRecognized,
+                                exhausted
+                                    ? context.l10n.lockPinAfterFingerprints
+                                    : context.l10n.lockFingerprintNotRecognized,
                                 style: ShellText.base.copyWith(
                                   color: colors.textPrimary,
                                   fontSize: 14,

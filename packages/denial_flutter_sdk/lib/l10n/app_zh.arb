@@ -1540,6 +1540,7 @@
   "inputDeckLeftClick": "左键单击",
   "inputDeckRightClick": "右键单击",
   "lockPinAfterRestart": "重启后需输入 PIN 码",
+  "lockPinAfterFingerprints": "指纹尝试失败次数过多",
   "lockEnterPin": "输入 PIN 码",
   "lockEnterPinToOpen": "输入 PIN 码以打开{applicationName}",
   "lockPinProgress": "PIN 码，已输入 {entered}/{length} 位",

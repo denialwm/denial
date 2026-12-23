@@ -244,6 +244,11 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
           )
         : authentication.fingerprintAfterTyped
         ? (l10n.lockPinAfterRestart, ShellMediaColors.lightForegroundSecondary)
+        : authentication.fingerprintExhausted
+        ? (
+            l10n.lockPinAfterFingerprints,
+            ShellMediaColors.lightForegroundSecondary,
+          )
         : (null, ShellMediaColors.lightForegroundSecondary);
 
     return _PinStageFrame(

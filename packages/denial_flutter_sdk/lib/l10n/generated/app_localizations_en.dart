@@ -5154,6 +5154,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get lockPinAfterRestart => 'PIN required after restart';
 
   @override
+  String get lockPinAfterFingerprints => 'Too many failed fingerprint attempts';
+
+  @override
   String get lockEnterPin => 'Enter PIN';
 
   @override

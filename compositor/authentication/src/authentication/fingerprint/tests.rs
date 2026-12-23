@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc;
 
 /// A controller whose account has a PIN, which fingerprint unlock needs;
@@ -87,7 +87,7 @@ fn rejection_feedback_is_advisory_and_stale_epochs_are_ignored() {
         let state = lock_unpoisoned(&controller.shared.state);
         (state.generation, state.busy, state.failure_count)
     };
-    publish_no_match(&controller.shared, 0);
+    publish_feedback(&controller.shared, 0, "no-match");
     let event = controller.try_event().unwrap();
     assert_eq!(event.kind, AuthenticationEventKind::FingerprintFeedback);
     assert_eq!(event.encode()[6], KIND_FINGERPRINT_FEEDBACK);
@@ -102,7 +102,7 @@ fn rejection_feedback_is_advisory_and_stale_epochs_are_ignored() {
     drop(state);
     controller.lock();
     while controller.try_event().is_some() {}
-    publish_no_match(&controller.shared, 0);
+    publish_feedback(&controller.shared, 0, "no-match");
     assert!(controller.try_event().is_none());
     assert!(requests.try_recv().is_err());
 }
@@ -216,6 +216,7 @@ fn relock_and_shutdown_reject_late_match() {
 struct ControlledBackend {
     started: mpsc::Sender<()>,
     result: mpsc::Receiver<Verification>,
+    held: Arc<AtomicBool>,
 }
 
 impl FingerprintBackend for ControlledBackend {
@@ -226,6 +227,7 @@ impl FingerprintBackend for ControlledBackend {
         cancelled: &dyn Fn() -> bool,
         _changed: &Wakeup,
     ) -> Verification {
+        self.release();
         self.started.send(()).unwrap();
         loop {
             if cancelled() {
@@ -238,17 +240,162 @@ impl FingerprintBackend for ControlledBackend {
             }
         }
     }
+
+    fn hold(&mut self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    fn release(&mut self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A worker on a controlled reader: its scan starts, its results, and
+/// whether it holds the reader.
+fn controlled_worker(
+    controller: &AuthenticationController,
+) -> (
+    mpsc::Receiver<()>,
+    mpsc::Sender<Verification>,
+    Arc<AtomicBool>,
+) {
+    let (started, starts) = mpsc::channel();
+    let (results, result) = mpsc::channel();
+    let held = Arc::new(AtomicBool::new(false));
+    let shared = Arc::clone(&controller.shared);
+    let mut backend = ControlledBackend {
+        started,
+        result,
+        held: Arc::clone(&held),
+    };
+    let worker = thread::spawn(move || run_worker(&shared, &mut backend));
+    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    (starts, results, held)
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn reject(starts: &mpsc::Receiver<()>, results: &mpsc::Sender<Verification>, times: u32) {
+    for _ in 0..times {
+        starts.recv_timeout(Duration::from_secs(2)).unwrap();
+        results.send(Verification::NoMatch).unwrap();
+    }
+}
+
+fn last_credential(controller: &AuthenticationController) -> String {
+    let mut last = None;
+    while let Some(event) = controller.try_event() {
+        if matches!(event.kind, AuthenticationEventKind::Credential { .. }) {
+            last = Some(event.message);
+        }
+    }
+    last.expect("a credential event")
+}
+
+fn pin_requests(controller: &AuthenticationController) -> usize {
+    std::iter::from_fn(|| controller.try_event())
+        .filter(|event| event.message == "pin-required")
+        .count()
+}
+
+#[test]
+fn too_many_wrong_fingers_wait_for_a_typed_unlock() {
+    let controller = controller(true);
+    let (starts, results, held) = controlled_worker(&controller);
+    reject(&starts, &results, FINGERPRINT_LIMIT - 1);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(pin_requests(&controller), 0);
+    assert!(!controller.take_fingerprint_pin_wake());
+    results.send(Verification::NoMatch).unwrap();
+    // The keypad opens, and the reader still listens on the lock screen.
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(pin_requests(&controller), 1);
+    assert!(controller.take_fingerprint_pin_wake());
+    assert!(!controller.take_fingerprint_pin_wake());
+    // With the keypad open the reader is held.
+    controller.offer_fingerprint(false);
+    wait_until("the reader is held", || held.load(Ordering::SeqCst));
+    assert!(starts.recv_timeout(Duration::from_millis(50)).is_err());
+    // After another lock even the right finger only opens the keypad.
+    controller.offer_fingerprint(true);
+    controller.lock();
+    for result in [Verification::Match, Verification::NoMatch] {
+        while starts.recv_timeout(Duration::from_millis(100)).is_ok() {}
+        results.send(result).unwrap();
+        wait_until("a touch asks for the PIN", || {
+            controller.take_fingerprint_pin_wake()
+        });
+        controller.advance_fingerprint_unlock(Instant::now(), true);
+        assert!(controller.locked());
+        assert!(!controller.fingerprint_unlock_pending());
+    }
+    assert!(!complete_match(&controller.shared, 1));
+    publish_readiness(&controller.shared, true);
+    let credential = last_credential(&controller);
+    assert!(credential.contains(r#""fingerprint_exhausted":true"#));
+    assert!(credential.contains(r#""fingerprint":{"#));
+    // A typed unlock forgives them and lets the reader go.
+    lock_unpoisoned(&controller.shared.state).fingerprint_rejections = 0;
+    controller.shared.locked.store(false, Ordering::Release);
+    controller.shared.notify();
+    wait_until("the reader is free", || !held.load(Ordering::SeqCst));
+    while starts.try_recv().is_ok() {}
+    controller.lock();
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    results.send(Verification::Match).unwrap();
+    wait_until("the match unlocks", || {
+        controller.advance_fingerprint_unlock(Instant::now(), true);
+        !controller.locked()
+    });
+}
+
+#[test]
+fn wrong_fingers_add_up_across_locks_until_an_unlock() {
+    let controller = controller(true);
+    let (starts, results, held) = controlled_worker(&controller);
+    reject(&starts, &results, FINGERPRINT_LIMIT - 1);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    controller.lock();
+    let rejections = || lock_unpoisoned(&controller.shared.state).fingerprint_rejections;
+    assert_eq!(rejections(), FINGERPRINT_LIMIT - 1);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    results.send(Verification::Match).unwrap();
+    wait_until("the match unlocks", || {
+        controller.advance_fingerprint_unlock(Instant::now(), true);
+        !controller.locked()
+    });
+    assert_eq!(rejections(), 0);
+    assert!(!held.load(Ordering::SeqCst));
+}
+
+#[test]
+fn applications_share_the_count_and_fall_back_to_the_pin() {
+    let controller = controller(false);
+    let (starts, results, held) = controlled_worker(&controller);
+    let request = controller.request_fingerprint();
+    reject(&starts, &results, FINGERPRINT_LIMIT);
+    let unavailable = AppFingerprintEvent::Done(AppFingerprintResult::Unavailable);
+    wait_for_app_event(&controller, (request, unavailable));
+    let next = controller.request_fingerprint();
+    wait_for_app_event(&controller, (next, unavailable));
+    // Unlocked, Settings may still use the reader.
+    assert!(!held.load(Ordering::SeqCst));
+    // Locked, the keypad open, nobody else gets it.
+    controller.lock();
+    controller.offer_fingerprint(false);
+    wait_until("the reader is held", || held.load(Ordering::SeqCst));
 }
 
 #[test]
 fn worker_is_idle_unlocked_and_failures_do_not_unlock() {
     let controller = controller(false);
-    let (started, starts) = mpsc::channel();
-    let (results, result) = mpsc::channel();
-    let shared = Arc::clone(&controller.shared);
-    let worker =
-        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
-    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    let (starts, results, _) = controlled_worker(&controller);
     assert!(starts.recv_timeout(Duration::from_millis(50)).is_err());
     controller.lock();
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -278,12 +425,7 @@ fn worker_is_idle_unlocked_and_failures_do_not_unlock() {
 #[test]
 fn reader_answers_only_while_the_lock_screen_offers_it() {
     let controller = controller(false);
-    let (started, starts) = mpsc::channel();
-    let (results, result) = mpsc::channel();
-    let shared = Arc::clone(&controller.shared);
-    let worker =
-        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
-    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    let (starts, results, _) = controlled_worker(&controller);
     // Ignored while unlocked: every lock opens on the fingerprint face.
     controller.offer_fingerprint(false);
     controller.lock();
@@ -314,12 +456,7 @@ fn wait_for_app_event(controller: &AuthenticationController, expected: (u64, App
 #[test]
 fn application_requests_are_served_only_while_unlocked() {
     let controller = controller(true);
-    let (started, starts) = mpsc::channel();
-    let (results, result) = mpsc::channel();
-    let shared = Arc::clone(&controller.shared);
-    let worker =
-        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
-    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    let (starts, results, _) = controlled_worker(&controller);
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
     // While locked the reader serves the lock screen; the request waits.
     let request = controller.request_fingerprint();
@@ -412,12 +549,7 @@ fn scan_feedback_is_advisory_and_clears() {
 #[test]
 fn unavailable_reader_retries_promptly_without_a_new_lock() {
     let controller = controller(true);
-    let (started, starts) = mpsc::channel();
-    let (results, result) = mpsc::channel();
-    let shared = Arc::clone(&controller.shared);
-    let worker =
-        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
-    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    let (starts, results, _) = controlled_worker(&controller);
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
     results.send(Verification::Unavailable).unwrap();
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -438,12 +570,7 @@ fn unavailable_reader_retries_promptly_without_a_new_lock() {
 #[test]
 fn a_host_without_a_reader_asks_again_only_at_the_next_lock() {
     let controller = controller(true);
-    let (started, starts) = mpsc::channel();
-    let (results, result) = mpsc::channel();
-    let shared = Arc::clone(&controller.shared);
-    let worker =
-        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
-    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    let (starts, results, _) = controlled_worker(&controller);
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
     results.send(Verification::NoReader).unwrap();
     // No reader: fprintd is not asked again within the retry backoff.
@@ -458,12 +585,7 @@ fn deleted_prints_take_the_sensor_mark_away_until_a_reader_arms_again() {
     let controller = controller(true);
     publish_readiness(&controller.shared, true);
     while controller.try_event().is_some() {}
-    let (started, starts) = mpsc::channel();
-    let (results, result) = mpsc::channel();
-    let shared = Arc::clone(&controller.shared);
-    let worker =
-        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
-    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    let (starts, results, _) = controlled_worker(&controller);
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
     // A reader that fails keeps its mark: it is tried again.
     results.send(Verification::Unavailable).unwrap();

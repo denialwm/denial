@@ -1108,6 +1108,12 @@ impl Session<'_, '_> {
         if background_maintenance_due {
             synchronize_idle_dpms(scanouts, events, now);
         }
+        // A finger that asked for the PIN lights the screen as the wake key
+        // does, for the keypad.
+        events.wake_key_pressed |= events
+            .authentication
+            .as_ref()
+            .is_some_and(|authentication| authentication.take_fingerprint_pin_wake());
         dpms::synchronize_wake_key(scanouts, events);
         synchronize_power_button(scanouts, events);
         synchronize_fingerprint_display_wake(scanouts, scheduler, events, now);
