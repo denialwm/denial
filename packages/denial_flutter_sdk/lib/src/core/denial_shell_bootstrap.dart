@@ -12,6 +12,7 @@ import '../config/startup_environment.dart';
 import '../desktop/desktop_window_render_telemetry.dart';
 import '../launcher/runtime_paths.dart';
 import '../local_apps/local_flutter_application.dart';
+import '../state/lock_frame.dart';
 import 'encrypted_home.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -283,7 +284,7 @@ final class _HomeContent {
 
 /// Shows the unlock view until the PIN unlocked the home, then reads the
 /// home and shows the shell in the same scope.
-class _EncryptedHomeGate extends StatefulWidget {
+class _EncryptedHomeGate extends ConsumerStatefulWidget {
   const _EncryptedHomeGate({
     required this.unlockView,
     required this.readHome,
@@ -295,10 +296,10 @@ class _EncryptedHomeGate extends StatefulWidget {
   final Widget shell;
 
   @override
-  State<_EncryptedHomeGate> createState() => _EncryptedHomeGateState();
+  ConsumerState<_EncryptedHomeGate> createState() => _EncryptedHomeGateState();
 }
 
-class _EncryptedHomeGateState extends State<_EncryptedHomeGate> {
+class _EncryptedHomeGateState extends ConsumerState<_EncryptedHomeGate> {
   bool _unlocked = false;
   bool _reading = false;
 
@@ -309,7 +310,21 @@ class _EncryptedHomeGateState extends State<_EncryptedHomeGate> {
     if (mounted) setState(() => _unlocked = true);
   }
 
+  /// deniald keeps the screen off after a wake until the locked picture is
+  /// laid out. The shell's secure stage answers that; here it is not built yet.
+  void _answerLockFrame(int token) {
+    if (token == 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_unlocked) {
+        unawaited(ref.read(lockFrameRequestProvider.notifier).laidOut(token));
+      }
+    });
+  }
+
   @override
-  Widget build(BuildContext context) =>
-      _unlocked ? widget.shell : widget.unlockView(() => unawaited(_unlock()));
+  Widget build(BuildContext context) {
+    if (_unlocked) return widget.shell;
+    _answerLockFrame(ref.watch(lockFrameRequestProvider));
+    return widget.unlockView(() => unawaited(_unlock()));
+  }
 }
