@@ -19,7 +19,9 @@ GLES Flutter rendering on a GPU different from the selected KMS output owner.
 The turnkey helper and paths below document the current x86-64 reference build.
 An ARM64 build uses the same locked Denial, Flutter, and Skia sources with an
 architecture-matched Flutter engine and shell bundle; do not reuse the x86-64
-engine artifacts on ARM64. First-party ARM64 packages are not published yet.
+engine artifacts on ARM64. To install Denial without building it, the
+first-party Pacman, APT, and DNF repositories carry both x86-64 and ARM64
+packages: see [INSTALL.md](INSTALL.md).
 
 ## Building with your local engine
 
