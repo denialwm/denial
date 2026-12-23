@@ -1,8 +1,8 @@
 # Install Denial
 
 Denial publishes signed first-party x86-64 repositories for Arch Linux and
-CachyOS, Debian 13 (trixie), Ubuntu 24.04 LTS (noble), and Fedora 44 and 45. Alpine
-Linux 3.24 receives signed direct APK downloads from each GitHub Release;
+CachyOS, Debian 13 (trixie), Ubuntu 24.04 LTS (noble) and 26.04 LTS (resolute),
+and Fedora 44 and 45. Alpine Linux 3.24 receives signed direct APK downloads from each GitHub Release;
 NixOS 26.05 has a first-party source flake and module, and Void Linux is
 runtime-tested without a first-party package. openSUSE Tumbleweed has a native
 local RPM adapter but no published package lane yet. Every published binary
@@ -43,7 +43,7 @@ the current distribution.
 sudo pacman -Syu denial
 ```
 
-### Debian 13 or Ubuntu 24.04
+### Debian 13, Ubuntu 24.04 or 26.04
 
 ```sh
 sudo apt update && sudo apt install denial
@@ -141,8 +141,9 @@ The guided setup installs these exact configurations:
   `main`, with `/etc/apt/keyrings/denial.asc` as `Signed-By`;
 - Debian Forky/Sid: the Debian 13 `trixie` suite on a best-effort basis; this
   rolling target has not completed Denial's full runtime validation;
-- Ubuntu 24.04: the same APT root, suite `noble`, component `main`, and the same
-  scoped keyring;
+- Ubuntu 24.04 and 26.04: the same APT root, suite `noble`, component `main`, and
+  the same scoped keyring; 26.04 works by user reports and has not completed
+  Denial's full runtime validation;
 - Fedora 44 and 45: `https://packages.denialwm.org/rpm/fedora/$releasever/$basearch`,
   with both `gpgcheck=1` for embedded RPM signatures and `repo_gpgcheck=1` for
   signed repository metadata;

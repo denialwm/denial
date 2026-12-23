@@ -92,7 +92,7 @@ curl -fsSL https://install.denialwm.org | sh
 | 发行版 | 安装命令 |
 | --- | --- |
 | Arch Linux / CachyOS / Omarchy 4.0 | `sudo pacman -Syu denial` |
-| Debian 13 / Ubuntu 24.04 LTS | `sudo apt update && sudo apt install denial` |
+| Debian 13 / Ubuntu 24.04 / 26.04 LTS | `sudo apt update && sudo apt install denial` |
 | Fedora 44 / 45 | `sudo dnf install denial` |
 
 其他平台：

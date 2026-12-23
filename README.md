@@ -92,7 +92,7 @@ Setup verifies the release-key fingerprint, shows its plan, and asks for confirm
 | Distribution | Install |
 | --- | --- |
 | Arch Linux / CachyOS / Omarchy 4.0 | `sudo pacman -Syu denial` |
-| Debian 13 / Ubuntu 24.04 LTS | `sudo apt update && sudo apt install denial` |
+| Debian 13 / Ubuntu 24.04 and 26.04 LTS | `sudo apt update && sudo apt install denial` |
 | Fedora 44 / 45 | `sudo dnf install denial` |
 
 Other platforms:

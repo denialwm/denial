@@ -32,8 +32,8 @@ the same compositor, Flutter engine, and shell from source.
 
 Debian-family, Fedora, and openSUSE package adapters consume one byte-identical
 runtime staging tree. Signed APT repositories serve Debian 13 and Ubuntu
-24.04, and signed DNF repositories serve Fedora 44 and 45; the same packages are
-retained as direct GitHub Release downloads. The openSUSE adapter currently
+24.04 and 26.04, and signed DNF repositories serve Fedora 44 and 45; the same
+packages are retained as direct GitHub Release downloads. The openSUSE adapter currently
 produces local RPMs but is not yet part of a published Zypper repository or
 GitHub Release. Arch Linux, CachyOS, and Omarchy use the signed Pacman
 repository. Alpine packages are retained as signed direct GitHub Release
@@ -47,10 +47,8 @@ remains reusable for other distributions.
 Ubuntu 26.04 LTS works according to user reports, including
 [daily use on an ARM64 tablet](https://github.com/denialwm/denial/issues/297)
 with the user's own build of Denial 0.6.8, and an installation of the published
-packages through the official setup script. The script treats 26.04 as a Debian
-derivative on a best-effort basis and configures the Debian 13 suite, which
-serves the same package files as the Ubuntu 24.04 one. We have not run our own
-validation on 26.04 yet.
+packages through the official setup script. The script configures the Ubuntu
+24.04 suite (`noble`) on 26.04. We have not run our own validation on 26.04 yet.
 
 Omarchy 4.0 was validated with Denial owning DRM/KMS and the Wayland session,
 including the optimized Flutter shell, a native Wayland client, Xwayland, and

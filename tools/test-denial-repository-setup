@@ -137,6 +137,7 @@ for apt_case in \
   'debian-trixie debian 13 trixie trixie -' \
   'debian-forky debian - forky trixie -' \
   'ubuntu-noble ubuntu 24.04 noble noble -' \
+  'ubuntu-resolute ubuntu 26.04 resolute noble debian' \
   'pika pika 4 nest noble ubuntu_debian' \
   'kali kali 2026.4 kali-rolling trixie debian'; do
   read -r case_name os_id os_version os_codename suite os_like <<<"$apt_case"
@@ -178,6 +179,13 @@ sed -i 's|^URIs: .*|URIs: https://denialwm.github.io/denial/apt|' \
 run_setup "$work_root/ubuntu-noble"
 grep -Fxq 'URIs: https://packages.denialwm.org/apt' "$apt_sources" \
   || fail 'APT setup did not move the GitHub Pages repository'
+
+# Ubuntu 26.04 was once set up as a Debian derivative; its suite moves too.
+apt_sources="$work_root/ubuntu-resolute/apt/sources.list.d/denial.sources"
+sed -i 's|^Suites: .*|Suites: trixie|' "$apt_sources"
+run_setup "$work_root/ubuntu-resolute"
+grep -Fxq 'Suites: noble' "$apt_sources" \
+  || fail 'APT setup did not switch Ubuntu 26.04 to the Ubuntu suite'
 
 for fedora_release in "${DENIAL_FEDORA_RELEASES[@]}"; do
   fedora_root="$work_root/fedora-$fedora_release"
