@@ -600,7 +600,7 @@ class _NothingFound extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: ShellText.base.copyWith(
                   color: ShellMediaColors.lightForegroundSecondary,
-                  fontSize: 17,
+                  fontSize: 20,
                 ),
               ),
             ),

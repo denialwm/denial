@@ -20,7 +20,7 @@ class HomeDrawerSearchBar extends StatelessWidget {
     required this.onSubmit,
   });
 
-  static const double height = 54;
+  static const double height = 72;
   static const double maxWidth = 560;
 
   final TextEditingController controller;
@@ -39,7 +39,7 @@ class HomeDrawerSearchBar extends StatelessWidget {
     final l10n = context.l10n;
     final style = ShellText.base.copyWith(
       color: ShellMediaColors.lightForeground,
-      fontSize: 17,
+      fontSize: 21,
     );
     return Semantics(
       textField: true,
@@ -66,13 +66,13 @@ class HomeDrawerSearchBar extends StatelessWidget {
                 ),
                 child: Row(
                   children: [
-                    const SizedBox(width: 18),
+                    const SizedBox(width: 24),
                     const Icon(
                       Icons.search_rounded,
-                      size: 24,
+                      size: 30,
                       color: ShellMediaColors.lightForegroundSecondary,
                     ),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 16),
                     Expanded(
                       child: Stack(
                         alignment: AlignmentDirectional.centerStart,
@@ -106,14 +106,14 @@ class HomeDrawerSearchBar extends StatelessWidget {
                             dimension: height,
                             child: Icon(
                               Icons.close_rounded,
-                              size: 22,
+                              size: 28,
                               color: ShellMediaColors.lightForegroundSecondary,
                             ),
                           ),
                         ),
                       )
                     else
-                      const SizedBox(width: 18),
+                      const SizedBox(width: 24),
                   ],
                 ),
               );
