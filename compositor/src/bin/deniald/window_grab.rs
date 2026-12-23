@@ -249,16 +249,13 @@ pub(super) struct DeferredMoveRestore {
 /// Computes the content rectangle for a snapped or maximized window once a drag
 /// pulls it back to its free size.
 ///
-/// The outer frame is centered on the pointer horizontally, wherever the wider
-/// window was held. The pointer keeps its vertical offset from the top of the
-/// outer frame (clamped inside the restored frame), so it stays on the title
-/// bar.
-pub(super) fn anchored_restored_content_geometry(
+/// The outer frame is centered on the pointer, wherever the snapped window was
+/// held.
+pub(super) fn centered_restored_content_geometry(
     current_content: Rectangle<i32, Logical>,
     current_margins: super::wayland_frontend::ShellFrame,
     normal_margins: super::wayland_frontend::ShellFrame,
     restored_content_size: Size<i32, Logical>,
-    pointer_start: Point<f64, Logical>,
     pointer_current: Point<f64, Logical>,
 ) -> Rectangle<i32, Logical> {
     let current_frame =
@@ -273,12 +270,6 @@ pub(super) fn anchored_restored_content_geometry(
             .saturating_add(normal_margins.height())
             .max(1),
     ));
-    let offset_y = if pointer_start.y.is_finite() {
-        (pointer_start.y - f64::from(current_frame.loc.y))
-            .clamp(0.0, f64::from(restored_frame_size.h.saturating_sub(1)))
-    } else {
-        0.0
-    };
     let frame_x = if pointer_current.x.is_finite() {
         round_to_i32_saturating(
             pointer_current.x - 0.5 * f64::from(restored_frame_size.w),
@@ -288,7 +279,10 @@ pub(super) fn anchored_restored_content_geometry(
         current_frame.loc.x
     };
     let frame_y = if pointer_current.y.is_finite() {
-        round_to_i32_saturating(pointer_current.y - offset_y, current_frame.loc.y)
+        round_to_i32_saturating(
+            pointer_current.y - 0.5 * f64::from(restored_frame_size.h),
+            current_frame.loc.y,
+        )
     } else {
         current_frame.loc.y
     };
@@ -297,6 +291,18 @@ pub(super) fn anchored_restored_content_geometry(
         frame_y.saturating_add(normal_margins.top),
     ));
     Rectangle::new(content_loc, restored_content_size)
+}
+
+/// Where a window centered on the pointer comes to rest: moved down when its
+/// frame would start above the work area, where nothing could take its title
+/// bar.
+pub(super) fn resting_below_top_edge(
+    content: Rectangle<i32, Logical>,
+    frame_top: i32,
+    work_area_top: i32,
+) -> Rectangle<i32, Logical> {
+    let top = content.loc.y.max(work_area_top.saturating_add(frame_top));
+    Rectangle::new((content.loc.x, top).into(), content.size)
 }
 
 fn pointer_exceeded_drag_threshold(
@@ -322,6 +328,9 @@ pub(super) struct MoveSurfaceGrab {
     last_pointer_location: Point<f64, Logical>,
     forward_buttons: bool,
     pending_restore: Option<DeferredMoveRestore>,
+    /// The window left its snapped or maximized place in this drag, and has
+    /// been centered on the pointer since.
+    centered: bool,
 }
 
 impl MoveSurfaceGrab {
@@ -339,6 +348,7 @@ impl MoveSurfaceGrab {
             last_pointer_location,
             forward_buttons: true,
             pending_restore,
+            centered: false,
         }
     }
 
@@ -359,6 +369,7 @@ impl MoveSurfaceGrab {
             last_pointer_location,
             forward_buttons: false,
             pending_restore,
+            centered: false,
         }
     }
 }
@@ -388,11 +399,11 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
                 return;
             }
             self.pending_restore = None;
+            self.centered = true;
             let restored = super::wayland_frontend::release_window_for_move_drag(
                 data,
                 &self.window,
                 restore,
-                self.start_data.location,
                 event.location,
             );
             self.initial_location = restored.loc;
@@ -488,6 +499,13 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
                 self.last_pointer_location,
             ) {
                 initial
+            } else if self.centered {
+                super::wayland_frontend::rest_window_below_top_edge(
+                    data,
+                    &self.window,
+                    current,
+                    self.last_pointer_location,
+                )
             } else {
                 current
             };
@@ -1388,57 +1406,51 @@ mod tests {
     }
 
     #[test]
-    fn anchored_restored_geometry_centers_the_title_bar_on_the_pointer() {
+    fn a_restored_window_is_centered_on_the_pointer() {
         let title_bar = super::super::wayland_frontend::ShellFrame {
             left: 0,
             top: 40,
             right: 0,
             bottom: 0,
         };
-        let current_content = Rectangle::new((0, 72).into(), (1920, 1008).into());
-        let restored = anchored_restored_content_geometry(
-            current_content,
+        let maximized = Rectangle::new((0, 72).into(), (1920, 1008).into());
+        let restored = centered_restored_content_geometry(
+            maximized,
             title_bar,
             title_bar,
             Size::from((800, 600)),
-            Point::from((1440.0, 52.0)),
-            Point::from((1440.0, 57.0)),
+            Point::from((1440.0, 557.0)),
         );
+        // The frame, title bar included, spans 1040..1840 by 237..877.
         assert_eq!(
             restored,
-            Rectangle::new((1040, 77).into(), (800, 600).into())
+            Rectangle::new((1040, 277).into(), (800, 600).into())
         );
-    }
 
-    #[test]
-    fn anchored_restored_geometry_handles_snapped_csd_and_clamps_vertical_offset() {
         let none = super::super::wayland_frontend::ShellFrame::NONE;
         let right_half = Rectangle::new((960, 32).into(), (960, 1048).into());
-        let restored = anchored_restored_content_geometry(
+        let restored = centered_restored_content_geometry(
             right_half,
             none,
             none,
             Size::from((800, 600)),
-            Point::from((1200.0, 50.0)),
             Point::from((1195.0, 50.0)),
         );
         assert_eq!(
             restored,
-            Rectangle::new((795, 32).into(), (800, 600).into())
+            Rectangle::new((795, -250).into(), (800, 600).into())
         );
+    }
 
-        // A SUPER+LMB grab near the bottom of a tall snapped window keeps the
-        // restored frame covering the pointer rather than leaving it detached.
-        let bottom_grab = anchored_restored_content_geometry(
-            right_half,
-            none,
-            none,
-            Size::from((800, 600)),
-            Point::from((1440.0, 1000.0)),
-            Point::from((1440.0, 1005.0)),
+    #[test]
+    fn a_centered_window_rests_with_its_title_bar_in_the_work_area() {
+        let above = Rectangle::new((795, -250).into(), (800, 600).into());
+        assert_eq!(
+            resting_below_top_edge(above, 40, 32),
+            Rectangle::new((795, 72).into(), (800, 600).into())
         );
-        assert_eq!(bottom_grab.loc.y, 406);
-        assert!(bottom_grab.loc.y + bottom_grab.size.h > 1005);
+        let below = Rectangle::new((795, 73).into(), (800, 600).into());
+        assert_eq!(resting_below_top_edge(below, 40, 32), below);
     }
 
     #[test]

@@ -308,7 +308,8 @@ use window_management::{ShellFrames, shell_content_geometry};
 pub(super) use window_management::{
     apply_window_commands, finalize_topology_window_reconciliation, finish_desk_window_drag,
     queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
-    refuse_window_commands, release_window_for_move_drag, shell_frame_geometry,
+    refuse_window_commands, release_window_for_move_drag, rest_window_below_top_edge,
+    shell_frame_geometry,
     synchronize_over_lock_window, window_accepts_deferred_move_grab,
 };
 use window_registry::{WindowId, WindowRegistry};

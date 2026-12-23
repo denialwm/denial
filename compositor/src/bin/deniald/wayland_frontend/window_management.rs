@@ -11,7 +11,8 @@ use tracing::{debug, warn};
 use super::super::PendingWindowEvent;
 use super::super::RuntimeState;
 use super::super::window_grab::{
-    DeferredMoveRestore, LayoutPreviewSet, anchored_restored_content_geometry, constrain_dimension,
+    DeferredMoveRestore, LayoutPreviewSet, centered_restored_content_geometry, constrain_dimension,
+    resting_below_top_edge,
 };
 use super::super::window_layout::{LayoutDirection, LayoutSpace};
 use super::super::window_placement_store::RestoredWindowPlacement;
@@ -3174,7 +3175,6 @@ pub(crate) fn release_window_for_move_drag(
     state: &mut RuntimeState,
     window: &Window,
     restore: DeferredMoveRestore,
-    pointer_start: Point<f64, Logical>,
     pointer_current: Point<f64, Logical>,
 ) -> Rectangle<i32, Logical> {
     let restored = {
@@ -3188,12 +3188,11 @@ pub(crate) fn release_window_for_move_drag(
         let normal_margins = frontend.frame_for(window);
         let (minimum, maximum) = frontend.window_size_constraints(window);
         let restored_size = configured_window_size(restore.normal_size, minimum, maximum, false);
-        anchored_restored_content_geometry(
+        centered_restored_content_geometry(
             current_content,
             current_margins,
             normal_margins,
             restored_size,
-            pointer_start,
             pointer_current,
         )
     };
@@ -3208,6 +3207,30 @@ pub(crate) fn release_window_for_move_drag(
         queue_window_action_for_window(state, window, WindowAction::Restore);
     }
     restored
+}
+
+/// Ends the drag of a window centered on the pointer: one let go with its
+/// title bar above the work area of the pointer's output moves down to show
+/// it. Returns where the window rests.
+pub(crate) fn rest_window_below_top_edge(
+    state: &mut RuntimeState,
+    window: &Window,
+    current: Rectangle<i32, Logical>,
+    pointer: Point<f64, Logical>,
+) -> Rectangle<i32, Logical> {
+    let frontend = state.frontend_mut();
+    let at_pointer = Rectangle::new(pointer.to_i32_floor(), (1, 1).into());
+    let Some(work_area) = frontend
+        .output_for_geometry(at_pointer)
+        .map(|entry| frontend.maximize_work_area(Some(&entry.output), entry.logical_geometry))
+    else {
+        return current;
+    };
+    let resting = resting_below_top_edge(current, frontend.frame_for(window).top, work_area.loc.y);
+    if resting != current {
+        frontend.set_window_geometry_target(window, resting);
+    }
+    resting
 }
 
 pub(super) fn apply_managed_minimize(
