@@ -233,6 +233,12 @@ class DesktopAppsRepository {
     final keywords = _desktopStringList(
       _localizedDesktopValue(fields, 'Keywords'),
     );
+    final description = [
+      for (final key in const ['GenericName', 'Comment'])
+        if (_localizedDesktopValue(fields, key)?.trim() case final text?
+            when text.isNotEmpty)
+          _unescapeDesktopValue(text),
+    ].join('\n');
 
     return DesktopApp(
       id: id,
@@ -241,6 +247,7 @@ class DesktopAppsRepository {
       desktopPath: file.path,
       categories: categories,
       keywords: keywords,
+      description: description.isEmpty ? null : description,
       icon: icon,
       iconPath: iconPath,
       startupWmClass: fields['StartupWMClass']?.trim(),

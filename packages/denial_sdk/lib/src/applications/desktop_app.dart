@@ -9,6 +9,9 @@ class const DesktopApp({
   required final String desktopPath,
   required final List<String> categories,
   final List<String> keywords = const <String>[],
+
+  /// What the entry says the application is: its generic name and its comment.
+  final String? description,
   final String? icon,
   final String? iconPath,
   final String? startupWmClass,

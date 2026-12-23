@@ -1144,6 +1144,9 @@ Name[fr]=Notes\sApp\sFR
 Exec=notes-bin --mode=edit --flag=a=b
 Icon=note-app
 Categories=Utility;Office;
+GenericName=Text Editor
+GenericName[fr]=Éditeur
+Comment=Take\snotes
 Keywords=write\;memo;draft\snote;
 StartupWMClass=NotesMain
 
@@ -1163,6 +1166,7 @@ Exec=notes-bin --new
       expect(app.iconPath, icon.path);
       expect(app.categories, ['Utility', 'Office']);
       expect(app.keywords, ['write;memo', 'draft note']);
+      expect(app.description, 'Éditeur\nTake notes');
       expect(app.startupWmClass, 'NotesMain');
       // A [Desktop Action] group that `Actions` does not list is no action.
       expect(app.actions, isEmpty);

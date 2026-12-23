@@ -59,6 +59,23 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   ValueListenable<double> get edgePanelDrag => _edgePanelDrag;
   final _edgePanelDrag = ValueNotifier(0.0);
 
+  /// How far the keyboard stands above the view's bottom edge as it is drawn,
+  /// in logical pixels: under the finger, and while its spring runs. What
+  /// rides on the keyboard follows this. [edgePanelSink] is not in it.
+  ValueListenable<double> get edgePanelExtent => _edgePanelExtent;
+  final _edgePanelExtent = ValueNotifier(0.0);
+
+  /// The keyboard panel's own layer reports [edgePanelExtent] here.
+  void reportEdgePanelExtent(double extent) => _edgePanelExtent.value = extent;
+
+  /// How far a sheet that slides away takes the keyboard down with it, in
+  /// logical pixels. The keyboard counts as open until the sheet lets it go
+  /// or [dismissEdgePanel] closes it; it goes back to 0 once it is closed.
+  ValueListenable<double> get edgePanelSink => _edgePanelSink;
+  final _edgePanelSink = ValueNotifier(0.0);
+
+  void sinkEdgePanel(double pixels) => _edgePanelSink.value = pixels;
+
   /// How far the mobile viewport is lifted above the open keyboard by the
   /// right-edge scroll strip, in logical pixels. Moving layers listen to it
   /// directly; the shell state carries only
@@ -2209,6 +2226,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     }
 
     _endFingerGesture();
+    // A sheet that still slides away holds only the keyboard it brought.
+    _edgePanelSink.value = 0.0;
     state = state.copyWith(
       edgePanelVisible: true,
       edgePanelDragged: false,
@@ -2352,6 +2371,16 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   void _scheduleStatusBarTuck() {
     _statusBarTuckTimer?.cancel();
     _statusBarTuckTimer = Timer(_fullscreenRevealTime, tuckStatusBar);
+  }
+
+  /// The shell's focused field rides on the keyboard: see
+  /// [ReferenceShellState.keyboardFieldRides].
+  void setKeyboardFieldRides(bool rides) {
+    // A field that leaves with the whole shell reports after it.
+    if (!ref.mounted || state.keyboardFieldRides == rides) {
+      return;
+    }
+    state = state.copyWith(keyboardFieldRides: rides);
   }
 
   void setOskShortcuts(bool shown) {
