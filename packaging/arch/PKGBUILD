@@ -45,7 +45,6 @@ depends=(
   'xdg-desktop-portal-gtk'
   'xdg-desktop-portal-wlr'
   'xorg-xwayland'
-  'zenity'
 )
 optdepends=(
   'fprintd: fingerprint unlock and enrollment'
@@ -105,7 +104,7 @@ sha256sums=(
   '4a60d3ff767caf9d84c1a35b0d76d04e9e135cbabc384d1daac3f358398760de'
   '7b7e463f4156ded01e5dde1cefd288c0798cb06299e79aba29732fbdbd743524'
   '09d3650e6d210e4e484de601be5c07c3ebb1db7e5c0a8ddaba6d475ec8eb587e'
-  'c555e40d258c9875ba70266084bd373983534abf769be872398f25a60462052f'
+  'd0a3d776bd331861e3fc41292685d13d604b11973f51755a5e29146c014df711'
 )
 
 package() {

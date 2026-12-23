@@ -267,6 +267,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
     install -Dm644 ${packageSrc}/packaging/arch/xdg-desktop-portal-wlr-Denial \
       $out/etc/xdg/xdg-desktop-portal-wlr/Denial
+    substituteInPlace $out/etc/xdg/xdg-desktop-portal-wlr/Denial \
+      --replace-fail '/usr/lib/denial-apps/polkit' "$out/lib/denial-apps/polkit"
     install -Dm644 ${packageSrc}/packaging/arch/session.conf \
       $out/etc/denial/session.conf
     install -Dm644 ${packageSrc}/packaging/arch/outputs.conf \

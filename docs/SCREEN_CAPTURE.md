@@ -57,9 +57,8 @@ selection uses.
 
 Sandboxed applications, browsers, and OBS use PipeWire through a desktop
 portal. The session requires PipeWire, `xdg-desktop-portal`,
-`xdg-desktop-portal-gtk`,
-[`xdg-desktop-portal-wlr`](https://github.com/emersion/xdg-desktop-portal-wlr),
-and `zenity` for source selection.
+`xdg-desktop-portal-gtk`, and
+[`xdg-desktop-portal-wlr`](https://github.com/emersion/xdg-desktop-portal-wlr).
 
 For a development session, install or refresh the portal routing with:
 
@@ -80,12 +79,12 @@ At its first ready frame, Denial activates the packaged
 `graphical-session.target`. Portal activation is deliberately gated on that
 ready point so a backend never inherits an unset or stale Wayland socket.
 
-Denial configures a Zenity chooser in place of the default
-`xdg-desktop-portal-wlr` `slurp` chooser. Zenity opens a regular xdg-shell
-window and returns the monitor selected by the user.
-The chooser runs with `GDK_DEBUG=no-portals` scoped to its process. The wlr
-backend waits synchronously for the chooser, so GTK portal calls from that
-chooser can create a circular wait and time out OBS capture-session setup.
+Denial configures its own picker in place of the default
+`xdg-desktop-portal-wlr` `slurp` chooser: `/usr/lib/denial-apps/polkit
+--screen-share`, the program that draws Denial's other dialogs (`apps/polkit`
+in denial-apps). It lists the screens and the windows and returns the one the
+user picks. The wlr backend waits synchronously for it, so the picker must
+never call back into that backend.
 
 ## Current limitations
 
