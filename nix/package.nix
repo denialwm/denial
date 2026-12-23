@@ -136,7 +136,6 @@ let
     "docs/man"
     "docs/PLUGIN_DEVELOPMENT.md"
     "packaging/arch/denial-portal.service"
-    "packaging/denial-fingerprint.rules"
     "packaging/denial-protect-session"
     "packaging/denial-protect@.service"
     "packaging/denial-protect.rules"
@@ -244,8 +243,6 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       $out/share/xdg-desktop-portal/denial-portals.conf
     install -Dm644 ${packageSrc}/packaging/arch/denial.portal \
       $out/share/xdg-desktop-portal/portals/denial.portal
-    install -Dm644 ${packageSrc}/packaging/denial-fingerprint.rules \
-      $out/share/polkit-1/rules.d/50-denial-fingerprint.rules
     install -Dm644 ${packageSrc}/packaging/denial-protect.rules \
       $out/share/polkit-1/rules.d/50-denial-protect.rules
     install -Dm755 ${packageSrc}/packaging/denial-protect-session \
