@@ -186,7 +186,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn list_fingers(device: &Proxy<'_>, username: &str) -> zbus::Result<Vec<String>> {
+/// fprintd answers with an error, not an empty list, when no print is enrolled.
+pub(super) fn list_fingers(device: &Proxy<'_>, username: &str) -> zbus::Result<Vec<String>> {
     match device.call("ListEnrolledFingers", &(username,)) {
         Err(zbus::Error::MethodError(name, _, _))
             if name.as_str() == "net.reactivated.Fprint.Error.NoEnrolledPrints" =>

@@ -22,9 +22,9 @@ const DEVICE_INTERFACE: &str = "net.reactivated.Fprint.Device";
 #[cfg(test)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
-/// fprintd lists no reader: ask again after this, or at the next lock.
-/// Each ask activates fprintd, so a host without a reader is not polled.
-const NO_READER_RETRY: Duration = Duration::from_secs(300);
+/// fprintd lists no reader, or none has a print: ask again after this, or at
+/// the next lock. Each ask activates fprintd, so such a host is not polled.
+const NO_PRINTS_RETRY: Duration = Duration::from_secs(300);
 const WAKE_SETTLE_DELAY: Duration = Duration::ZERO;
 /// A reader that listened this long before failing worked; it was the scan.
 const HEALTHY_ARMED: Duration = Duration::from_millis(500);
@@ -44,6 +44,8 @@ pub(super) enum Verification {
     Unavailable,
     /// fprintd lists no reader at all.
     NoReader,
+    /// Every reader answered that the user has no enrolled print.
+    NotEnrolled,
 }
 
 pub(super) trait FingerprintBackend {
@@ -148,6 +150,7 @@ fn verify_connection(
     if devices.is_empty() {
         return Ok((Verification::NoReader, None));
     }
+    let mut unanswered = false;
     for path in devices {
         if cancelled() {
             return Ok((Verification::Cancelled, None));
@@ -155,10 +158,11 @@ fn verify_connection(
         let device = Proxy::new(connection, owner.clone(), path, DEVICE_INTERFACE)?;
         // An empty username selects the authenticated bus caller, never an
         // environment variable or a username supplied by the shell.
-        let fingers: Vec<String> = match device.call("ListEnrolledFingers", &("",)) {
+        let fingers: Vec<String> = match fingerprint_settings::list_fingers(&device, "") {
             Ok(fingers) => fingers,
             Err(error) => {
                 debug!(%error, "could not query fingerprint enrollment");
+                unanswered = true;
                 continue;
             }
         };
@@ -176,7 +180,12 @@ fn verify_connection(
             }
         };
     }
-    Ok((Verification::Unavailable, None))
+    let result = if unanswered {
+        Verification::Unavailable
+    } else {
+        Verification::NotEnrolled
+    };
+    Ok((result, None))
 }
 
 fn stop_and_release(device: &Proxy<'_>) {
@@ -369,6 +378,9 @@ pub(super) fn run_worker(
         // Between scans the reader is not listening; the sensor mark shows
         // that until the next attempt arms it.
         publish_readiness(shared, false);
+        if matches!(result, Verification::NoReader | Verification::NotEnrolled) {
+            forget_reader(shared);
+        }
         let healthy = armed_at
             .get()
             .is_some_and(|armed| armed.elapsed() >= HEALTHY_ARMED);
@@ -396,9 +408,9 @@ pub(super) fn run_worker(
                 unavailable_attempts = 0;
                 continue;
             }
-            Verification::NoReader => {
+            Verification::NoReader | Verification::NotEnrolled => {
                 unavailable_attempts = 0;
-                NO_READER_RETRY
+                NO_PRINTS_RETRY
             }
             _ if healthy => {
                 unavailable_attempts = 0;
@@ -446,7 +458,9 @@ fn finish_app_scan(
             AppFingerprintEvent::Rejected
         }
         Verification::Match => AppFingerprintEvent::Done(AppFingerprintResult::Match),
-        Verification::NoReader => AppFingerprintEvent::Done(AppFingerprintResult::Unavailable),
+        Verification::NoReader | Verification::NotEnrolled => {
+            AppFingerprintEvent::Done(AppFingerprintResult::Unavailable)
+        }
         Verification::Unavailable if !healthy => {
             AppFingerprintEvent::Done(AppFingerprintResult::Unavailable)
         }
@@ -477,6 +491,16 @@ fn publish_readiness(shared: &SharedAuthentication, ready: bool) {
     if state.fingerprint_ready != ready || (ready && !state.fingerprint_known) {
         state.fingerprint_ready = ready;
         state.fingerprint_known |= ready;
+        shared.push_event(credential_event(shared, &state));
+    }
+}
+
+/// Nothing is left to touch the sensor for: the prints were deleted, or the
+/// reader is gone. The lock screen stops marking it until a reader arms again.
+fn forget_reader(shared: &SharedAuthentication) {
+    let mut state = lock_unpoisoned(&shared.state);
+    if state.fingerprint_known {
+        state.fingerprint_known = false;
         shared.push_event(credential_event(shared, &state));
     }
 }
