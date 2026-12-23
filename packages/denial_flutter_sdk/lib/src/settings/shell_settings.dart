@@ -679,6 +679,7 @@ class ShellLayoutSettings {
   const ShellLayoutSettings({
     this.windowLayout = DesktopWindowLayout.stacking,
     this.windowFrames = false,
+    this.snapZones = true,
     this.keyboardResizeStep = '2%',
     this.scrollingLayoutPreserveSwapSizes = true,
     this.scrollingLayoutWheelSpeed = scrollingLayoutWheelSpeedDefault,
@@ -703,6 +704,10 @@ class ShellLayoutSettings {
   /// window frame plugin ignore it.
   final bool windowFrames;
 
+  /// Whether a window dragged to an edge or a corner of the screen snaps
+  /// there. Only the stacking layout has snap zones.
+  final bool snapZones;
+
   /// Native-validated pixel or percentage amount, preserved across UI saves.
   final String keyboardResizeStep;
   final bool scrollingLayoutPreserveSwapSizes;
@@ -722,6 +727,7 @@ class ShellLayoutSettings {
   ShellLayoutSettings copyWith({
     DesktopWindowLayout? windowLayout,
     bool? windowFrames,
+    bool? snapZones,
     String? keyboardResizeStep,
     bool? scrollingLayoutPreserveSwapSizes,
     double? scrollingLayoutWheelSpeed,
@@ -741,6 +747,7 @@ class ShellLayoutSettings {
     return ShellLayoutSettings(
       windowLayout: windowLayout ?? this.windowLayout,
       windowFrames: windowFrames ?? this.windowFrames,
+      snapZones: snapZones ?? this.snapZones,
       keyboardResizeStep: keyboardResizeStep ?? this.keyboardResizeStep,
       scrollingLayoutPreserveSwapSizes:
           scrollingLayoutPreserveSwapSizes ??
@@ -773,6 +780,7 @@ class ShellLayoutSettings {
     return <String, Object?>{
       'windowLayout': windowLayout.name,
       'windowFrames': windowFrames,
+      'snapZones': snapZones,
       'keyboardResizeStep': keyboardResizeStep,
       'scrollingLayoutPreserveSwapSizes': scrollingLayoutPreserveSwapSizes,
       'scrollingLayoutWheelSpeed': scrollingLayoutWheelSpeed,
@@ -795,6 +803,7 @@ class ShellLayoutSettings {
     return other is ShellLayoutSettings &&
         other.windowLayout == windowLayout &&
         other.windowFrames == windowFrames &&
+        other.snapZones == snapZones &&
         other.keyboardResizeStep == keyboardResizeStep &&
         other.scrollingLayoutPreserveSwapSizes ==
             scrollingLayoutPreserveSwapSizes &&
@@ -817,6 +826,7 @@ class ShellLayoutSettings {
   int get hashCode => Object.hash(
     windowLayout,
     windowFrames,
+    snapZones,
     keyboardResizeStep,
     scrollingLayoutPreserveSwapSizes,
     scrollingLayoutWheelSpeed,
@@ -2355,6 +2365,9 @@ class ShellSettings {
         windowFrames: layoutJson['windowFrames'] is bool
             ? layoutJson['windowFrames'] as bool
             : defaults.layout.windowFrames,
+        snapZones: layoutJson['snapZones'] is bool
+            ? layoutJson['snapZones'] as bool
+            : defaults.layout.snapZones,
         scrollingLayoutWheelSpeed: _number(
           layoutJson['scrollingLayoutWheelSpeed'],
           defaults.layout.scrollingLayoutWheelSpeed,

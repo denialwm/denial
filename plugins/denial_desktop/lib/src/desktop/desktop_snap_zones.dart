@@ -281,8 +281,9 @@ class DesktopSnapPreviewController extends Notifier<DesktopSnapPreviewState?> {
   }
 
   bool _snappingAllowedFor(int objectId) {
-    final layout = ref.read(shellSettingsProvider).layout.windowLayout;
-    if (layout != DesktopWindowLayout.stacking) {
+    final layout = ref.read(shellSettingsProvider).layout;
+    if (!layout.snapZones ||
+        layout.windowLayout != DesktopWindowLayout.stacking) {
       return false;
     }
     final workspace = ref.read(desktopWorkspaceProvider);
