@@ -4,6 +4,10 @@
 //! owner and one lock epoch. Neither Flutter nor an unsolicited bus signal can
 //! supply an authentication result. When a scan ends, the claimed reader is
 //! stopped and released on a helper thread before the next scan can claim it.
+//!
+//! Wrong fingers are counted here, where every reader's answer arrives. After
+//! too many only a typed credential unlocks, and the reader stays claimed
+//! while the session is locked so no other client can try fingers.
 
 use super::*;
 use denial_platform::wakeup::Wakeup;
@@ -59,10 +63,20 @@ pub(super) trait FingerprintBackend {
         cancelled: &dyn Fn() -> bool,
         changed: &Wakeup,
     ) -> Verification;
+
+    /// Keeps the reader claimed without scanning: fprintd serves one client
+    /// at a time, so nothing else can try fingers on it meanwhile.
+    fn hold(&mut self);
+
+    /// Lets go of a reader that a rejected finger or `hold` left claimed.
+    fn release(&mut self);
 }
 
 #[derive(Default)]
 pub(super) struct FprintBackend {
+    /// The reader, still claimed after a rejected finger: the worker decides
+    /// whether to scan again, hold it or let it go, with no gap between.
+    claimed: Option<Proxy<'static>>,
     /// The reader a verification left claimed, stopped and released off the
     /// result path: fprintd answers VerifyStop only once its driver has
     /// cleaned up.
@@ -77,6 +91,7 @@ impl FingerprintBackend for FprintBackend {
         cancelled: &dyn Fn() -> bool,
         changed: &Wakeup,
     ) -> Verification {
+        self.release();
         // The next scan claims the reader only once the last one let it go.
         if let Some(releasing) = self.releasing.take() {
             let _ = releasing.join();
@@ -87,6 +102,10 @@ impl FingerprintBackend for FprintBackend {
             // Release any claimed reader on a helper thread so the next scan
             // joins it before claiming again, while keeping the shared bus open.
             match result {
+                Ok((Verification::NoMatch, Some(device))) => {
+                    self.claimed = Some(device);
+                    Ok(Verification::NoMatch)
+                }
                 Ok((verification, Some(device))) => {
                     let releasing = thread::Builder::new()
                         .name("fingerprint-release".into())
@@ -116,6 +135,33 @@ impl FingerprintBackend for FprintBackend {
             }
         }
     }
+
+    fn hold(&mut self) {
+        if let Some(device) = &self.claimed {
+            let _ = device.call::<_, _, ()>("VerifyStop", &());
+            return;
+        }
+        if let Some(releasing) = self.releasing.take() {
+            let _ = releasing.join();
+        }
+        let claimed = denial_platform::bus::blocking_system().and_then(|connection| {
+            let device = find_reader(&connection, &|| false)?.ok();
+            if let Some(device) = &device {
+                device.call::<_, _, ()>("Claim", &("",))?;
+            }
+            Ok(device)
+        });
+        match claimed {
+            Ok(device) => self.claimed = device,
+            Err(error) => warn!(%error, "could not hold the fingerprint reader"),
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(device) = self.claimed.take() {
+            stop_and_release(&device);
+        }
+    }
 }
 
 /// The verification, and the reader still claimed when it was reached: the
@@ -127,8 +173,29 @@ fn verify_connection(
     cancelled: &dyn Fn() -> bool,
     changed: &Wakeup,
 ) -> zbus::Result<(Verification, Option<Proxy<'static>>)> {
+    let device = match find_reader(connection, cancelled)? {
+        Ok(device) => device,
+        Err(verification) => return Ok((verification, None)),
+    };
+    device.call::<_, _, ()>("Claim", &("",))?;
+    // Always stop/release, including cancellation, no-match, malformed
+    // signals and VerifyStart failure. Connection close is the fallback.
+    match verify_claimed_device(&device, armed, scanning, cancelled, changed) {
+        Ok(verification) => Ok((verification, Some(device))),
+        Err(error) => {
+            stop_and_release(&device);
+            Err(error)
+        }
+    }
+}
+
+/// The first reader that holds a print of this user, or why there is none.
+fn find_reader(
+    connection: &Connection,
+    cancelled: &dyn Fn() -> bool,
+) -> zbus::Result<Result<Proxy<'static>, Verification>> {
     if cancelled() {
-        return Ok((Verification::Cancelled, None));
+        return Ok(Err(Verification::Cancelled));
     }
     let manager = ProxyBuilder::<Proxy<'_>>::new(connection)
         .destination(SERVICE)?
@@ -148,12 +215,12 @@ fn verify_connection(
         .build()?;
     let devices: Vec<OwnedObjectPath> = manager.call("GetDevices", &())?;
     if devices.is_empty() {
-        return Ok((Verification::NoReader, None));
+        return Ok(Err(Verification::NoReader));
     }
     let mut unanswered = false;
     for path in devices {
         if cancelled() {
-            return Ok((Verification::Cancelled, None));
+            return Ok(Err(Verification::Cancelled));
         }
         let device = Proxy::new(connection, owner.clone(), path, DEVICE_INTERFACE)?;
         // An empty username selects the authenticated bus caller, never an
@@ -166,26 +233,15 @@ fn verify_connection(
                 continue;
             }
         };
-        if fingers.is_empty() {
-            continue;
+        if !fingers.is_empty() {
+            return Ok(Ok(device));
         }
-        device.call::<_, _, ()>("Claim", &("",))?;
-        // Always stop/release, including cancellation, no-match, malformed
-        // signals and VerifyStart failure. Connection close is the fallback.
-        return match verify_claimed_device(&device, armed, scanning, cancelled, changed) {
-            Ok(verification) => Ok((verification, Some(device))),
-            Err(error) => {
-                stop_and_release(&device);
-                Err(error)
-            }
-        };
     }
-    let result = if unanswered {
+    Ok(Err(if unanswered {
         Verification::Unavailable
     } else {
         Verification::NotEnrolled
-    };
-    Ok((result, None))
+    }))
 }
 
 fn stop_and_release(device: &Proxy<'_>) {
@@ -317,29 +373,87 @@ fn mode_cancelled(shared: &SharedAuthentication, mode: Mode) -> bool {
     }
 }
 
+/// What the worker does next.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Step {
+    Stop,
+    Scan(Mode),
+    /// Too many wrong fingers while locked: keep the reader from everyone.
+    Hold,
+    /// Too many wrong fingers: an application asks for the PIN instead.
+    Refuse(u64),
+    Idle,
+}
+
+fn next_step(shared: &SharedAuthentication, state: &AuthenticationState) -> Step {
+    if state.stopping {
+        return Step::Stop;
+    }
+    if !state.fingerprint_exhausted() {
+        return current_mode(shared, state).map_or(Step::Idle, Step::Scan);
+    }
+    if shared.locked.load(Ordering::Acquire) {
+        Step::Hold
+    } else {
+        state.app_request.map_or(Step::Idle, Step::Refuse)
+    }
+}
+
+/// Waits until there is a scan to run, holding the reader or letting it go
+/// meanwhile. None when the worker must stop.
+fn next_scan(shared: &SharedAuthentication, backend: &mut impl FingerprintBackend) -> Option<Mode> {
+    loop {
+        let step = {
+            let mut state = lock_unpoisoned(&shared.state);
+            let step = next_step(shared, &state);
+            match step {
+                Step::Stop => return None,
+                Step::Scan(mode) => return Some(mode),
+                Step::Refuse(request) => {
+                    state.app_request = None;
+                    shared.push_app_event(
+                        request,
+                        AppFingerprintEvent::Done(AppFingerprintResult::Unavailable),
+                    );
+                    continue;
+                }
+                Step::Hold | Step::Idle => publish_wanted(shared, &mut state, false),
+            }
+            step
+        };
+        if step == Step::Hold {
+            backend.hold();
+        } else {
+            backend.release();
+        }
+        let state = lock_unpoisoned(&shared.state);
+        drop(
+            shared
+                .condition
+                .wait_while(state, |state| next_step(shared, state) == step)
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+}
+
+/// A wrong finger counts whomever it was for, also when the scan's lock or
+/// request ended meanwhile, so ending one early buys no free try.
+fn count_rejection(shared: &SharedAuthentication) {
+    let mut state = lock_unpoisoned(&shared.state);
+    state.fingerprint_rejections = state.fingerprint_rejections.saturating_add(1);
+    if state.fingerprint_exhausted() {
+        info!("too many wrong fingers; only the PIN or password unlocks");
+        shared.push_event(credential_event(shared, &state));
+    }
+}
+
 pub(super) fn run_worker(
     shared: &Arc<SharedAuthentication>,
     backend: &mut impl FingerprintBackend,
 ) {
     let mut previous_mode = None;
     let mut unavailable_attempts = 0u32;
-    loop {
-        let mode = {
-            let mut state = lock_unpoisoned(&shared.state);
-            loop {
-                if state.stopping {
-                    return;
-                }
-                if let Some(mode) = current_mode(shared, &state) {
-                    break mode;
-                }
-                publish_wanted(shared, &mut state, false);
-                state = shared
-                    .condition
-                    .wait(state)
-                    .unwrap_or_else(|error| error.into_inner());
-            }
-        };
+    while let Some(mode) = next_scan(shared, backend) {
         if previous_mode != Some(mode) {
             unavailable_attempts = 0;
             previous_mode = Some(mode);
@@ -388,6 +502,9 @@ pub(super) fn run_worker(
             Mode::Lock(epoch) => epoch,
             Mode::App(request) => {
                 finish_app_scan(shared, request, result, healthy);
+                if result == Verification::NoMatch {
+                    count_rejection(shared);
+                }
                 continue;
             }
         };
@@ -395,19 +512,22 @@ pub(super) fn run_worker(
             info!("Denial fingerprint validated; waiting for display readiness");
             continue;
         }
+        if result == Verification::NoMatch {
+            if !cancelled(shared, epoch) {
+                publish_no_match(shared, epoch);
+            }
+            count_rejection(shared);
+            unavailable_attempts = 0;
+            continue;
+        }
         if cancelled(shared, epoch) {
             continue;
         }
-        // A rejected scan, or a reader that listened before it failed (a
-        // finger lifted too early), arms again at once: the user retries
-        // without a cooldown. Only a reader that fails before listening backs
-        // off, so a host without a usable one is not polled continuously.
+        // A rejected scan, short of the limit, or a reader that listened
+        // before it failed (a finger lifted too early) arms again at once.
+        // Only a reader that fails before listening backs off, so a host
+        // without a usable one is not polled continuously.
         let delay = match result {
-            Verification::NoMatch => {
-                publish_no_match(shared, epoch);
-                unavailable_attempts = 0;
-                continue;
-            }
             Verification::NoReader | Verification::NotEnrolled => {
                 unavailable_attempts = 0;
                 NO_PRINTS_RETRY
@@ -599,6 +719,7 @@ fn complete_match(shared: &SharedAuthentication, epoch: u64) -> bool {
     state.response = None;
     state.failure_count = 0;
     state.cooldown_until = None;
+    state.fingerprint_rejections = 0;
     state.fingerprint_unlock = Some(PendingUnlock::Validated);
     shared
         .fingerprint_unlock_pending
