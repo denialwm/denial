@@ -28,8 +28,10 @@ Inspect the complete UI-development state:
 denialctl ui status
 ```
 
-Install the optional development package, then create, prepare, select, and
-start a version-matched editable UI:
+The optional development package is not published for the current Flutter 3.50.3
+generation (see [UI development](UI_DEVELOPMENT.md#development-package)). Once a
+matching one is available, install it, then create, prepare, select, and start a
+version-matched editable UI:
 
 ```sh
 sudo pacman -S denial-ui-development
@@ -81,12 +83,17 @@ denialctl ui workspace PATH
 denialctl ui live on|off
 denialctl ui reload
 denialctl ui restart
+denialctl ui profile
 denialctl ui build
 denialctl ui restore
+denialctl ui activate BUNDLE
 denialctl ui revert
 denialctl ui auto-reload on|off
 denialctl ui vm-service
 ```
+
+`ui build` is an alias for `ui profile`, which activates the prepared AOT profile
+UI. `ui activate` takes a sealed release plugin composition.
 
 Commands whose backing capability is not implemented return an explicit
 `rejected` error. Their names are already reserved so the CLI does not need a

@@ -1,6 +1,6 @@
 # Fedora package adapter
 
-Build the Fedora x86-64 runtime packages with:
+Build the Fedora runtime packages with:
 
 ```sh
 tools/denial-pc fedora-package
@@ -11,7 +11,8 @@ adapter. ELF stripping, debug splitting, build-id links, and post-build binary
 rewrites are disabled. The builder extracts both RPMs and proves that every
 installed payload byte and mode matches the shared tree.
 Outputs are written below `$XDG_CACHE_HOME/denial/pc-build/packages/` by
-default.
+default. `DENIAL_TARGET_ARCH=aarch64` cross-builds the ARM64 packages on an
+x86-64 machine.
 
 The two required desktop packages are `denial-flutter-engine` and `denial`.
 `denial-plugin-manager` is an optional third package for plugin development and
