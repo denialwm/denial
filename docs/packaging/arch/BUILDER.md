@@ -1,18 +1,45 @@
 # Owner-operated x86-64 builder
 
-This is the initial no-cost Denial builder: one dedicated laptop, one trusted
-job at a time, and no automatic pull-request execution. The machine is useful
-build capacity, not an independent trust domain.
+Denial's builder takes one trusted job at a time and never runs pull requests.
+It is build capacity the maintainer controls, not an independent trust domain.
 
-## Current status
+## The builder
 
-As of 2026-07-25, the host at the operator's private SSH target
-`192.168.1.18` is provisioned and has passed both the local qualification
-scan and a live GitHub registration test. The test runner was then stopped,
-its writable instance was removed, and its repository registration was
-deleted. No runner waits online between jobs.
+Since December 2026 the builder is an x86-64 virtual machine on Google Cloud
+that exists only while a job needs it. Branch validation, the Nix cache build,
+builder qualification and the phone packages each begin with
+[`gcp-builder-start`](../../../.github/actions/gcp-builder-start/action.yml) and
+end, also after a failure, with
+[`gcp-builder-stop`](../../../.github/actions/gcp-builder-stop/action.yml):
 
-The machine actually has:
+1. The hosted job signs in to Google Cloud through Workload Identity Federation,
+   so no cloud key is stored in GitHub, and mints a short-lived GitHub App token.
+2. It stops the machine if it still runs, removes stale runner registrations,
+   and sets the machine type from the workflow's variable:
+   `DENIAL_GCP_MACHINE_DEV`, `DENIAL_GCP_MACHINE_MAIN`, `DENIAL_GCP_MACHINE_NIX`
+   or `DENIAL_GCP_MACHINE_PHONE` in the `denial-builder` GitHub environment.
+   Each is a comma-separated list: when a type is unavailable, the next is
+   tried.
+3. It passes a one-time runner registration token and the ARM64 package list to
+   the machine and starts it. A root service there updates the Arch Linux ARM
+   root the ARM64 packages link against, then registers one ephemeral runner.
+   When the runner is online, the token is removed from the machine's metadata.
+4. The build job runs on it, and the stop job shuts the machine down.
+
+Nothing has to be armed by hand: push, or dispatch a workflow with
+`tools/denial-builder`. The workflows share this one machine and each start
+begins with a clean restart, so let one finish before starting another.
+
+## The manual fallback host
+
+Until then the builder was a laptop of the maintainer's, armed by hand before
+each job. `tools/denial-builder` can still use it, or another host named by
+`DENIAL_BUILDER_SSH`: with `DENIAL_BUILDER_ARM_LOCAL=1` a command that
+dispatches a workflow first arms a runner there over SSH. The default target is
+the operator's private address `192.168.1.18`. No runner waits online there
+between jobs.
+
+That machine has:
 
 - CachyOS, an Arch-compatible x86-64 host;
 - an AMD Ryzen AI 9 HX 370 with 12 cores and 24 threads;
@@ -27,10 +54,10 @@ The machine actually has:
   garbage keeps what the next run would otherwise rebuild;
 - synchronized time and an NVMe health log with no media errors.
 
-The host operating system is not the future release build authority. Stage 2
-must build in a recreated clean Arch environment with declared inputs. This
-machine authorizes only x86-64 candidates; cross-compiling AArch64 here does
-not create native AArch64 release evidence.
+The host operating system of neither builder is the future release build
+authority. Stage 2 must build in a recreated clean Arch environment with
+declared inputs. This host cross-builds the AArch64 packages, as the virtual
+machine does; cross-building does not create native AArch64 release evidence.
 
 ## Runner architecture
 
@@ -58,11 +85,12 @@ The installed boundary is:
   credential-free persistent build-cache root;
 - automatic deletion of the writable instance when the one job exits.
 
-The production package-signing key must never be copied to this laptop.
+The production package-signing key must never be copied to a builder.
 Builds produce unsigned candidates, hashes, and evidence. Signing and
 publication are separate operations.
 
-The machine does not store a GitHub PAT or Cachix credential.
+Neither builder stores a GitHub PAT or Cachix credential. The virtual machine
+gets its registration token as described above. For the fallback host,
 `tools/denial-builder arm` requests a short-lived repository registration
 token through the operator workstation's authenticated `gh` session, passes
 it over SSH, and starts one runner. GitHub supplies the cache-scoped
@@ -71,11 +99,13 @@ disappear with the writable instance.
 
 ## Trigger policy
 
-Jobs accepted by this machine are deliberately narrow:
+Jobs accepted by the builder are deliberately narrow:
 
 - owner-pushed `dev` and trusted `main` pushes, or explicit manual dispatch,
   during branch validation;
-- manual dispatch for builder qualification;
+- manual dispatch for builder qualification and the Nix cache;
+- manual dispatch, or a push to `main` of a repository the phone packages are
+  built from, for the phone packages;
 - never `pull_request`, `pull_request_target`, or fork code;
 - never a job whose workflow revision has not been reviewed by the operator.
 
@@ -91,7 +121,7 @@ boundary does not replace those controls.
 
 ## Host prerequisites
 
-The host is fully updated and currently provides:
+The host provides:
 
 ```text
 aarch64-linux-gnu-gcc
@@ -128,13 +158,14 @@ glib2-devel
 ```
 
 The aarch64 packages link against an Arch Linux ARM root at
-`/srv/denial-builder/sysroot/aarch64`, root-owned and read-only for the
-runner. It is a pacman root (`tools/alarm-sysroot`, list in
-`packaging/aarch64-sysroot.packages`): every `tools/denial-builder` command
-that arms a runner first brings it to the live Arch Linux ARM repositories
-over SSH, and `tools/denial-builder sysroot` does only that. The builder needs
-`pacman`, `bsdtar`, `gpg`, `curl` and `setpriv` for it; nothing from the ARM
-packages runs, pacman's scriptlets, hooks and ldconfig included.
+`/srv/denial-builder/sysroot/aarch64`, root-owned and read-only for the runner.
+It is a pacman root (`tools/alarm-sysroot`, list in
+`packaging/aarch64-sysroot.packages`). The virtual machine brings it to the live
+Arch Linux ARM repositories each time it starts, before it registers a runner.
+On the fallback host every `tools/denial-builder` command that arms a runner
+does so first over SSH, and `tools/denial-builder sysroot` does only that. The
+builder needs `pacman`, `bsdtar`, `gpg`, `curl` and `setpriv` for it; nothing
+from the ARM packages runs, pacman's scriptlets, hooks and ldconfig included.
 
 These host packages qualify the builder and produce trusted-branch
 candidates. The `main` candidate supplies the exact compiled payloads later
@@ -149,7 +180,7 @@ reviewed independently.
 
 ## Operation
 
-Install or update the pinned host configuration:
+Install or update the pinned configuration of the fallback host:
 
 ```sh
 tools/denial-builder install
@@ -181,14 +212,13 @@ explicit Denial outputs recorded by the Nix build. The Cachix CLI itself is
 realized from the flake's locked Nixpkgs input and supplied directly to the
 pinned action, avoiding its remote installer expression.
 
-Audit the machine as the unprivileged runner account:
+Audit the fallback host as the unprivileged runner account:
 
 ```sh
 tools/denial-builder doctor
 ```
 
-Once `.github/workflows/builder-qualification.yml` exists on remote `main`,
-arm one runner, dispatch the workflow, and watch it to completion:
+Dispatch the qualification workflow and watch it to completion:
 
 ```sh
 tools/denial-builder qualify
@@ -198,13 +228,13 @@ Every trusted push starts the branch-validation workflow. Development work is
 proven first:
 
 ```sh
-tools/denial-builder arm
 git push origin dev
 ```
 
-After that exact `dev` tree is green, arm a new one-job runner immediately
-before merging it into `main`. The hosted authorization gate checks the merge,
-then the runner performs a fresh production build from `main`.
+After that exact `dev` tree is green, merge it into `main`. The hosted
+authorization gate checks the merge, which builds nothing. The fresh production
+build from `main` runs when `tools/denial-builder validate` dispatches it before
+a release.
 
 Either branch build can also be dispatched and watched manually:
 
@@ -224,11 +254,11 @@ tools/denial-builder release v0.2.0
 ```
 
 It refuses a missing tag, missing release-signing environment secret, or a
-fingerprint mismatch. It does not arm or use this machine: the hosted release
+fingerprint mismatch. It does not use the builder: the hosted release
 workflow promotes the retained exact-commit `main` payload, then signs and
 publishes it without compilation.
 
-The lower-level lifecycle commands are:
+The lower-level lifecycle commands act on the fallback host:
 
 ```sh
 tools/denial-builder arm
@@ -268,7 +298,7 @@ attest, or publish a package.
 Run `tools/denial-builder qualify` after any material builder or workflow
 change. Run `tools/denial-builder validate-dev` for an explicit candidate
 build, or `tools/denial-builder validate` for an explicit `main` production
-candidate build. Both validation commands arm a fresh runner. A failed
+candidate build. Both run on a fresh runner. A failed
 production candidate is repaired and proven on `dev` before another merge.
 
 Neither command authorizes publication. `tools/denial-builder release` still

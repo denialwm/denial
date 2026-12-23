@@ -38,7 +38,7 @@ GitHub receives only:
   environment;
 - `DENIAL_RELEASE_SIGNING_FINGERPRINT`, a non-secret repository variable.
 
-The builder laptop receives none of them. The hosted signing job imports the
+The builder receives none of them. The hosted signing job imports the
 subkey into a temporary keyring and erases that keyring after use.
 
 ## Operator commands
