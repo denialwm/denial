@@ -167,7 +167,8 @@ class ShellOskSwipe {
 ///
 /// The letters follow [layout]. With [onNextLayout] a language key beside
 /// the numbers key switches to the next layout, and the space bar names
-/// the current one, [layoutName].
+/// the current one, [layoutName]. Holding that key runs
+/// [onLanguageKeyHeld].
 class ShellOskPanel extends StatefulWidget {
   const ShellOskPanel({
     super.key,
@@ -175,6 +176,7 @@ class ShellOskPanel extends StatefulWidget {
     this.layout,
     this.layoutName,
     this.onNextLayout,
+    this.onLanguageKeyHeld,
     this.onKey,
     this.onSuperChanged,
     this.onKeyDown,
@@ -182,6 +184,7 @@ class ShellOskPanel extends StatefulWidget {
     this.autocorrect = true,
     this.showKeyPopup = true,
     this.split = true,
+    this.height = 1.0,
     this.textInputState,
     this.textInputStates,
     this.predictions,
@@ -210,6 +213,10 @@ class ShellOskPanel extends StatefulWidget {
   final String? layoutName;
   final VoidCallback? onNextLayout;
 
+  /// A long press on the language key, where a tap already switches something
+  /// else: the next layout while [onNextLayout] cycles prediction languages.
+  final VoidCallback? onLanguageKeyHeld;
+
   final ValueChanged<ShellOskKeyIntent>? onKey;
 
   /// Presses Super, or lets it go. A tap on the Super key holds it down
@@ -233,6 +240,9 @@ class ShellOskPanel extends StatefulWidget {
   /// A panel wide enough for it splits in two halves
   /// ([ReferenceShellMetrics.oskSplit]); without it the panel stays whole.
   final bool split;
+
+  /// The keys' height against the tuned one, as the panel around them.
+  final double height;
 
   /// Initial editor state when the keyboard mounts; [textInputStates] delivers
   /// subsequent updates.
@@ -505,6 +515,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     }
     return widget.onNextLayout;
   }
+
+  /// The language key's long press. An input method brings its own layout,
+  /// so there is none to switch while one composes.
+  VoidCallback? get _onLanguageKeyHeld =>
+      _inputMethod == null ? widget.onLanguageKeyHeld : null;
 
   String? get _layoutName {
     final method = _inputMethod;
@@ -1108,6 +1123,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         _handleControl(control!, key.spec);
       case _OskControl.symbols:
         touch.longPress = Timer(_longPress, () => _armCtrl(touch));
+      case _OskControl.language when _onLanguageKeyHeld != null:
+        touch.longPress = Timer(_longPress, () => _holdLanguageKey(touch));
       default:
         break;
     }
@@ -1551,6 +1568,15 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     });
   }
 
+  void _holdLanguageKey(_Touch touch) {
+    touch.longPress = null;
+    final held = _onLanguageKeyHeld;
+    if (touch.done || held == null) return;
+    touch.done = true;
+    widget.onKeyDown?.call();
+    held();
+  }
+
   void _setLayer(_OskLayer layer) {
     _update(() {
       _layer = layer;
@@ -1701,9 +1727,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                     : _deckFunctionRow)
               : _deckCompactShortcutRow;
         } else {
-          final maxRowHeight = rows.length <= 4
-              ? (compact ? 78.0 : 88.0)
-              : (compact ? 70.0 : 76.0);
+          final maxRowHeight =
+              (rows.length <= 4
+                  ? (compact ? 78.0 : 88.0)
+                  : (compact ? 70.0 : 76.0)) *
+              widget.height;
           // The panel grew by the shortcut row; the other rows keep their size.
           final shortcutSpace = shortcutRow
               ? ReferenceShellMetrics.oskShortcutRowExtent

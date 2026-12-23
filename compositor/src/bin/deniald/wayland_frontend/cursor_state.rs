@@ -453,6 +453,19 @@ impl WaylandFrontend {
         self.pending_cursor_position.take()
     }
 
+    pub(crate) fn queue_drag_position(&mut self, location: Point<f64, Logical>) {
+        if location.x.is_finite() && location.y.is_finite() {
+            self.pending_drag_position = Some((
+                location.x - self.atlas_origin.x,
+                location.y - self.atlas_origin.y,
+            ));
+        }
+    }
+
+    pub(crate) fn take_drag_position_update(&mut self) -> Option<(f64, f64)> {
+        self.pending_drag_position.take()
+    }
+
     pub(crate) fn queue_cursor_policy_update(&mut self) {
         if self.pointer_cursor_visible
             && matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))

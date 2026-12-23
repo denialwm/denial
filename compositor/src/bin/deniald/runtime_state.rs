@@ -1,7 +1,7 @@
 //! Shared calloop state and bounded cross-stage event queues.
 
 use super::*;
-use std::collections::HashMap;
+use denial_stagecraft::fast_map::{FastHashMap as HashMap, FastHashSet as HashSet};
 
 /// Requests from the control socket, each waiting for its stage of the loop.
 #[derive(Default)]
@@ -170,6 +170,9 @@ pub(super) struct RuntimeState {
     /// The call notifications that stand: the calls app's window shows over
     /// the lock screen while one does.
     pub(super) call_notifications: HashMap<u32, CallNotification>,
+    /// Active ringing alarm notifications (`category == "alarm.ringing"`): the
+    /// clock app's window shows over the lock screen while one stands.
+    pub(super) alarm_notifications: HashMap<u32, String>,
     pub(super) control: ControlRequests,
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
     pub(super) wake_orientation: orientation_sensor::WakeOrientation,
@@ -299,8 +302,9 @@ impl RuntimeState {
                 .is_some_and(|authentication| authentication.locked())
     }
 
-    /// Follows the call notifications in `events`: `call.incoming` while a
-    /// call rings, `call` while one goes on.
+    /// Follows the call and ringing alarm notifications in `events`:
+    /// `call.incoming` while a call rings, `call` while one goes on, and
+    /// `alarm.ringing` while an alarm or timer rings.
     pub(super) fn note_call_notifications<'a>(
         &mut self,
         events: impl IntoIterator<Item = &'a notification_server::NotificationEvent>,
@@ -310,6 +314,7 @@ impl RuntimeState {
                 Some(notification)
                     if matches!(notification.category.as_str(), "call.incoming" | "call") =>
                 {
+                    self.alarm_notifications.remove(&event.notification_id);
                     self.call_notifications.insert(
                         event.notification_id,
                         CallNotification {
@@ -318,25 +323,40 @@ impl RuntimeState {
                         },
                     );
                 }
+                Some(notification) if notification.category == "alarm.ringing" => {
+                    self.call_notifications.remove(&event.notification_id);
+                    self.alarm_notifications
+                        .insert(event.notification_id, notification.desktop_entry.clone());
+                }
                 _ => {
                     self.call_notifications.remove(&event.notification_id);
+                    self.alarm_notifications.remove(&event.notification_id);
                 }
             }
         }
     }
 
-    /// The calls app whose window shows over the lock screen: the one the
-    /// settings name, while the phone is locked and one of its calls stands.
+    /// The app whose window shows over the lock screen: the calls app while one
+    /// of its calls stands, otherwise the clock app while one of its ringing
+    /// alarms stands.
     pub(super) fn over_lock_app(&self) -> Option<String> {
         if !self.secure_session_locked() {
             return None;
         }
         let frontend = self.wayland.as_ref()?;
         let calls_app = frontend.settings.calls_app();
-        self.call_notifications
+        if self
+            .call_notifications
             .values()
             .any(|call| call.app == calls_app)
-            .then(|| calls_app.to_owned())
+        {
+            return Some(calls_app.to_owned());
+        }
+        let clock_app = frontend.settings.clock_app();
+        self.alarm_notifications
+            .values()
+            .any(|app| app == clock_app)
+            .then(|| clock_app.to_owned())
     }
 
     /// Whether a call of the calls app goes on, past its ringing, on a phone.

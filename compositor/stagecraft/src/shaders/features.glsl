@@ -30,6 +30,10 @@ layout(constant_id = 0) const uint kFeatures = 0xffffffffu;
 #define FEATURE_SHAPED 0x1000u
 #define FEATURE_OVERLAY 0x2000u
 #define FEATURE_BOUNDS 0x4000u
+// A colour grade of a layered window's own layer (window.glsl).
+#define FEATURE_LAYER_GRADE 0x8000u
+// A layered window's layer sampled as its luma and chroma planes.
+#define FEATURE_LAYER_PLANES 0x10000u
 
 #define HAS(feature) ((kFeatures & (feature)) != 0u)
 // `cond`, where the feature can occur; false where it cannot.

@@ -45,8 +45,8 @@ use super::super::RuntimeState;
 use super::focus::request_keyboard_focus;
 use super::window_management::activate_window;
 use super::window_management::{
-    ManagedClientStateRequest, apply_managed_client_state_request, managed_client_grab_allowed,
-    store_client_restore_geometry,
+    ManagedClientStateRequest, apply_managed_client_state_request, deferred_move_restore,
+    managed_client_grab_allowed, managed_client_move_grab_allowed, store_client_restore_geometry,
 };
 use super::window_management::{
     apply_managed_minimize, queue_restored_window_state, queue_window_placement,
@@ -1145,6 +1145,8 @@ fn set_x11_above(state: &mut RuntimeState, surface: &X11Surface, above: bool) {
     if surface.is_override_redirect() {
         return;
     }
+    // Before the pin, whose layout reconcile reads it for the frame.
+    let asks_changed = super::managed_window::note_x11_asks_above(surface, above);
     let window = window_for_x11(state, surface);
     let frontend = state.frontend_mut();
     let window_id = surface
@@ -1153,6 +1155,9 @@ fn set_x11_above(state: &mut RuntimeState, surface: &X11Surface, above: bool) {
     match (window, window_id) {
         (Some(window), Some(window_id)) => {
             if frontend.set_window_pinned(window_id, Some(&window), above, false) {
+                state.scene_sync.mark_dirty();
+            } else if asks_changed {
+                frontend.reconcile_window_layout(&window);
                 state.scene_sync.mark_dirty();
             }
         }
@@ -1305,6 +1310,7 @@ impl XWaylandShellHandler for RuntimeState {
     }
 
     fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        super::managed_window::note_x11_first_shown(&surface);
         super::managed_window::refresh_x11_own_shape(&surface);
         let frontend = self.frontend_mut();
         let stable_id = frontend.register_window(&wl_surface).get();
@@ -1706,7 +1712,7 @@ impl XwmHandler for RuntimeState {
         let Some(element) = window_for_x11(self, &window) else {
             return;
         };
-        if !managed_client_grab_allowed(self, &element) {
+        if !managed_client_move_grab_allowed(self, &element) {
             return;
         }
         let pointer = self
@@ -1728,15 +1734,21 @@ impl XwmHandler for RuntimeState {
             );
             return;
         };
-        let initial_location = self
-            .frontend()
-            .space
-            .element_location(&element)
-            .unwrap_or_default();
+        let (initial_location, pending_restore) = {
+            let frontend = self.frontend();
+            (
+                frontend
+                    .space
+                    .element_location(&element)
+                    .unwrap_or_default(),
+                deferred_move_restore(frontend, &element),
+            )
+        };
         // Flutter follows a native move through a retained paint translation
         // that is enabled only by this begin packet. Without it, every update
         // during the grab stays invisible until the end packet commits.
-        {
+        if pending_restore.is_none() {
+            self.frontend_mut().queue_drag_position(start_data.location);
             let geometry = self.frontend().window_geometry_target(&element);
             queue_window_placement(
                 self,
@@ -1748,7 +1760,7 @@ impl XwmHandler for RuntimeState {
         }
         pointer.set_grab(
             self,
-            MoveSurfaceGrab::new(start_data, element, initial_location),
+            MoveSurfaceGrab::new(start_data, element, initial_location, pending_restore),
             SERIAL_COUNTER.next_serial(),
             Focus::Clear,
         );

@@ -365,7 +365,7 @@ impl<O: Eq + Hash, K: Eq, V: Clone> PartitionedRecencyCache<O, K, V> {
             "partitioned recency cache capacity must be positive"
         );
         Self {
-            partitions: HashMap::new(),
+            partitions: HashMap::default(),
             capacity_per_partition,
         }
     }

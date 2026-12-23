@@ -1,4 +1,4 @@
-import 'package:denial_desktop/src/state/osk_split.dart';
+import 'package:denial_desktop/src/state/osk_shape.dart';
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 import 'package:denial_desktop/src/state/reference_shell_state.dart';
@@ -81,7 +81,7 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
         ),
       ),
     );
-    final split = ref.watch(oskSplitProvider);
+    final shape = ref.watch(oskShapeProvider);
     final size = MediaQuery.sizeOf(context);
     final strips = ReferenceShellMetrics.backGestureRects(
       size,
@@ -90,7 +90,7 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
                 ReferenceShellMetrics.edgePanelHeight(
                   size,
                   shortcuts: shell.shortcuts,
-                  split: split,
+                  shape: shape,
                 )
           : null,
     );

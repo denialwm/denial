@@ -2161,7 +2161,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, 0, &mut uploads, &sampled, &mut copy, true)
+        .client_image(&mut state, 0, &mut uploads, &sampled, false, &mut copy)
         .expect("not declined");
     assert!(
         matches!(&resolved, super::Resolved::Copied(image) if Arc::ptr_eq(image, &composer.placeholder))
@@ -2173,7 +2173,7 @@ fn a_client_the_composer_cannot_import_is_copied_by_gles() {
         calls: 0,
     };
     let resolved = composer
-        .client_image(&mut state, 0, &mut uploads, &sampled, &mut unreadable, true)
+        .client_image(&mut state, 0, &mut uploads, &sampled, false, &mut unreadable)
         .expect("not declined");
     assert!(matches!(resolved, super::Resolved::Unreadable));
 }
@@ -2252,8 +2252,8 @@ fn a_native_window_is_staged_from_its_layers() {
         client.size,
     )
     .expect("texture draw");
-    let (layers, _) = client
-        .layer(&mut draw, &mut staged.draws, None)
+    let (layers, _, _) = client
+        .layer(&mut draw, &mut staged.draws, &mut staged.grades, None, (W, H))
         .expect("not declined");
     let layers = layers.expect("a layered draw");
     assert_eq!(staged.draws.len(), 3, "the records of the further layers");
@@ -3003,15 +3003,16 @@ fn slice_extent_caps_full_viewport_slices_without_breaking_growth_ladder() {
 #[test]
 fn retire_slices_reclaims_dropped_finished_slices_and_respects_lock_order() {
     use denial_flutter_engine::scene::SliceKey;
-    use std::collections::HashMap;
     use std::sync::Mutex;
+
+    use super::fast_map::FastHashMap;
 
     let key = |allocation| SliceKey {
         allocation,
         generation: 1,
     };
 
-    let state = Mutex::new(HashMap::from([
+    let state = Mutex::new(FastHashMap::from_iter([
         // Acquired and dropped without ever being submitted (last_serial == 0).
         (
             1u64,
@@ -5100,6 +5101,63 @@ fn fused_compute_frost_matches_graphics_fallback_across_scales_and_edges() {
     }
 }
 
+/// Subgroup-cooperative zero-LDS downsample (`frost_downsample_subgroup.comp`)
+/// matches `frost_downsample.comp` within <= 1 LSB on every pixel for both
+/// `h3` (4x4 taps) and `h4` (8x8 taps).
+#[test]
+#[ignore = "needs a GPU"]
+fn subgroup_downsample_matches_scalar_compute_downsample_within_one_lsb() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        let r = ((x.wrapping_mul(41) ^ y.wrapping_mul(23)) & 0xff) as u8;
+        let g = ((x.wrapping_add(y.wrapping_mul(3))) & 0xff) as u8;
+        let b = if ((x / 7) + (y / 11)) % 2 == 0 {
+            240
+        } else {
+            20
+        };
+        [r, g, b, 255]
+    });
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    for (label, rect, sigma) in [
+        ("h3_4x4", [0.0, 0.0, W as f32, H as f32], 24.0f32),
+        ("h4_8x8", [0.0, 0.0, W as f32, H as f32], 32.0f32),
+    ] {
+        let draw = blur_material(&rig, rect, sigma);
+        assert!(
+            super::material::uses_staged_compute(&draw.plan),
+            "{label}: expected staged compute downsample"
+        );
+        let sub_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("subgroup frost"));
+        let (draws_s, steps_s) = steps_with(&rig, &draw, &sub_frost, true);
+        submit_and_wait(&rig, &mut frame, &draws_s, &[draw.glass], &steps_s);
+        let subgroup_pixels = read_target(&rig);
+
+        let baseline_pixels = super::material::with_subgroup_downsample_disabled(|| {
+            let base_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("base frost"));
+            let (draws_b, steps_b) = steps_with(&rig, &draw, &base_frost, true);
+            submit_and_wait(&rig, &mut frame, &draws_b, &[draw.glass], &steps_b);
+            read_target(&rig)
+        });
+
+        let mut max_diff = 0i32;
+        let mut worst = None;
+        for (idx, (s, b)) in subgroup_pixels.iter().zip(baseline_pixels.iter()).enumerate() {
+            for ch in 0..4 {
+                let d = (i32::from(s[ch]) - i32::from(b[ch])).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    worst = Some((idx as u32 % W, idx as u32 / W, *s, *b));
+                }
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "{label}: subgroup vs baseline compute downsample differed by {max_diff} LSB (worst={worst:?})"
+        );
+    }
+}
+
 /// Full-screen superset frost reuse succeeds when tracked client damage lands
 /// strictly outside the current material's read region, and rebuilds if the
 /// material later moves into that damaged area even after damage clears.
@@ -5250,6 +5308,7 @@ fn shm_solid_client(
             source: crate::ExternalTextureSource::Shm(frame),
         },
         look,
+        unseen: Vec::new(),
     }
 }
 
@@ -8753,4 +8812,635 @@ fn chained_group_anchor_survives_the_cull() {
         max_diff <= 3,
         "tiles sharing a chained anchor's frost must match the reference (max_diff={max_diff})"
     );
+}
+
+/// A linear `W`x`H` YCbCr buffer, NV12 or P010, as a video decoder makes
+/// it: `color` gives 8-bit Y, Cb, Cr, the chroma read at every second pixel.
+fn video_dmabuf(
+    gbm: &GbmDevice<DrmDeviceFd>,
+    fourcc: Fourcc,
+    filled: bool,
+    color: impl Fn(u32, u32) -> [u8; 3],
+) -> smithay::backend::allocator::dmabuf::Dmabuf {
+    use smithay::backend::allocator::Buffer;
+    use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+    let bytes = if fourcc == Fourcc::P010 { 2 } else { 1 };
+    let rows = H + H / 2;
+    let bo = gbm
+        .create_buffer_object_with_modifiers::<()>(
+            W * bytes,
+            rows,
+            Fourcc::R8,
+            [Modifier::Linear].into_iter(),
+        )
+        .expect("linear R8 buffer");
+    let mut buffer = GbmBuffer::from_bo(bo, false);
+    buffer
+        .map_mut(0, 0, W * bytes, rows, |mapping| {
+            let stride = mapping.stride() as usize;
+            let out = mapping.buffer_mut();
+            // P010 keeps its samples in the high bits. `filled` repeats them
+            // in the low ones: Mesa's conversion reads all 16 bits as the
+            // whole range, a thousandth low of what ten bits mean without.
+            let mut put = |row: u32, sample: u32, value: u8| {
+                let at = row as usize * stride + (sample * bytes + bytes - 1) as usize;
+                out[at] = value;
+                if bytes == 2 {
+                    out[at - 1] = if filled { value >> 2 } else { 0 };
+                }
+            };
+            for y in 0..H {
+                for x in 0..W {
+                    let [luma, cb, cr] = color(x, y);
+                    put(y, x, luma);
+                    if x % 2 == 0 && y % 2 == 0 {
+                        put(H + y / 2, x, cb);
+                        put(H + y / 2, x + 1, cr);
+                    }
+                }
+            }
+        })
+        .expect("map video");
+    let plane = buffer.export().expect("export video");
+    let (offset, stride) = (
+        plane.offsets().next().unwrap(),
+        plane.strides().next().unwrap(),
+    );
+    let mut builder = Dmabuf::builder(
+        (W as i32, H as i32),
+        fourcc,
+        Modifier::Linear,
+        DmabufFlags::empty(),
+    );
+    for start in [offset, offset + stride * H] {
+        let handle = plane.handles().next().unwrap().try_clone_to_owned().unwrap();
+        assert!(builder.add_plane(handle, start, stride));
+    }
+    let video = builder.build().expect("video buffer");
+    assert_eq!(video.format().code, fourcc);
+    video
+}
+
+/// Stages `client` whole over an opaque background, submits it and reads
+/// the target: the pixels, how many windows were drawn from their layers and
+/// how many clients GLES copied.
+fn render_client(
+    composer: &super::SceneComposer,
+    target: &GbmBuffer,
+    client: super::Client,
+) -> (Vec<[u8; 4]>, u32, u32) {
+    let mut copy = CopyAs {
+        image: None,
+        calls: 0,
+    };
+    let mut staged = empty_staged(-1);
+    staged.output_from_scene = Matrix3::IDENTITY;
+    let mut merge_keys = Vec::new();
+    {
+        let mut state = super::lock(&composer.state);
+        let mut resolved = composer
+            .resolved_image(
+                &mut state,
+                &mut staged,
+                &mut merge_keys,
+                client,
+                true,
+                &mut copy,
+            )
+            .expect("not declined")
+            .expect("a client");
+        let mut draw = record::texture(
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &record::ndc_from_target(W, H),
+            &resolved.placement,
+            resolved.size,
+        )
+        .expect("texture draw")
+        .with_grade(resolved.grade, &mut staged.grades);
+        let (layers, _, _) = resolved
+            .layer(&mut draw, &mut staged.draws, &mut staged.grades, None, (W, H))
+            .expect("layers");
+        let first = staged.draws.len() as u32;
+        staged.draws.push(draw);
+        staged.steps.push(Step::Draws(Batch {
+            image: resolved.image,
+            look: Arc::clone(&composer.no_look),
+            nearest: false,
+            first,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers,
+        }));
+    }
+    let layered = staged.layered as u32;
+    let whole = [denial_flutter_engine::sys::FlutterRect {
+        left: 0.0,
+        top: 0.0,
+        right: f64::from(W),
+        bottom: f64::from(H),
+    }];
+    let damage = super::FrameDamage {
+        frame: &whole,
+        buffer: &whole,
+    };
+    let submitted = composer
+        .submit(&mut staged, 1, damage, None)
+        .expect("submit");
+    if let Some(done) = submitted.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "submission did not complete");
+    }
+    let pixels = target
+        .map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            (0..H as usize)
+                .flat_map(|y| (0..W as usize).map(move |x| y * stride + x * 4))
+                .map(|at| bytes[at..at + 4].try_into().unwrap())
+                .collect()
+        })
+        .expect("map target");
+    (pixels, layered, copy.calls)
+}
+
+/// Videos in a native window drawn from its layers sample their decoder's
+/// buffers through their conversions and their own HDR grades: SDR, HLG and
+/// PQ, under the window's own surface, between two surfaces and beside each
+/// other. The pixels are those of the video drawn as a window of its own,
+/// nothing is copied, and each stack's second frame, on its specialized
+/// pipeline, is the first.
+#[test]
+#[ignore = "needs a GPU"]
+fn video_layers_draw_without_a_copy() {
+    use denial_color::color_space::{
+        AlphaMode, DescriptionRecord, ImageDescription, RenderIntent, SurfaceColor,
+        TransferFunction, tf,
+    };
+    let (composer, target) = composer_with_target();
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()))).unwrap();
+    let whole = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let placement = || record::Placement::new(whole, (W, H), None).expect("placement");
+    let color = |transfer: Option<u32>, matrix: u32| {
+        Some(Arc::new(SurfaceColor {
+            description: transfer.map(|transfer| {
+                let mut description = ImageDescription::windows_bt2100();
+                description.tf = TransferFunction::Named(transfer);
+                (
+                    DescriptionRecord::new(description, false),
+                    RenderIntent::Perceptual,
+                )
+            }),
+            alpha: AlphaMode::PremultipliedElectrical,
+            ycbcr: Some((matrix, 2)),
+        }))
+    };
+    let video = |texture_id: i64, fourcc, filled, color| super::SampledClient {
+        texture_id,
+        generation: 1,
+        source: crate::ExternalTextureSource::Dmabuf {
+            // Luma and chroma ramps within the limited range.
+            dmabuf: video_dmabuf(&gbm, fourcc, filled, |x, y| {
+                [(16 + (x + y) / 2) as u8, (64 + y) as u8, (64 + x / 2) as u8]
+            }),
+            buffer_guard: None,
+            revision: 1,
+            feedback: None,
+            color,
+            opaque: false,
+        },
+    };
+    let surface = |texture_id: i64, color: &dyn Fn(u32, u32) -> [u8; 4]| super::SampledClient {
+        texture_id,
+        generation: 1,
+        source: crate::ExternalTextureSource::Shm(shm_frame(1, color)),
+    };
+    // Each layer covers the window, or only its right half.
+    let layer = |sampled: &super::SampledClient, left: f32| super::MergedLayer {
+        sampled: super::SampledClient {
+            texture_id: sampled.texture_id,
+            generation: sampled.generation,
+            source: sampled.source.clone(),
+        },
+        quad: [left, 0.0, W as f32, H as f32],
+        uv: [[left / W as f32, 0.0], [1.0, 0.0], [left / W as f32, 1.0]],
+        limits: [
+            0.5 / W as f32,
+            0.5 / H as f32,
+            1.0 - 0.5 / W as f32,
+            1.0 - 0.5 / H as f32,
+        ],
+        opacity: 1.0,
+        history: Default::default(),
+    };
+    let window = |layers: Vec<super::MergedLayer>| super::Client::Merged {
+        placement: placement(),
+        merged: super::MergedClient {
+            texture_id: 100,
+            app: None,
+            size: (W, H),
+            layers,
+            unseen: Vec::new(),
+        },
+        look: None,
+    };
+    let alone = |sampled: &super::SampledClient| {
+        let (pixels, layered, copies) = render_client(
+            &composer,
+            &target,
+            super::Client::Image {
+                placement: placement(),
+                sampled: super::SampledClient {
+                    texture_id: sampled.texture_id,
+                    generation: sampled.generation,
+                    source: sampled.source.clone(),
+                },
+                look: None,
+                unseen: Vec::new(),
+            },
+        );
+        assert_eq!((layered, copies), (0, 0));
+        pixels
+    };
+    // A bar, half of it translucent, over a clear surface.
+    let bar = |x: u32, y: u32| match (y < H / 4, x < W / 4) {
+        (true, true) => [40, 80, 120, 255],
+        (true, false) => [20, 40, 60, 128],
+        (false, _) => [0; 4],
+    };
+    let ui = surface(1, &bar);
+    let page = surface(2, &|x, y| pattern(x, y));
+    let clear = surface(6, &|_, _| [0; 4]);
+    let videos = [
+        ("SDR", video(3, Fourcc::Nv12, false, color(None, 2))),
+        ("HLG", video(4, Fourcc::P010, true, color(Some(tf::HLG), 6))),
+        ("PQ", video(5, Fourcc::P010, true, color(Some(tf::ST2084_PQ), 6))),
+    ];
+    let references: Vec<_> = videos.iter().map(|(_, video)| alone(video)).collect();
+    assert_ne!(references[1], references[2], "the grades differ");
+
+    let blend = |above: [u8; 4], below: [u8; 4]| -> [i32; 4] {
+        let clear = 1.0 - f32::from(above[3]) / 255.0;
+        std::array::from_fn(|c| {
+            (f32::from(above[c]) + f32::from(below[c]) * clear).round() as i32
+        })
+    };
+    let check = |name: &str, layers: &dyn Fn() -> Vec<super::MergedLayer>, below: &dyn Fn(u32, u32) -> [u8; 4]| {
+        for pass in ["first", "specialized"] {
+            let (pixels, layered, copies) = render_client(&composer, &target, window(layers()));
+            let one_draw = layers().len() <= record::DRAW_LAYERS;
+            assert_eq!(
+                (layered, copies),
+                (u32::from(one_draw), 0),
+                "{name}, {pass}: layered, copied"
+            );
+            for row in 0..H {
+                for x in 0..W {
+                    // Target row y is memory row H - 1 - y.
+                    let y = H - 1 - row;
+                    let want = blend(bar(x, y), below(x, row));
+                    let got = pixels[(row * W + x) as usize];
+                    assert!(
+                        (0..4).all(|c| (i32::from(got[c]) - want[c]).abs() <= 2),
+                        "{name}, {pass}: ({x}, {y}) is {got:?}, not {want:?}"
+                    );
+                }
+            }
+            composer.gpu.pipelines().wait_idle();
+        }
+    };
+    let at = |reference: &[[u8; 4]], x: u32, row: u32| reference[(row * W + x) as usize];
+    for ((name, video), reference) in videos.iter().zip(&references) {
+        check(
+            &format!("{name} under the window"),
+            &|| vec![layer(video, 0.0), layer(&ui, 0.0)],
+            &|x, row| at(reference, x, row),
+        );
+        check(
+            &format!("{name} between two surfaces"),
+            &|| vec![layer(&page, 0.0), layer(video, W as f32 / 2.0), layer(&ui, 0.0)],
+            &|x, row| match x < W / 2 {
+                true => pattern(x, H - 1 - row),
+                false => at(reference, x, row),
+            },
+        );
+    }
+    // A GPU without a conversion for P010 samples its planes: the same
+    // pixels, in one draw. Chroma that jumps between texels shows where it
+    // is sampled; without a grade nothing hides a wrong matrix.
+    let sharp = |texture_id: i64, filled: bool, matrix: (u32, u32)| super::SampledClient {
+        texture_id,
+        generation: 1,
+        source: crate::ExternalTextureSource::Dmabuf {
+            dmabuf: video_dmabuf(&gbm, Fourcc::P010, filled, |x, y| {
+                let chroma = |by: u32| (88 + (x / 2 * by + y / 2 * 29) % 80) as u8;
+                [(60 + (x * 7 + y * 3) % 120) as u8, chroma(37), chroma(53)]
+            }),
+            buffer_guard: None,
+            revision: 1,
+            feedback: None,
+            color: Some(Arc::new(SurfaceColor {
+                description: None,
+                alpha: AlphaMode::PremultipliedElectrical,
+                ycbcr: Some(matrix),
+            })),
+            opaque: false,
+        },
+    };
+    let matrices = [(4, 2), (2, 2), (6, 2), (2, 1)];
+    let sharp_references = matrices.map(|matrix| alone(&sharp(9, true, matrix)));
+    composer.gpu.0.force_planes.store(true, std::sync::atomic::Ordering::Relaxed);
+    let planes = [
+        ("HLG planes", video(7, Fourcc::P010, false, color(Some(tf::HLG), 6))),
+        ("PQ planes", video(8, Fourcc::P010, false, color(Some(tf::ST2084_PQ), 6))),
+    ];
+    for ((name, video), reference) in planes.iter().zip(&references[1..]) {
+        check(
+            &format!("{name} under the window"),
+            &|| vec![layer(video, 0.0), layer(&ui, 0.0)],
+            &|x, row| at(reference, x, row),
+        );
+        check(
+            &format!("{name} between two surfaces"),
+            &|| vec![layer(&page, 0.0), layer(video, W as f32 / 2.0), layer(&ui, 0.0)],
+            &|x, row| match x < W / 2 {
+                true => pattern(x, H - 1 - row),
+                false => at(reference, x, row),
+            },
+        );
+    }
+    for (index, (matrix, reference)) in matrices.iter().zip(&sharp_references).enumerate() {
+        let video = sharp(10 + index as i64, false, *matrix);
+        check(
+            &format!("sharp planes, matrix {matrix:?}"),
+            &|| vec![layer(&video, 0.0), layer(&ui, 0.0)],
+            &|x, row| at(reference, x, row),
+        );
+    }
+    composer.gpu.0.force_planes.store(false, std::sync::atomic::Ordering::Relaxed);
+    let [sdr, hlg, pq] = &videos;
+    check(
+        "three videos",
+        &|| {
+            vec![
+                layer(&sdr.1, 0.0),
+                layer(&pq.1, W as f32 / 4.0),
+                layer(&hlg.1, W as f32 / 2.0),
+                layer(&ui, 0.0),
+            ]
+        },
+        &|x, row| {
+            let shown = match x {
+                x if x < W / 4 => 0,
+                x if x < W / 2 => 2,
+                _ => 1,
+            };
+            at(&references[shown], x, row)
+        },
+    );
+    // Too many layers for one draw: merged, the video still not copied.
+    check(
+        "SDR in a merged window",
+        &|| {
+            let mut layers = vec![layer(&page, 0.0), layer(&sdr.1, W as f32 / 2.0)];
+            layers.extend((0..3).map(|_| layer(&clear, 0.0)));
+            layers.push(layer(&ui, 0.0));
+            layers
+        },
+        &|x, row| match x < W / 2 {
+            true => pattern(x, H - 1 - row),
+            false => at(&references[0], x, row),
+        },
+    );
+}
+
+/// A rounded translucent glass window with a 1-pixel frame border must fill
+/// right up to its inner rounded boundary without a 2-pixel unblurred gap or
+/// alpha-threshold dropout on antialiased corner pixels.
+#[test]
+#[ignore = "needs a GPU"]
+fn rounded_window_glass_meets_its_border_without_an_unblurred_gap() {
+    let mut rig = rig(2, false);
+    // Bright blue backdrop behind the window; dark gray 40%-alpha client.
+    fill_with(&mut rig.slices[0].0, |_, _| [20, 60, 240, 255]);
+    fill_with(&mut rig.slices[1].0, |_, _| [40, 40, 40, 102]);
+    let window_rect = Rect {
+        left: 20.0,
+        top: 16.0,
+        right: 236.0,
+        bottom: 112.0,
+    };
+    let content_rect = Rect {
+        left: 21.0,
+        top: 17.0,
+        right: 235.0,
+        bottom: 111.0,
+    };
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: window_rect,
+        content_bounds: content_rect,
+        material_bounds: None,
+        radius: 14.0,
+        frame_color: 0xff43464b,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(content_rect, client.size, None).expect("placement");
+    let draw = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+    // Dark-tinted glass with thick bevel (30px > 13px corner radius) and the
+    // default 0.2 alpha threshold (0.4 client alpha * 0.4 inner AA < 0.2).
+    let mut material = record::tests::glass_material(
+        [
+            content_rect.left,
+            content_rect.top,
+            content_rect.right,
+            content_rect.bottom,
+        ],
+        [[13.0; 2]; 4],
+    );
+    material.alpha_threshold = 0.2;
+    if let Some(glass) = material.glass.as_mut() {
+        glass.thickness = 30.0;
+        glass.refraction = 0.4;
+        glass.tint = 0xff000000;
+        glass.tint_strength = 1.0;
+        glass.light_intensity = 0.0;
+        glass.edge_strength = 0.0;
+    }
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let (draws, steps) = window_glass_scene(&rig, draw, behind.plan, &frost, true, &client, None);
+    submit_and_wait(&rig, &mut frame, &draws, &[behind.glass], &steps);
+
+    let at = |x: u32, y: u32| pixel(&rig.target_buffer, x, H - 1 - y);
+    // Outside the window: raw bright blue backdrop.
+    assert_eq!(at(10, 64), [20, 60, 240, 255], "outside stays raw backdrop");
+    // Straight border pixel at x=20, y=64: solid frame border.
+    assert_eq!(at(20, 64), [67, 70, 75, 255], "left border pixel is solid");
+    // First pixel inside the left border (x=21, y=64) and top border (x=128, y=17):
+    // must be covered by the dark glass + client (blue channel <= 50), not raw blue (240).
+    let left_in = at(21, 64);
+    let top_in = at(128, 17);
+    assert!(
+        left_in[2] <= 50,
+        "first pixel inside left border must not leak raw backdrop: {left_in:?}"
+    );
+    assert!(
+        top_in[2] <= 50,
+        "first pixel inside top border must not leak raw backdrop: {top_in:?}"
+    );
+    // Every pixel inside the rounded top-left corner (border + content) must stay
+    // free of unblurred bright-blue leaks along the inner border seam.
+    let cx = 34.0_f32;
+    let cy = 30.0_f32;
+    for y in 16..31 {
+        for x in 20..35 {
+            let d = ((x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy)) - 13.0;
+            if d <= 0.25 {
+                let px = at(x, y);
+                assert!(
+                    px[2] <= 80,
+                    "rounded corner pixel ({x},{y}, d={d:.2}) leaked raw backdrop: {px:?}"
+                );
+            }
+        }
+    }
+}
+
+/// When the glass bevel is wider than the corner radius (e.g. 30px bevel on a
+/// 13px rounded corner), refracted pixels must transition smoothly across the
+/// corner diagonal without a 45-degree crease or a pinch at the corner center,
+/// and narrow square bars must stay continuous across their center line.
+#[test]
+#[ignore = "needs a GPU"]
+fn thick_bevel_rounded_glass_corner_has_no_diagonal_crease_or_center_pinch() {
+    let mut rig = rig(1, false);
+    // Smooth horizontal/vertical gradient backdrop (distinct R vs B axes) so
+    // any sudden normal jump or zero-pinch shows up immediately as a color jump.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 255) / (W - 1)) as u8,
+            40,
+            ((y * 255) / (H - 1)) as u8,
+            255,
+        ]
+    });
+    let mut material =
+        record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[13.0; 2]; 4]);
+    material.sigma = [0.0, 0.0];
+    if let Some(glass) = material.glass.as_mut() {
+        glass.thickness = 30.0;
+        glass.refraction = 0.4;
+        glass.bevel_width_scale = 1.0;
+        glass.refraction_depth_scale = 1.1;
+        glass.tint = 0x00000000;
+        glass.tint_strength = 0.0;
+        glass.light_intensity = 0.0;
+        glass.edge_strength = 0.0;
+    }
+    let draw = record::material(
+        &material,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported material")
+    .expect("visible material");
+    let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let (draws, steps) = steps_with(&rig, &draw, &frost, true);
+    submit_and_wait(&rig, &mut frame, &draws, &[draw.glass], &steps);
+
+    let at = |x: u32, y: u32| pixel(&rig.target_buffer, x, H - 1 - y);
+    let max_diff = |a: [u8; 4], b: [u8; 4]| {
+        a[0].abs_diff(b[0])
+            .max(a[1].abs_diff(b[1]))
+            .max(a[2].abs_diff(b[2]))
+    };
+    // Check anti-diagonal across the old corner-center singularity (13, 13)
+    // and deeper inside the corner core (18, 18).
+    for (cx, cy) in [(13_i32, 13_i32), (18_i32, 18_i32)] {
+        for i in -5..5 {
+            let p0 = at((cx + i) as u32, (cy - i) as u32);
+            let p1 = at((cx + i + 1) as u32, (cy - i - 1) as u32);
+            let jump = max_diff(p0, p1);
+            assert!(
+                jump <= 12,
+                "diagonal crease near ({cx},{cy}) at step {i}: {p0:?} -> {p1:?} (jump {jump})"
+            );
+        }
+    }
+    // Check along the main diagonal (8, 8)..(26, 26): no pinch back to unrefracted
+    // backdrop at (13, 13).
+    for d in 8..26 {
+        let p0 = at(d, d);
+        let p1 = at(d + 1, d + 1);
+        let jump = max_diff(p0, p1);
+        assert!(
+            jump <= 12,
+            "pinch along main diagonal at ({d},{d}): {p0:?} -> {p1:?} (jump {jump})"
+        );
+    }
+
+    // Narrow 48px square bar (R = 0, thickness = 24): continuous across y=23/24.
+    let mut bar = record::tests::glass_material([0.0, 0.0, W as f32, 48.0], [[0.0; 2]; 4]);
+    bar.sigma = [0.0, 0.0];
+    if let Some(glass) = bar.glass.as_mut() {
+        glass.thickness = 24.0;
+        glass.refraction = 0.4;
+        glass.bevel_width_scale = 1.0;
+        glass.refraction_depth_scale = 1.1;
+        glass.tint = 0x00000000;
+        glass.tint_strength = 0.0;
+        glass.light_intensity = 0.0;
+        glass.edge_strength = 0.0;
+    }
+    let bar_draw = record::material(
+        &bar,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported bar")
+    .expect("visible bar");
+    let bar_frost = Arc::new(Frost::new(&rig.gpu, bar_draw.plan).expect("bar frost"));
+    let (bar_draws, bar_steps) = steps_with(&rig, &bar_draw, &bar_frost, true);
+    submit_and_wait(&rig, &mut frame, &bar_draws, &[bar_draw.glass], &bar_steps);
+    for x in 2..40 {
+        let above = at(x, 23);
+        let below = at(x, 24);
+        let jump = max_diff(above, below);
+        assert!(
+            jump <= 10,
+            "center-line seam on narrow square bar at x={x}: {above:?} -> {below:?} (jump {jump})"
+        );
+    }
 }

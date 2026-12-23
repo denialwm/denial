@@ -116,7 +116,7 @@ impl GpuTimingState {
     pub(super) fn load() -> Option<Self> {
         Some(Self {
             api: GpuTimerApi::load()?,
-            active: HashMap::new(),
+            active: HashMap::default(),
             pending: VecDeque::new(),
             abandoned_since_poll: 0,
         })

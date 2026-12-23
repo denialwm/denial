@@ -454,6 +454,41 @@ fn a_host_without_a_reader_asks_again_only_at_the_next_lock() {
 }
 
 #[test]
+fn deleted_prints_take_the_sensor_mark_away_until_a_reader_arms_again() {
+    let controller = controller(true);
+    publish_readiness(&controller.shared, true);
+    while controller.try_event().is_some() {}
+    let (started, starts) = mpsc::channel();
+    let (results, result) = mpsc::channel();
+    let shared = Arc::clone(&controller.shared);
+    let worker =
+        thread::spawn(move || run_worker(&shared, &mut ControlledBackend { started, result }));
+    *lock_unpoisoned(&controller.fingerprint_worker) = Some(worker);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    // A reader that fails keeps its mark: it is tried again.
+    results.send(Verification::Unavailable).unwrap();
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(lock_unpoisoned(&controller.shared.state).fingerprint_known);
+    results.send(Verification::NotEnrolled).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lock_unpoisoned(&controller.shared.state).fingerprint_known {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let mut last = None;
+    while let Some(event) = controller.try_event() {
+        last = Some(event.message);
+    }
+    assert_eq!(last.as_deref(), Some(""));
+    // fprintd is not asked again until the next lock.
+    assert!(starts.recv_timeout(Duration::from_secs(3)).is_err());
+    assert!(controller.locked());
+    publish_readiness(&controller.shared, true);
+    let event = controller.try_event().expect("a new print armed");
+    assert!(event.message.starts_with(r#"{"fingerprint":"#));
+}
+
+#[test]
 fn unavailable_backoff_is_bounded() {
     assert_eq!(unavailable_retry(1), Duration::ZERO);
     assert_eq!(unavailable_retry(2), Duration::from_secs(1));
@@ -522,6 +557,15 @@ impl MockManager {
     }
 }
 
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "net.reactivated.Fprint.Error")]
+enum MockError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    NoEnrolledPrints(String),
+    Internal(String),
+}
+
 struct MockDevice {
     status: Arc<Mutex<String>>,
     starts: Arc<AtomicUsize>,
@@ -530,9 +574,13 @@ struct MockDevice {
 }
 #[zbus::interface(name = "net.reactivated.Fprint.Device")]
 impl MockDevice {
-    fn list_enrolled_fingers(&self, username: &str) -> Vec<String> {
+    fn list_enrolled_fingers(&self, username: &str) -> Result<Vec<String>, MockError> {
         assert_eq!(username, "");
-        vec!["right-index-finger".into()]
+        match lock_unpoisoned(&self.status).as_str() {
+            "no-prints" => Err(MockError::NoEnrolledPrints("none".into())),
+            "list-error" => Err(MockError::Internal("test list failure".into())),
+            _ => Ok(vec!["right-index-finger".into()]),
+        }
     }
     fn claim(&self, username: &str) {
         assert_eq!(username, "");
@@ -646,6 +694,24 @@ fn private_bus_verification_and_cleanup() {
         }
         assert_eq!(stops.load(Ordering::SeqCst), index + 1);
         assert_eq!(releases.load(Ordering::SeqCst), index + 1);
+        client.close().unwrap();
+    }
+    // No enrolled print is an answer; a reader that cannot say is not.
+    for (signal, expected) in [
+        ("no-prints", Verification::NotEnrolled),
+        ("list-error", Verification::Unavailable),
+    ] {
+        *lock_unpoisoned(&status) = signal.into();
+        let client = Builder::session()
+            .unwrap()
+            .method_timeout(CALL_TIMEOUT)
+            .build()
+            .unwrap();
+        let changed = Wakeup::new().unwrap();
+        let (verification, device) =
+            verify_connection(&client, &|| {}, &|_| {}, &|| false, &changed).unwrap();
+        assert_eq!(verification, expected);
+        assert!(device.is_none());
         client.close().unwrap();
     }
     // The fprintd property is advisory: it must reach the UI callback,

@@ -29,7 +29,8 @@ use libloading::Library;
 use tracing::{info, warn};
 
 const CONTROL_STEP: f64 = 0.05;
-const MAX_AUDIO_LEVEL: f64 = 1.4;
+/// Full scale: the sliders end here, and more only clips in software.
+const MAX_AUDIO_LEVEL: f64 = 1.0;
 const DDC_COALESCE_WINDOW: Duration = Duration::from_millis(24);
 const COMMAND_QUEUE_CAPACITY: usize = 128;
 const EVENT_QUEUE_CAPACITY: usize = 64;

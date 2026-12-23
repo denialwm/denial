@@ -23,6 +23,11 @@
        draws[DRAW_RECORD.layers_first].params.z,                       \
        draws[DRAW_RECORD.layers_first + 1u].params.z,                  \
        draws[DRAW_RECORD.layers_first + 2u].params.z)
+#define WIN_LAYER_GRADES                                               \
+  vec4(draws[DRAW_RECORD.layers_first].params.y,                       \
+       draws[DRAW_RECORD.layers_first].params.x,                       \
+       draws[DRAW_RECORD.layers_first + 1u].params.x,                  \
+       draws[DRAW_RECORD.layers_first + 2u].params.x)
 #endif
 #elif !defined(WIN_PARAMS)
 #define WIN_PARAMS v_params
@@ -128,15 +133,10 @@ vec3 sampleLook(vec3 rgb) {
 }
 
 // Grades a client sample as GLES `SCANOUT_FRAGMENT_SHADER` does:
-// WIN_PARAMS.w == 0.0: ungraded passthrough.
-// WIN_PARAMS.w == -1.0: straight alpha only (no SSBO read).
-// WIN_PARAMS.w == -2.0: premultiplied app look only (no SSBO read).
-// WIN_PARAMS.w >= 1.0: full ColorGrade at color_grades[uint(WIN_PARAMS.w) - 1u].
-mediump vec4 graded(vec4 color) {
-  const float mode = WIN_PARAMS.w;
-  if (UNLESS_FEATURE(FEATURE_GRADE, mode == 0.0)) {
-    return color;
-  }
+// mode == -1.0: straight alpha only (no SSBO read).
+// mode == -2.0: premultiplied app look only (no SSBO read).
+// mode >= 1.0: full ColorGrade at color_grades[uint(mode) - 1u].
+mediump vec4 gradedAs(vec4 color, float mode) {
   const float alpha = color.a;
   if (mode < 0.0) {
     if (mode > -1.5) {
@@ -166,6 +166,15 @@ mediump vec4 graded(vec4 color) {
   }
   rgb *= alpha;
   return vec4(rgb, alpha);
+}
+
+// A client sample through the draw's own grade, WIN_PARAMS.w; 0.0: none.
+mediump vec4 graded(vec4 color) {
+  const float mode = WIN_PARAMS.w;
+  if (UNLESS_FEATURE(FEATURE_GRADE, mode == 0.0)) {
+    return color;
+  }
+  return gradedAs(color, mode);
 }
 
 // Local units per target pixel, from how the window's frame maps to the
@@ -236,40 +245,97 @@ bool inCoverage(vec2 uv) {
 // not have has no opacity; its binding holds a stand-in.
 layout(set = 1, binding = 3) uniform sampler2D layer_textures[3];
 
-// One layer where it covers: its buffer within its limits, times its
-// opacity; transparent elsewhere, as a quad of its own would leave it.
-mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, mediump float opacity) {
+// A 10-bit sample's luma and chroma, read as 16 bits with the ten at the
+// top, as RGB. `matrix` is twice 0 for BT.601, 1 for BT.709 or 2 for BT.2020,
+// plus one for full range (`device::Chroma`).
+vec3 planesToRgb(float luma, vec2 chroma, uint matrix) {
+  const vec3 code = vec3(luma, chroma) * (65535.0 / 64.0);
+  const vec3 ycc = (matrix & 1u) != 0u ? (code - vec3(0.0, 512.0, 512.0)) / 1023.0
+                                       : (code - vec3(64.0, 512.0, 512.0)) / vec3(876.0, 896.0, 896.0);
+  const uint encoding = matrix >> 1;
+  const vec2 k = encoding == 0u   ? vec2(0.299, 0.114)
+                 : encoding == 1u ? vec2(0.2126, 0.0722)
+                                  : vec2(0.2627, 0.0593);
+  const float r = ycc.x + 2.0 * (1.0 - k.x) * ycc.z;
+  const float b = ycc.x + 2.0 * (1.0 - k.y) * ycc.y;
+  return vec3(r, (ycc.x - k.x * r - k.y * b) / (1.0 - k.x - k.y), b);
+}
+
+// One layer where it covers: its buffer within its limits through its own
+// grade (0.0: none), times its opacity; transparent elsewhere, as a quad of
+// its own would leave it. With a `next_opacity` of -1.0 the next layer is its
+// chroma and `next_grade` their matrix.
+mediump vec4 layerColor(sampler2D image, vec2 uv, vec4 limits, vec4 coverage, mediump float opacity,
+                        float grade, sampler2D next, vec2 next_uv, vec4 next_limits,
+                        mediump float next_opacity, float next_grade) {
   if (opacity > 0.0 && all(greaterThanEqual(uv, coverage.xy)) &&
       all(lessThanEqual(uv, coverage.zw))) {
-    return textureLod(image, clamp(uv, limits.xy, limits.zw), 0.0) * opacity;
+    vec4 color = textureLod(image, clamp(uv, limits.xy, limits.zw), 0.0);
+    if (WHEN_FEATURE(FEATURE_LAYER_PLANES, next_opacity < 0.0)) {
+      const vec2 chroma = textureLod(next, clamp(next_uv, next_limits.xy, next_limits.zw), 0.0).rg;
+      color = vec4(planesToRgb(color.r, chroma, uint(next_grade)), 1.0);
+    }
+    if (WHEN_FEATURE(FEATURE_LAYER_GRADE, grade != 0.0)) {
+      return gradedAs(color, grade) * opacity;
+    }
+    // YCbCr converts to colors past black and white, which a layer above
+    // would blend with where a buffer of RGB holds none.
+    return clamp(color, 0.0, 1.0) * opacity;
   }
   return vec4(0.0);
 }
 
 // The window's layers over each other, premultiplied: what a merge of
-// them into one image would hold at these coordinates.
+// them into one image would hold at these coordinates. Front-to-back
+// compositing stops once an opaque upper layer (such as a browser's
+// WebRender subsurface) reaches full alpha, skipping texture fetches for
+// covered lower layers. Constant indices: a YCbCr layer samples through
+// its own binding's immutable sampler.
 mediump vec4 layeredClientAt(vec2 uv0, vec2 uv1, vec2 uv2, vec2 uv3) {
   const mediump vec4 opacities = WIN_LAYER_OPACITY;
-  mediump vec4 color = layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x);
-  mediump vec4 above = layerColor(layer_textures[0], uv1, WIN_LAYER_LIMITS(0),
-                                  WIN_LAYER_COVERAGE(0), opacities.y);
-  color = above + color * (1.0 - above.a);
-  above = layerColor(layer_textures[1], uv2, WIN_LAYER_LIMITS(1),
-                     WIN_LAYER_COVERAGE(1), opacities.z);
-  color = above + color * (1.0 - above.a);
-  above = layerColor(layer_textures[2], uv3, WIN_LAYER_LIMITS(2),
-                     WIN_LAYER_COVERAGE(2), opacities.w);
-  return above + color * (1.0 - above.a);
+  const vec4 grades = WIN_LAYER_GRADES;
+  const mediump float opaque_alpha = 1.0 - 1.0 / 1024.0;
+  mediump vec4 color = layerColor(layer_textures[2], uv3, WIN_LAYER_LIMITS(2),
+                                  WIN_LAYER_COVERAGE(2), opacities.w, grades.w,
+                                  layer_textures[2], uv3, WIN_LAYER_LIMITS(2), 0.0, 0.0);
+  if (color.a < opaque_alpha) {
+    mediump vec4 under = layerColor(layer_textures[1], uv2, WIN_LAYER_LIMITS(1),
+                                    WIN_LAYER_COVERAGE(1), opacities.z, grades.z,
+                                    layer_textures[2], uv3, WIN_LAYER_LIMITS(2), opacities.w,
+                                    grades.w);
+    color += under * (1.0 - color.a);
+  }
+  if (color.a < opaque_alpha) {
+    mediump vec4 under = layerColor(layer_textures[0], uv1, WIN_LAYER_LIMITS(0),
+                                    WIN_LAYER_COVERAGE(0), opacities.y, grades.y,
+                                    layer_textures[1], uv2, WIN_LAYER_LIMITS(1), opacities.z,
+                                    grades.z);
+    color += under * (1.0 - color.a);
+  }
+  if (color.a < opaque_alpha) {
+    mediump vec4 under =
+        layerColor(surface_texture, uv0, WIN_LIMITS, WIN_COVERAGE, opacities.x, grades.x,
+                   layer_textures[0], uv1, WIN_LAYER_LIMITS(0), opacities.y, grades.y);
+    color += under * (1.0 - color.a);
+  }
+  return color;
 }
 
 // The window's layers at this fragment, or their composite backing strip fill
-// when the fragment lies in the presentation's strip (`v_local`).
+// when the fragment lies in the presentation's strip (`v_local`). The layers
+// are sampled at one place in the program: every copy carries their grades.
 mediump vec4 layeredClient() {
+  vec2 uv0 = v_uv;
+  vec2 uv1 = v_layer_uv[0];
+  vec2 uv2 = v_layer_uv[1];
+  vec2 uv3 = v_layer_uv[2];
   if (WHEN_FEATURE(FEATURE_STRIP, inStrip(v_local))) {
-    return layeredClientAt(WIN_STRIP_TEXEL, WIN_LAYER_STRIP_TEXEL(0),
-                           WIN_LAYER_STRIP_TEXEL(1), WIN_LAYER_STRIP_TEXEL(2));
+    uv0 = WIN_STRIP_TEXEL;
+    uv1 = WIN_LAYER_STRIP_TEXEL(0);
+    uv2 = WIN_LAYER_STRIP_TEXEL(1);
+    uv3 = WIN_LAYER_STRIP_TEXEL(2);
   }
-  return layeredClientAt(v_uv, v_layer_uv[0], v_layer_uv[1], v_layer_uv[2]);
+  return layeredClientAt(uv0, uv1, uv2, uv3);
 }
 
 // The layers under the window's look and surface opacity.

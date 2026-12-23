@@ -306,9 +306,12 @@ pub(super) fn synchronize_wayland_cursor(
         let textures = runtime.sync_cursor_buffers(textures)?;
         frontend.recycle_cursor_buffer_updates(textures);
     }
-    if (frontend.clipboard_drag_needs_position() || !runtime.has_stagecraft_cursor())
-        && let Some((x, y)) = position
-    {
+    let drag_position = frontend.take_drag_position_update();
+    if let Some((x, y)) = drag_position.or_else(|| {
+        (frontend.clipboard_drag_needs_position() || !runtime.has_stagecraft_cursor())
+            .then_some(position)
+            .flatten()
+    }) {
         runtime.send_cursor_position(x, y)?;
     }
     runtime.update_cursor_scene(position)?;

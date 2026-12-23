@@ -26,9 +26,9 @@ use super::window_management::{
     ShellFrame, bound_geometry_size, clear_client_geometry_constraints,
     configure_shell_owned_geometry, configured_window_size,
     queue_client_window_placement_for_monitor, queue_local_flutter_window_placement,
-    queue_local_window_action, queue_window_placement_for_monitor, shell_content_geometry,
-    shell_frame_geometry, toggle_scrolling_layout_maximize, toggle_shell_fullscreen_window,
-    toggle_shell_maximize_window, transfer_shell_restore_between_outputs,
+    queue_local_window_action, queue_window_action_for_window, queue_window_placement_for_monitor,
+    shell_content_geometry, shell_frame_geometry, toggle_scrolling_layout_maximize,
+    toggle_shell_fullscreen_window, toggle_shell_maximize_window, transfer_restore_geometry,
 };
 use super::window_presentation::{AreaShare, ShellFullscreenExit, ShellWindowPresentation};
 use super::{WaylandFrontend, WindowGeometryAuthority};
@@ -215,7 +215,10 @@ impl WaylandFrontend {
         Placed::around(self.window_geometry_target(window), margins)
     }
 
-    fn window_shell_presentation(&self, window: &Window) -> Option<ShellWindowPresentation> {
+    pub(super) fn window_shell_presentation(
+        &self,
+        window: &Window,
+    ) -> Option<ShellWindowPresentation> {
         let root = self.window_root_surface(window)?;
         self.window_record_for_surface(&root.id())?
             .shell_presentation
@@ -532,18 +535,50 @@ fn queue_window_action_restore(state: &mut RuntimeState, window: &Window) {
     super::window_management::queue_window_action_for_window(state, window, WindowAction::Restore);
 }
 
-/// Maximizes a window, on another output when `content` names one. Maximize
-/// itself is the transition the shortcut uses.
+/// Keeps a saved free-place rectangle visible on the destination output's work
+/// area so restoring a window snapped from an edge or another monitor never
+/// leaves it off-screen or jumps back to the previous output.
+fn clamped_restore_geometry(
+    frontend: &WaylandFrontend,
+    window: &Window,
+    current: Rectangle<i32, Logical>,
+    destination: Rectangle<i32, Logical>,
+    normal_geometry: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let normal_geometry = bound_geometry_size(normal_geometry);
+    let Some(dest_entry) = frontend.output_for_geometry(destination) else {
+        return normal_geometry;
+    };
+    let dest_work_area =
+        frontend.maximize_work_area(Some(&dest_entry.output), dest_entry.logical_geometry);
+    let normal_margins = frontend.frame_at(window, dest_work_area, false);
+    let dest_content_bounds = shell_content_geometry(dest_work_area, normal_margins);
+    let transferred = match frontend.output_for_geometry(current) {
+        Some(source_entry) if source_entry.id != dest_entry.id => transfer_restore_geometry(
+            normal_geometry,
+            source_entry.logical_geometry,
+            dest_entry.logical_geometry,
+            dest_content_bounds,
+        ),
+        _ => super::clamp_window_geometry(normal_geometry, dest_content_bounds),
+    };
+    bound_geometry_size(transferred)
+}
+
+/// Maximizes a window, on another output when `content` names one. Managed
+/// layouts keep using `toggle_shell_maximize_window`; stacking windows apply
+/// the destination directly so cross-monitor maximize sends one configure.
 fn apply_maximized_place(
     state: &mut RuntimeState,
     window: &Window,
     content: Option<Rectangle<i32, Logical>>,
 ) {
-    let (presentation, scrolling, layout_maximized) = {
+    let (presentation, scrolling, layout_managed, layout_maximized) = {
         let frontend = state.frontend();
         (
             frontend.managed_window_presentation(window),
             frontend.window_is_scrolling_layout_managed(window),
+            frontend.window_is_layout_managed(window),
             frontend.window_is_layout_maximized(window),
         )
     };
@@ -553,30 +588,44 @@ fn apply_maximized_place(
         }
         return;
     }
-    if presentation.fullscreen || !presentation.maximized {
-        toggle_shell_maximize_window(state, window);
+    let Some(content) = content.filter(|_| !layout_managed) else {
+        if presentation.fullscreen || !presentation.maximized {
+            toggle_shell_maximize_window(state, window);
+        }
+        return;
+    };
+    if presentation.fullscreen {
+        toggle_shell_fullscreen_window(state, window, None);
     }
-    // The transition maximizes on the window's own output.
-    let Some(content) = content else {
+    let Some(root) = state.frontend().window_root_surface(window) else {
         return;
     };
-    let (current, root, layout_managed) = {
-        let frontend = state.frontend();
-        (
-            frontend.window_geometry_target(window),
-            frontend.window_root_surface(window),
-            frontend.window_is_layout_managed(window),
-        )
+    let (already_maximized, current) = {
+        let frontend = state.frontend_mut();
+        let current = frontend.window_geometry_target(window);
+        let surface_id = root.id();
+        let already_maximized = frontend.managed_window_presentation(window).maximized;
+        let previous = frontend.take_shell_presentation(&surface_id);
+        let normal_geometry = previous
+            .map(ShellWindowPresentation::normal_geometry)
+            .or_else(|| frontend.take_restore_geometry(&surface_id))
+            .unwrap_or_else(|| bound_geometry_size(current));
+        let normal_geometry =
+            clamped_restore_geometry(frontend, window, current, content, normal_geometry);
+        frontend.set_shell_presentation(
+            &surface_id,
+            ShellWindowPresentation::Maximized { normal_geometry },
+        );
+        (already_maximized, current)
     };
-    let Some(root) = root else {
-        return;
-    };
-    if current == content || layout_managed {
+    if current == content && already_maximized {
         return;
     }
-    transfer_shell_restore_between_outputs(state.frontend_mut(), &root, current, content);
     configure_shell_owned_geometry(state, window, content, WindowGeometryAuthority::Shell);
     state.frontend_mut().remember_window_placement(window);
+    if !already_maximized {
+        queue_window_action_for_window(state, window, WindowAction::Maximize);
+    }
     state.scene_sync.mark_dirty();
 }
 
@@ -600,13 +649,16 @@ fn apply_area_place(
     };
     let was_maximized = {
         let frontend = state.frontend_mut();
+        let current = frontend.window_geometry_target(window);
         let surface_id = root.id();
         let was_maximized = frontend.managed_window_presentation(window).maximized;
         let previous = frontend.take_shell_presentation(&surface_id);
         let normal_geometry = previous
             .map(ShellWindowPresentation::normal_geometry)
             .or_else(|| frontend.take_restore_geometry(&surface_id))
-            .unwrap_or_else(|| bound_geometry_size(frontend.window_geometry_target(window)));
+            .unwrap_or_else(|| bound_geometry_size(current));
+        let normal_geometry =
+            clamped_restore_geometry(frontend, window, current, content, normal_geometry);
         frontend.set_shell_presentation(
             &surface_id,
             ShellWindowPresentation::Area {
@@ -718,7 +770,11 @@ fn place_local_window(
                         Some(WindowAction::Maximize),
                     )
                 } else {
-                    (Some(Placed::framed(share.of(work_area), margins)), None)
+                    let target_margins = frontend.shell_frames_at(work_area).window(true);
+                    (
+                        Some(Placed::framed(share.of(work_area), target_margins)),
+                        None,
+                    )
                 }
             }
             WindowPlace::Fullscreen { monitor_id } => {
@@ -781,5 +837,39 @@ mod tests {
         assert_eq!(placed.frame, rect(0, 40, 960, 1040));
         assert_eq!(placed.content, rect(1, 72, 958, 1007));
         assert_eq!(Placed::around(placed.content, title_bar), placed);
+    }
+
+    #[test]
+    fn area_shares_partition_halves_quarters_and_maximize() {
+        let work_area = rect(1920, 40, 2560, 1400);
+
+        assert_eq!(
+            AreaShare::from_fractions(0.0, 0.0, 0.5, 1.0).of(work_area),
+            rect(1920, 40, 1280, 1400)
+        );
+        assert_eq!(
+            AreaShare::from_fractions(0.5, 0.0, 0.5, 1.0).of(work_area),
+            rect(3200, 40, 1280, 1400)
+        );
+        assert_eq!(
+            AreaShare::from_fractions(0.0, 0.0, 1.0, 1.0).of(work_area),
+            work_area
+        );
+        assert_eq!(
+            AreaShare::from_fractions(0.0, 0.0, 0.5, 0.5).of(work_area),
+            rect(1920, 40, 1280, 700)
+        );
+        assert_eq!(
+            AreaShare::from_fractions(0.5, 0.0, 0.5, 0.5).of(work_area),
+            rect(3200, 40, 1280, 700)
+        );
+        assert_eq!(
+            AreaShare::from_fractions(0.0, 0.5, 0.5, 0.5).of(work_area),
+            rect(1920, 740, 1280, 700)
+        );
+        assert_eq!(
+            AreaShare::from_fractions(0.5, 0.5, 0.5, 0.5).of(work_area),
+            rect(3200, 740, 1280, 700)
+        );
     }
 }

@@ -1,0 +1,149 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_quad : require
+precision highp float;
+precision highp int;
+// Subgroup-cooperative zero-apron box downsample (0 LDS, 0 barriers):
+// 256 invocations (64 quads) compute an 8x8 tile of output texels, matching
+// frost_downsample.comp's (width.div_ceil(8), height.div_ceil(8), 1) dispatch.
+// Each 2x2 quad of threads splits one output texel's tap box into four
+// contiguous quadrants (16 textureLods/thread for 8x8, 4 textureLods/thread
+// for 4x4), then reduces across the quad in registers via subgroupQuadSwap
+// Horizontal/Vertical before lane 0 writes dst.
+// Dispatched only when VK_SUBGROUP_FEATURE_QUAD_BIT is supported, strip is
+// absent, and taps.x/taps.y are even.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// Specialization constant 0: when != 0xffffffffu, locks pass.flags at pipeline
+// compile time so unused clamp/opaque branches are dead-code eliminated.
+layout(constant_id = 0) const uint kFrostFlags = 0xffffffffu;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D dst;
+
+layout(push_constant) uniform FrostDownsamplePass {
+  vec2 origin;
+  vec2 pixel_step;
+  vec2 tap_step;
+  uvec2 out_size;
+  uvec2 taps;
+  float inv_count;
+  uint flags;
+  vec4 uv_limits;
+  vec4 strip;
+  vec2 strip_texel;
+  uvec2 _pad2;
+}
+pass;
+
+void main() {
+  // Derive quad index and lane from `gl_LocalInvocationIndex` (always 0..255
+  // for local_size_x=256). Do not compute `gl_SubgroupID * gl_SubgroupSize`:
+  // drivers without VK_EXT_subgroup_size_control (such as Adreno/Turnip when
+  // compiling to wave64 with subgroupSize=128) can stride gl_SubgroupID by
+  // the actual wave size while reporting the larger gl_SubgroupSize, leaving
+  // half of the tile unwritten. Every power-of-two subgroup size >= 4 aligns
+  // 4-lane quads cleanly on `gl_LocalInvocationIndex >> 2u`.
+  const uint tid = gl_LocalInvocationIndex;
+  const uint quad_idx = tid >> 2u;
+  const uint lane = tid & 3u;
+  const uvec2 coord = gl_WorkGroupID.xy * 8u + uvec2(quad_idx & 7u, quad_idx >> 3u);
+
+  // Quad-uniform bounds check: all 4 lanes of a quad share `coord`.
+  if (coord.x >= pass.out_size.x || coord.y >= pass.out_size.y) {
+    return;
+  }
+
+  const uint flags = (kFrostFlags == 0xffffffffu) ? pass.flags : kFrostFlags;
+  const bool do_clamp = (flags & 1u) != 0u;
+  const bool do_opaque = (flags & 4u) != 0u;
+
+  const uint lane_x = lane & 1u;
+  const uint lane_y = lane >> 1u;
+  const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
+  const vec2 step = pass.tap_step;
+  const vec2 lo = pass.uv_limits.xy;
+  const vec2 hi = pass.uv_limits.zw;
+
+  mediump vec4 sum;
+  mediump float scale;
+
+  if (pass.taps.x == 8u && pass.taps.y == 8u) {
+    // 4x4 sub-box per lane (16 bilinear taps/thread instead of 64).
+    const vec2 sub_base = base + vec2(float(lane_x * 4u), float(lane_y * 4u)) * step;
+    vec4 xs = sub_base.x + step.x * vec4(0.0, 1.0, 2.0, 3.0);
+    vec4 ys = sub_base.y + step.y * vec4(0.0, 1.0, 2.0, 3.0);
+    if (do_clamp) {
+      xs = clamp(xs, vec4(lo.x), vec4(hi.x));
+      ys = clamp(ys, vec4(lo.y), vec4(hi.y));
+    }
+    const mediump vec4 r0 =
+        textureLod(source, vec2(xs.x, ys.x), 0.0) +
+        textureLod(source, vec2(xs.y, ys.x), 0.0) +
+        textureLod(source, vec2(xs.z, ys.x), 0.0) +
+        textureLod(source, vec2(xs.w, ys.x), 0.0);
+    const mediump vec4 r1 =
+        textureLod(source, vec2(xs.x, ys.y), 0.0) +
+        textureLod(source, vec2(xs.y, ys.y), 0.0) +
+        textureLod(source, vec2(xs.z, ys.y), 0.0) +
+        textureLod(source, vec2(xs.w, ys.y), 0.0);
+    const mediump vec4 r2 =
+        textureLod(source, vec2(xs.x, ys.z), 0.0) +
+        textureLod(source, vec2(xs.y, ys.z), 0.0) +
+        textureLod(source, vec2(xs.z, ys.z), 0.0) +
+        textureLod(source, vec2(xs.w, ys.z), 0.0);
+    const mediump vec4 r3 =
+        textureLod(source, vec2(xs.x, ys.w), 0.0) +
+        textureLod(source, vec2(xs.y, ys.w), 0.0) +
+        textureLod(source, vec2(xs.z, ys.w), 0.0) +
+        textureLod(source, vec2(xs.w, ys.w), 0.0);
+    sum = (r0 + r1) + (r2 + r3);
+    scale = 0.015625;
+  } else if (pass.taps.x == 4u && pass.taps.y == 4u) {
+    // 2x2 sub-box per lane (4 bilinear taps/thread instead of 16).
+    const vec2 sub_base = base + vec2(float(lane_x * 2u), float(lane_y * 2u)) * step;
+    vec2 xs = sub_base.x + step.x * vec2(0.0, 1.0);
+    vec2 ys = sub_base.y + step.y * vec2(0.0, 1.0);
+    if (do_clamp) {
+      xs = clamp(xs, lo.xx, hi.xx);
+      ys = clamp(ys, lo.yy, hi.yy);
+    }
+    sum = (textureLod(source, vec2(xs.x, ys.x), 0.0) +
+           textureLod(source, vec2(xs.y, ys.x), 0.0)) +
+          (textureLod(source, vec2(xs.x, ys.y), 0.0) +
+           textureLod(source, vec2(xs.y, ys.y), 0.0));
+    scale = 0.0625;
+  } else {
+    const uint half_x = pass.taps.x >> 1u;
+    const uint half_y = pass.taps.y >> 1u;
+    const vec2 sub_base = base + vec2(float(lane_x * half_x), float(lane_y * half_y)) * step;
+    sum = vec4(0.0);
+    for (uint iy = 0u; iy < half_y; ++iy) {
+      float v = sub_base.y + float(iy) * step.y;
+      if (do_clamp) {
+        v = clamp(v, lo.y, hi.y);
+      }
+      for (uint ix = 0u; ix < half_x; ++ix) {
+        float u = sub_base.x + float(ix) * step.x;
+        if (do_clamp) {
+          u = clamp(u, lo.x, hi.x);
+        }
+        sum += textureLod(source, vec2(u, v), 0.0);
+      }
+    }
+    scale = pass.inv_count;
+  }
+
+  // Register-only 2x2 quad reduction: zero shared memory, zero barriers.
+  sum += subgroupQuadSwapHorizontal(sum);
+  sum += subgroupQuadSwapVertical(sum);
+
+  if (lane == 0u) {
+    mediump vec4 out_color = sum * scale;
+    if (do_opaque) {
+      out_color.a = 1.0;
+    }
+    imageStore(dst, ivec2(coord), out_color);
+  }
+}

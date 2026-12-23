@@ -33,6 +33,7 @@ layout(location = 0) out mediump vec4 frag_color;
 #define DRAW draws[pass.draw]
 #define DRAW_RECORD DRAW
 
+#define GLASS_WINDOW_MASKED
 #include "window.glsl"
 #include "glass_shading.glsl"
 
@@ -63,7 +64,7 @@ void main() {
   mediump vec4 surface = windowSurface(v_uv, inner);
   if (material > 0.0 && inner > 0.0 &&
       (GLASS.alpha_threshold < 0.0 ||
-       (surface.a > 0.0 && float(surface.a) * inner > GLASS.alpha_threshold)) &&
+       (surface.a > 0.0 && float(surface.a) > GLASS.alpha_threshold)) &&
       surface.a < 1.0 - 1.0 / 1024.0) {
     // Fragment rows run top-down in memory, target pixels bottom-up.
     const vec2 target = vec2(gl_FragCoord.x, GLASS.target_height - gl_FragCoord.y);

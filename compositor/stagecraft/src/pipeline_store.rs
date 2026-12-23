@@ -25,7 +25,9 @@
 //! which Vulkan synchronizes internally (it is not created
 //! `EXTERNALLY_SYNCHRONIZED`), so both threads use it without a merge.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use super::fast_map::{FastHashMap as HashMap, FastHashSet as HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -33,7 +35,7 @@ use std::thread::JoinHandle;
 
 use ash::vk;
 
-use super::device::Program;
+use super::device::{Program, YcbcrKey};
 use super::record::FEATURES_ALL;
 
 type Result<T> = std::result::Result<T, String>;
@@ -197,6 +199,7 @@ pub(super) struct ComputeWarmup {
     pub(super) slot: Arc<Mutex<vk::Pipeline>>,
     pub(super) layout: vk::PipelineLayout,
     pub(super) module: vk::ShaderModule,
+    pub(super) specialization_flags: Option<u32>,
     pub(super) label: &'static str,
 }
 
@@ -288,19 +291,22 @@ struct Queue {
     stop: bool,
 }
 
-/// One saved pipeline: the layout follows from the program.
+/// One saved pipeline: the layout follows from the program and the
+/// conversion it samples a YCbCr client through, if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Entry {
     pub(super) program: Program,
     pub(super) format: vk::Format,
     pub(super) features: u32,
+    pub(super) conversion: Option<YcbcrKey>,
 }
 
 /// The list of pipelines this GPU drew with, beside the pipeline cache.
 struct UsedList {
     path: PathBuf,
-    /// The shared and bindless layouts: pipelines on a YCbCr conversion's
-    /// layout are not saved, the conversion is made again per video.
+    /// The shared and bindless layouts. With `Shared::conversions`, those
+    /// whose pipelines are saved; a layout made for one mix of video layers
+    /// is not.
     layouts: [vk::PipelineLayout; 2],
     /// The list as the last session left it.
     previous: Vec<Entry>,
@@ -323,6 +329,8 @@ struct Shared {
     cache: CacheFlushState,
     /// On-disk location for persisting `VkPipelineCache`.
     cache_path: Option<PathBuf>,
+    /// The layout of each YCbCr conversion made on this device.
+    conversions: Mutex<Vec<(vk::PipelineLayout, YcbcrKey)>>,
     list: Option<UsedList>,
 }
 
@@ -353,6 +361,7 @@ impl PipelineStore {
                 wake: Condvar::new(),
                 cache: CacheFlushState::new(),
                 cache_path: None,
+                conversions: Mutex::default(),
                 list: None,
             }),
             builder: None,
@@ -361,9 +370,16 @@ impl PipelineStore {
         }
     }
 
+    /// `layout` samples through the YCbCr conversion `key`: the list names
+    /// its pipelines by it.
+    pub(super) fn note_conversion(&self, layout: vk::PipelineLayout, key: YcbcrKey) {
+        lock(&self.shared.conversions).push((layout, key));
+    }
+
     /// Starts the compile thread with what the list at `list_path` names
     /// that `usable` accepts (its target format can be drawn to), plus the
     /// compute pipelines to precompile ahead of first glass/sample frames.
+    /// The conversions noted before this are those its pipelines may use.
     pub(super) fn start(
         &mut self,
         builder: Builder,
@@ -389,7 +405,8 @@ impl PipelineStore {
         let previous = list
             .as_ref()
             .map_or(&[][..], |list| list.previous.as_slice());
-        queue.backlog = build_backlog(previous, layouts, compute_warmups);
+        let conversions = std::mem::take(&mut *lock(&self.shared.conversions));
+        queue.backlog = build_backlog(previous, layouts, &conversions, compute_warmups);
         let backlog = queue.backlog.len();
         let shared = Arc::new(Shared {
             slots: Mutex::default(),
@@ -398,6 +415,7 @@ impl PipelineStore {
             wake: Condvar::new(),
             cache: CacheFlushState::new(),
             cache_path,
+            conversions: Mutex::new(conversions),
             list,
         });
         let worker = {
@@ -612,30 +630,40 @@ impl PipelineStore {
 /// Orders startup precompilation: unspecialized graphics pipelines first
 /// (fallback targets), then the compute pipelines (frost blur and backdrop
 /// sampling), then specialized graphics pipelines from earlier sessions.
+/// Leaves out what samples through a conversion not among `conversions`.
 fn build_backlog(
     previous: &[Entry],
     layouts: [vk::PipelineLayout; 2],
+    conversions: &[(vk::PipelineLayout, YcbcrKey)],
     compute_warmups: Vec<ComputeWarmup>,
 ) -> VecDeque<BacklogItem> {
-    let key = |entry: Entry| PipelineKey {
-        program: entry.program,
-        format: entry.format,
-        layout: layouts[usize::from(entry.program.is_bindless())],
-        features: entry.features,
+    let key = |entry: &Entry| {
+        let layout = match entry.conversion {
+            None => layouts[usize::from(entry.program.is_bindless())],
+            Some(key) => conversions.iter().find(|(_, own)| *own == key)?.0,
+        };
+        Some(PipelineKey {
+            program: entry.program,
+            format: entry.format,
+            layout,
+            features: entry.features,
+        })
     };
     let mut backlog = VecDeque::with_capacity(previous.len() + compute_warmups.len());
     backlog.extend(
         previous
             .iter()
             .filter(|entry| entry.features == FEATURES_ALL)
-            .map(|&entry| BacklogItem::Graphics(key(entry))),
+            .filter_map(key)
+            .map(BacklogItem::Graphics),
     );
     backlog.extend(compute_warmups.into_iter().map(BacklogItem::Compute));
     backlog.extend(
         previous
             .iter()
             .filter(|entry| entry.features != FEATURES_ALL)
-            .map(|&entry| BacklogItem::Graphics(key(entry))),
+            .filter_map(key)
+            .map(BacklogItem::Graphics),
     );
     backlog
 }
@@ -746,6 +774,7 @@ fn compile_thread(shared: &Shared, builder: &Builder) {
                         &task.slot,
                         task.layout,
                         task.module,
+                        task.specialization_flags,
                         task.label,
                     )
                 }))
@@ -830,17 +859,23 @@ fn save_list(shared: &Shared) {
     };
     let mut entries = Vec::new();
     {
+        let conversions = lock(&shared.conversions);
         let mut slots = lock(&shared.slots);
         for key in &slots.listed {
             let failed = slots
                 .map
                 .get(key)
                 .is_none_or(|slot| matches!(slot.state, State::Failed));
-            if !failed && list.layouts.contains(&key.layout) {
+            let conversion = conversions
+                .iter()
+                .find(|(layout, _)| *layout == key.layout)
+                .map(|&(_, conversion)| conversion);
+            if !failed && (conversion.is_some() || list.layouts.contains(&key.layout)) {
                 entries.push(Entry {
                     program: key.program,
                     format: key.format,
                     features: key.features,
+                    conversion,
                 });
             }
         }
@@ -875,13 +910,70 @@ fn save_list(shared: &Shared) {
     text.push('\n');
     for entry in &entries {
         text.push_str(&format!(
-            "{} {} {:#x}\n",
+            "{} {} {:#x}",
             entry.program.name(),
             entry.format.as_raw(),
             entry.features
         ));
+        if let Some(conversion) = &entry.conversion {
+            text.push(' ');
+            text.push_str(&conversion_name(conversion));
+        }
+        text.push('\n');
     }
     super::device::write_cache_file(&list.path, text.as_bytes());
+}
+
+/// A conversion as the list writes it: format, matrix, range, swapped
+/// chroma, chroma sites and filter, by their Vulkan values.
+fn conversion_name(key: &YcbcrKey) -> String {
+    format!(
+        "{}.{}.{}.{}.{}.{}.{}",
+        key.format.as_raw(),
+        key.model.as_raw(),
+        key.range.as_raw(),
+        u8::from(key.swapped),
+        key.x_offset.as_raw(),
+        key.y_offset.as_raw(),
+        key.filter.as_raw(),
+    )
+}
+
+/// The conversion `conversion_name` wrote; None when a value is not one
+/// Stagecraft makes.
+fn parse_conversion(text: &str) -> Option<YcbcrKey> {
+    let mut values = text.split('.').map(|value| value.parse::<i32>().ok());
+    let mut next = |known: &[i32]| values.next()?.filter(|value| known.contains(value));
+    let key = YcbcrKey {
+        format: vk::Format::from_raw(next(&[
+            vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw(),
+            vk::Format::G8_B8R8_2PLANE_422_UNORM.as_raw(),
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.as_raw(),
+            vk::Format::G8_B8_R8_3PLANE_420_UNORM.as_raw(),
+        ])?),
+        model: vk::SamplerYcbcrModelConversion::from_raw(next(&[
+            vk::SamplerYcbcrModelConversion::YCBCR_601.as_raw(),
+            vk::SamplerYcbcrModelConversion::YCBCR_709.as_raw(),
+            vk::SamplerYcbcrModelConversion::YCBCR_2020.as_raw(),
+        ])?),
+        range: vk::SamplerYcbcrRange::from_raw(next(&[0, 1])?),
+        swapped: next(&[0, 1])? == 1,
+        x_offset: vk::ChromaLocation::from_raw(next(&[0, 1])?),
+        y_offset: vk::ChromaLocation::from_raw(next(&[0, 1])?),
+        filter: vk::Filter::from_raw(next(&[0, 1])?),
+    };
+    values.next().is_none().then_some(key)
+}
+
+/// The conversions the list at `path` samples through, first use first.
+pub(super) fn listed_conversions(path: &std::path::Path) -> Vec<YcbcrKey> {
+    let mut keys = Vec::new();
+    for key in read_list(path).iter().filter_map(|entry| entry.conversion) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 enum ReadListOutcome {
@@ -915,10 +1007,19 @@ fn parse_list(text: &str) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for line in lines {
         let mut fields = line.split_ascii_whitespace();
-        let (Some(name), Some(format), Some(features), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(name), Some(format), Some(features), conversion, None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
+        };
+        let conversion = match conversion.map(parse_conversion) {
+            None => None,
+            Some(Some(conversion)) => Some(conversion),
+            Some(None) => continue,
         };
         let Some(program) = Program::ALL.into_iter().find(|p| p.name() == name) else {
             continue;
@@ -941,6 +1042,7 @@ fn parse_list(text: &str) -> Vec<Entry> {
             program,
             format: vk::Format::from_raw(format),
             features,
+            conversion,
         };
         if !entries.contains(&entry) && entries.len() < LIST_MAX {
             entries.push(entry);
@@ -952,6 +1054,33 @@ fn parse_list(text: &str) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video_conversion() -> YcbcrKey {
+        YcbcrKey {
+            format: vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            model: vk::SamplerYcbcrModelConversion::YCBCR_2020,
+            range: vk::SamplerYcbcrRange::ITU_NARROW,
+            swapped: false,
+            x_offset: vk::ChromaLocation::COSITED_EVEN,
+            y_offset: vk::ChromaLocation::MIDPOINT,
+            filter: vk::Filter::LINEAR,
+        }
+    }
+
+    #[test]
+    fn a_listed_conversion_reads_as_it_was_written() {
+        let key = video_conversion();
+        assert_eq!(parse_conversion(&conversion_name(&key)), Some(key));
+        // An RGB format, an unknown matrix, a value too few and one too many.
+        for text in [
+            "44.4.1.0.0.1.1",
+            "1000156003.9.1.0.0.1.1",
+            "1000156003.4.1.0.0.1",
+            "1000156003.4.1.0.0.1.1.0",
+        ] {
+            assert_eq!(parse_conversion(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn the_list_reads_what_it_wrote_and_skips_the_rest() {
@@ -979,6 +1108,7 @@ mod tests {
             program,
             format: vk::Format::from_raw(format),
             features,
+            conversion: None,
         };
         assert_eq!(
             entries,
@@ -997,8 +1127,9 @@ mod tests {
     }
 
     /// This session's pipelines come first, in the order they were first
-    /// drawn with, then the last list's others; one that could not be
-    /// built and one on a YCbCr conversion's layout are left out.
+    /// drawn with, then the last list's others, with the YCbCr conversion
+    /// they sample through; one that could not be built and one on a layout
+    /// the list has no name for are left out.
     #[test]
     fn the_list_saves_this_session_first() {
         use ash::vk::Handle;
@@ -1008,11 +1139,14 @@ mod tests {
         ));
         let shared = vk::PipelineLayout::from_raw(1);
         let conversion = vk::PipelineLayout::from_raw(2);
+        let mixed = vk::PipelineLayout::from_raw(3);
+        let video = video_conversion();
         let format = vk::Format::B8G8R8A8_UNORM;
         let entry = |program, features| Entry {
             program,
             format,
             features,
+            conversion: None,
         };
         let key = |program, features, layout| PipelineKey {
             program,
@@ -1027,6 +1161,7 @@ mod tests {
             wake: Condvar::new(),
             cache: CacheFlushState::new(),
             cache_path: None,
+            conversions: Mutex::new(vec![(conversion, video)]),
             list: Some(UsedList {
                 path: path.clone(),
                 layouts: [shared, vk::PipelineLayout::null()],
@@ -1043,6 +1178,7 @@ mod tests {
                 (key(Program::Compose, 0x5, shared), ready),
                 (key(Program::Glass, FEATURES_ALL, shared), ready),
                 (key(Program::Compose, FEATURES_ALL, conversion), ready),
+                (key(Program::Compose, FEATURES_ALL, mixed), ready),
                 (key(Program::Glass, 0x200, shared), State::Failed),
             ] {
                 slots.map.insert(
@@ -1063,6 +1199,10 @@ mod tests {
             [
                 entry(Program::Compose, 0x5),
                 entry(Program::Glass, FEATURES_ALL),
+                Entry {
+                    conversion: Some(video),
+                    ..entry(Program::Compose, FEATURES_ALL)
+                },
                 entry(Program::Shape, FEATURES_ALL),
             ]
         );
@@ -1083,6 +1223,7 @@ mod tests {
             program,
             format,
             features,
+            conversion: None,
         };
         let key = |program, features| PipelineKey {
             program,
@@ -1110,6 +1251,7 @@ mod tests {
             wake: Condvar::new(),
             cache: CacheFlushState::new(),
             cache_path: None,
+            conversions: Mutex::default(),
             list: Some(UsedList {
                 path: path.clone(),
                 layouts: [shared, vk::PipelineLayout::null()],
@@ -1149,6 +1291,7 @@ mod tests {
             wake: Condvar::new(),
             cache: CacheFlushState::new(),
             cache_path: None,
+            conversions: Mutex::default(),
             list: Some(UsedList {
                 path: path.clone(),
                 layouts: [shared, vk::PipelineLayout::null()],
@@ -1254,16 +1397,26 @@ mod tests {
                 program: Program::Compose,
                 format,
                 features: 0x5,
+                conversion: None,
             },
             Entry {
                 program: Program::Glass,
                 format,
                 features: FEATURES_ALL,
+                conversion: None,
             },
             Entry {
                 program: Program::Glass,
                 format,
                 features: 0x200,
+                conversion: None,
+            },
+            // Its conversion was not made on this device.
+            Entry {
+                program: Program::Glass,
+                format,
+                features: FEATURES_ALL,
+                conversion: Some(video_conversion()),
             },
         ];
         let warmups = vec![
@@ -1271,16 +1424,18 @@ mod tests {
                 slot: Arc::new(Mutex::new(vk::Pipeline::null())),
                 layout: vk::PipelineLayout::from_raw(10),
                 module: vk::ShaderModule::from_raw(11),
+                specialization_flags: Some(0),
                 label: "frost compute pipeline",
             },
             ComputeWarmup {
                 slot: Arc::new(Mutex::new(vk::Pipeline::null())),
                 layout: vk::PipelineLayout::from_raw(12),
                 module: vk::ShaderModule::from_raw(13),
+                specialization_flags: None,
                 label: "backdrop sample pipeline",
             },
         ];
-        let backlog = build_backlog(&previous, [shared, bindless], warmups);
+        let backlog = build_backlog(&previous, [shared, bindless], &[], warmups);
         let labels: Vec<&str> = backlog
             .iter()
             .map(|item| match item {

@@ -1,12 +1,17 @@
 //! Linux-only `polling` for Denial: the part of the polling 3.11 API that
-//! calloop 0.14 uses, on epoll.
+//! calloop 0.14 and async-io 2.6 use, backed by raw Linux `io_uring` with
+//! automatic fallback to `epoll_pwait2` / `epoll_wait`.
 //!
-//! Upstream re-arms a timerfd and a one-shot notifier around every wait,
-//! costing four system calls beside the wait itself (`timerfd_settime`, two
-//! `epoll_ctl`, a `read`). Here a wait is one `epoll_pwait2`, which takes a
-//! nanosecond timeout, and the level-triggered eventfd notifier is read only
-//! when it fired. Kernels without `epoll_pwait2` (before 5.11) fall back to
-//! `epoll_pwait` with the timeout rounded up to whole milliseconds.
+//! In the default `io_uring` backend, `add`/`modify`/`delete` operations are
+//! batched in userspace and submitted directly through the mmap'd Submission
+//! Queue (SQ) ring in the single `io_uring_enter` call performed by `wait()`,
+//! eliminating `epoll_ctl` syscalls completely. The backend can be selected
+//! explicitly via `DENIAL_POLLER_BACKEND=epoll|io_uring`.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+mod io_uring;
 
 use std::fmt;
 use std::io;
@@ -15,11 +20,25 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use io_uring::IoUringPoller;
+
 /// Reserved for the notifier; sources may not use it.
 const NOTIFY_KEY: usize = usize::MAX;
 
-const READ_FLAGS: u32 = (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLPRI) as u32;
-const WRITE_FLAGS: u32 = (libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR) as u32;
+pub(crate) const READ_FLAGS: u32 =
+    (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLPRI) as u32;
+pub(crate) const WRITE_FLAGS: u32 = (libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR) as u32;
+
+/// Selects which kernel backend [`Poller::new_with_backend`] initializes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollerBackend {
+    /// Try `io_uring` first and fall back to `epoll` if unavailable.
+    Auto,
+    /// Require the `io_uring` backend (return an error if unavailable).
+    IoUring,
+    /// Use the `epoll_pwait2` / `epoll_wait` backend.
+    Epoll,
+}
 
 /// Interest in, or readiness of, the source registered under `key`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +122,7 @@ impl<T: AsFd> AsSource for T {}
 
 /// Ready events filled in by [`Poller::wait`].
 pub struct Events {
-    list: Vec<libc::epoll_event>,
+    pub(crate) list: Vec<libc::epoll_event>,
 }
 
 impl Events {
@@ -158,8 +177,171 @@ impl fmt::Debug for Events {
     }
 }
 
-/// An epoll instance with a notifier that wakes its waiter.
+enum BackendImpl {
+    IoUring(Box<IoUringPoller>),
+    Epoll(EpollPoller),
+}
+
+/// An I/O poller backed by `io_uring` or `epoll`, with a notifier that wakes its waiter.
 pub struct Poller {
+    backend: BackendImpl,
+}
+
+impl Poller {
+    pub fn new() -> io::Result<Poller> {
+        let choice = match std::env::var("DENIAL_POLLER_BACKEND") {
+            Ok(val) if val.eq_ignore_ascii_case("epoll") => PollerBackend::Epoll,
+            Ok(val) if val.eq_ignore_ascii_case("io_uring") => PollerBackend::Auto,
+            _ => PollerBackend::Auto,
+        };
+        Poller::new_with_backend(choice)
+    }
+
+    pub fn new_with_backend(backend: PollerBackend) -> io::Result<Poller> {
+        match backend {
+            PollerBackend::Epoll => Ok(Poller {
+                backend: BackendImpl::Epoll(EpollPoller::new()?),
+            }),
+            PollerBackend::IoUring => Ok(Poller {
+                backend: BackendImpl::IoUring(Box::new(IoUringPoller::new()?)),
+            }),
+            PollerBackend::Auto => match IoUringPoller::new() {
+                Ok(uring) => Ok(Poller {
+                    backend: BackendImpl::IoUring(Box::new(uring)),
+                }),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EINVAL)
+                    ) =>
+                {
+                    Ok(Poller {
+                        backend: BackendImpl::Epoll(EpollPoller::new()?),
+                    })
+                }
+                Err(err) => Err(err),
+            },
+        }
+    }
+
+    /// Name of the active kernel backend (`"io_uring"` or `"epoll"`).
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            BackendImpl::IoUring(_) => "io_uring",
+            BackendImpl::Epoll(_) => "epoll",
+        }
+    }
+
+    pub fn supports_level(&self) -> bool {
+        true
+    }
+
+    pub fn supports_edge(&self) -> bool {
+        true
+    }
+
+    /// Adds a source in one-shot mode.
+    ///
+    /// # Safety
+    ///
+    /// The source must be deleted before it is closed.
+    pub unsafe fn add(&self, source: impl AsRawSource, interest: Event) -> io::Result<()> {
+        // SAFETY: Caller guarantees `source` stays open until deleted.
+        unsafe { self.add_with_mode(source, interest, PollMode::Oneshot) }
+    }
+
+    /// Adds a source with the given [`PollMode`].
+    ///
+    /// # Safety
+    ///
+    /// The source must be deleted before it is closed.
+    pub unsafe fn add_with_mode(
+        &self,
+        source: impl AsRawSource,
+        interest: Event,
+        mode: PollMode,
+    ) -> io::Result<()> {
+        match &self.backend {
+            BackendImpl::IoUring(uring) => uring.add_with_mode(source.raw(), interest, mode),
+            BackendImpl::Epoll(epoll) => epoll.add_with_mode(source.raw(), interest, mode),
+        }
+    }
+
+    pub fn modify(&self, source: impl AsSource, interest: Event) -> io::Result<()> {
+        self.modify_with_mode(source, interest, PollMode::Oneshot)
+    }
+
+    pub fn modify_with_mode(
+        &self,
+        source: impl AsSource,
+        interest: Event,
+        mode: PollMode,
+    ) -> io::Result<()> {
+        match &self.backend {
+            BackendImpl::IoUring(uring) => {
+                uring.modify_with_mode(source.as_fd().as_raw_fd(), interest, mode)
+            }
+            BackendImpl::Epoll(epoll) => {
+                epoll.modify_with_mode(source.as_fd().as_raw_fd(), interest, mode)
+            }
+        }
+    }
+
+    pub fn delete(&self, source: impl AsSource) -> io::Result<()> {
+        match &self.backend {
+            BackendImpl::IoUring(uring) => uring.delete(source.as_fd().as_raw_fd()),
+            BackendImpl::Epoll(epoll) => epoll.delete(source.as_fd().as_raw_fd()),
+        }
+    }
+
+    /// Replaces `events` with the ready sources, waiting up to `timeout`
+    /// (forever when `None`) or until [`Poller::notify`]. Returns the number
+    /// of events. As upstream, a concurrent second waiter returns at once
+    /// with no events.
+    pub fn wait(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<usize> {
+        match &self.backend {
+            BackendImpl::IoUring(uring) => uring.wait(events, timeout),
+            BackendImpl::Epoll(epoll) => epoll.wait(events, timeout),
+        }
+    }
+
+    /// Wakes the current or next [`Poller::wait`].
+    pub fn notify(&self) -> io::Result<()> {
+        match &self.backend {
+            BackendImpl::IoUring(uring) => uring.notify(),
+            BackendImpl::Epoll(epoll) => epoll.notify(),
+        }
+    }
+}
+
+impl AsRawFd for Poller {
+    fn as_raw_fd(&self) -> RawFd {
+        match &self.backend {
+            BackendImpl::IoUring(uring) => uring.as_raw_fd(),
+            BackendImpl::Epoll(epoll) => epoll.epoll.as_raw_fd(),
+        }
+    }
+}
+
+impl AsFd for Poller {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match &self.backend {
+            BackendImpl::IoUring(uring) => uring.as_fd(),
+            BackendImpl::Epoll(epoll) => epoll.epoll.as_fd(),
+        }
+    }
+}
+
+impl fmt::Debug for Poller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Poller")
+            .field("backend", &self.backend_name())
+            .field("fd", &self.as_raw_fd())
+            .finish_non_exhaustive()
+    }
+}
+
+struct EpollPoller {
     epoll: OwnedFd,
     notifier: OwnedFd,
     notified: AtomicBool,
@@ -167,11 +349,13 @@ pub struct Poller {
     pwait2: bool,
 }
 
-impl Poller {
-    pub fn new() -> io::Result<Poller> {
+impl EpollPoller {
+    fn new() -> io::Result<EpollPoller> {
+        // SAFETY: `epoll_create1` with `EPOLL_CLOEXEC` creates a new epoll fd or returns -1.
         let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
+        // SAFETY: `eventfd` with valid flags creates a new eventfd or returns -1.
         let notifier = owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
-        let mut poller = Poller {
+        let mut poller = EpollPoller {
             epoll,
             notifier,
             notified: AtomicBool::new(false),
@@ -195,67 +379,29 @@ impl Poller {
         Ok(poller)
     }
 
-    pub fn supports_level(&self) -> bool {
-        true
-    }
-
-    pub fn supports_edge(&self) -> bool {
-        true
-    }
-
-    /// Adds a source in one-shot mode.
-    ///
-    /// # Safety
-    ///
-    /// The source must be deleted before it is closed.
-    pub unsafe fn add(&self, source: impl AsRawSource, interest: Event) -> io::Result<()> {
-        unsafe { self.add_with_mode(source, interest, PollMode::Oneshot) }
-    }
-
-    /// # Safety
-    ///
-    /// The source must be deleted before it is closed.
-    pub unsafe fn add_with_mode(
-        &self,
-        source: impl AsRawSource,
-        interest: Event,
-        mode: PollMode,
-    ) -> io::Result<()> {
+    fn add_with_mode(&self, fd: RawFd, interest: Event, mode: PollMode) -> io::Result<()> {
         self.ctl(
             libc::EPOLL_CTL_ADD,
-            source.raw(),
+            fd,
             source_key(interest)?,
             interest_flags(interest, mode),
         )
     }
 
-    pub fn modify(&self, source: impl AsSource, interest: Event) -> io::Result<()> {
-        self.modify_with_mode(source, interest, PollMode::Oneshot)
-    }
-
-    pub fn modify_with_mode(
-        &self,
-        source: impl AsSource,
-        interest: Event,
-        mode: PollMode,
-    ) -> io::Result<()> {
+    fn modify_with_mode(&self, fd: RawFd, interest: Event, mode: PollMode) -> io::Result<()> {
         self.ctl(
             libc::EPOLL_CTL_MOD,
-            source.as_fd().as_raw_fd(),
+            fd,
             source_key(interest)?,
             interest_flags(interest, mode),
         )
     }
 
-    pub fn delete(&self, source: impl AsSource) -> io::Result<()> {
-        self.ctl(libc::EPOLL_CTL_DEL, source.as_fd().as_raw_fd(), 0, 0)
+    fn delete(&self, fd: RawFd) -> io::Result<()> {
+        self.ctl(libc::EPOLL_CTL_DEL, fd, 0, 0)
     }
 
-    /// Replaces `events` with the ready sources, waiting up to `timeout`
-    /// (forever when `None`) or until [`Poller::notify`]. Returns the number
-    /// of events. As upstream, a concurrent second waiter returns at once
-    /// with no events.
-    pub fn wait(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<usize> {
+    fn wait(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<usize> {
         if self.waiting.swap(true, Ordering::Acquire) {
             events.clear();
             return Ok(0);
@@ -265,8 +411,7 @@ impl Poller {
         result
     }
 
-    /// Wakes the current or next [`Poller::wait`].
-    pub fn notify(&self) -> io::Result<()> {
+    fn notify(&self) -> io::Result<()> {
         if self
             .notified
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -274,20 +419,23 @@ impl Poller {
         {
             let count = 1u64;
             // Fails only when the counter is saturated, which wakes the waiter too.
+            // SAFETY: `self.notifier` is a valid non-blocking eventfd and `count` is an 8-byte u64.
             unsafe { libc::write(self.notifier.as_raw_fd(), (&raw const count).cast(), 8) };
         }
         Ok(())
     }
 
     fn wait_exclusive(&self, events: &mut Events, timeout: Option<Duration>) -> io::Result<usize> {
-        let start = timeout.filter(|t| !t.is_zero()).map(|_| Instant::now());
+        // Lazily sample `Instant::now()` only if `EINTR` actually interrupts the wait.
+        let mut start: Option<Instant> = None;
         let mut remaining = timeout;
         loop {
             match self.epoll_wait(&mut events.list, remaining) {
                 Ok(()) => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                    if let (Some(timeout), Some(start)) = (timeout, start) {
-                        remaining = Some(timeout.saturating_sub(start.elapsed()));
+                    if let Some(total) = timeout.filter(|t| !t.is_zero()) {
+                        let s = *start.get_or_insert_with(Instant::now);
+                        remaining = Some(total.saturating_sub(s.elapsed()));
                     }
                 }
                 Err(error) => return Err(error),
@@ -300,6 +448,7 @@ impl Poller {
         {
             let mut count = 0u64;
             // A notify racing this read is covered by this wait returning.
+            // SAFETY: `self.notifier` is a valid non-blocking eventfd and `count` is an 8-byte u64.
             unsafe { libc::read(self.notifier.as_raw_fd(), (&raw mut count).cast(), 8) };
             self.notified.store(false, Ordering::SeqCst);
         }
@@ -315,11 +464,14 @@ impl Poller {
         let capacity = list.capacity().min(libc::c_int::MAX as usize) as libc::c_long;
         let ready = if self.pwait2 {
             let timespec = timeout.map(|t| {
+                // SAFETY: `libc::timespec` is a plain C struct where all-zero bytes are valid.
                 let mut timespec: libc::timespec = unsafe { std::mem::zeroed() };
                 timespec.tv_sec = t.as_secs().min(libc::time_t::MAX as u64) as libc::time_t;
                 timespec.tv_nsec = t.subsec_nanos() as _;
                 timespec
             });
+            // SAFETY: `list` has room for `capacity` elements, `self.epoll` is valid, and
+            // `timespec` lives across the syscall.
             unsafe {
                 libc::syscall(
                     libc::SYS_epoll_pwait2,
@@ -339,6 +491,7 @@ impl Poller {
                     .div_ceil(1_000_000)
                     .min(libc::c_int::MAX as u128) as libc::c_int
             });
+            // SAFETY: `list` has room for `capacity` elements and `self.epoll` is valid.
             unsafe {
                 libc::epoll_wait(
                     self.epoll.as_raw_fd(),
@@ -352,6 +505,7 @@ impl Poller {
         if ready < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: Kernel initialized exactly `ready` elements (`0 <= ready <= capacity`).
         unsafe { list.set_len(ready as usize) };
         Ok(())
     }
@@ -361,6 +515,7 @@ impl Poller {
             events: flags,
             u64: key as u64,
         };
+        // SAFETY: `self.epoll` is a valid epoll fd and `&mut event` is a valid epoll_event.
         if unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), op, fd, &mut event) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -368,36 +523,15 @@ impl Poller {
     }
 }
 
-impl AsRawFd for Poller {
-    fn as_raw_fd(&self) -> RawFd {
-        self.epoll.as_raw_fd()
-    }
-}
-
-impl AsFd for Poller {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.epoll.as_fd()
-    }
-}
-
-impl fmt::Debug for Poller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Poller")
-            .field("epoll", &self.epoll)
-            .field("notifier", &self.notifier)
-            .field("pwait2", &self.pwait2)
-            .finish_non_exhaustive()
-    }
-}
-
-fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
+pub(crate) fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly created file descriptor owned by the caller.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn source_key(interest: Event) -> io::Result<usize> {
+pub(crate) fn source_key(interest: Event) -> io::Result<usize> {
     if interest.key == NOTIFY_KEY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -423,25 +557,40 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    const BACKENDS: [PollerBackend; 2] = [PollerBackend::Epoll, PollerBackend::IoUring];
+
     fn pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [0; 2];
-        assert_eq!(
-            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
-            0
-        );
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(rc, 0);
+        // SAFETY: Both descriptors were freshly created by `pipe2`.
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
     }
 
+    fn eventfd() -> OwnedFd {
+        // SAFETY: `eventfd` returns a new fd or -1.
+        owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) }).unwrap()
+    }
+
+    fn signal_eventfd(fd: &OwnedFd) {
+        let val = 1u64;
+        // SAFETY: `fd` is a valid eventfd and `val` is an 8-byte u64.
+        let n = unsafe { libc::write(fd.as_raw_fd(), (&raw const val).cast(), 8) };
+        assert_eq!(n, 8);
+    }
+
     fn put(fd: &OwnedFd) {
-        assert_eq!(
-            unsafe { libc::write(fd.as_raw_fd(), [1u8].as_ptr().cast(), 1) },
-            1
-        );
+        // SAFETY: `fd` is a valid pipe write end.
+        let n = unsafe { libc::write(fd.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        assert_eq!(n, 1);
     }
 
     fn take(fd: &OwnedFd) {
         let mut byte = [0u8; 64];
-        assert!(unsafe { libc::read(fd.as_raw_fd(), byte.as_mut_ptr().cast(), 64) } > 0);
+        // SAFETY: `fd` is a valid pipe read end and `byte` is 64 writable bytes.
+        let n = unsafe { libc::read(fd.as_raw_fd(), byte.as_mut_ptr().cast(), 64) };
+        assert!(n > 0);
     }
 
     fn ready(poller: &Poller) -> Vec<Event> {
@@ -451,59 +600,74 @@ mod tests {
     }
 
     #[test]
+    fn default_poller_uses_io_uring_on_supported_kernel() {
+        let poller = Poller::new_with_backend(PollerBackend::Auto).unwrap();
+        assert_eq!(poller.backend_name(), "io_uring");
+    }
+
+    #[test]
     fn notify_wakes_one_wait_and_rearms() {
-        let poller = Poller::new().unwrap();
-        let mut events = Events::new();
-        for _ in 0..3 {
-            poller.notify().unwrap();
-            poller.notify().unwrap();
-            assert_eq!(poller.wait(&mut events, None).unwrap(), 0);
-            assert!(events.is_empty());
-            // Drained: the next wait times out.
-            let start = Instant::now();
-            assert_eq!(
-                poller
-                    .wait(&mut events, Some(Duration::from_millis(5)))
-                    .unwrap(),
-                0
-            );
-            assert!(start.elapsed() >= Duration::from_millis(5));
+        for backend in BACKENDS {
+            let poller = Poller::new_with_backend(backend).unwrap();
+            let mut events = Events::new();
+            for _ in 0..3 {
+                poller.notify().unwrap();
+                poller.notify().unwrap();
+                assert_eq!(poller.wait(&mut events, None).unwrap(), 0);
+                assert!(events.is_empty());
+                // Drained: the next wait times out.
+                let start = Instant::now();
+                assert_eq!(
+                    poller
+                        .wait(&mut events, Some(Duration::from_millis(5)))
+                        .unwrap(),
+                    0
+                );
+                assert!(start.elapsed() >= Duration::from_millis(5));
+            }
         }
     }
 
     #[test]
     fn notify_from_another_thread_wakes_a_blocking_wait() {
-        let poller = Arc::new(Poller::new().unwrap());
-        let notifier = Arc::clone(&poller);
-        let thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            notifier.notify().unwrap();
-        });
-        let mut events = Events::new();
-        assert_eq!(
-            poller
-                .wait(&mut events, Some(Duration::from_secs(10)))
-                .unwrap(),
-            0
-        );
-        thread.join().unwrap();
+        for backend in BACKENDS {
+            let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
+            let notifier = Arc::clone(&poller);
+            let thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                notifier.notify().unwrap();
+            });
+            let mut events = Events::new();
+            assert_eq!(
+                poller
+                    .wait(&mut events, Some(Duration::from_secs(10)))
+                    .unwrap(),
+                0
+            );
+            thread.join().unwrap();
+        }
     }
 
     #[test]
     fn timeout_is_never_early() {
-        let poller = Poller::new().unwrap();
-        let mut events = Events::new();
-        for micros in [100, 1500, 2300] {
-            let timeout = Duration::from_micros(micros);
-            let start = Instant::now();
-            poller.wait(&mut events, Some(timeout)).unwrap();
-            assert!(start.elapsed() >= timeout);
+        for backend in BACKENDS {
+            let poller = Poller::new_with_backend(backend).unwrap();
+            let mut events = Events::new();
+            for micros in [100, 1500, 2300] {
+                let timeout = Duration::from_micros(micros);
+                let start = Instant::now();
+                poller.wait(&mut events, Some(timeout)).unwrap();
+                assert!(
+                    start.elapsed() >= timeout,
+                    "backend={backend:?} micros={micros}"
+                );
+            }
         }
     }
 
     #[test]
     fn epoll_pwait_fallback_rounds_up() {
-        let mut poller = Poller::new().unwrap();
+        let mut poller = EpollPoller::new().unwrap();
         assert!(poller.pwait2, "kernel without epoll_pwait2");
         poller.pwait2 = false;
         let mut events = Events::new();
@@ -518,73 +682,305 @@ mod tests {
 
     #[test]
     fn modes_report_as_epoll_does() {
-        let poller = Poller::new().unwrap();
-        let (level_read, level_write) = pipe();
-        let (once_read, once_write) = pipe();
-        let (edge_read, edge_write) = pipe();
-        unsafe {
+        for backend in BACKENDS {
+            let poller = Poller::new_with_backend(backend).unwrap();
+            let (level_read, level_write) = pipe();
+            let (once_read, once_write) = pipe();
+            let (edge_read, edge_write) = pipe();
+            let (edge_once_read, edge_once_write) = pipe();
+            // SAFETY: All pipes remain open until deleted below.
+            unsafe {
+                poller
+                    .add_with_mode(&level_read, Event::readable(1), PollMode::Level)
+                    .unwrap();
+                poller
+                    .add_with_mode(&once_read, Event::readable(2), PollMode::Oneshot)
+                    .unwrap();
+                poller
+                    .add_with_mode(&edge_read, Event::readable(3), PollMode::Edge)
+                    .unwrap();
+                poller
+                    .add_with_mode(&edge_once_read, Event::readable(4), PollMode::EdgeOneshot)
+                    .unwrap();
+            }
+            assert!(ready(&poller).is_empty(), "backend={backend:?}");
+            for fd in [&level_write, &once_write, &edge_write, &edge_once_write] {
+                put(fd);
+            }
+            let mut keys: Vec<_> = ready(&poller)
+                .iter()
+                .map(|e| (e.key, e.readable, e.writable))
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                [
+                    (1, true, false),
+                    (2, true, false),
+                    (3, true, false),
+                    (4, true, false),
+                ],
+                "backend={backend:?}"
+            );
+            // Unread data: level repeats, one-shot & edge-oneshot are disarmed, edge waits for new data.
+            assert_eq!(ready(&poller), [Event::readable(1)], "backend={backend:?}");
+            poller.modify(&once_read, Event::readable(2)).unwrap();
             poller
-                .add_with_mode(&level_read, Event::readable(1), PollMode::Level)
+                .modify_with_mode(&edge_once_read, Event::readable(4), PollMode::EdgeOneshot)
                 .unwrap();
-            poller
-                .add_with_mode(&once_read, Event::readable(2), PollMode::Oneshot)
-                .unwrap();
-            poller
-                .add_with_mode(&edge_read, Event::readable(3), PollMode::Edge)
-                .unwrap();
+            put(&edge_write);
+            let mut keys: Vec<_> = ready(&poller).iter().map(|e| e.key).collect();
+            keys.sort();
+            assert_eq!(keys, [1, 2, 3, 4], "backend={backend:?}");
+            take(&level_read);
+            poller.delete(&once_read).unwrap();
+            poller.delete(&edge_read).unwrap();
+            poller.delete(&edge_once_read).unwrap();
+            assert!(ready(&poller).is_empty(), "backend={backend:?}");
+            poller.delete(&level_read).unwrap();
         }
-        assert!(ready(&poller).is_empty());
-        for fd in [&level_write, &once_write, &edge_write] {
-            put(fd);
-        }
-        let mut keys: Vec<_> = ready(&poller)
-            .iter()
-            .map(|e| (e.key, e.readable, e.writable))
-            .collect();
-        keys.sort();
-        assert_eq!(keys, [(1, true, false), (2, true, false), (3, true, false)]);
-        // Unread data: level repeats, one-shot is disarmed, edge waits for new data.
-        assert_eq!(ready(&poller), [Event::readable(1)]);
-        poller.modify(&once_read, Event::readable(2)).unwrap();
-        put(&edge_write);
-        let mut keys: Vec<_> = ready(&poller).iter().map(|e| e.key).collect();
-        keys.sort();
-        assert_eq!(keys, [1, 2, 3]);
-        take(&level_read);
-        poller.delete(&once_read).unwrap();
-        assert!(ready(&poller).is_empty());
     }
 
     #[test]
     fn writable_and_hangup() {
-        let poller = Poller::new().unwrap();
-        let (read, write) = pipe();
-        unsafe {
+        for backend in BACKENDS {
+            let poller = Poller::new_with_backend(backend).unwrap();
+            let (read, write) = pipe();
+            // SAFETY: `write` stays open until deleted below.
+            unsafe {
+                poller
+                    .add_with_mode(&write, Event::all(7), PollMode::Level)
+                    .unwrap();
+            }
+            assert_eq!(
+                ready(&poller),
+                [Event::new(7, false, true)],
+                "backend={backend:?}"
+            );
             poller
-                .add_with_mode(&write, Event::all(7), PollMode::Level)
+                .modify_with_mode(&write, Event::none(7), PollMode::Level)
                 .unwrap();
+            assert!(ready(&poller).is_empty(), "backend={backend:?}");
+            poller.delete(&write).unwrap();
+            // SAFETY: `read` stays open until end of test (deleted below).
+            unsafe {
+                poller
+                    .add_with_mode(&read, Event::readable(8), PollMode::Level)
+                    .unwrap();
+            }
+            drop(write);
+            // As upstream, a hangup reads as both readable and writable.
+            assert_eq!(ready(&poller), [Event::all(8)], "backend={backend:?}");
+            poller.delete(&read).unwrap();
         }
-        assert_eq!(ready(&poller), [Event::new(7, false, true)]);
-        poller
-            .modify_with_mode(&write, Event::none(7), PollMode::Level)
-            .unwrap();
-        assert!(ready(&poller).is_empty());
-        poller.delete(&write).unwrap();
-        unsafe {
-            poller
-                .add_with_mode(&read, Event::readable(8), PollMode::Level)
-                .unwrap();
-        }
-        drop(write);
-        // As upstream, a hangup reads as both readable and writable.
-        assert_eq!(ready(&poller), [Event::all(8)]);
     }
 
     #[test]
     fn notifier_key_is_reserved() {
-        let poller = Poller::new().unwrap();
-        let (read, _write) = pipe();
-        let error = unsafe { poller.add(&read, Event::readable(NOTIFY_KEY)) }.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        for backend in BACKENDS {
+            let poller = Poller::new_with_backend(backend).unwrap();
+            let (read, _write) = pipe();
+            // SAFETY: `read` stays open across the call (which fails immediately).
+            let error = unsafe { poller.add(&read, Event::readable(NOTIFY_KEY)) }.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn rapid_1000_fds_add_signal_delete_close_and_fd_reuse() {
+        for backend in BACKENDS {
+            let poller = Poller::new_with_backend(backend).unwrap();
+            let mut events = Events::new();
+            // Repeatedly create, add, signal, wait, delete, and close 1000 transient
+            // eventfds, forcing heavy fd number recycling in the kernel.
+            for i in 0..1000usize {
+                let fd = eventfd();
+                // SAFETY: `fd` is deleted before being dropped.
+                unsafe {
+                    poller
+                        .add_with_mode(&fd, Event::readable(i), PollMode::Level)
+                        .unwrap();
+                }
+                if i % 3 == 0 {
+                    // Delete before wait (never even submitted in io_uring) and drop immediately.
+                    poller.delete(&fd).unwrap();
+                    drop(fd);
+                    continue;
+                }
+                if i % 3 == 1 {
+                    // Arm via wait(0), then delete while still armed in kernel, close, and recycle fd!
+                    assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+                    signal_eventfd(&fd);
+                    poller.delete(&fd).unwrap();
+                    drop(fd);
+                    // Immediately open a fresh eventfd (typically reuses the exact same fd number)
+                    // and verify no stale event for key `i` is ever reported.
+                    let fresh = eventfd();
+                    // SAFETY: `fresh` is deleted before being dropped.
+                    unsafe {
+                        poller
+                            .add_with_mode(&fresh, Event::readable(10_000 + i), PollMode::Level)
+                            .unwrap();
+                    }
+                    assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+                    signal_eventfd(&fresh);
+                    assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 1);
+                    assert_eq!(
+                        events.iter().collect::<Vec<_>>(),
+                        [Event::readable(10_000 + i)]
+                    );
+                    poller.delete(&fresh).unwrap();
+                    drop(fresh);
+                    continue;
+                }
+                signal_eventfd(&fd);
+                assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 1);
+                assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(i)]);
+                poller.delete(&fd).unwrap();
+                drop(fd);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_exceeding_sq_capacity_delivers_all_events() {
+        for backend in BACKENDS {
+            let poller = Poller::new_with_backend(backend).unwrap();
+            let count = 400usize; // Exceeds SQ_ENTRIES (256) in a single wait().
+            let fds: Vec<OwnedFd> = (0..count).map(|_| eventfd()).collect();
+            for (i, fd) in fds.iter().enumerate() {
+                signal_eventfd(fd);
+                // SAFETY: `fds` stay open until deleted at the end of this test.
+                unsafe {
+                    poller
+                        .add_with_mode(fd, Event::readable(i), PollMode::Oneshot)
+                        .unwrap();
+                }
+            }
+            let mut events = Events::with_capacity(NonZeroUsize::new(64).unwrap());
+            let mut seen = vec![false; count];
+            let mut total = 0usize;
+            while total < count {
+                let n = poller
+                    .wait(&mut events, Some(Duration::from_millis(50)))
+                    .unwrap();
+                assert!(n > 0, "backend={backend:?} stalled at {total}/{count}");
+                for ev in events.iter() {
+                    assert!(!seen[ev.key], "duplicate key {}", ev.key);
+                    seen[ev.key] = true;
+                    total += 1;
+                }
+            }
+            assert_eq!(total, count);
+            for fd in &fds {
+                poller.delete(fd).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cross_thread_add_wakes_blocking_wait() {
+        for backend in BACKENDS {
+            let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
+            let (read, write) = pipe();
+            put(&write);
+
+            let p2 = Arc::clone(&poller);
+            let read_raw = read.as_raw_fd();
+            let adder = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                // SAFETY: `read` outlives the thread and is deleted below.
+                unsafe {
+                    p2.add_with_mode(read_raw, Event::readable(42), PollMode::Oneshot)
+                        .unwrap();
+                }
+            });
+
+            let mut events = Events::new();
+            let n = poller
+                .wait(&mut events, Some(Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(n, 1, "backend={backend:?}");
+            assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(42)]);
+            adder.join().unwrap();
+            poller.delete(&read).unwrap();
+        }
+    }
+
+    #[test]
+    fn multi_thread_waiter_migration_works() {
+        // Simulates async-io's pattern where different threads sequentially call `wait()`.
+        for backend in BACKENDS {
+            let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
+            let fd = eventfd();
+            // SAFETY: `fd` stays open until deleted at the end of this test.
+            unsafe {
+                poller
+                    .add_with_mode(&fd, Event::readable(99), PollMode::Level)
+                    .unwrap();
+            }
+            let mut events = Events::new();
+            assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+
+            signal_eventfd(&fd);
+            let p2 = Arc::clone(&poller);
+            let handle = std::thread::spawn(move || {
+                let mut ev = Events::new();
+                let n = p2.wait(&mut ev, Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(n, 1);
+                ev.iter().collect::<Vec<_>>()
+            });
+            let got = handle.join().unwrap();
+            assert_eq!(got, [Event::readable(99)]);
+
+            // Wait again on original thread after migration.
+            assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 1);
+            assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(99)]);
+            poller.delete(&fd).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_registration_outlives_the_thread_that_waited() {
+        // async-io waits on whichever thread is idle. The kernel cancels the
+        // polls a thread submitted when that thread ends, as each closed D-Bus
+        // connection's does; the other sources must keep waking the poller.
+        for backend in BACKENDS {
+            for mode in [PollMode::Oneshot, PollMode::Level, PollMode::Edge] {
+                let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
+                let fd = eventfd();
+                let mut events = Events::new();
+                // This thread owns the ring first, so the next one shares it.
+                assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+                // SAFETY: `fd` stays open until deleted at the end of this test.
+                unsafe {
+                    poller
+                        .add_with_mode(&fd, Event::readable(7), mode)
+                        .unwrap();
+                }
+                let waiter = Arc::clone(&poller);
+                std::thread::spawn(move || {
+                    let mut events = Events::new();
+                    assert_eq!(waiter.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+                })
+                .join()
+                .unwrap();
+                // The cancellation arrives a moment after the thread is gone.
+                assert_eq!(
+                    poller
+                        .wait(&mut events, Some(Duration::from_millis(50)))
+                        .unwrap(),
+                    0
+                );
+
+                signal_eventfd(&fd);
+                let n = poller
+                    .wait(&mut events, Some(Duration::from_secs(2)))
+                    .unwrap();
+                assert_eq!(n, 1, "backend={backend:?} mode={mode:?}");
+                assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(7)]);
+                poller.delete(&fd).unwrap();
+            }
+        }
     }
 }

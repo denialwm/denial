@@ -1272,27 +1272,28 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     // This is compositor-owned geometry. Mirror it exactly, including
     // intentional off-screen popup animation, rather than applying another
     // Flutter-side placement policy.
+    final nextMonitorId = metadataIsNew ? event.monitorId : placement.monitorId;
+    final clearsMaximized =
+        metadataIsNew &&
+        (_windowLayout != DesktopWindowLayout.scrolling ||
+            _localFlutterWindowIds.contains(objectId));
+    final nextMaximized = clearsMaximized ? false : placement.maximized;
     final frame = geometryIsNew
         ? _initialFrame(
             event.contentRect,
             serverSideDecorated: placement.serverSideDecorated,
             clientTitleBar: placement.clientTitleBar,
-            maximized: placement.maximized,
+            maximized: nextMaximized,
             serverFrameWhileMaximized: placement.serverFrameWhileMaximized,
-            monitorId: metadataIsNew ? event.monitorId : placement.monitorId,
+            monitorId: nextMonitorId,
           )
         : placement.frame;
     final updated = placement.copyWith(
       frame: frame,
-      monitorId: metadataIsNew ? event.monitorId : placement.monitorId,
+      monitorId: nextMonitorId,
       workspaceId: metadataIsNew ? event.workspaceId : placement.workspaceId,
       minimized: metadataIsNew ? false : placement.minimized,
-      maximized:
-          metadataIsNew &&
-              (_windowLayout != DesktopWindowLayout.scrolling ||
-                  _localFlutterWindowIds.contains(objectId))
-          ? false
-          : placement.maximized,
+      maximized: nextMaximized,
       fullscreen: metadataIsNew ? false : placement.fullscreen,
       dragging: dragging,
       resizing: resizing,
@@ -1301,10 +1302,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
                 ? event.phase != DenialWindowPlacementPhase.end
                 : placement.layoutPreviewing
           : placement.layoutPreviewing,
-      clearRestoreFrame:
-          metadataIsNew &&
-          (_windowLayout != DesktopWindowLayout.scrolling ||
-              _localFlutterWindowIds.contains(objectId)),
+      clearRestoreFrame: clearsMaximized,
       clearFullscreenRestoreFrame: metadataIsNew,
     );
     if (geometryIsNew) {
@@ -1326,6 +1324,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     DenialWindow window,
     DenialWindowAction action, {
     required Rect maximizeBounds,
+    int? maximizeMonitorId,
     required Rect fullscreenBounds,
   }) {
     if (!window.isLocalFlutter) {
@@ -1336,13 +1335,21 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
       case DenialWindowAction.minimize:
         _minimize(objectId);
       case DenialWindowAction.maximize:
-        _maximize(objectId, bounds: maximizeBounds);
+        _maximize(
+          objectId,
+          bounds: maximizeBounds,
+          monitorId: maximizeMonitorId,
+        );
       case DenialWindowAction.fullscreen:
         _fullscreen(objectId, bounds: fullscreenBounds);
       case DenialWindowAction.restore:
         _restore(objectId);
       case DenialWindowAction.toggleMaximize:
-        _toggleMaximized(objectId, bounds: maximizeBounds);
+        _toggleMaximized(
+          objectId,
+          bounds: maximizeBounds,
+          monitorId: maximizeMonitorId,
+        );
       case DenialWindowAction.toggleFullscreen:
         final placement = state.placements[objectId];
         if (placement?.fullscreen ?? false) {
@@ -1370,7 +1377,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     );
   }
 
-  void _maximize(int objectId, {Rect? bounds}) {
+  void _maximize(int objectId, {Rect? bounds, int? monitorId}) {
     if (state.overviewActive) {
       return;
     }
@@ -1378,7 +1385,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     if (placement == null || placement.maximized || placement.fullscreen) {
       return;
     }
-    _toggleMaximized(objectId, bounds: bounds);
+    _toggleMaximized(objectId, bounds: bounds, monitorId: monitorId);
   }
 
   void _restore(int objectId) {
@@ -1414,7 +1421,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     );
   }
 
-  void _toggleMaximized(int objectId, {Rect? bounds}) {
+  void _toggleMaximized(int objectId, {Rect? bounds, int? monitorId}) {
     if (state.overviewActive) {
       return;
     }
@@ -1426,16 +1433,18 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     if (placement.fullscreen) {
       final canvas = Offset.zero & state.viewSize;
       final requestedBounds = bounds?.intersect(canvas);
+      final targetMonitorId = monitorId ?? placement.monitorId;
       final maximizedFrame = placement.maximized
           ? placement.fullscreenRestoreFrame ?? placement.frame
           : requestedBounds == null || requestedBounds.isEmpty
-          ? _maximizedFrame(placement.monitorId, state.viewSize)
+          ? _maximizedFrame(targetMonitorId, state.viewSize)
           : requestedBounds;
       final normalFrame = placement.maximized
           ? placement.restoreFrame ?? maximizedFrame
           : placement.fullscreenRestoreFrame ?? placement.frame;
       final maximized = placement.copyWith(
         frame: maximizedFrame,
+        monitorId: targetMonitorId,
         maximized: true,
         minimized: false,
         fullscreen: false,
@@ -1460,11 +1469,13 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     } else {
       final canvas = Offset.zero & state.viewSize;
       final requestedBounds = bounds?.intersect(canvas);
+      final targetMonitorId = monitorId ?? placement.monitorId;
       final maximizedFrame = requestedBounds == null || requestedBounds.isEmpty
-          ? _maximizedFrame(placement.monitorId, state.viewSize)
+          ? _maximizedFrame(targetMonitorId, state.viewSize)
           : requestedBounds;
       final maximized = placement.copyWith(
         frame: maximizedFrame,
+        monitorId: targetMonitorId,
         maximized: true,
         minimized: false,
         dragging: false,

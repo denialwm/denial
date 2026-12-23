@@ -15,17 +15,17 @@
     "flutter_version": "3.50.3",
     "flutter_revision": "493b58a7f990b9f69491a0116208c713946ece77",
     "engine_artifact_revision": "95122026668d749d712dbdb069255e7385e5029f",
-    "engine_content_hash": "acd44e723f7df8c4e277619215236a2a2b67eb03",
+    "engine_content_hash": "b17b461bc87c28699cd6a643b632dba6df01b448",
     "dart_version": "3.14.3",
     "dart_revision": "a1c36d80a694895d4174b7229251261d7d524d2d",
     "skia_revision": "0e5d8d1be81b22f5529a41cf4810dd89b63527ba",
     "flutter_repository": "https://github.com/denialwm/flutter.git",
-    "flutter_fork_revision": "166b273c3001a6a4debfdb305c083b7a1e9a0732",
+    "flutter_fork_revision": "622d73da5f8b0e548fcc28b2e2a79ca3e86ccd8c",
     "skia_repository": "https://skia.googlesource.com/skia.git"
   },
   "source_lock": {
     "path": "prebuilt/flutter-engine/SOURCE_LOCK.json",
-    "sha256": "051000c727ce2dd8efa002e521716a40af7ace6ebee0b91ce9b3dc28c70b6abe"
+    "sha256": "c7a9b3822d1d037c8d23bc72eb1a03607d7187ffb1d350ac682c88edd3d829d5"
   },
   "abi": {
     "official_embedder_header_sha256": "e0a9fa7b06957842c18e874ff9da293d6a6f181bf8c8b9c8a7608b12ca4e4596",
@@ -33,9 +33,9 @@
     "generated_rust_bindings_sha256": "8449e81a53e91ac337f11ba5932a15be0bda4006acd57f4984582b252d75a379"
   },
   "artifacts": {
-    "gn_args_sha256": "aa8c58cf503206baa3dfd62f17d4ef7c41b8ada6c3ab1cc52cc65f45e7c5c468",
-    "libflutter_engine_sha256": "e708c7d0ff61ef2e8463bc9bfcebe30697fe2342bc50583fe47551b5930cea14",
-    "libflutter_engine_build_id": "b046512801c8abf6071a2b2ea2803b9644bec1d7",
+    "gn_args_sha256": "03da7aac3ec209a82f54a819a3e98e1bb0f5a51c83d6899428d54c84affd70ba",
+    "libflutter_engine_sha256": "8b96fb9da1a8f6f0fda64c2e4453f5ecc49721a6e5bed7931697797bf679f249",
+    "libflutter_engine_build_id": "0eca995ff42ed27bae3ec6bc5cd6567bea7fa601",
     "icudtl_sha256": "325a86063d26334c2eabe1743cea073b612540fbf3d8fc2ef0b5708e3763a8c7"
   },
   "assurances": {

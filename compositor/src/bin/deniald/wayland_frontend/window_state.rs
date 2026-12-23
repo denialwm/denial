@@ -1383,13 +1383,17 @@ impl WaylandFrontend {
 
     /// The workspace a placement reports. A window placed before it is first
     /// published (a restored location, a window placed beside its app's
-    /// other window) has none yet; it will join the visible workspace of its
-    /// output, so the placement says that, not workspace 1.
+    /// other window) or moving onto another output joins that output's visible
+    /// workspace immediately, matching `reconcile_workspace_assignment`.
     fn placement_workspace(&self, window_id: u64, output: OutputId) -> i64 {
-        i64::from(self.workspace_location(window_id).map_or_else(
-            || self.active_workspace(output),
-            |location| location.workspace,
-        ))
+        i64::from(
+            self.workspace_location(window_id)
+                .filter(|location| location.output == output)
+                .map_or_else(
+                    || self.active_workspace(output),
+                    |location| location.workspace,
+                ),
+        )
     }
 
     pub(super) fn window_placement(

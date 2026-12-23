@@ -5,7 +5,11 @@
 //! atomic raster batches, and the buffer-state machine that prevents Flutter
 //! from rendering into a buffer still being scanned out.
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+
+use denial_stagecraft::fast_map::{
+    FastHashMap as HashMap, FastHashSet as HashSet, map_with_capacity, set_with_capacity,
+};
 use std::error::Error;
 use std::ffi::{CStr, OsString, c_char, c_void};
 use std::hash::Hash;
@@ -486,7 +490,7 @@ impl WindowCloseTextureLeases {
 }
 
 fn window_texture_map(windows: &[wire::WindowDescription]) -> HashMap<u64, Vec<i64>> {
-    let mut textures = HashMap::with_capacity(windows.len());
+    let mut textures = map_with_capacity(windows.len());
     for window in windows
         .iter()
         .filter(|window| !window.content_kind.is_layer_shell())

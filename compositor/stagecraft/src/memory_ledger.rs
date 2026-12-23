@@ -5,16 +5,17 @@
 //! processes and the driver's own memory per object type. For the composer's
 //! log marks.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
 use ash::vk;
 
+use super::fast_map::FastHashMap;
+
 pub(super) struct MemoryLedger {
     /// Heaps that are device-local, by index.
     device_local: Vec<bool>,
-    live: Mutex<HashMap<u64, Entry>>,
+    live: Mutex<FastHashMap<u64, Entry>>,
 }
 
 struct Entry {
@@ -32,7 +33,7 @@ impl MemoryLedger {
             .collect();
         Self {
             device_local,
-            live: Mutex::new(HashMap::new()),
+            live: Mutex::new(FastHashMap::default()),
         }
     }
 

@@ -117,11 +117,14 @@ impl PlaneBuffer {
 
     /// Same format, layout, size and placement: what `TEST_ONLY` judges.
     pub fn same_shape(&self, other: &Self) -> bool {
+        self.same_kind(other) && self.source == other.source && self.target == other.target
+    }
+
+    /// Same format, layout, size and conversion, wherever it is shown.
+    fn same_kind(&self, other: &Self) -> bool {
         self.dmabuf.format() == other.dmabuf.format()
             && (self.dmabuf.width(), self.dmabuf.height())
                 == (other.dmabuf.width(), other.dmabuf.height())
-            && self.source == other.source
-            && self.target == other.target
             && self.ycbcr == other.ycbcr
     }
 
@@ -200,6 +203,14 @@ pub enum Cover {
         /// Target pixels (Stagecraft bottom-up coordinates) of the cover's
         /// backing strip, when the client uses a content-inset strip.
         strip: Option<[i32; 4]>,
+        /// When the primary plane scans out one layer of a layered client
+        /// (`Client::Merged`), that layer's index in `merged.layers`; `None`
+        /// for single-surface clients.
+        cover_layer: Option<usize>,
+        /// True when the cover window draws over a backdrop material (such as
+        /// a frosted glass browser address bar above an opaque WebRender page);
+        /// the transparent overlay draws steps `0..=cover` scissored to `strip`.
+        cover_over_material: bool,
         /// When `Some((split_step, underlay_key))`, this cover is the output's
         /// dedicated static underlay buffer holding `staged.steps[0..split_step]`
         /// rather than a Wayland client buffer.
@@ -235,6 +246,12 @@ pub struct Direct {
     pub transparent: bool,
     /// The cover's draw.
     pub(crate) cover: u32,
+    /// When the primary plane scans out one layer of a layered client
+    /// (`Client::Merged`), that layer's index in `merged.layers`.
+    pub(crate) cover_layer: Option<usize>,
+    /// True when `cover` is a `Step::Material` window draw over a backdrop
+    /// material; the transparent overlay draws `0..=cover` scissored to `strip`.
+    pub(crate) cover_over_material: bool,
     /// What the overlay holds (`overlay_key`); None when what lies above
     /// cannot be followed, and the overlay is drawn every frame.
     pub key: Option<u64>,
@@ -324,6 +341,8 @@ impl Cover {
             overlay,
             overlay_extra,
             strip,
+            cover_layer,
+            cover_over_material,
             underlay,
             glass,
             reads,
@@ -338,6 +357,9 @@ impl Cover {
             return None;
         }
         if underlay.is_some() && (!transparent || !allow_overlay || overlay.is_none() || strip.is_some()) {
+            return None;
+        }
+        if *cover_over_material && (!transparent || !allow_overlay || strip.is_none() || underlay.is_some()) {
             return None;
         }
         if !allow_overlay
@@ -424,6 +446,8 @@ impl Cover {
             output_height: output.1,
             transparent,
             cover: 0,
+            cover_layer: *cover_layer,
+            cover_over_material: *cover_over_material,
             key: None,
             band_keys: [None; MAX_OVERLAY_BANDS],
             kept: false,
@@ -468,6 +492,8 @@ impl Observed {
                     overlay,
                     overlay_extra,
                     strip,
+                    cover_layer,
+                    cover_over_material,
                     underlay,
                     glass,
                     reads,
@@ -479,6 +505,8 @@ impl Observed {
                     overlay: *overlay,
                     overlay_extra: *overlay_extra,
                     strip: *strip,
+                    cover_layer: *cover_layer,
+                    cover_over_material: *cover_over_material,
                     underlay: *underlay,
                     glass: *glass,
                     reads: *reads,
@@ -502,7 +530,25 @@ impl Observed {
     /// only whether anything does counts: the shell's draw count changes
     /// with every animation.
     fn same(&self, other: &Self, allow_overlay: bool) -> bool {
-        let cover = match (&self.cover, &other.cover) {
+        self.same_cover(other, allow_overlay) && self.same_videos(other, PlaneBuffer::same_shape)
+    }
+
+    /// Nothing new to log: the same arrangement, except that its videos may
+    /// have moved. A sliding or dragged video moves in every frame.
+    fn reads_the_same(&self, other: &Self, allow_overlay: bool) -> bool {
+        self.same_cover(other, allow_overlay) && self.same_videos(other, PlaneBuffer::same_kind)
+    }
+
+    fn same_videos(&self, other: &Self, same: fn(&PlaneBuffer, &PlaneBuffer) -> bool) -> bool {
+        self.videos.len() == other.videos.len()
+            && self.videos.iter().zip(&other.videos).all(|(a, b)| {
+                same(&a.buffer, &b.buffer)
+                    && (a.layers > 0, a.above > 0) == (b.layers > 0, b.above > 0)
+            })
+    }
+
+    fn same_cover(&self, other: &Self, allow_overlay: bool) -> bool {
+        match (&self.cover, &other.cover) {
             (Cover::Absent, Cover::Absent) => true,
             (Cover::Refused(a), Cover::Refused(b)) => a == b,
             (
@@ -521,6 +567,8 @@ impl Observed {
                     overlay: a_overlay,
                     overlay_extra: a_overlay_extra,
                     strip: a_strip,
+                    cover_layer: a_cover_layer,
+                    cover_over_material: a_cover_over_material,
                     underlay: a_underlay,
                     glass: a_glass,
                     cursor: a_cursor,
@@ -531,6 +579,8 @@ impl Observed {
                     overlay: b_overlay,
                     overlay_extra: b_overlay_extra,
                     strip: b_strip,
+                    cover_layer: b_cover_layer,
+                    cover_over_material: b_cover_over_material,
                     underlay: b_underlay,
                     glass: b_glass,
                     cursor: b_cursor,
@@ -553,6 +603,8 @@ impl Observed {
                     // composes instead of resizing a live hardware plane.
                     a.same_shape(b)
                         && a_strip == b_strip
+                        && a_cover_layer == b_cover_layer
+                        && a_cover_over_material == b_cover_over_material
                         && (*a_glass > 0, a_cursor) == (*b_glass > 0, b_cursor)
                         && a_overlay == b_overlay
                         && a_overlay_extra == b_overlay_extra
@@ -561,6 +613,8 @@ impl Observed {
                     // composes, so a moving overlay only matters when it
                     // appears or disappears.
                     a.same_shape(b)
+                        && a_cover_layer == b_cover_layer
+                        && a_cover_over_material == b_cover_over_material
                         && (
                             a_overlay.is_some()
                                 || a_overlay_extra.is_some()
@@ -577,13 +631,7 @@ impl Observed {
                 }
             }
             _ => false,
-        };
-        cover
-            && self.videos.len() == other.videos.len()
-            && self.videos.iter().zip(&other.videos).all(|(a, b)| {
-                a.buffer.same_shape(&b.buffer)
-                    && (a.layers > 0, a.above > 0) == (b.layers > 0, b.above > 0)
-            })
+        }
     }
 }
 
@@ -941,8 +989,8 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
     crate::lock(&VIEWS)
 }
 
-/// What `view_id`'s composed frame showed. The serial moves on, and the
-/// arrangement is logged, only when the arrangement changes. The frame goes
+/// What `view_id`'s composed frame showed. The serial moves on only when the
+/// arrangement changes; it is logged then, unless only a video moved. The frame goes
 /// direct when its arrangement allows it, was accepted and held; it keeps
 /// the overlay on screen when that holds its overlay's `key`. The view keeps
 /// the arrangement without its guards: only the frame holds the buffer.
@@ -967,7 +1015,9 @@ fn publish(
         Some(index) => {
             let view = &mut views[index];
             if !view.observed.same(&observed, allow_overlay) {
-                info!(view = view_id, "planes: {observed}");
+                if !view.observed.reads_the_same(&observed, allow_overlay) {
+                    info!(view = view_id, "planes: {observed}");
+                }
                 let bare_direct_keep = view.was_direct
                     && matches!(
                         (&view.observed.cover, &observed.cover),
@@ -1128,6 +1178,16 @@ pub(crate) fn can_replay_direct(view_id: i64, serial: u64, direct: &Direct) -> b
     })
 }
 
+/// True when `view_id`'s on-screen direct overlay buffer already holds `key`.
+pub(crate) fn overlay_matches(view_id: i64, key: Option<u64>) -> bool {
+    let Some(key) = key else {
+        return false;
+    };
+    views()
+        .iter()
+        .any(|view| view.view_id == view_id && view.overlay == Some(key))
+}
+
 /// Current arrangement serial of `view_id`, or 0 when none was observed yet.
 pub fn serial(view_id: i64) -> u64 {
     views()
@@ -1153,7 +1213,8 @@ pub fn changed_with_since(view_id: i64, seen: u64) -> Option<(u64, Instant, Obse
         .map(|view| (view.serial, view.since, view.observed.clone()))
 }
 
-fn yuv(fourcc: Fourcc) -> bool {
+/// Whether `fourcc` stores YCbCr, which only a conversion shows as RGB.
+pub fn yuv(fourcc: Fourcc) -> bool {
     matches!(
         fourcc,
         Fourcc::Nv12
@@ -1168,17 +1229,77 @@ fn yuv(fourcc: Fourcc) -> bool {
     )
 }
 
+/// Whether `fourcc` carries no alpha channel and is always opaque.
+fn fourcc_opaque(fourcc: Fourcc) -> bool {
+    matches!(
+        fourcc,
+        Fourcc::Xrgb8888
+            | Fourcc::Xbgr8888
+            | Fourcc::Xrgb2101010
+            | Fourcc::Xbgr2101010
+            | Fourcc::Rgb565
+            | Fourcc::Bgr565
+    ) || yuv(fourcc)
+}
+
+/// Computes the single uncovered edge strip (in Stagecraft bottom-up target
+/// coordinates) when a dominant opaque sub-layer `target` (in display/memory
+/// top-down coordinates) covers full output width and at least half of output
+/// height, anchored to either the top or bottom screen edge.
+fn sub_cover_strip(target: [i32; 4], (width, height): (u32, u32)) -> Option<[i32; 4]> {
+    let (w, h) = (width as i32, height as i32);
+    let [tx0, ty0, tx1, ty1] = target;
+    if tx0 != 0 || tx1 != w || ty0 < 0 || ty1 > h || ty0 >= ty1 {
+        return None;
+    }
+    if 2 * i64::from(ty1 - ty0) < i64::from(h) {
+        return None;
+    }
+    if ty0 > 0 && ty1 == h {
+        // Bottom-anchored primary [0, ty0, w, h]; uncovered top strip is
+        // [0, 0, w, ty0] in display coords = [0, h - ty0, w, h] bottom-up.
+        Some([0, h - ty0, w, h])
+    } else if ty0 == 0 && ty1 < h {
+        // Top-anchored primary [0, 0, w, ty1]; uncovered bottom strip is
+        // [0, ty1, w, h] in display coords = [0, 0, w, h - ty1] bottom-up.
+        Some([0, 0, w, h - ty1])
+    } else {
+        None
+    }
+}
+
+/// One candidate primary-plane buffer extracted from a client before staging.
+struct WholeSource {
+    dmabuf: Dmabuf,
+    corners: Corners,
+    /// Image-pixel rectangle this buffer covers within `Source::shown`.
+    rect: [f32; 4],
+    guard: Option<ExternalBufferGuard>,
+    matrix: Matrix,
+    /// When taken from a layer of `Client::Merged`, that layer's index in
+    /// `merged.layers`; `None` for single-surface clients.
+    layer_idx: Option<usize>,
+}
+
 /// What a client could put on a plane, taken before the composer resolves
 /// it: the image pixels its draw shows (`shown`), the buffer behind all of
-/// them, else why none, and its videos.
+/// them (or behind its dominant opaque topmost layer), else why none, and
+/// its videos.
 pub(crate) struct Source {
     shown: [f32; 4],
-    /// The buffer, its pixels at the corners of `shown`, its guard and its
-    /// surface's YCbCr matrix and range codes.
-    whole: Result<(Dmabuf, Corners, Option<ExternalBufferGuard>, Matrix), &'static str>,
+    whole: Result<WholeSource, &'static str>,
     /// Buffer, its pixels shown, the image pixels they fill, the layers of
     /// the window above it and its matrix.
     videos: Vec<(Dmabuf, [f32; 4], [f32; 4], u32, Matrix)>,
+}
+
+impl Source {
+    /// True when `whole` holds an opaque DMA-BUF sub-layer from a layered
+    /// client (`Client::Merged`), eligible to scan out directly even when the
+    /// surrounding window chrome draws over a backdrop material.
+    pub(crate) fn has_sub_cover(&self) -> bool {
+        matches!(self.whole, Ok(ref whole) if whole.layer_idx.is_some())
+    }
 }
 
 /// A surface's YCbCr matrix and range (`SurfaceColor::ycbcr`).
@@ -1281,12 +1402,14 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                     let whole = if dmabuf.y_inverted() {
                         Err("buffer stored bottom up")
                     } else {
-                        Ok((
-                            dmabuf.clone(),
-                            upright_corners(shown),
-                            buffer_guard.clone(),
+                        Ok(WholeSource {
+                            dmabuf: dmabuf.clone(),
+                            corners: upright_corners(shown),
+                            rect: shown,
+                            guard: buffer_guard.clone(),
                             matrix,
-                        ))
+                            layer_idx: None,
+                        })
                     };
                     (whole, videos)
                 }
@@ -1303,10 +1426,11 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
             let visible: Vec<_> = merged
                 .layers
                 .iter()
-                .filter(|layer| layer.opacity > 0.0 && !layer.sampled.source.shows_nothing())
+                .enumerate()
+                .filter(|(_, layer)| layer.opacity > 0.0 && !layer.sampled.source.shows_nothing())
                 .collect();
             let mut videos = Vec::new();
-            for (index, layer) in visible.iter().enumerate() {
+            for (index, &(_, layer)) in visible.iter().enumerate() {
                 let ExternalTextureSource::Dmabuf { dmabuf, .. } = &layer.sampled.source else {
                     continue;
                 };
@@ -1325,7 +1449,7 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
             }
             let whole = match visible.as_slice() {
                 [] => Err("no app layer shows"),
-                [layer] => {
+                &[(layer_idx, layer)] => {
                     let [width, height] = [merged.size.0 as f32, merged.size.1 as f32];
                     let fills = layer.quad[0] <= 0.0
                         && layer.quad[1] <= 0.0
@@ -1348,18 +1472,67 @@ pub(crate) fn source(client: &Client) -> Option<Source> {
                             placement.source,
                             (dmabuf.width(), dmabuf.height()),
                         ) {
-                            Some(corners) => Ok((
-                                dmabuf.clone(),
+                            Some(corners) => Ok(WholeSource {
+                                dmabuf: dmabuf.clone(),
                                 corners,
-                                buffer_guard.clone(),
-                                matrix(&layer.sampled.source),
-                            )),
+                                rect: placement.source,
+                                guard: buffer_guard.clone(),
+                                matrix: matrix(&layer.sampled.source),
+                                layer_idx: Some(layer_idx),
+                            }),
                             None => Err("app layer of no size"),
                         },
                     }
                 }
-                [_, _] => Err("two app layers show"),
-                _ => Err("three or more app layers show"),
+                many => {
+                    let default_err = if many.len() == 2 {
+                        "two app layers show"
+                    } else {
+                        "three or more app layers show"
+                    };
+                    let &(layer_idx, top) = many.last().expect("non-empty visible");
+                    let shown = placement.source;
+                    let cover_rect = [
+                        top.quad[0].max(shown[0]),
+                        top.quad[1].max(shown[1]),
+                        top.quad[2].min(shown[2]),
+                        top.quad[3].min(shown[3]),
+                    ];
+                    match &top.sampled.source {
+                        _ if top.opacity < 1.0 => Err(default_err),
+                        _ if cover_rect[2] <= cover_rect[0] || cover_rect[3] <= cover_rect[1] => {
+                            Err(default_err)
+                        }
+                        ExternalTextureSource::Shm(_) => Err(default_err),
+                        ExternalTextureSource::Dmabuf { dmabuf, .. }
+                            if dmabuf.y_inverted()
+                                || !(top.sampled.source.opaque()
+                                    || fourcc_opaque(dmabuf.format().code)) =>
+                        {
+                            Err(default_err)
+                        }
+                        ExternalTextureSource::Dmabuf {
+                            dmabuf,
+                            buffer_guard,
+                            ..
+                        } => match layer_corners(
+                            top.quad,
+                            top.uv,
+                            cover_rect,
+                            (dmabuf.width(), dmabuf.height()),
+                        ) {
+                            Some(corners) => Ok(WholeSource {
+                                dmabuf: dmabuf.clone(),
+                                corners,
+                                rect: cover_rect,
+                                guard: buffer_guard.clone(),
+                                matrix: matrix(&top.sampled.source),
+                                layer_idx: Some(layer_idx),
+                            }),
+                            None => Err(default_err),
+                        },
+                    }
+                }
             };
             Some(Source {
                 shown: placement.source,
@@ -1481,9 +1654,17 @@ fn buffer_from_target(target: Corners, buffer: Corners) -> Option<impl Fn([f32; 
 #[derive(Default)]
 pub(crate) struct Observer {
     /// The topmost client over the whole output: its draw, the glass
-    /// records before it, its optional backing strip in target pixels, and
-    /// its buffer or why none.
-    cover: Option<(u32, u32, Option<[i32; 4]>, Result<PlaneBuffer, &'static str>)>,
+    /// records before it, its optional backing strip in target pixels, its
+    /// optional layer index for layered clients, whether it draws over a
+    /// backdrop material, and its buffer or why none.
+    cover: Option<(
+        u32,
+        u32,
+        Option<[i32; 4]>,
+        Option<usize>,
+        bool,
+        Result<PlaneBuffer, &'static str>,
+    )>,
     videos: Vec<(u32, PlaneBuffer, u32)>,
 }
 
@@ -1503,6 +1684,7 @@ impl Observer {
         local: Option<[f32; 4]>,
         strip_local: Option<[f32; 4]>,
         upright: bool,
+        over_material: bool,
         cover: Option<Option<&'static str>>,
         index: u32,
         glasses: u32,
@@ -1510,12 +1692,15 @@ impl Observer {
     ) {
         if let Some(why) = cover {
             let mut strip_target = None;
+            let mut cover_layer = None;
+            let mut cover_over_material = false;
             let buffer = match (why, &source.whole, local) {
                 (Some(why), _, _) => Err(why),
                 (None, Err(why), _) => Err(*why),
                 (None, Ok(_), None) => Err("client turned or projected"),
                 (None, Ok(_), Some(_)) if !upright => Err("client image turned in its draw"),
-                (None, Ok((dmabuf, corners, guard, matrix)), Some(local)) => {
+                (None, Ok(whole), Some(local)) => {
+                    cover_layer = whole.layer_idx;
                     let strip_ok = match strip_local {
                         Some(s) => match draw.covered(s, size) {
                             Some(covered) => {
@@ -1527,24 +1712,48 @@ impl Observer {
                         None => Ok(()),
                     };
                     strip_ok.and_then(|()| {
-                        place(
-                            dmabuf,
-                            *matrix,
-                            *corners,
-                            source.shown,
+                        let placed = place(
+                            &whole.dmabuf,
+                            whole.matrix,
+                            whole.corners,
+                            whole.rect,
                             source.shown,
                             local,
                             draw,
                             size,
-                        )
-                        .map(|buffer| PlaneBuffer {
-                            guard: guard.clone(),
-                            ..buffer
+                        )?;
+                        let whole_rect = [0, 0, size.0 as i32, size.1 as i32];
+                        if whole.layer_idx.is_some() && placed.target != whole_rect {
+                            let Some(edge_strip) = sub_cover_strip(placed.target, size) else {
+                                return Err(if over_material {
+                                    "window over a material"
+                                } else {
+                                    "two app layers show"
+                                });
+                            };
+                            strip_target = Some(match strip_target {
+                                Some(existing) => crate::record::pixels_union(existing, edge_strip),
+                                None => edge_strip,
+                            });
+                            cover_over_material = over_material;
+                        } else if over_material && strip_target.is_some() {
+                            cover_over_material = true;
+                        }
+                        Ok(PlaneBuffer {
+                            guard: whole.guard.clone(),
+                            ..placed
                         })
                     })
                 }
             };
-            self.cover = Some((index, glasses, strip_target, buffer));
+            self.cover = Some((
+                index,
+                glasses,
+                strip_target,
+                cover_layer,
+                cover_over_material,
+                buffer,
+            ));
         }
         let Some(local) = local.filter(|_| upright) else {
             return;
@@ -1582,6 +1791,11 @@ impl Observer {
                             past = true;
                         }
                     }
+                    Step::Material(m) => {
+                        if m.window.as_ref().is_some_and(|w| w.draw >= index) {
+                            past = true;
+                        }
+                    }
                     Step::Shapes { first, count: n } if past => {
                         count += staged.shapes[*first as usize..(*first + *n) as usize]
                             .iter()
@@ -1607,6 +1821,7 @@ impl Observer {
                 bands: [Option<[i32; 4]>; MAX_OVERLAY_BANDS],
                 cover_index: u32,
                 strip: Option<[i32; 4]>,
+                cover_over_material: bool,
             },
             Underlay {
                 split_step: usize,
@@ -1619,7 +1834,7 @@ impl Observer {
         let max_overlays = max_overlay_planes(staged.view_id);
         let allow_overlay = is_overlay_allowed(staged.view_id) && max_overlays >= 1;
         let allow_split = transparent && allow_overlay && max_overlays >= 2;
-        let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _, _)| index);
+        let cover_index = self.cover.as_ref().map_or(0, |&(index, _, _, _, _, _)| index);
         let cover = match self.cover {
             None => {
                 if allow_overlay
@@ -1646,6 +1861,8 @@ impl Observer {
                             overlay: Some(whole),
                             overlay_extra: None,
                             strip: None,
+                            cover_layer: None,
+                            cover_over_material: false,
                             underlay: Some((candidate.split_step, candidate.underlay_key)),
                             glass: candidate.glass,
                             reads: candidate.reads,
@@ -1662,11 +1879,12 @@ impl Observer {
                     Cover::Absent
                 }
             }
-            Some((_, _, _, Err(why))) => Cover::Refused(why),
-            Some((index, glasses, strip, Ok(buffer))) => {
+            Some((_, _, _, _, _, Err(why))) => Cover::Refused(why),
+            Some((index, glasses, strip, cover_layer, cover_over_material, Ok(buffer))) => {
                 let (above, has_cursor) = above(index);
                 // The materials above the cover: where they draw, and where
-                // their frosts read.
+                // their frosts read. Exclude the cover's own window material
+                // when `cover_over_material` is active (drawn scissored to `strip`).
                 let output = [0, 0, size.0 as i32, size.1 as i32];
                 let mut glass = 0;
                 let (mut drawn, mut reads) = (None, [0; 4]);
@@ -1674,7 +1892,9 @@ impl Observer {
                     let Step::Material(material) = step else {
                         continue;
                     };
-                    if material.record < glasses {
+                    if material.record < glasses
+                        || material.window.as_ref().is_some_and(|w| w.draw == index)
+                    {
                         continue;
                     }
                     glass += 1;
@@ -1694,6 +1914,7 @@ impl Observer {
                     bands: [Some(b0), overlay_extra],
                     cover_index: index,
                     strip,
+                    cover_over_material,
                 });
                 Cover::Buffer {
                     held: buffer.guard.is_some(),
@@ -1702,6 +1923,8 @@ impl Observer {
                     overlay,
                     overlay_extra,
                     strip,
+                    cover_layer,
+                    cover_over_material,
                     underlay: None,
                     glass,
                     reads,
@@ -1728,7 +1951,16 @@ impl Observer {
                     bands,
                     cover_index,
                     strip,
-                }) => compute_direct_band_keys(staged, cover_index, strip, bands, transparent, size),
+                    cover_over_material,
+                }) => compute_direct_band_keys(
+                    staged,
+                    cover_index,
+                    strip,
+                    cover_over_material,
+                    bands,
+                    transparent,
+                    size,
+                ),
                 Some(BandKeyMode::Underlay {
                     split_step,
                     overlay,
@@ -1758,9 +1990,7 @@ pub(crate) fn combine_band_keys(
         };
         let key = key?;
         active += 1;
-        for v in rect {
-            hasher.write_i32(v);
-        }
+        crate::record::hash_i32_slice(&rect, &mut hasher);
         hasher.write_u64(key);
     }
     (active > 0).then(|| hasher.finish())
@@ -1777,19 +2007,26 @@ pub(crate) fn compute_direct_band_keys(
     staged: &Staged,
     cover: u32,
     strip: Option<[i32; 4]>,
+    cover_over_material: bool,
     bands: [Option<[i32; 4]>; MAX_OVERLAY_BANDS],
     transparent: bool,
     size: (u32, u32),
 ) -> [Option<u64>; MAX_OVERLAY_BANDS] {
     let mut out = [None; MAX_OVERLAY_BANDS];
+    let cover_strip = transparent.then_some(strip).flatten().map(|s| (cover, s));
     for (slot, band) in bands.into_iter().enumerate() {
         let Some(rect) = band else {
             continue;
         };
-        let needs_cover = !transparent
-            || strip.is_some_and(|s| crate::record::pixels_overlap(s, rect));
-        let from = if needs_cover { cover } else { cover + 1 };
-        out[slot] = overlay_key_in_band(staged, from, rect, size);
+        let strip_overlaps = strip.is_some_and(|s| crate::record::pixels_overlap(s, rect));
+        let from = if cover_over_material && strip_overlaps {
+            0
+        } else if !transparent || strip_overlaps {
+            cover
+        } else {
+            cover + 1
+        };
+        out[slot] = overlay_key_in_band(staged, from, cover_strip, rect, size);
     }
     out
 }
@@ -1799,23 +2036,120 @@ pub(crate) fn compute_direct_band_keys(
 pub(crate) fn overlay_key_in_band(
     staged: &Staged,
     from: u32,
+    cover_strip: Option<(u32, [i32; 4])>,
+    region: [i32; 4],
+    size: (u32, u32),
+) -> Option<u64> {
+    if crate::fast_hasher::hw_aes_enabled() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "aes")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                from: u32,
+                cover_strip: Option<(u32, [i32; 4])>,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_in_band_inner(staged, from, cover_strip, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified AArch64 `aes`.
+            return unsafe { run_aes(staged, from, cover_strip, region, size) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "aes,sse4.1")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                from: u32,
+                cover_strip: Option<(u32, [i32; 4])>,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_in_band_inner(staged, from, cover_strip, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
+            return unsafe { run_aes(staged, from, cover_strip, region, size) };
+        }
+    }
+    overlay_key_in_band_inner(staged, from, cover_strip, region, size)
+}
+
+#[inline(always)]
+fn overlay_key_in_band_inner(
+    staged: &Staged,
+    from: u32,
+    cover_strip: Option<(u32, [i32; 4])>,
     region: [i32; 4],
     size: (u32, u32),
 ) -> Option<u64> {
     let output = [0, 0, size.0 as i32, size.1 as i32];
     let mut key = crate::record::FastHasher::new();
     let mut clip_cache = crate::record::ClipHashCache::default();
-    region.iter().for_each(|&value| key.write_i32(value));
+    crate::record::hash_i32_slice(&region, &mut key);
     let mut reached = from == 0;
     for step in &staged.steps {
         let batch = match step {
             Step::Draws(batch) => batch,
-            Step::Material(material) if reached => {
+            Step::Material(material) => {
+                if let Some(window) = &material.window
+                    && window.draw + 1 >= from
+                {
+                    reached = true;
+                }
+                if !reached || material.window.as_ref().is_some_and(|w| w.draw < from) {
+                    continue;
+                }
                 let bounds = staged.outputs[material.record as usize];
                 if !crate::record::pixels_overlap(bounds, region) {
                     continue;
                 }
-                if material.window.is_some() {
+                if let Some(window) = &material.window {
+                    if let Some((cover_idx, strip_rect)) = cover_strip
+                        && window.draw == cover_idx
+                    {
+                        let layer_region = crate::record::pixels_intersect(region, strip_rect);
+                        if !crate::record::pixels_empty(layer_region) {
+                            let Some(&(_, regions)) = staged
+                                .layer_regions
+                                .iter()
+                                .find(|&&(draw_idx, _)| draw_idx == window.draw)
+                            else {
+                                return None;
+                            };
+                            if regions.count == 0 {
+                                return None;
+                            }
+                            key.write_u8(0x57);
+                            if let Some((_, content)) = &material.frozen {
+                                key.write_u64(*content);
+                            }
+                            key.write_u32(material.record);
+                            staged.glasses[material.record as usize].hash_into(
+                                &staged.clips,
+                                &staged.edges,
+                                &mut key,
+                            );
+                            key.write_usize(Arc::as_ptr(&window.look) as usize);
+                            key.write_u8(u8::from(window.nearest));
+                            staged.draws[window.draw as usize].hash_into_cached(
+                                &staged.clips,
+                                &staged.edges,
+                                &mut key,
+                                &mut clip_cache,
+                            );
+                            for (slot, layer) in
+                                regions.items[..regions.count as usize].iter().enumerate()
+                            {
+                                if !crate::record::pixels_overlap(layer.bounds, layer_region) {
+                                    continue;
+                                }
+                                key.write_u8(slot as u8);
+                                key.write_u64(layer.content);
+                            }
+                        }
+                        continue;
+                    }
                     return None;
                 }
                 if let Some((_, content)) = &material.frozen {
@@ -1879,7 +2213,7 @@ pub(crate) fn overlay_key_in_band(
                 }
                 continue;
             }
-            Step::Material(_) | Step::Shapes { .. } | Step::TexQuads { .. } => continue,
+            Step::Shapes { .. } | Step::TexQuads { .. } => continue,
         };
         let end = batch.first + batch.count;
         reached |= end >= from;
@@ -1897,7 +2231,45 @@ pub(crate) fn overlay_key_in_band(
             continue;
         }
         if batch.layers.is_some() {
-            return None;
+            if batch.count != 1 {
+                return None;
+            }
+            let Some(&(_, regions)) = staged
+                .layer_regions
+                .iter()
+                .find(|&&(draw_idx, _)| draw_idx == batch.first)
+            else {
+                return None;
+            };
+            if regions.count == 0 {
+                return None;
+            }
+            let layer_region = match cover_strip {
+                Some((cover_idx, strip_rect)) if cover_idx == batch.first => {
+                    crate::record::pixels_intersect(region, strip_rect)
+                }
+                _ => region,
+            };
+            if crate::record::pixels_empty(layer_region) {
+                continue;
+            }
+            key.write_u8(0x4C);
+            key.write_usize(Arc::as_ptr(&batch.look) as usize);
+            key.write_u8(u8::from(batch.nearest));
+            staged.draws[batch.first as usize].hash_into_cached(
+                &staged.clips,
+                &staged.edges,
+                &mut key,
+                &mut clip_cache,
+            );
+            for (slot, layer) in regions.items[..regions.count as usize].iter().enumerate() {
+                if !crate::record::pixels_overlap(layer.bounds, layer_region) {
+                    continue;
+                }
+                key.write_u8(slot as u8);
+                key.write_u64(layer.content);
+            }
+            continue;
         }
         key.write_u64(batch.content);
         key.write_usize(Arc::as_ptr(&batch.look) as usize);
@@ -2038,6 +2410,11 @@ fn overlay_bands(
         match step {
             Step::Draws(batch) => {
                 if batch.first + batch.count > index {
+                    above_index = true;
+                }
+            }
+            Step::Material(m) => {
+                if m.window.as_ref().is_some_and(|w| w.draw >= index) {
                     above_index = true;
                 }
             }
@@ -2208,38 +2585,58 @@ struct UnderlayCandidate {
 }
 
 fn hash_frost_plan(plan: &crate::record::FrostPlan, key: &mut crate::record::FastHasher) {
-    for v in plan.region {
-        key.write_i32(v);
-    }
-    key.write_u32(plan.halvings);
-    for v in plan.sigma {
-        key.write_u32(v.to_bits());
-    }
-    for v in plan.radius {
-        key.write_u32(v.to_bits());
-    }
+    let words = [
+        plan.region[0] as u32,
+        plan.region[1] as u32,
+        plan.region[2] as u32,
+        plan.region[3] as u32,
+        plan.halvings,
+        plan.sigma[0].to_bits(),
+        plan.sigma[1].to_bits(),
+        plan.radius[0].to_bits(),
+        plan.radius[1].to_bits(),
+    ];
+    crate::record::hash_u32_slice(&words, key);
 }
 
 /// Deterministic content hash of `staged.steps[0..end_step]`, returning `None`
 /// if any step in the prefix is not self-contained (for example a Wayland
 /// client surface, a merged multi-layer window, or a window glass material).
 fn hash_steps_prefix(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
+    if crate::fast_hasher::hw_aes_enabled() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "aes")]
+            unsafe fn run_aes(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
+                hash_steps_prefix_inner(staged, end_step, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified AArch64 `aes`.
+            return unsafe { run_aes(staged, end_step, size) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "aes,sse4.1")]
+            unsafe fn run_aes(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
+                hash_steps_prefix_inner(staged, end_step, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
+            return unsafe { run_aes(staged, end_step, size) };
+        }
+    }
+    hash_steps_prefix_inner(staged, end_step, size)
+}
+
+#[inline(always)]
+fn hash_steps_prefix_inner(staged: &Staged, end_step: usize, size: (u32, u32)) -> Option<u64> {
     if end_step == 0 || end_step > staged.steps.len() {
         return None;
     }
     let mut key = crate::record::FastHasher::new();
     let mut clip_cache = crate::record::ClipHashCache::default();
-    key.write_u32(size.0);
-    key.write_u32(size.1);
+    key.write_u64(u64::from(size.0) | (u64::from(size.1) << 32));
     key.write_usize(end_step);
-    for v in staged.output_from_scene.0 {
-        key.write_u32(v.to_bits());
-    }
-    for row in staged.direct_ndc {
-        for v in row {
-            key.write_u32(v.to_bits());
-        }
-    }
+    crate::record::hash_f32_slice(&staged.output_from_scene.0, &mut key);
+    crate::record::hash_f32_4_slice(&staged.direct_ndc, &mut key);
     for step in &staged.steps[..end_step] {
         match step {
             Step::Shapes { first, count } => {
@@ -2321,11 +2718,51 @@ fn overlay_key_from_step(
     region: [i32; 4],
     size: (u32, u32),
 ) -> Option<u64> {
+    if crate::fast_hasher::hw_aes_enabled() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "aes")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                split_step: usize,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_from_step_inner(staged, split_step, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified AArch64 `aes`.
+            return unsafe { run_aes(staged, split_step, region, size) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "aes,sse4.1")]
+            unsafe fn run_aes(
+                staged: &Staged,
+                split_step: usize,
+                region: [i32; 4],
+                size: (u32, u32),
+            ) -> Option<u64> {
+                overlay_key_from_step_inner(staged, split_step, region, size)
+            }
+            // SAFETY: `hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
+            return unsafe { run_aes(staged, split_step, region, size) };
+        }
+    }
+    overlay_key_from_step_inner(staged, split_step, region, size)
+}
+
+#[inline(always)]
+fn overlay_key_from_step_inner(
+    staged: &Staged,
+    split_step: usize,
+    region: [i32; 4],
+    size: (u32, u32),
+) -> Option<u64> {
     let output = [0, 0, size.0 as i32, size.1 as i32];
     let mut key = crate::record::FastHasher::new();
     let mut clip_cache = crate::record::ClipHashCache::default();
     key.write_usize(split_step);
-    region.iter().for_each(|&value| key.write_i32(value));
+    crate::record::hash_i32_slice(&region, &mut key);
     for step in staged.steps.get(split_step..)? {
         match step {
             Step::Material(material) => {
@@ -2748,6 +3185,8 @@ mod tests {
                 overlay: None,
                 overlay_extra: None,
                 strip: None,
+                cover_layer: None,
+                cover_over_material: false,
                 underlay: None,
                 glass: 0,
                 reads: [0; 4],
@@ -2804,6 +3243,41 @@ mod tests {
         assert!(direct.buffer.guard.is_none());
     }
 
+    /// A video sliding under a refused cover is a new arrangement for the
+    /// probe in every frame, and one line in the log.
+    #[test]
+    fn a_moving_video_is_judged_again_but_not_logged_again() {
+        let (buffer, _) = held_buffer(64);
+        let showing = |buffer: PlaneBuffer, above: u32| Observed {
+            cover: Cover::Refused("client image has alpha"),
+            videos: vec![Video {
+                buffer,
+                layers: 1,
+                above,
+            }],
+        };
+        let resting = showing(buffer.clone(), 0);
+        let moved = showing(
+            PlaneBuffer {
+                source: [8.5, 0.0, 64.0, 64.0],
+                target: [0, 0, 55, 64],
+                ..buffer.clone()
+            },
+            0,
+        );
+        assert!(!resting.same(&moved, false));
+        assert!(resting.reads_the_same(&moved, false));
+        // Something drawn over it, another video or none is worth a line.
+        assert!(!resting.reads_the_same(&showing(buffer, 1), false));
+        let (larger, _) = held_buffer(128);
+        assert!(!resting.reads_the_same(&showing(larger, 0), false));
+        let none = Observed {
+            cover: Cover::Refused("client image has alpha"),
+            videos: Vec::new(),
+        };
+        assert!(!resting.reads_the_same(&none, false));
+    }
+
     #[test]
     fn resizing_a_glass_overlay_breaks_stability_when_overlays_are_allowed() {
         let size = 256;
@@ -2816,6 +3290,8 @@ mod tests {
                 overlay: Some(overlay),
                 overlay_extra: None,
                 strip: None,
+                cover_layer: None,
+                cover_over_material: false,
                 underlay: None,
                 glass: 1,
                 reads: overlay,
@@ -2851,6 +3327,8 @@ mod tests {
                 overlay: Some([0, 0, 128, 32]),
                 overlay_extra: None,
                 strip: None,
+                cover_layer: None,
+                cover_over_material: false,
                 underlay: None,
                 glass: 0,
                 reads: [0; 4],
@@ -2932,6 +3410,8 @@ mod tests {
             overlay: Some(strip_target),
             overlay_extra: None,
             strip: Some(strip_target),
+            cover_layer: None,
+            cover_over_material: false,
             underlay: None,
             glass: 0,
             reads: [0; 4],
@@ -2956,6 +3436,8 @@ mod tests {
             overlay: Some([0, 2648, 1220, 2712]),
             overlay_extra: None,
             strip: Some(strip_target),
+            cover_layer: None,
+            cover_over_material: false,
             underlay: None,
             glass: 0,
             reads: [0; 4],
@@ -2973,6 +3455,8 @@ mod tests {
             overlay: Some(strip_target),
             overlay_extra: None,
             strip: Some(strip_target),
+            cover_layer: None,
+            cover_over_material: false,
             underlay: None,
             glass: 0,
             reads: [0; 4],
@@ -3045,6 +3529,8 @@ mod tests {
                 overlay: Some(whole),
                 overlay_extra: None,
                 strip: None,
+                cover_layer: None,
+                cover_over_material: false,
                 underlay: Some((2, key)),
                 glass: 0,
                 reads: [0; 4],
@@ -3082,6 +3568,8 @@ mod tests {
                 overlay: Some(whole),
                 overlay_extra: None,
                 strip: None,
+                cover_layer: None,
+                cover_over_material: false,
                 underlay: Some((2, key)),
                 glass: 1,
                 reads: whole,
@@ -3094,5 +3582,26 @@ mod tests {
         assert!(ready_with_glass.cover.direct(size, true, true).is_some());
         assert!(ready_with_glass.cover.direct(size, false, true).is_none());
         assert!(ready_with_glass.cover.direct(size, true, false).is_none());
+    }
+
+    #[test]
+    fn sub_cover_strip_accepts_dominant_top_or_bottom_anchored_primary() {
+        let output = (1220u32, 2712u32);
+        // Bottom-anchored WebRender page under 250 px top bar -> top strip [0, 2462, 1220, 2712].
+        assert_eq!(
+            sub_cover_strip([0, 250, 1220, 2712], output),
+            Some([0, 2462, 1220, 2712])
+        );
+        // Top-anchored WebRender page above 180 px bottom bar -> bottom strip [0, 0, 1220, 180].
+        assert_eq!(
+            sub_cover_strip([0, 0, 1220, 2532], output),
+            Some([0, 0, 1220, 180])
+        );
+        // Inset on both top and bottom cannot be covered by one strip.
+        assert_eq!(sub_cover_strip([0, 112, 1220, 2550], output), None);
+        // Less than half the output height is rejected.
+        assert_eq!(sub_cover_strip([0, 1500, 1220, 2712], output), None);
+        // Narrower than full width is rejected.
+        assert_eq!(sub_cover_strip([10, 250, 1220, 2712], output), None);
     }
 }

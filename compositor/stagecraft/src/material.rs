@@ -29,6 +29,7 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg(test)]
 thread_local! {
     static FORCE_GRAPHICS_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_NO_SUBGROUP_DOWNSAMPLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with the fused compute frost path disabled on this thread so GPU
@@ -42,6 +43,21 @@ pub(super) fn with_graphics_frost_fallback<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let prev = FORCE_GRAPHICS_FALLBACK.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Runs `f` with the subgroup-cooperative compute downsampler disabled on this
+/// thread so GPU tests can compare subgroup output against `frost_downsample.comp`.
+#[cfg(test)]
+pub(super) fn with_subgroup_downsample_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_NO_SUBGROUP_DOWNSAMPLE.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = FORCE_NO_SUBGROUP_DOWNSAMPLE.with(|flag| flag.replace(true));
     let _reset = Reset(prev);
     f()
 }
@@ -368,6 +384,33 @@ const FROST_FLAG_CLAMP: u32 = 1;
 const FROST_FLAG_STRIP: u32 = 2;
 const FROST_FLAG_FORCE_OPAQUE: u32 = 4;
 
+/// Whether a staged compute downsample with `taps` and `flags` can use the
+/// zero-LDS, zero-barrier subgroup-cooperative shader (`frost_downsample_subgroup.comp`).
+pub(super) fn uses_subgroup_downsample(gpu: &GpuInner, taps: [u32; 2], flags: u32) -> bool {
+    #[cfg(test)]
+    if FORCE_NO_SUBGROUP_DOWNSAMPLE.with(std::cell::Cell::get) {
+        return false;
+    }
+    gpu.subgroup_quad
+        && (flags & FROST_FLAG_STRIP) == 0
+        && taps[0] >= 4
+        && taps[1] >= 4
+        && taps[0].is_multiple_of(2)
+        && taps[1].is_multiple_of(2)
+}
+
+fn downsample_pipeline_for(
+    gpu: &GpuInner,
+    taps: [u32; 2],
+    flags: u32,
+) -> Result<vk::Pipeline> {
+    if uses_subgroup_downsample(gpu, taps, flags) {
+        gpu.frost_downsample_subgroup_pipeline(flags)
+    } else {
+        gpu.frost_downsample_pipeline(flags)
+    }
+}
+
 fn downsample_compute_constants(target_size: (u32, u32), plan: &FrostPlan) -> FrostDownsamplePass {
     let (width, height) = plan.level_size(plan.levels() - 1);
     let [left, top, ..] = plan.covered();
@@ -606,36 +649,6 @@ unsafe fn dispatch_frost_compute<T: Copy>(
     }
 }
 
-/// Dispatches `frost_downsample.comp` for one staged frost: zero-apron box
-/// downsamples `target` into `frost.scratch` (`GENERAL`).
-///
-/// # Safety
-/// `command` is recording outside rendering, `frost_downsample_pipeline` is
-/// bound, `target` is in `SHADER_READ_ONLY_OPTIMAL`, and `frost.scratch` is in
-/// `GENERAL`.
-unsafe fn dispatch_downsample_compute(
-    gpu: &GpuInner,
-    command: vk::CommandBuffer,
-    target: &Image,
-    scratch: &Image,
-    plan: &FrostPlan,
-) {
-    let constants = downsample_compute_constants(target.size, plan);
-    let [width, height] = constants.out_size;
-    // SAFETY: upheld by caller.
-    unsafe {
-        dispatch_frost_compute(
-            gpu,
-            command,
-            target,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            scratch,
-            &constants,
-            (width.div_ceil(8), height.div_ceil(8)),
-        );
-    }
-}
-
 /// Dispatches `frost_fused.comp` for one frost directly from `target` into
 /// `frost.tile` in `GENERAL` layout.
 ///
@@ -837,20 +850,34 @@ pub(super) unsafe fn record_batch(
     unsafe { image_barriers(d, command, barriers.as_slice()) };
 
     if any_staged {
-        let downsample_compute = gpu.frost_downsample_pipeline()?;
-        // SAFETY: upheld by caller.
-        unsafe {
-            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, downsample_compute);
-            for &index in batch {
-                let (frost, plan) = item(index);
-                if !is_staged(plan) {
-                    continue;
+        let mut bound = vk::Pipeline::null();
+        for &index in batch {
+            let (frost, plan) = item(index);
+            if !is_staged(plan) {
+                continue;
+            }
+            let scratch = frost
+                .scratch
+                .as_deref()
+                .expect("staged compute frost has scratch");
+            let constants = downsample_compute_constants(target.size, plan);
+            let pipeline = downsample_pipeline_for(gpu, constants.taps, constants.flags)?;
+            let [width, height] = constants.out_size;
+            // SAFETY: upheld by caller.
+            unsafe {
+                if pipeline != bound {
+                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    bound = pipeline;
                 }
-                let scratch = frost
-                    .scratch
-                    .as_deref()
-                    .expect("staged compute frost has scratch");
-                dispatch_downsample_compute(gpu, command, target, scratch, plan);
+                dispatch_frost_compute(
+                    gpu,
+                    command,
+                    target,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    scratch,
+                    &constants,
+                    (width.div_ceil(8), height.div_ceil(8)),
+                );
             }
         }
         barriers.clear();
@@ -871,7 +898,7 @@ pub(super) unsafe fn record_batch(
     }
 
     if any_compute {
-        let compute = gpu.frost_compute_pipeline()?;
+        let compute = gpu.frost_compute_pipeline(0)?;
         // SAFETY: upheld by caller.
         unsafe {
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute);
@@ -1272,21 +1299,25 @@ pub(super) unsafe fn record_direct_source_batch(
     unsafe { image_barriers(d, command, barriers.as_slice()) };
 
     if any_staged {
-        let downsample_compute = gpu.frost_downsample_pipeline()?;
-        // SAFETY: upheld by caller.
-        unsafe {
-            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, downsample_compute);
-            for &idx in batch {
-                let (frost, plan, src) = item(idx);
-                if !uses_staged_compute(plan) {
-                    continue;
+        let mut bound = vk::Pipeline::null();
+        for &idx in batch {
+            let (frost, plan, src) = item(idx);
+            if !uses_staged_compute(plan) {
+                continue;
+            }
+            let scratch = frost
+                .scratch
+                .as_deref()
+                .expect("staged direct-source compute frost has scratch");
+            let constants = direct_source_downsample_constants(src, plan);
+            let pipeline = downsample_pipeline_for(gpu, constants.taps, constants.flags)?;
+            let [width, height] = constants.out_size;
+            // SAFETY: upheld by caller.
+            unsafe {
+                if pipeline != bound {
+                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    bound = pipeline;
                 }
-                let scratch = frost
-                    .scratch
-                    .as_deref()
-                    .expect("staged direct-source compute frost has scratch");
-                let constants = direct_source_downsample_constants(src, plan);
-                let [width, height] = constants.out_size;
                 dispatch_frost_compute(
                     gpu,
                     command,
@@ -1315,21 +1346,33 @@ pub(super) unsafe fn record_direct_source_batch(
         unsafe { image_barriers(d, command, barriers.as_slice()) };
     }
 
-    let compute = gpu.frost_compute_pipeline()?;
-    // SAFETY: upheld by caller.
-    unsafe {
-        d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, compute);
-        for &idx in batch {
-            let (frost, plan, src) = item(idx);
-            if uses_staged_compute(plan) {
-                let scratch = frost
-                    .scratch
-                    .as_deref()
-                    .expect("staged direct-source compute frost has scratch");
+    let mut bound = vk::Pipeline::null();
+    for &idx in batch {
+        let (frost, plan, src) = item(idx);
+        if uses_staged_compute(plan) {
+            let scratch = frost
+                .scratch
+                .as_deref()
+                .expect("staged direct-source compute frost has scratch");
+            let pipeline = gpu.frost_compute_pipeline(0)?;
+            // SAFETY: upheld by caller.
+            unsafe {
+                if pipeline != bound {
+                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    bound = pipeline;
+                }
                 dispatch_staged_blur_compute(gpu, command, scratch, frost, plan);
-            } else {
-                let constants = direct_source_fused_constants(src, plan);
-                let [width, height] = constants.out_size;
+            }
+        } else {
+            let constants = direct_source_fused_constants(src, plan);
+            let pipeline = gpu.frost_compute_pipeline(constants.flags)?;
+            let [width, height] = constants.out_size;
+            // SAFETY: upheld by caller.
+            unsafe {
+                if pipeline != bound {
+                    d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    bound = pipeline;
+                }
                 dispatch_frost_compute(
                     gpu,
                     command,

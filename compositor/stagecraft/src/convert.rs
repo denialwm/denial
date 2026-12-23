@@ -8,7 +8,7 @@
 //! `SPARES` earlier images that no frame reads any more are rewritten
 //! instead of allocated.
 
-use std::collections::HashMap;
+use super::fast_map::FastHashMap as HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -116,7 +116,7 @@ struct Lending {
 }
 
 /// Zero copy is the rule: a client whose buffer GLES copies for the
-/// composer, such as a YUV video frame, says so at most once in this long,
+/// composer, one it cannot import, says so at most once in this long,
 /// with how often since.
 const COPY_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 

@@ -724,7 +724,7 @@ impl Session<'_, '_> {
                 frame_scheduler.mark_output_dirty(output);
             }
             for watch in scheduler.drain_ready_fence_watches() {
-                install_ready_fence_watch(event_loop, watch)?;
+                install_ready_fence_watch(event_loop, events, watch)?;
             }
         }
         if scheduler.has_pending_scanout_work()

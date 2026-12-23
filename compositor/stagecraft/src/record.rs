@@ -45,6 +45,9 @@ pub(super) const FEATURE_COLOR: u32 = 0x800;
 pub(super) const FEATURE_SHAPED: u32 = 0x1000;
 pub(super) const FEATURE_OVERLAY: u32 = 0x2000;
 pub(super) const FEATURE_BOUNDS: u32 = 0x4000;
+/// A colour grade of a layered window's own layer.
+pub(super) const FEATURE_LAYER_GRADE: u32 = 0x8000;
+pub(super) const FEATURE_LAYER_PLANES: u32 = 0x1_0000;
 /// Every case: the program as built, without specialization.
 pub(super) const FEATURES_ALL: u32 = u32::MAX;
 
@@ -77,65 +80,9 @@ fn clip_features(clips: &[ClipRecord], first: u32, count: u32) -> u32 {
 
 /// Exact ray-crossing point-in-polygon test matching `clip_coverage.glsl`'s
 /// `pathCoverage` (half-open vertical span, nonzero or even-odd fill rule).
+#[cfg(test)]
 fn point_in_path(edges: &[[f32; 4]], even_odd: bool, px: f32, py: f32) -> bool {
-    let mut winding = 0i32;
-    for &[x0, y0, x1, y1] in edges {
-        if (y0 <= py) != (y1 <= py) {
-            let up = y1 > y0;
-            let lhs = (py - y0) * (x1 - x0);
-            let rhs = (px - x0) * (y1 - y0);
-            if if up { lhs > rhs } else { lhs < rhs } {
-                winding += if up { 1 } else { -1 };
-            }
-        }
-    }
-    if even_odd {
-        (winding & 1) != 0
-    } else {
-        winding != 0
-    }
-}
-
-/// Exact Liang-Barsky test: true if closed segment `(x0, y0)-(x1, y1)` touches
-/// or intersects closed axis-aligned rectangle `[rx0, ry0, rx1, ry1]`.
-fn segment_intersects_aabb([x0, y0, x1, y1]: [f32; 4], [rx0, ry0, rx1, ry1]: [f32; 4]) -> bool {
-    if x0.max(x1) < rx0 || x0.min(x1) > rx1 || y0.max(y1) < ry0 || y0.min(y1) > ry1 {
-        return false;
-    }
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let mut t0 = 0.0f32;
-    let mut t1 = 1.0f32;
-    for (p, q) in [
-        (-dx, x0 - rx0),
-        (dx, rx1 - x0),
-        (-dy, y0 - ry0),
-        (dy, ry1 - y0),
-    ] {
-        if p.abs() <= 1e-12 {
-            if q < 0.0 {
-                return false;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return false;
-                }
-                if r > t0 {
-                    t0 = r;
-                }
-            } else {
-                if r < t0 {
-                    return false;
-                }
-                if r < t1 {
-                    t1 = r;
-                }
-            }
-        }
-    }
-    t0 <= t1
+    crate::path_simd::point_in_path_scalar(edges, even_odd, px, py)
 }
 
 /// Computes a provably sound axis-aligned rectangle strictly inside a polygon
@@ -147,119 +94,38 @@ fn segment_intersects_aabb([x0, y0, x1, y1]: [f32; 4], [rx0, ry0, rx1, ry1]: [f3
 /// Requires `edges.len() >= 5` so trivial 4-edge box paths used by reference
 /// tests are left untouched while wavy reveal/liquid polygons (15-64 edges)
 /// expose their large flat interiors to zero-SSBO fast paths.
+#[inline(always)]
 pub(super) fn path_inscribed_interior(
     bounds: [f32; 4],
     edges: &[[f32; 4]],
     even_odd: bool,
     pad: f32,
 ) -> Option<[f32; 4]> {
-    if edges.len() < 5 || edges.len() > 256 {
-        return None;
-    }
-    let [bx0, by0, bx1, by1] = bounds;
-    if bx1 - bx0 <= 2.0 * pad + 2.0 || by1 - by0 <= 2.0 * pad + 2.0 {
-        return None;
-    }
-
-    // Collect Y-intervals of all non-vertical edges; any gap between merged
-    // intervals is free of horizontal/wavy boundary segments.
-    // `edges.len() <= 256` is enforced above, so stack buffers avoid all heap
-    // allocation on every path clip.
-    let mut y_spans = [(0.0f32, 0.0f32); 256];
-    let mut y_len = 0usize;
-    for &[x0, y0, x1, y1] in edges {
-        if (x1 - x0).abs() > 1e-3 {
-            y_spans[y_len] = (y0.min(y1), y0.max(y1));
-            y_len += 1;
-        }
-    }
-    let y_spans = &mut y_spans[..y_len];
-    y_spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut best_y = (0.0f32, 0.0f32);
-    let mut cur_max = by0;
-    for &(s0, s1) in y_spans.iter() {
-        if s0 > cur_max && (s0 - cur_max) > (best_y.1 - best_y.0) {
-            best_y = (cur_max, s0);
-        }
-        cur_max = cur_max.max(s1);
-    }
-    if by1 > cur_max && (by1 - cur_max) > (best_y.1 - best_y.0) {
-        best_y = (cur_max, by1);
-    }
-    let (gy0, gy1) = best_y;
-    if gy1 - gy0 <= 2.0 * pad + 2.0 {
-        return None;
-    }
-
-    // Intersect all edges with the midpoint scanline of the widest Y-gap and
-    // pick the widest interior X-span.
-    let y_mid = 0.5 * (gy0 + gy1);
-    let mut xs = [0.0f32; 256];
-    let mut x_len = 0usize;
-    for &[x0, y0, x1, y1] in edges {
-        if (y0 <= y_mid) != (y1 <= y_mid) {
-            let x = x0 + (y_mid - y0) * (x1 - x0) / (y1 - y0);
-            xs[x_len] = x;
-            x_len += 1;
-        }
-    }
-    if x_len < 2 {
-        return None;
-    }
-    let xs = &mut xs[..x_len];
-    xs.sort_unstable_by(|a, b| a.total_cmp(b));
-
-    let mut best_x = (0.0f32, 0.0f32);
-    for pair in xs.windows(2) {
-        let (xa, xb) = (pair[0], pair[1]);
-        if xb - xa > best_x.1 - best_x.0 && point_in_path(edges, even_odd, 0.5 * (xa + xb), y_mid) {
-            best_x = (xa, xb);
-        }
-    }
-    let rx0 = best_x.0 + pad;
-    let ry0 = gy0 + pad;
-    let rx1 = best_x.1 - pad;
-    let ry1 = gy1 - pad;
-    if rx1 <= rx0 + 1.0 || ry1 <= ry0 + 1.0 {
-        return None;
-    }
-
-    // Soundness proof: verify no edge intersects the AA-expanded box and the
-    // center point is strictly inside the polygon.
-    let verify_margin = 0.6f32;
-    let verify = [
-        rx0 - verify_margin,
-        ry0 - verify_margin,
-        rx1 + verify_margin,
-        ry1 + verify_margin,
-    ];
-    for &e in edges {
-        if segment_intersects_aabb(e, verify) {
-            return None;
-        }
-    }
-    if !point_in_path(edges, even_odd, 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)) {
-        return None;
-    }
-    Some([rx0, ry0, rx1, ry1])
+    crate::path_simd::path_inscribed_interior(bounds, edges, even_odd, pad)
 }
 
 /// One clip; std430 layout of `Clip` in `shaders/clip.glsl`. A frame's
 /// clips live in their own buffer, and each draw or glass record names its
 /// run of them with a `ClipSpan`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ClipRecord {
-    m0: [f32; 4],
-    m1: [f32; 4],
-    m2: [f32; 4],
-    rect: [f32; 4],
-    radii_top: [f32; 4],
-    radii_bottom: [f32; 4],
+    pub(super) m0: [f32; 4],
+    pub(super) m1: [f32; 4],
+    pub(super) m2: [f32; 4],
+    pub(super) rect: [f32; 4],
+    pub(super) radii_top: [f32; 4],
+    pub(super) radii_bottom: [f32; 4],
     /// A path clip: its first edge, edge count, 1 for even-odd, 1 for a
     /// path. Zeros for a rectangle.
-    path: [u32; 4],
+    pub(super) path: [u32; 4],
+}
+
+impl PartialEq for ClipRecord {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        crate::quad_clip_simd::clip_record_eq(self, other)
+    }
 }
 
 /// Inverts an axis-aligned upright or quarter-turn 2x3 affine transform
@@ -408,26 +274,23 @@ impl ClipRecord {
         copy
     }
 
+    /// Feeds every field except the buffer-offset `path[0]` into `state`
+    /// without copying the 112-byte record.
+    #[inline(always)]
+    pub(super) fn hash_fields(&self, state: &mut impl std::hash::Hasher) {
+        const PATH_OFF: usize = std::mem::offset_of!(ClipRecord, path);
+        const _: () = assert!(PATH_OFF == 96);
+        let bytes = as_bytes(self);
+        state.write(&bytes[..PATH_OFF]);
+        state.write_u64(u64::from(self.path[1]) | (u64::from(self.path[2]) << 32));
+        state.write_u32(self.path[3]);
+    }
+
     /// When this clip's transform is axis-aligned with positive scale, returns
     /// `(scene_rect, inv_sx, inv_sy)` mapping clip-space bounds to scene space.
+    #[inline(always)]
     fn axis_aligned_scene_space(&self) -> Option<([f32; 4], f32, f32)> {
-        if self.m2 != [0.0, 0.0, 1.0, 0.0]
-            || self.m0[1] != 0.0
-            || self.m1[0] != 0.0
-            || self.m0[0] <= 0.0
-            || self.m1[1] <= 0.0
-        {
-            return None;
-        }
-        let inv_sx = 1.0 / self.m0[0];
-        let inv_sy = 1.0 / self.m1[1];
-        let sr = [
-            (self.rect[0] - self.m0[2]) * inv_sx,
-            (self.rect[1] - self.m1[2]) * inv_sy,
-            (self.rect[2] - self.m0[2]) * inv_sx,
-            (self.rect[3] - self.m1[2]) * inv_sy,
-        ];
-        Some((sr, inv_sx, inv_sy))
+        crate::quad_clip_simd::clip_axis_aligned_scene_space(self)
     }
 
     /// Composes `self` with `scene_from_target` when the result is an affine
@@ -460,8 +323,9 @@ impl ClipRecord {
         Some(TargetClipTransform { r0, r1 })
     }
 
+    #[inline(always)]
     fn is_hard(&self) -> bool {
-        self.radii_top == [0.0; 4] && self.radii_bottom == [0.0; 4]
+        crate::quad_clip_simd::clip_radii_zero(&self.radii_top, &self.radii_bottom)
     }
 
     /// Maximum corner radius along each side: `[left, top, right, bottom]`.
@@ -514,6 +378,47 @@ impl ClipRecord {
         self.path[3] == 0 && self.axis_aligned_scene_space().is_some()
     }
 
+    /// Short-circuiting check whether `quad` lies strictly inside any of the
+    /// three corner-free inscribed bars of this rounded rectangle.
+    #[inline]
+    fn quad_inside_inscribed_bars(
+        &self,
+        quad: [f32; 4],
+        r: [f32; 4],
+        sx: f32,
+        sy: f32,
+        margin: f32,
+    ) -> bool {
+        let [left_r, top_r, right_r, bot_r] = self.side_radii();
+        let [ql, qt, qr, qb] = quad;
+        let contains = |l: f32, t: f32, ri: f32, b: f32| {
+            ri > l && b > t && ql >= l && qt >= t && qr <= ri && qb <= b
+        };
+        if contains(
+            r[0] + margin,
+            r[1] + top_r * sy + margin,
+            r[2] - margin,
+            r[3] - bot_r * sy - margin,
+        ) {
+            return true;
+        }
+        if contains(
+            r[0] + left_r * sx + margin,
+            r[1] + margin,
+            r[2] - right_r * sx - margin,
+            r[3] - margin,
+        ) {
+            return true;
+        }
+        const DIAG_INSET: f32 = 0.293;
+        contains(
+            r[0] + left_r * sx * DIAG_INSET + margin,
+            r[1] + top_r * sy * DIAG_INSET + margin,
+            r[2] - right_r * sx * DIAG_INSET - margin,
+            r[3] - bot_r * sy * DIAG_INSET - margin,
+        )
+    }
+
     /// True when this axis-aligned rect or rounded-rect clip strictly contains
     /// `scene_quad` (with a 2-unit AA/derivative margin), making the clip a
     /// guaranteed no-op (`clipCoverage == 1.0`) across the entire quad.
@@ -524,11 +429,8 @@ impl ClipRecord {
         let Some((sr, inv_sx, inv_sy)) = self.axis_aligned_scene_space() else {
             return false;
         };
-        let [ql, qt, qr, qb] = scene_quad;
         let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
-        self.inscribed_bars(sr, inv_sx, inv_sy, pad)
-            .into_iter()
-            .any(|bar| bar[2] > bar[0] && bar[3] > bar[1] && ql >= bar[0] && qt >= bar[1] && qr <= bar[2] && qb <= bar[3])
+        self.quad_inside_inscribed_bars(scene_quad, sr, inv_sx, inv_sy, pad)
     }
 
     /// Splits a large unrotated zero-radii solid `rect` clipped by this single
@@ -621,7 +523,7 @@ impl ClipRecord {
     pub(super) fn fold_quad_with_inscribed(
         &self,
         quad: &mut [f32; 4],
-        mut uv_rect: Option<&mut [f32; 4]>,
+        uv_rect: Option<&mut [f32; 4]>,
         edges: &[[f32; 4]],
         precomputed_inscribed: Option<Option<[f32; 4]>>,
     ) -> ClipFold {
@@ -669,26 +571,16 @@ impl ClipRecord {
         // either corner-free cross bar, else tighten quad bounds and keep.
         let eps = 2.0 * inv_sx.max(inv_sy);
         let padded = [sr[0] - eps, sr[1] - eps, sr[2] + eps, sr[3] + eps];
-        if intersect(*quad, padded).is_none() {
+        let Some(next) = intersect(*quad, padded) else {
             return ClipFold::Culled;
-        }
-        if self
-            .inscribed_bars(sr, inv_sx, inv_sy, eps)
-            .into_iter()
-            .any(|bar| {
-                bar[2] > bar[0]
-                    && bar[3] > bar[1]
-                    && quad[0] >= bar[0]
-                    && quad[1] >= bar[1]
-                    && quad[2] <= bar[2]
-                    && quad[3] <= bar[3]
-            })
-        {
+        };
+        if self.quad_inside_inscribed_bars(*quad, sr, inv_sx, inv_sy, eps) {
             return ClipFold::Drop;
         }
-        if !clamp_to(quad, uv_rect.as_deref_mut(), padded) {
-            return ClipFold::Culled;
+        if let Some(uv) = uv_rect {
+            *uv = remap_uv(*quad, *uv, next);
         }
+        *quad = next;
         ClipFold::Keep
     }
 }
@@ -754,7 +646,11 @@ pub(super) fn intern_clip_records(
         return ClipSpan::default();
     }
     let previous = last.first as usize..(last.first + last.count) as usize;
-    if last.count as usize == clips.len() && records.get(previous) == Some(clips) {
+    if last.count as usize == clips.len()
+        && records
+            .get(previous)
+            .is_some_and(|prev| crate::quad_clip_simd::clip_records_eq(prev, clips))
+    {
         return last;
     }
     let first = records.len() as u32;
@@ -779,7 +675,9 @@ pub(super) fn intern_clips(
     let first = records.len();
     records.extend(clips.iter().map(clip_record));
     let previous = last.first as usize..(last.first + last.count) as usize;
-    if last.count as usize == clips.len() && records[previous.clone()] == records[first..] {
+    if last.count as usize == clips.len()
+        && crate::quad_clip_simd::clip_records_eq(&records[previous], &records[first..])
+    {
         records.truncate(first);
         return last;
     }
@@ -881,6 +779,27 @@ impl ClientGrade {
         }
     }
 
+    /// How a draw record names the grade (`window.glsl`), with its
+    /// `ColorGrade` record, if any, interned into `grades`.
+    fn mode(self, grades: &mut Vec<ColorGrade>) -> f32 {
+        match self {
+            Self::None => GRADE_NONE,
+            Self::Straight => GRADE_STRAIGHT,
+            Self::LookOnly => GRADE_LOOK,
+            Self::Full(record) => {
+                let index = match grades.iter().position(|existing| existing == &record) {
+                    Some(index) => index,
+                    None => {
+                        let index = grades.len();
+                        grades.push(record);
+                        index
+                    }
+                };
+                (index + 1) as f32
+            }
+        }
+    }
+
     pub(super) fn is_none(self) -> bool {
         matches!(self, Self::None)
     }
@@ -902,22 +821,7 @@ impl Draw {
     /// Applies a native Vulkan color grade (`window.glsl`), interning any
     /// `ColorGrade` record into `grades`.
     pub(super) fn with_grade(mut self, grade: ClientGrade, grades: &mut Vec<ColorGrade>) -> Self {
-        self.params[3] = match grade {
-            ClientGrade::None => GRADE_NONE,
-            ClientGrade::Straight => GRADE_STRAIGHT,
-            ClientGrade::LookOnly => GRADE_LOOK,
-            ClientGrade::Full(record) => {
-                let index = match grades.iter().position(|existing| existing == &record) {
-                    Some(index) => index,
-                    None => {
-                        let index = grades.len();
-                        grades.push(record);
-                        index
-                    }
-                };
-                (index + 1) as f32
-            }
-        };
+        self.params[3] = grade.mode(grades);
         self
     }
 
@@ -1197,6 +1101,60 @@ impl Draw {
     /// Draws nothing: a quad without area.
     pub(super) fn hide(&mut self) {
         self.quad = [0.0; 4];
+    }
+
+    /// Stagecraft bottom-up target pixel bounds of one layer (`quad` in window
+    /// image pixels) of this draw, called before `layered` overwrites `uv_x`
+    /// and `uv_y`. When `strip` is `Some((strip_local, [sx, sy]))` and the
+    /// layer covers `[sx, sy]`, unions the backing strip's target bounds too.
+    pub(super) fn layer_target_bounds(
+        &self,
+        target: (u32, u32),
+        image_size: (u32, u32),
+        quad: [f32; 4],
+        strip: Option<([f32; 4], [f32; 2])>,
+    ) -> [i32; 4] {
+        const SLACK: f32 = 1e-3;
+        let round_out = |[l, t, r, b]: [f32; 4]| {
+            [
+                (l + SLACK).floor() as i32,
+                (t + SLACK).floor() as i32,
+                (r - SLACK).ceil() as i32,
+                (b - SLACK).ceil() as i32,
+            ]
+        };
+        let (w, h) = (image_size.0 as f32, image_size.1 as f32);
+        let x0 = quad[0].max(0.0);
+        let y0 = quad[1].max(0.0);
+        let x1 = quad[2].min(w);
+        let y1 = quad[3].min(h);
+        if !(x1 > x0 && y1 > y0 && w > 0.0 && h > 0.0) {
+            return [0; 4];
+        }
+        let norm = [x0 / w, y0 / h, x1 / w, y1 / h];
+        let Some(local) = invert_axis_aligned_rect(
+            [self.uv_x[0], self.uv_x[1], self.uv_x[2]],
+            [self.uv_y[0], self.uv_y[1], self.uv_y[2]],
+            norm,
+        ) else {
+            return self.bounds(target);
+        };
+        let Some(rect) = self.target_rect(local, target) else {
+            return self.bounds(target);
+        };
+        let mut bounds = round_out(rect);
+        if let Some((strip_local, [sx, sy])) = strip
+            && sx >= x0
+            && sx <= x1
+            && sy >= y0
+            && sy <= y1
+        {
+            match self.target_rect(strip_local, target) {
+                Some(srect) => bounds = pixels_union(bounds, round_out(srect)),
+                None => return self.bounds(target),
+            }
+        }
+        bounds
     }
 
     /// What the draw shows: `KIND_SLICE`, `KIND_TEXTURE` or `KIND_WINDOW`.
@@ -1576,10 +1534,10 @@ impl Draw {
     /// Feeds everything that decides a constant-sample slice's interior color
     /// into `state` (independent of its outer quad bounds).
     pub(super) fn hash_constant_sample(&self, state: &mut impl std::hash::Hasher) {
-        state.write_u32(self.flags[0]);
-        state.write_u32(self.flags[2]);
-        state.write_u32(self.limits[0].to_bits());
-        state.write_u32(self.limits[1].to_bits());
+        state.write_u64(u64::from(self.flags[0]) | (u64::from(self.flags[2]) << 32));
+        state.write_u64(
+            u64::from(self.limits[0].to_bits()) | (u64::from(self.limits[1].to_bits()) << 32),
+        );
         state.write_u32(self.params[1].to_bits());
     }
 
@@ -2241,37 +2199,9 @@ pub(super) fn target_pixels(
 
 /// The bounds of `rect` (left, top, right, bottom) mapped through `m`; None
 /// when a corner lands behind the eye or at infinity.
+#[inline(always)]
 pub(super) fn map_bounds(m: &Matrix3, rect: [f64; 4]) -> Option<[f64; 4]> {
-    let m = m.0.map(f64::from);
-    let mut bounds = [
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    ];
-    for (x, y) in [
-        (rect[0], rect[1]),
-        (rect[2], rect[1]),
-        (rect[2], rect[3]),
-        (rect[0], rect[3]),
-    ] {
-        let w = m[6] * x + m[7] * y + m[8];
-        if !(w > 0.0) {
-            return None;
-        }
-        let tx = (m[0] * x + m[1] * y + m[2]) / w;
-        let ty = (m[3] * x + m[4] * y + m[5]) / w;
-        bounds = [
-            bounds[0].min(tx),
-            bounds[1].min(ty),
-            bounds[2].max(tx),
-            bounds[3].max(ty),
-        ];
-    }
-    bounds
-        .iter()
-        .all(|value| value.is_finite())
-        .then_some(bounds)
+    crate::quad_clip_simd::map_bounds(m, rect)
 }
 
 /// Whether a pixel rectangle (left, top, right, bottom) holds no pixel.
@@ -2470,6 +2400,31 @@ impl Layer {
         )
     }
 
+    /// Where the 4:2:0 chroma of this layer, whose luma has `luma` texels,
+    /// is sampled: chroma sited left and between rows, as `ycbcr_key` sites
+    /// it.
+    pub(super) fn chroma(&self, luma: (u32, u32)) -> Self {
+        // Luma coordinates to chroma ones, per axis: half the texels, and
+        // the first column's centre on the luma's.
+        let [x, y] = [(luma.0, 0.25), (luma.1, 0.0)].map(|(texels, site)| {
+            let chroma = texels.div_ceil(2) as f32;
+            (texels as f32 / 2.0 / chroma, site / chroma, 0.5 / chroma)
+        });
+        // The limits lie half a luma texel within the crop; the chroma's
+        // half a chroma texel.
+        let limits = |(scale, _, half): (f32, f32, f32), low: f32, high: f32| {
+            let (low, high) = (low * scale + half / 2.0, high * scale - half / 2.0);
+            if low <= high { (low, high) } else { ((low + high) / 2.0, (low + high) / 2.0) }
+        };
+        let [left, top, right, bottom] = self.limits;
+        let ((left, right), (top, bottom)) = (limits(x, left, right), limits(y, top, bottom));
+        Self {
+            uv: self.uv.map(|[u, v]| [u * x.0 + x.1, v * y.0 + y.1]),
+            limits: [left, top, right, bottom],
+            ..*self
+        }
+    }
+
     fn area(&self) -> bool {
         let [left, top, right, bottom] = self.quad;
         right - left > 0.0 && bottom - top > 0.0
@@ -2618,6 +2573,53 @@ impl Draw {
     /// Names where the records `layered` returned for this draw are stored.
     pub(super) fn set_layers(&mut self, first: u32) {
         self.layers_first = first;
+    }
+
+    /// `features` of a layered draw stored among `draws`: also what its
+    /// layers' own grades need.
+    pub(super) fn layered_features(&self, draws: &[Self], clips: &[ClipRecord]) -> u32 {
+        let first = self.layers_first as usize;
+        let further = &draws[first..first + DRAW_LAYERS - 1];
+        let chroma = |record: &Self| record.params[2] == OPACITY_CHROMA;
+        let graded = further[0].params[1] != GRADE_NONE
+            || further
+                .iter()
+                .any(|r| r.params[0] != GRADE_NONE && !chroma(r));
+        self.features(clips)
+            | if graded { FEATURE_LAYER_GRADE } else { 0 }
+            | if further.iter().any(chroma) {
+                FEATURE_LAYER_PLANES
+            } else {
+                0
+            }
+    }
+}
+
+/// The opacity of a slot that holds the chroma of the layer in the slot
+/// below it, which is drawn from both (window.glsl).
+const OPACITY_CHROMA: f32 = -1.0;
+
+/// Makes `slot`, above 0, the chroma of the layer below it, which `matrix`
+/// (`device::Chroma`) converts, in the `further` records `layered` returned
+/// for the draw.
+pub(super) fn chroma_layer(further: &mut [Draw; DRAW_LAYERS - 1], slot: usize, matrix: u32) {
+    let record = &mut further[slot - 1];
+    record.params[0] = matrix as f32;
+    record.params[2] = OPACITY_CHROMA;
+}
+
+/// Grades the layer a layered draw samples in `slot`, 0 the lowest, in the
+/// `further` records `layered` returned for the draw.
+pub(super) fn grade_layer(
+    further: &mut [Draw; DRAW_LAYERS - 1],
+    slot: usize,
+    grade: ClientGrade,
+    grades: &mut Vec<ColorGrade>,
+) {
+    let mode = grade.mode(grades);
+    match slot {
+        0 => further[0].params[1] = mode,
+        _ => further[slot - 1].params[0] = mode,
     }
 }
 
@@ -2898,111 +2900,12 @@ impl Glass {
     /// target coordinate (independent of outer shape, radii, bevels, or clips).
     pub(super) fn hash_flat_interior(&self, made: u64, state: &mut impl std::hash::Hasher) {
         state.write_u64(made);
-        for value in self.frost {
-            state.write_u32(value.to_bits());
-        }
+        hash_f32_slice(&self.frost, state);
         hash_words(&self.flat_pass(), state);
     }
 }
 
-/// Fast, zero-dependency 64-bit non-cryptographic hasher (wyhash-style 128-bit
-/// multiply-fold mixing) for internal frost and overlay fingerprinting.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct FastHasher {
-    seed: u64,
-    len: u64,
-}
-
-const WY0: u64 = 0xa076_1d64_78bd_642f;
-const WY1: u64 = 0xe703_7ed1_a0b4_28db;
-const WY2: u64 = 0x8ebc_6af0_9c88_c6e3;
-const WY3: u64 = 0x5899_65cc_7537_4cc3;
-
-#[inline(always)]
-fn wymix(a: u64, b: u64) -> u64 {
-    let r = u128::from(a).wrapping_mul(u128::from(b));
-    (r as u64) ^ ((r >> 64) as u64)
-}
-
-impl FastHasher {
-    #[inline(always)]
-    pub(super) fn new() -> Self {
-        Self { seed: WY0, len: 0 }
-    }
-}
-
-impl Default for FastHasher {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::hash::Hasher for FastHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        self.len = self.len.wrapping_add(bytes.len() as u64);
-        let mut seed = self.seed;
-        let mut chunks = bytes.chunks_exact(16);
-        for chunk in &mut chunks {
-            let a = u64::from_ne_bytes(chunk[0..8].try_into().unwrap());
-            let b = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
-            seed = wymix(a ^ WY1, b ^ seed);
-        }
-        let rem = chunks.remainder();
-        if rem.len() >= 8 {
-            let a = u64::from_ne_bytes(rem[0..8].try_into().unwrap());
-            let mut tail = [0u8; 8];
-            tail[..rem.len() - 8].copy_from_slice(&rem[8..]);
-            let b = u64::from_ne_bytes(tail);
-            seed = wymix(a ^ WY1, b ^ seed ^ (rem.len() as u64));
-        } else if !rem.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rem.len()].copy_from_slice(rem);
-            let a = u64::from_ne_bytes(tail);
-            seed = wymix(a ^ WY2, seed ^ (rem.len() as u64));
-        }
-        self.seed = seed;
-    }
-
-    #[inline(always)]
-    fn write_u8(&mut self, i: u8) {
-        self.len = self.len.wrapping_add(1);
-        self.seed = wymix(u64::from(i) ^ WY2, self.seed ^ WY1);
-    }
-
-    #[inline(always)]
-    fn write_u32(&mut self, i: u32) {
-        self.len = self.len.wrapping_add(4);
-        self.seed = wymix(u64::from(i) ^ WY2, self.seed ^ WY1);
-    }
-
-    #[inline(always)]
-    fn write_i32(&mut self, i: i32) {
-        self.write_u32(i as u32);
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.len = self.len.wrapping_add(8);
-        self.seed = wymix(i ^ WY1, self.seed ^ WY2);
-    }
-
-    #[inline(always)]
-    fn write_i64(&mut self, i: i64) {
-        self.write_u64(i as u64);
-    }
-
-    #[inline(always)]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
-    }
-
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        wymix(self.seed ^ WY3, self.len ^ WY1)
-    }
-}
+pub(super) use crate::fast_hasher::FastHasher;
 
 /// 1-entry cache mapping an interned `ClipSpan` to its content hash across
 /// consecutive draws, shapes, or text quads within a single frame.
@@ -3012,7 +2915,7 @@ pub(super) struct ClipHashCache {
 }
 
 impl ClipHashCache {
-    #[inline]
+    #[inline(always)]
     pub(super) fn hash_span(
         &mut self,
         span: ClipSpan,
@@ -3062,8 +2965,57 @@ fn as_bytes<T: Words>(record: &T) -> &[u8] {
     }
 }
 
+#[inline(always)]
 fn hash_words<T: Words>(record: &T, state: &mut impl std::hash::Hasher) {
     state.write(as_bytes(record));
+}
+
+#[inline(always)]
+pub(super) fn hash_u32_slice(slice: &[u32], state: &mut impl std::hash::Hasher) {
+    if slice.is_empty() {
+        return;
+    }
+    // SAFETY: `u32` has no uninitialized padding bytes and `u8` has alignment 1.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    };
+    state.write(bytes);
+}
+
+#[inline(always)]
+pub(super) fn hash_f32_slice(slice: &[f32], state: &mut impl std::hash::Hasher) {
+    if slice.is_empty() {
+        return;
+    }
+    // SAFETY: `f32` has no uninitialized padding bytes and `u8` has alignment 1.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    };
+    state.write(bytes);
+}
+
+#[inline(always)]
+pub(super) fn hash_i32_slice(slice: &[i32], state: &mut impl std::hash::Hasher) {
+    if slice.is_empty() {
+        return;
+    }
+    // SAFETY: `i32` has no uninitialized padding bytes and `u8` has alignment 1.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    };
+    state.write(bytes);
+}
+
+#[inline(always)]
+pub(super) fn hash_f32_4_slice(slice: &[[f32; 4]], state: &mut impl std::hash::Hasher) {
+    if slice.is_empty() {
+        return;
+    }
+    // SAFETY: `[f32; 4]` has no uninitialized padding bytes and `u8` has alignment 1.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    };
+    state.write(bytes);
 }
 
 fn hash_words_slice<T: Words>(slice: &[T], state: &mut impl std::hash::Hasher) {
@@ -3093,6 +3045,7 @@ fn hash_edges(edges: &[[f32; 4]], first: u32, count: u32, state: &mut impl std::
 }
 
 /// Feeds `clips[span]` into `state`, with the edges of their paths.
+#[inline(always)]
 fn hash_clips(
     span: ClipSpan,
     clips: &[ClipRecord],
@@ -3103,7 +3056,7 @@ fn hash_clips(
     for clip in clips.get(start..start + span.count as usize).unwrap_or(&[]) {
         // Where the edges sit in the frame's buffer is not what they are.
         let [first, count, _, path] = clip.path;
-        hash_words(&clip.normalized_for_hash(), state);
+        clip.hash_fields(state);
         if path != 0 {
             hash_edges(edges, first, count, state);
         }
@@ -3124,6 +3077,7 @@ impl Draw {
 
     /// Like `hash_into`, reusing `clip_cache` across consecutive records
     /// sharing the same interned `ClipSpan`.
+    #[inline(always)]
     pub(super) fn hash_into_cached(
         &self,
         clips: &[ClipRecord],
@@ -3133,16 +3087,39 @@ impl Draw {
     ) {
         // Where its clips sit in the frame's buffer is not what they are,
         // nor where the records of its further layers do: what those hold
-        // follows from the draw and its client's content.
-        let mut record = *self;
-        record.clip_first = 0;
-        record.layers_first = 0;
+        // follows from the draw and its client's content. Hash the unchanged
+        // byte ranges directly without copying the 288-byte `Draw` record.
+        const PARAMS_OFF: usize = std::mem::offset_of!(Draw, params);
+        const FLAGS_OFF: usize = std::mem::offset_of!(Draw, flags);
+        const CLIP_FIRST_OFF: usize = std::mem::offset_of!(Draw, clip_first);
+        const STRIP_TEXEL_OFF: usize = std::mem::offset_of!(Draw, strip_texel);
+        const LAYERS_FIRST_OFF: usize = std::mem::offset_of!(Draw, layers_first);
+        const _: () = assert!(PARAMS_OFF == 224);
+        const _: () = assert!(FLAGS_OFF == 240);
+        const _: () = assert!(CLIP_FIRST_OFF == 272);
+        const _: () = assert!(STRIP_TEXEL_OFF == 276);
+        const _: () = assert!(LAYERS_FIRST_OFF == 284);
+
+        let bytes = as_bytes(self);
         // Where a ColorGrade sits in the frame's grade buffer is not what it
         // is: its actual parameters are hashed into the client's content hash.
-        if record.params[3] >= 1.0 {
-            record.params[3] = 1.0;
+        if self.params[3] >= 1.0 {
+            state.write(&bytes[..PARAMS_OFF]);
+            let clamped = [
+                self.params[0].to_bits(),
+                self.params[1].to_bits(),
+                self.params[2].to_bits(),
+                1.0f32.to_bits(),
+            ];
+            hash_u32_slice(&clamped, state);
+            state.write(&bytes[FLAGS_OFF..CLIP_FIRST_OFF]);
+        } else {
+            state.write(&bytes[..CLIP_FIRST_OFF]);
         }
-        hash_words(&record, state);
+        // Hash `strip_texel` directly in a register, omitting `clip_first` and `layers_first`.
+        let strip_texel_bits = u64::from(self.strip_texel[0].to_bits())
+            | (u64::from(self.strip_texel[1].to_bits()) << 32);
+        state.write_u64(strip_texel_bits);
         let span = ClipSpan {
             first: self.clip_first,
             count: self.flags[1],
@@ -3826,6 +3803,7 @@ impl Glass {
 
     /// Feeds everything that decides the glass's pixels but its frost into
     /// `state`: the record and its clips.
+    #[inline(always)]
     pub(super) fn hash_into(
         &self,
         clips: &[ClipRecord],
@@ -3833,9 +3811,12 @@ impl Glass {
         state: &mut impl std::hash::Hasher,
     ) {
         // Where its clips sit in the frame's buffer is not what they are.
-        let mut record = *self;
-        record.clip_first = 0;
-        hash_words(&record, state);
+        // Hash the two unchanged ranges directly without copying 448 bytes.
+        const CLIP_FIRST_OFF: usize = std::mem::offset_of!(Glass, clip_first);
+        const _: () = assert!(CLIP_FIRST_OFF == 320);
+        let bytes = as_bytes(self);
+        state.write(&bytes[..CLIP_FIRST_OFF]);
+        state.write(&bytes[CLIP_FIRST_OFF + 4..]);
         let span = ClipSpan {
             first: self.clip_first,
             count: self.clip_count,
@@ -4968,6 +4949,7 @@ impl Shape {
     /// record (with buffer-offset indices zeroed), its clips (including path
     /// clip edges, reused via `clip_cache`), and its gradient stops or polygon
     /// edges.
+    #[inline(always)]
     pub(super) fn hash_into_cached(
         &self,
         clips: &[ClipRecord],
@@ -4976,10 +4958,13 @@ impl Shape {
         state: &mut impl std::hash::Hasher,
         clip_cache: &mut ClipHashCache,
     ) {
-        let mut record = *self;
-        record.aux[0] = 0;
-        record.aux[1] = 0;
-        hash_words(&record, state);
+        // Hash `quad..flags` (144 bytes) directly and omit `aux[0..2]`
+        // (buffer offsets) without copying the 160-byte `Shape` record.
+        const AUX_OFF: usize = std::mem::offset_of!(Shape, aux);
+        const _: () = assert!(AUX_OFF == 144);
+        let bytes = as_bytes(self);
+        state.write(&bytes[..AUX_OFF]);
+        state.write_u64(u64::from(self.aux[2]) | (u64::from(self.aux[3]) << 32));
         if self.flags[1] > 0 {
             clip_cache.hash_span(
                 ClipSpan {
@@ -5179,6 +5164,7 @@ impl TexQuad {
     /// Feeds everything that decides the quad's pixels (aside from its texture
     /// content and sampler) into `state`: the record (with clip offset zeroed)
     /// and its clips (including path clip edges, reused via `clip_cache`).
+    #[inline(always)]
     pub(super) fn hash_into_cached(
         &self,
         clips: &[ClipRecord],
@@ -5186,9 +5172,13 @@ impl TexQuad {
         state: &mut impl std::hash::Hasher,
         clip_cache: &mut ClipHashCache,
     ) {
-        let mut record = *self;
-        record.flags[2] = 0;
-        hash_words(&record, state);
+        // Hash `quad..params` (80 bytes) plus `flags[0..2]` (8 bytes) directly,
+        // skipping `flags[2]` (clip buffer offset), without copying 96 bytes.
+        const FLAGS_OFF: usize = std::mem::offset_of!(TexQuad, flags);
+        const _: () = assert!(FLAGS_OFF == 80);
+        let bytes = as_bytes(self);
+        state.write(&bytes[..FLAGS_OFF + 8]);
+        state.write_u32(self.flags[3]);
         if self.flags[1] > 0 {
             clip_cache.hash_span(
                 ClipSpan {
@@ -5199,6 +5189,706 @@ impl TexQuad {
                 edges,
                 state,
             );
+        }
+    }
+}
+
+/// Internal benchmarking helpers exposed to `examples/bench_fasthasher.rs`
+/// so benchmarks measure the exact Stagecraft records and hashing paths.
+#[doc(hidden)]
+pub mod bench_support {
+    use std::hash::Hasher;
+
+    use denial_flutter_engine::scene::{
+        BLEND_SRC_OVER, EntryLocal, Glass as SceneGlass, Material, Matrix3, Rect, Sampling,
+        SliceBlit,
+    };
+
+    pub use crate::fast_hasher::{FastHasher, LegacyWymixHasher};
+    pub use crate::path_simd::{
+        path_inscribed_interior, path_inscribed_interior_scalar, point_in_path_scalar,
+        segment_intersects_aabb_scalar, simd_backend_name,
+    };
+
+    use super::{
+        ClipHashCache, ClipRecord, ClipSpan, Draw, Glass, GradStop, SHAPE_KIND_PATH,
+        SHAPE_KIND_RRECT, Shape, TexQuad, hash_edges, hash_words, hash_words_slice,
+        inside_material, material, ndc_from_target, push_grad_stops, slice_blit,
+    };
+
+    /// Byte sizes of the core Stagecraft GPU records hashed per frame.
+    #[derive(Clone, Copy, Debug)]
+    pub struct RecordSizes {
+        pub draw: usize,
+        pub clip_record: usize,
+        pub glass: usize,
+        pub shape: usize,
+        pub tex_quad: usize,
+        pub grad_stop: usize,
+    }
+
+    pub const fn record_sizes() -> RecordSizes {
+        RecordSizes {
+            draw: std::mem::size_of::<Draw>(),
+            clip_record: std::mem::size_of::<ClipRecord>(),
+            glass: std::mem::size_of::<Glass>(),
+            shape: std::mem::size_of::<Shape>(),
+            tex_quad: std::mem::size_of::<TexQuad>(),
+            grad_stop: std::mem::size_of::<GradStop>(),
+        }
+    }
+
+    /// Legacy clip cache using the original serial `wymix` hasher and
+    /// `*clip` struct copy (`normalized_for_hash`).
+    #[derive(Clone, Copy, Default)]
+    struct LegacyClipHashCache {
+        last: Option<(ClipSpan, u64)>,
+    }
+
+    fn legacy_hash_clips(
+        span: ClipSpan,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl Hasher,
+    ) {
+        let start = span.first as usize;
+        for clip in clips.get(start..start + span.count as usize).unwrap_or(&[]) {
+            let [first, count, _, path] = clip.path;
+            hash_words(&clip.normalized_for_hash(), state);
+            if path != 0 {
+                hash_edges(edges, first, count, state);
+            }
+        }
+    }
+
+    impl LegacyClipHashCache {
+        #[inline]
+        fn hash_span(
+            &mut self,
+            span: ClipSpan,
+            clips: &[ClipRecord],
+            edges: &[[f32; 4]],
+            state: &mut impl Hasher,
+        ) {
+            if span.is_empty() {
+                return;
+            }
+            let digest = match self.last {
+                Some((prev, cached)) if prev == span => cached,
+                _ => {
+                    let mut ch = LegacyWymixHasher::new();
+                    legacy_hash_clips(span, clips, edges, &mut ch);
+                    let h = ch.finish();
+                    self.last = Some((span, h));
+                    h
+                }
+            };
+            state.write_u64(digest);
+        }
+    }
+
+    fn legacy_draw_hash_into(
+        draw: &Draw,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl Hasher,
+        clip_cache: &mut LegacyClipHashCache,
+    ) {
+        let mut record = *draw;
+        record.clip_first = 0;
+        record.layers_first = 0;
+        if record.params[3] >= 1.0 {
+            record.params[3] = 1.0;
+        }
+        hash_words(&record, state);
+        let span = ClipSpan {
+            first: draw.clip_first,
+            count: draw.flags[1],
+        };
+        clip_cache.hash_span(span, clips, edges, state);
+    }
+
+    fn legacy_glass_hash_into(
+        glass: &Glass,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl Hasher,
+    ) {
+        let mut record = *glass;
+        record.clip_first = 0;
+        hash_words(&record, state);
+        let span = ClipSpan {
+            first: glass.clip_first,
+            count: glass.clip_count,
+        };
+        legacy_hash_clips(span, clips, edges, state);
+    }
+
+    fn legacy_shape_hash_into(
+        shape: &Shape,
+        clips: &[ClipRecord],
+        grad_stops: &[GradStop],
+        edges: &[[f32; 4]],
+        state: &mut impl Hasher,
+        clip_cache: &mut LegacyClipHashCache,
+    ) {
+        let mut record = *shape;
+        record.aux[0] = 0;
+        record.aux[1] = 0;
+        hash_words(&record, state);
+        if shape.flags[1] > 0 {
+            clip_cache.hash_span(
+                ClipSpan {
+                    first: shape.aux[0],
+                    count: shape.flags[1],
+                },
+                clips,
+                edges,
+                state,
+            );
+        }
+        if shape.flags[0] == SHAPE_KIND_RRECT && shape.flags[2] > 0 {
+            let g0 = shape.aux[1] as usize;
+            let g1 = (g0 + shape.flags[2] as usize).min(grad_stops.len());
+            if let Some(slice) = grad_stops.get(g0..g1) {
+                hash_words_slice(slice, state);
+            }
+        } else if shape.flags[0] == SHAPE_KIND_PATH && shape.flags[2] > 0 {
+            hash_edges(edges, shape.aux[1], shape.flags[2], state);
+        }
+    }
+
+    fn legacy_tex_quad_hash_into(
+        tq: &TexQuad,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        state: &mut impl Hasher,
+        clip_cache: &mut LegacyClipHashCache,
+    ) {
+        let mut record = *tq;
+        record.flags[2] = 0;
+        hash_words(&record, state);
+        if tq.flags[1] > 0 {
+            clip_cache.hash_span(
+                ClipSpan {
+                    first: tq.flags[2],
+                    count: tq.flags[1],
+                },
+                clips,
+                edges,
+                state,
+            );
+        }
+    }
+
+    /// Realistic mobile Stagecraft frame fixture (1220x2712 portrait shell:
+    /// 32 Draws, 96 ClipRecords, 64 path edges, 16 Glass materials, 192 Shapes,
+    /// 384 TexQuads, plus gradient stops).
+    pub struct MobileSceneFixture {
+        draws: Vec<Draw>,
+        clips: Vec<ClipRecord>,
+        edges: Vec<[f32; 4]>,
+        glasses: Vec<Glass>,
+        shapes: Vec<Shape>,
+        grad_stops: Vec<GradStop>,
+        tex_quads: Vec<TexQuad>,
+    }
+
+    impl MobileSceneFixture {
+        pub fn realistic_mobile() -> Self {
+            let size = (1220u32, 2712u32);
+            let ndc = ndc_from_target(size.0, size.1);
+
+            // 64 polygon edges (4 wavy 16-edge reveal/liquid paths).
+            let mut edges = Vec::with_capacity(64);
+            for p in 0..4usize {
+                let cx = 200.0 + p as f32 * 240.0;
+                let cy = 600.0 + p as f32 * 380.0;
+                for e in 0..16usize {
+                    let a0 = (e as f32) * std::f32::consts::TAU / 16.0;
+                    let a1 = ((e + 1) as f32) * std::f32::consts::TAU / 16.0;
+                    let r0 = 140.0 + 12.0 * (a0 * 3.0).sin();
+                    let r1 = 140.0 + 12.0 * (a1 * 3.0).sin();
+                    edges.push([
+                        cx + r0 * a0.cos(),
+                        cy + r0 * a0.sin(),
+                        cx + r1 * a1.cos(),
+                        cy + r1 * a1.sin(),
+                    ]);
+                }
+            }
+
+            // 96 ClipRecords: mix of rounded rects, hard rects, and path clips.
+            let mut clips = Vec::with_capacity(96);
+            for i in 0..96u32 {
+                let x = (i % 6) as f32 * 180.0 + 24.0;
+                let y = (i / 6) as f32 * 150.0 + 48.0;
+                let rect = [x, y, x + 260.0, y + 180.0];
+                if i % 8 == 7 {
+                    let path_idx = ((i / 8) % 4) * 16;
+                    clips.push(ClipRecord::path_clip_fill(rect, path_idx, 16, i % 16 == 7));
+                } else if i % 3 == 0 {
+                    clips.push(ClipRecord::rect(rect));
+                } else {
+                    let r = 16.0 + (i % 5) as f32 * 8.0;
+                    clips.push(ClipRecord::rrect(rect, [r; 4], [r; 4]));
+                }
+            }
+
+            // 32 Draws: slices and windows with realistic clip spans & grades.
+            let mut draws = Vec::with_capacity(32);
+            for i in 0..32u32 {
+                let y = f64::from(i) * 72.0;
+                let blit = SliceBlit {
+                    source: [0.0, 0.0, 1080.0, 480.0],
+                    destination: [24.0, y, 1196.0, y + 480.0],
+                };
+                let mut draw = slice_blit(&blit, (1080, 480), false, &ndc);
+                let clip_span = ClipSpan {
+                    first: (i * 2) % 90,
+                    count: if i % 4 == 0 { 0 } else { 1 + (i % 3) },
+                };
+                inside_material(&mut draw, clip_span, 0.95, &Matrix3::IDENTITY);
+                if i % 5 == 0 {
+                    draw.params[3] = (1 + (i % 4)) as f32;
+                }
+                draw.set_layers(i * 3);
+                draws.push(draw);
+            }
+
+            // 16 Glass materials (quick settings tiles, dock, notifications, sheets).
+            let mut glasses = Vec::with_capacity(16);
+            let local = EntryLocal {
+                scene_from_local: Matrix3::IDENTITY,
+                opacity: 1.0,
+                clips: 0..0,
+                sampling: Sampling::Linear,
+                freeze: false,
+            };
+            for i in 0..16u32 {
+                let x = (i % 2) as f32 * 560.0 + 40.0;
+                let y = (i / 2) as f32 * 280.0 + 120.0;
+                let rect = Rect {
+                    left: x,
+                    top: y,
+                    right: x + 520.0,
+                    bottom: y + 220.0,
+                };
+                let mat = Material {
+                    glass: Some(SceneGlass {
+                        shape: rect,
+                        radii: [[28.0; 2]; 4],
+                        thickness: 12.0,
+                        refraction: 0.35,
+                        dispersion: 0.1,
+                        saturation: 1.15,
+                        tint: 0x33ff_ffff,
+                        tint_strength: 0.25,
+                        brightness: 0.04,
+                        light_angle: 0.65,
+                        light_intensity: 0.8,
+                        edge_strength: 0.5,
+                        bevel_width_scale: 1.0,
+                        refraction_depth_scale: 1.0,
+                        rim_width: 1.5,
+                        rim_falloff: 1.0,
+                        opposite_light_strength: 0.2,
+                    }),
+                    sigma: [18.0, 18.0],
+                    blend_mode: BLEND_SRC_OVER,
+                    bounds: rect,
+                    content_clip: None,
+                    backdrop_token: Some(i64::from(i) + 1),
+                    backdrop_group: None,
+                    alpha_threshold: 0.0,
+                    frozen: None,
+                };
+                let span = ClipSpan {
+                    first: (i * 5) % 92,
+                    count: 1 + (i % 3),
+                };
+                let built = material(&mat, &local, span, &Matrix3::IDENTITY, size)
+                    .unwrap()
+                    .unwrap();
+                glasses.push(built.glass);
+            }
+
+            // Gradient stops + 192 Shapes (rrects, gradients, blurred shadows, paths).
+            let mut grad_stops = Vec::with_capacity(64);
+            let mut shapes = Vec::with_capacity(192);
+            for i in 0..192u32 {
+                let x = (i % 8) as f32 * 144.0 + 16.0;
+                let y = (i / 8) as f32 * 96.0 + 32.0;
+                let rect = [x, y, x + 128.0, y + 72.0];
+                let rgba = [0.2 + (i % 5) as f32 * 0.15, 0.4, 0.8, 0.95];
+                // Group consecutive shapes into shared clip spans (like Flutter subtrees).
+                let group = i / 6;
+                let span = ClipSpan {
+                    first: (group * 2) % 92,
+                    count: if group % 5 == 0 { 0 } else { 1 + (group % 2) },
+                };
+                let shape = match i % 6 {
+                    0 => {
+                        let (g_first, g_count) = push_grad_stops(
+                            [
+                                (0.0, [0.1, 0.2, 0.9, 1.0]),
+                                (0.5, [0.4, 0.5, 0.95, 1.0]),
+                                (1.0, [0.9, 0.3, 0.6, 1.0]),
+                            ]
+                            .into_iter(),
+                            &mut grad_stops,
+                        );
+                        Shape::rrect(rect, [[16.0; 2]; 4], rgba, 0.0, true)
+                            .with_linear_gradient(
+                                [rect[0], rect[1]],
+                                [rect[2], rect[3]],
+                                0,
+                                1.0,
+                                g_first,
+                                g_count,
+                            )
+                            .with_clips(span)
+                    }
+                    1 => Shape::rrect_blur(rect, 20.0, 12.0, [0.0, 0.0, 0.0, 0.35])
+                        .with_clips(span),
+                    2 => {
+                        let e_first = ((i / 6) % 4) * 16;
+                        Shape::path(rect, e_first, 16, false, rgba, true).with_clips(span)
+                    }
+                    _ => Shape::rrect(rect, [[12.0; 2]; 4], rgba, 0.0, true).with_clips(span),
+                };
+                shapes.push(shape);
+            }
+
+            // 384 TexQuads (glyph runs + icons + blurred text shadows).
+            let mut tex_quads = Vec::with_capacity(384);
+            for i in 0..384u32 {
+                let x = (i % 24) as f32 * 48.0 + 24.0;
+                let y = (i / 24) as f32 * 120.0 + 64.0;
+                let dst = [x, y, x + 28.0, y + 36.0];
+                let src = [
+                    (i % 16) as f32 * 32.0,
+                    ((i / 16) % 16) as f32 * 32.0,
+                    (i % 16) as f32 * 32.0 + 28.0,
+                    ((i / 16) % 16) as f32 * 32.0 + 32.0,
+                ];
+                let run = i / 12;
+                let span = ClipSpan {
+                    first: (run * 3) % 92,
+                    count: if run % 4 == 0 { 0 } else { 1 + (run % 2) },
+                };
+                let tq = match i % 16 {
+                    0 => TexQuad::image(dst, src, (1024, 1024), 1.0, true).with_clips(span),
+                    1 => TexQuad::glyph_blur(dst, src, (2048, 2048), [1.0; 4], 4.0, true)
+                        .with_clips(span),
+                    _ => TexQuad::glyph(
+                        dst,
+                        src,
+                        (2048, 2048),
+                        [0.95, 0.96, 0.98, 1.0],
+                        false,
+                        true,
+                        true,
+                    )
+                    .with_clips(span),
+                };
+                tex_quads.push(tq);
+            }
+
+            Self {
+                draws,
+                clips,
+                edges,
+                glasses,
+                shapes,
+                grad_stops,
+                tex_quads,
+            }
+        }
+
+        pub fn counts(&self) -> (usize, usize, usize, usize, usize, usize) {
+            (
+                self.draws.len(),
+                self.clips.len(),
+                self.edges.len(),
+                self.glasses.len(),
+                self.shapes.len(),
+                self.tex_quads.len(),
+            )
+        }
+
+        /// Full-frame fingerprinting using the new 4-lane AES `FastHasher` and
+        /// zero-copy record hashing (exact production path).
+        #[inline(never)]
+        pub fn fingerprint_frame_current(&self) -> u64 {
+            if FastHasher::hw_aes_active() {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // SAFETY: `FastHasher::hw_aes_active()` verified AArch64 `aes`.
+                    return unsafe { self.fingerprint_frame_current_aarch64_aes() };
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // SAFETY: `FastHasher::hw_aes_active()` verified x86-64 `aes` + `sse4.1`.
+                    return unsafe { self.fingerprint_frame_current_x86_aes() };
+                }
+            }
+            self.fingerprint_frame_current_inner()
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[target_feature(enable = "aes")]
+        unsafe fn fingerprint_frame_current_aarch64_aes(&self) -> u64 {
+            self.fingerprint_frame_current_inner()
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "aes,sse4.1")]
+        unsafe fn fingerprint_frame_current_x86_aes(&self) -> u64 {
+            self.fingerprint_frame_current_inner()
+        }
+
+        #[inline(always)]
+        fn fingerprint_frame_current_inner(&self) -> u64 {
+            let mut acc = 0u64;
+            let mut clip_cache = ClipHashCache::default();
+
+            for (idx, draw) in self.draws.iter().enumerate() {
+                let mut h = FastHasher::new();
+                h.write_u64(0x1000_0000 + idx as u64);
+                h.write_usize(0x7fff_0000 + idx * 64);
+                h.write_u8(0);
+                draw.hash_into_cached(&self.clips, &self.edges, &mut h, &mut clip_cache);
+                acc ^= h.finish();
+            }
+
+            for (idx, glass) in self.glasses.iter().enumerate() {
+                let mut h = FastHasher::new();
+                glass.hash_into(&self.clips, &self.edges, &mut h);
+                acc ^= h.finish();
+
+                let mut inner = FastHasher::new();
+                glass.hash_flat_interior(idx as u64 + 1, &mut inner);
+                acc ^= inner.finish();
+            }
+
+            for sh in &self.shapes {
+                let mut h = FastHasher::new();
+                h.write_u8(2);
+                sh.hash_into_cached(
+                    &self.clips,
+                    &self.grad_stops,
+                    &self.edges,
+                    &mut h,
+                    &mut clip_cache,
+                );
+                acc ^= h.finish();
+            }
+
+            for (idx, tq) in self.tex_quads.iter().enumerate() {
+                let mut h = FastHasher::new();
+                h.write_u8(3);
+                h.write_u64(0x2000_0000 + (idx as u64 / 32));
+                h.write_u8(0);
+                tq.hash_into_cached(&self.clips, &self.edges, &mut h, &mut clip_cache);
+                acc ^= h.finish();
+            }
+
+            // Standalone clip-table sweep (exercises all 96 ClipRecords + path edges directly).
+            let mut ch = FastHasher::new();
+            super::hash_clips(
+                ClipSpan {
+                    first: 0,
+                    count: self.clips.len() as u32,
+                },
+                &self.clips,
+                &self.edges,
+                &mut ch,
+            );
+            acc ^ ch.finish()
+        }
+
+        /// Full-frame fingerprinting using the legacy serial `wymix` hasher and
+        /// legacy `*self`-copying record hashing (pre-optimization baseline).
+        #[inline(never)]
+        pub fn fingerprint_frame_legacy(&self) -> u64 {
+            let mut acc = 0u64;
+            let mut clip_cache = LegacyClipHashCache::default();
+
+            for (idx, draw) in self.draws.iter().enumerate() {
+                let mut h = LegacyWymixHasher::new();
+                h.write_u64(0x1000_0000 + idx as u64);
+                h.write_usize(0x7fff_0000 + idx * 64);
+                h.write_u8(0);
+                legacy_draw_hash_into(draw, &self.clips, &self.edges, &mut h, &mut clip_cache);
+                acc ^= h.finish();
+            }
+
+            for (idx, glass) in self.glasses.iter().enumerate() {
+                let mut h = LegacyWymixHasher::new();
+                legacy_glass_hash_into(glass, &self.clips, &self.edges, &mut h);
+                acc ^= h.finish();
+
+                let mut inner = LegacyWymixHasher::new();
+                inner.write_u64(idx as u64 + 1);
+                for value in glass.frost {
+                    inner.write_u32(value.to_bits());
+                }
+                hash_words(&glass.flat_pass(), &mut inner);
+                acc ^= inner.finish();
+            }
+
+            for sh in &self.shapes {
+                let mut h = LegacyWymixHasher::new();
+                h.write_u8(2);
+                legacy_shape_hash_into(
+                    sh,
+                    &self.clips,
+                    &self.grad_stops,
+                    &self.edges,
+                    &mut h,
+                    &mut clip_cache,
+                );
+                acc ^= h.finish();
+            }
+
+            for (idx, tq) in self.tex_quads.iter().enumerate() {
+                let mut h = LegacyWymixHasher::new();
+                h.write_u8(3);
+                h.write_u64(0x2000_0000 + (idx as u64 / 32));
+                h.write_u8(0);
+                legacy_tex_quad_hash_into(tq, &self.clips, &self.edges, &mut h, &mut clip_cache);
+                acc ^= h.finish();
+            }
+
+            let mut ch = LegacyWymixHasher::new();
+            legacy_hash_clips(
+                ClipSpan {
+                    first: 0,
+                    count: self.clips.len() as u32,
+                },
+                &self.clips,
+                &self.edges,
+                &mut ch,
+            );
+            acc ^ ch.finish()
+        }
+
+        /// Full-frame fingerprinting using the legacy serial `wymix` hasher with
+        /// the new zero-copy record hashing (isolates copy-elimination speedup).
+        #[inline(never)]
+        pub fn fingerprint_frame_legacy_hasher_zerocopy(&self) -> u64 {
+            let mut acc = 0u64;
+            let mut last_clip: Option<(ClipSpan, u64)> = None;
+            let mut hash_clip_span = |span: ClipSpan, state: &mut LegacyWymixHasher| {
+                if span.is_empty() {
+                    return;
+                }
+                let digest = match last_clip {
+                    Some((prev, cached)) if prev == span => cached,
+                    _ => {
+                        let mut ch = LegacyWymixHasher::new();
+                        super::hash_clips(span, &self.clips, &self.edges, &mut ch);
+                        let h = ch.finish();
+                        last_clip = Some((span, h));
+                        h
+                    }
+                };
+                state.write_u64(digest);
+            };
+
+            for (idx, draw) in self.draws.iter().enumerate() {
+                let mut h = LegacyWymixHasher::new();
+                h.write_u64(0x1000_0000 + idx as u64);
+                h.write_usize(0x7fff_0000 + idx * 64);
+                h.write_u8(0);
+                // Zero-copy Draw body + legacy-hasher clip cache.
+                let mut no_clips = *draw;
+                no_clips.flags[1] = 0;
+                no_clips.hash_into_cached(
+                    &self.clips,
+                    &self.edges,
+                    &mut h,
+                    &mut ClipHashCache::default(),
+                );
+                hash_clip_span(
+                    ClipSpan {
+                        first: draw.clip_first,
+                        count: draw.flags[1],
+                    },
+                    &mut h,
+                );
+                acc ^= h.finish();
+            }
+
+            for (idx, glass) in self.glasses.iter().enumerate() {
+                let mut h = LegacyWymixHasher::new();
+                glass.hash_into(&self.clips, &self.edges, &mut h);
+                acc ^= h.finish();
+
+                let mut inner = LegacyWymixHasher::new();
+                glass.hash_flat_interior(idx as u64 + 1, &mut inner);
+                acc ^= inner.finish();
+            }
+
+            for sh in &self.shapes {
+                let mut h = LegacyWymixHasher::new();
+                h.write_u8(2);
+                let bytes = super::as_bytes(sh);
+                h.write(&bytes[..144]);
+                h.write_u64(u64::from(sh.aux[2]) | (u64::from(sh.aux[3]) << 32));
+                if sh.flags[1] > 0 {
+                    hash_clip_span(
+                        ClipSpan {
+                            first: sh.aux[0],
+                            count: sh.flags[1],
+                        },
+                        &mut h,
+                    );
+                }
+                if sh.flags[0] == SHAPE_KIND_RRECT && sh.flags[2] > 0 {
+                    let g0 = sh.aux[1] as usize;
+                    let g1 = (g0 + sh.flags[2] as usize).min(self.grad_stops.len());
+                    if let Some(slice) = self.grad_stops.get(g0..g1) {
+                        hash_words_slice(slice, &mut h);
+                    }
+                } else if sh.flags[0] == SHAPE_KIND_PATH && sh.flags[2] > 0 {
+                    hash_edges(&self.edges, sh.aux[1], sh.flags[2], &mut h);
+                }
+                acc ^= h.finish();
+            }
+
+            for (idx, tq) in self.tex_quads.iter().enumerate() {
+                let mut h = LegacyWymixHasher::new();
+                h.write_u8(3);
+                h.write_u64(0x2000_0000 + (idx as u64 / 32));
+                h.write_u8(0);
+                let bytes = super::as_bytes(tq);
+                h.write(&bytes[..88]);
+                h.write_u32(tq.flags[3]);
+                if tq.flags[1] > 0 {
+                    hash_clip_span(
+                        ClipSpan {
+                            first: tq.flags[2],
+                            count: tq.flags[1],
+                        },
+                        &mut h,
+                    );
+                }
+                acc ^= h.finish();
+            }
+
+            let mut ch = LegacyWymixHasher::new();
+            super::hash_clips(
+                ClipSpan {
+                    first: 0,
+                    count: self.clips.len() as u32,
+                },
+                &self.clips,
+                &self.edges,
+                &mut ch,
+            );
+            acc ^ ch.finish()
         }
     }
 }
@@ -5760,6 +6450,93 @@ pub(super) mod tests {
         assert!(!layer(full.quad, full.uv, 0.5).fills(size));
         assert!(!layer([0.0, 0.0, 199.0, 100.0], full.uv, 1.0).fills(size));
         assert!(!layer(full.quad, [[0.0, 0.0], [2.0, 0.0], [0.0, 1.0]], 1.0).fills(size));
+    }
+
+    /// A layer's own grade lies in the record its slot names, and only a
+    /// draw with one asks for the program that grades layers.
+    #[test]
+    fn a_layered_draw_names_its_layers_grades() {
+        let size = (200, 100);
+        let full = layer(
+            [0.0, 0.0, 200.0, 100.0],
+            [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            0.5,
+        );
+        for slot in 0..DRAW_LAYERS {
+            let mut draw = Draw::default();
+            let mut grades = vec![ColorGrade::default()];
+            let (mut further, _) = layered(&mut draw, size, &[full; DRAW_LAYERS], None).unwrap();
+            grade_layer(&mut further, slot, ClientGrade::None, &mut grades);
+            let plain = [vec![draw], further.to_vec()].concat();
+            draw.set_layers(1);
+            assert_eq!(
+                draw.layered_features(&plain, &[]) & FEATURE_LAYER_GRADE,
+                0
+            );
+            let grade = ColorGrade {
+                params: [1.0; 4],
+                ..ColorGrade::default()
+            };
+            grade_layer(&mut further, slot, ClientGrade::Full(grade), &mut grades);
+            // As window.glsl's WIN_LAYER_GRADES and WIN_LAYER_OPACITY read them.
+            let modes = [
+                further[0].params[1],
+                further[0].params[0],
+                further[1].params[0],
+                further[2].params[0],
+            ];
+            let mut expected = [GRADE_NONE; DRAW_LAYERS];
+            expected[slot] = 2.0;
+            assert_eq!(modes, expected);
+            assert_eq!(further[0].params[3], 0.5);
+            assert!(further.iter().all(|record| record.params[2] == 0.5));
+            let graded = [vec![draw], further.to_vec()].concat();
+            assert_ne!(
+                draw.layered_features(&graded, &[]) & FEATURE_LAYER_GRADE,
+                0
+            );
+        }
+    }
+
+    /// The chroma of a layer sampled as its planes: its first column lies on
+    /// the luma's, its rows between two of the luma's, and it is no grade.
+    #[test]
+    fn a_layers_chroma_is_sited_left_and_between_rows() {
+        let luma = (200u32, 100u32);
+        let video = Layer {
+            limits: [0.5 / 200.0, 0.5 / 100.0, 1.0 - 0.5 / 200.0, 1.0 - 0.5 / 100.0],
+            ..layer(
+                [0.0, 0.0, 200.0, 100.0],
+                [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                1.0,
+            )
+        };
+        let chroma = video.chroma(luma);
+        // Texel coordinates in the 100x50 chroma of a point of the luma.
+        let at = |x: f32, y: f32| {
+            [
+                (chroma.uv[0][0] + x / 200.0 * (chroma.uv[1][0] - chroma.uv[0][0])) * 100.0,
+                (chroma.uv[0][1] + y / 100.0 * (chroma.uv[2][1] - chroma.uv[0][1])) * 50.0,
+            ]
+        };
+        let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(near(at(0.5, 1.0), [0.5, 0.5]));
+        assert!(near(at(2.5, 3.0), [1.5, 1.5]));
+        let [left, top, right, bottom] = chroma.limits;
+        assert!(near([left * 100.0, top * 50.0], [0.5, 0.5]));
+        assert!(near([right * 100.0, bottom * 50.0], [99.5, 49.5]));
+
+        let mut draw = Draw::default();
+        let (mut further, kept) = layered(&mut draw, luma, &[video, chroma], None).unwrap();
+        assert_eq!(kept, [true, true, false, false]);
+        chroma_layer(&mut further, 1, 4);
+        assert_eq!((further[0].params[0], further[0].params[2]), (4.0, OPACITY_CHROMA));
+        draw.set_layers(1);
+        let features = draw.layered_features(&[vec![draw], further.to_vec()].concat(), &[]);
+        assert_eq!(
+            features & (FEATURE_LAYER_GRADE | FEATURE_LAYER_PLANES),
+            FEATURE_LAYER_PLANES
+        );
     }
 
     /// Where the records of its further layers sit in the frame is not
@@ -6695,5 +7472,98 @@ pub(super) mod tests {
         }
         // An icon centered inside the circle is strictly contained by the clip.
         assert!(clip.contains_scene_quad([144.0, 244.0, 200.0, 300.0]));
+    }
+
+    #[test]
+    fn zero_copy_record_hashing_ignores_buffer_offsets_and_detects_field_edits() {
+        use std::hash::Hasher;
+
+        // 1. Draw: ignores clip_first and layers_first, clamps params[3] >= 1.0,
+        //    and reflects changes in strip_texel, params, flags, and ndc.
+        let hash_draw = |d: &Draw| {
+            let mut h = FastHasher::new();
+            d.hash_into(&[], &[], &mut h);
+            h.finish()
+        };
+        let mut draw = Draw {
+            quad: [1.0, 2.0, 100.0, 200.0],
+            strip_texel: [0.25, 0.75],
+            ..Default::default()
+        };
+        let base_draw = hash_draw(&draw);
+        draw.clip_first = 17;
+        draw.layers_first = 42;
+        assert_eq!(hash_draw(&draw), base_draw);
+
+        draw.params[3] = 1.0;
+        let graded_one = hash_draw(&draw);
+        assert_ne!(graded_one, base_draw);
+        draw.params[3] = 7.0;
+        assert_eq!(hash_draw(&draw), graded_one);
+
+        draw.strip_texel[1] = 0.5;
+        assert_ne!(hash_draw(&draw), graded_one);
+
+        // 2. ClipRecord: ignores path[0], reflects path[1..4] and geometry.
+        let hash_clip = |c: &ClipRecord| {
+            let mut h = FastHasher::new();
+            c.hash_fields(&mut h);
+            h.finish()
+        };
+        let mut clip = ClipRecord::path_clip_fill([0.0, 0.0, 100.0, 100.0], 0, 8, false);
+        let base_clip = hash_clip(&clip);
+        clip.path[0] = 123;
+        assert_eq!(hash_clip(&clip), base_clip);
+        clip.path[2] = 1;
+        assert_ne!(hash_clip(&clip), base_clip);
+
+        // 3. Glass: ignores clip_first, reflects fields before and after clip_first.
+        let hash_glass = |g: &Glass| {
+            let mut h = FastHasher::new();
+            g.hash_into(&[], &[], &mut h);
+            h.finish()
+        };
+        let mut glass = Glass {
+            opacity: 0.8,
+            material_opacity: 0.9,
+            ..Default::default()
+        };
+        let base_glass = hash_glass(&glass);
+        glass.clip_first = 55;
+        assert_eq!(hash_glass(&glass), base_glass);
+        glass.material_opacity = 0.5;
+        assert_ne!(hash_glass(&glass), base_glass);
+        glass.material_opacity = 0.9;
+        glass.opacity = 0.4;
+        assert_ne!(hash_glass(&glass), base_glass);
+
+        // 4. Shape: ignores aux[0..2], reflects aux[2..4] and geometry.
+        let hash_shape = |s: &Shape| {
+            let mut h = FastHasher::new();
+            let mut cc = ClipHashCache::default();
+            s.hash_into_cached(&[], &[], &[], &mut h, &mut cc);
+            h.finish()
+        };
+        let mut shape = Shape::rrect([0.0, 0.0, 50.0, 50.0], [[4.0; 2]; 4], [1.0; 4], 0.0, true);
+        let base_shape = hash_shape(&shape);
+        shape.aux[0] = 9;
+        shape.aux[1] = 14;
+        assert_eq!(hash_shape(&shape), base_shape);
+        shape.aux[3] = 1;
+        assert_ne!(hash_shape(&shape), base_shape);
+
+        // 5. TexQuad: ignores flags[2], reflects flags[0,1,3] and quad.
+        let hash_tq = |t: &TexQuad| {
+            let mut h = FastHasher::new();
+            let mut cc = ClipHashCache::default();
+            t.hash_into_cached(&[], &[], &mut h, &mut cc);
+            h.finish()
+        };
+        let mut tq = TexQuad::image([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 32.0, 32.0], (64, 64), 1.0, true);
+        let base_tq = hash_tq(&tq);
+        tq.flags[2] = 77;
+        assert_eq!(hash_tq(&tq), base_tq);
+        tq.flags[3] = 1;
+        assert_ne!(hash_tq(&tq), base_tq);
     }
 }

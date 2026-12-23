@@ -63,7 +63,10 @@ class _MobileNotificationCardState extends State<MobileNotificationCard> {
       groupedBackdrop: widget.groupedBackdrop,
       cachedBackdrop: widget.cachedBackdrop,
       expanded: _expanded,
-      showActions: _expanded || widget.notification.incomingCall,
+      showActions:
+          _expanded ||
+          widget.notification.incomingCall ||
+          widget.notification.ringingAlarm,
       previewMode: widget.previewMode,
       fade: widget.fade,
       onDefaultAction: canOpen ? widget.onDefaultAction : null,

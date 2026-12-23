@@ -5,7 +5,7 @@
 //! destruction removes every piece of surface metadata in one hash lookup.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use denial_stagecraft::fast_map::FastHashMap as HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
@@ -132,6 +132,10 @@ pub(super) struct SurfaceShmState {
     pub(super) frame: ShmTextureFrame,
     pub(super) snapshot_commit: Option<CommitCounter>,
     pub(super) spare: Option<SurfaceShmSpare>,
+    /// Buffer-coordinate rects `[x, y, w, h]` where `frame` may be out of date:
+    /// the client drew them, but an opaque child covered them, so they were
+    /// not copied. They are copied once nothing opaque covers them.
+    pub(super) uncopied: Vec<[u32; 4]>,
 }
 
 impl SurfaceShmState {
@@ -209,7 +213,7 @@ impl<K: Eq + Hash> Default for SurfaceTable<K> {
 impl<K: Eq + Hash> SurfaceTable<K> {
     pub(super) fn new() -> Self {
         Self {
-            records: HashMap::new(),
+            records: HashMap::default(),
         }
     }
 
@@ -276,6 +280,21 @@ impl<K: Eq + Hash> SurfaceTable<K> {
 
     pub(super) fn mark_pending_shm_snapshot(&mut self, key: K) {
         self.records.entry(key).or_default().pending_shm_snapshot = true;
+    }
+
+    pub(super) fn has_pending_shm_snapshot(&self, key: &K) -> bool {
+        self.records
+            .get(key)
+            .is_some_and(|record| record.pending_shm_snapshot)
+    }
+
+    /// Whether part of the surface's SHM snapshot is out of date under an
+    /// opaque child.
+    pub(super) fn has_uncopied_shm(&self, key: &K) -> bool {
+        self.records
+            .get(key)
+            .and_then(|record| record.shm.as_ref())
+            .is_some_and(|shm| !shm.uncopied.is_empty())
     }
 
     pub(super) fn take_pending_shm_snapshot(&mut self, key: &K) -> bool {
@@ -462,6 +481,7 @@ mod tests {
                 frame: shm_frame,
                 snapshot_commit: Some(CommitCounter::from(3usize)),
                 spare: None,
+                uncopied: Vec::new(),
             },
         );
         let now = Instant::now();

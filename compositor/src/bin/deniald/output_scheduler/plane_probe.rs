@@ -8,7 +8,7 @@
 //! it also holds the framebuffers of client buffers and the overlay plane.
 //! A YCbCr cover (block 8) has the primary plane convert it with
 //! `COLOR_ENCODING` and `COLOR_RANGE`, as Stagecraft would.
-use std::collections::HashMap;
+use denial_stagecraft::fast_map::FastHashMap as HashMap;
 
 use super::*;
 use crate::kms_state::{

@@ -11,7 +11,7 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../state/osk_split.dart';
+import '../../state/osk_shape.dart';
 import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_profile.dart';
@@ -135,9 +135,14 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
 
     final String? layoutName;
     final VoidCallback? onNextLayout;
+    VoidCallback? onLanguageKeyHeld;
     if (osk.canCyclePredictionLanguage) {
       layoutName = osk.predictionLanguageLabel;
       onNextLayout = settingsController.cycleOskPredictionLanguage;
+      // The tap is taken by the languages: holding the key switches layouts.
+      if (keyboard.layouts.length > 1) {
+        onLanguageKeyHeld = activeBridge.nextKeyboardLayout;
+      }
     } else if (keyboard.layouts.length > 1) {
       layoutName = layout.label;
       onNextLayout = activeBridge.nextKeyboardLayout;
@@ -146,16 +151,19 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
       onNextLayout = null;
     }
 
+    final shape = ref.watch(oskShapeProvider);
     return ShellOskPanel(
       presentation: widget.presentation,
       layout: oskLetterLayout(layout.layout, layout.variant),
       layoutName: layoutName,
       onNextLayout: onNextLayout,
+      onLanguageKeyHeld: onLanguageKeyHeld,
       onKeyDown: vibrate ? haptics.tick : null,
       onSwipeKey: vibrate && swipeVibrate ? haptics.textureTick : null,
       autocorrect: osk.autocorrect,
       showKeyPopup: osk.keyPopup,
-      split: ref.watch(oskSplitProvider),
+      split: shape.split,
+      height: shape.height,
       onKey: (intent) {
         if (!intent.ctrl && !intent.alt) widget.onTyped?.call();
         sendShellOskIntent(activeBridge, intent);

@@ -937,7 +937,8 @@ struct AuthenticationState {
     /// A finger is on the sensor and a verification is in progress.
     fingerprint_scanning: bool,
     /// The reader has armed since deniald started, so the lock screen keeps
-    /// marking the sensor while it re-arms between scans.
+    /// marking the sensor while it re-arms between scans, until fprintd
+    /// answers that no print is enrolled or no reader is left.
     fingerprint_known: bool,
     /// A verification has ended with an answer from the reader (armed or
     /// not) since deniald started; until then `fingerprint_known` is unknown

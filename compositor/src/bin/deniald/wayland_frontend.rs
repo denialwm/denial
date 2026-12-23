@@ -215,6 +215,8 @@ mod security_context;
 #[path = "wayland_frontend/startup.rs"]
 mod startup;
 pub(crate) use startup::FrontendConfig;
+#[path = "wayland_frontend/subsurface_position.rs"]
+mod subsurface_position;
 #[path = "wayland_frontend/surface_pipeline.rs"]
 mod surface_pipeline;
 pub(crate) use screencopy::{
@@ -301,13 +303,15 @@ use topology::{
     centered_transient_geometry, choose_popup_output, clamp_window_geometry, configure_output,
     output_logical_bounds, saturating_point_sub,
 };
-use window_management::{ShellFrame, ShellFrames};
+pub(super) use window_management::ShellFrame;
+use window_management::{ShellFrames, shell_content_geometry};
 pub(super) use window_management::{
     apply_window_commands, finalize_topology_window_reconciliation, finish_desk_window_drag,
     queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
-    refuse_window_commands, synchronize_over_lock_window,
+    refuse_window_commands, release_window_for_move_drag, rest_window_below_top_edge,
+    shell_frame_geometry,
+    synchronize_over_lock_window, window_accepts_deferred_move_grab,
 };
-use window_management::{shell_content_geometry, shell_frame_geometry};
 use window_registry::{WindowId, WindowRegistry};
 pub(crate) use window_rules::WindowRule;
 
@@ -566,6 +570,8 @@ pub(super) struct WaylandFrontend {
     shm_snapshot_bytes: usize,
     shm_snapshot_budget_bytes: usize,
     next_shm_revision: u64,
+    /// Surfaces whose SHM snapshot is out of date under an opaque child.
+    covered_shm_surfaces: Vec<WlSurface>,
     committed_surfaces_scratch: Vec<WlSurface>,
     published_surface_ids_scratch: Vec<u64>,
     scene_windows_scratch: Vec<WindowDescription>,
@@ -666,6 +672,9 @@ pub(super) struct WaylandFrontend {
     ///
     /// This bypasses Flutter hit testing while a Wayland client owns input.
     pending_cursor_position: Option<(f64, f64)>,
+    /// Scene-space pointer or contact position queued by an active floating
+    /// window move grab so the shell can evaluate per-monitor snap zones.
+    pending_drag_position: Option<(f64, f64)>,
     flutter_touch_slots: HashSet<i32>,
     /// Touch slots delivered to a shared widget surface while simultaneously
     /// observed by Flutter's gesture arena (`slot -> widget_id`).
@@ -1258,6 +1267,7 @@ impl WaylandFrontend {
             client_state.peer_uid = Some(credentials.uid);
         }
         client_state.chromium_browser = app_specific::is_chromium_browser(client_state.peer_pid);
+        client_state.gecko_browser = app_specific::is_gecko_browser(client_state.peer_pid);
         client_state.own_dialog =
             security_context.is_none() && own_dialogs::is_dialog_program(client_state.peer_pid);
         client_state.security_context = security_context;

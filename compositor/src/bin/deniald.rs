@@ -317,8 +317,34 @@ const MAX_FLUTTER_EVENTS_PER_ITERATION: usize = 128;
 use denial_core::environment::render_audit_enabled;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn mimalloc_version() -> Option<i32> {
+    use std::sync::OnceLock;
+
+    static VERSION: OnceLock<Option<i32>> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        // SAFETY: `dlsym(RTLD_DEFAULT, "mi_version")` queries the process's
+        // dynamic symbol table for a null-terminated symbol name; it is
+        // thread-safe and returns null when libmimalloc is not preloaded.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mi_version".as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: libmimalloc exports `int mi_version(void)` returning its
+        // integer version (e.g. 217 for 2.1.7) with no side effects.
+        let mi_version: unsafe extern "C" fn() -> libc::c_int =
+            unsafe { std::mem::transmute(sym) };
+        // SAFETY: `mi_version` takes no arguments and is thread-safe.
+        Some(unsafe { mi_version() })
+    })
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn configure_allocator() {
     use std::ffi::c_int;
+
+    if mimalloc_version().is_some() {
+        return;
+    }
 
     const M_TRIM_THRESHOLD: c_int = -1;
     const M_MMAP_THRESHOLD: c_int = -3;
@@ -363,6 +389,10 @@ fn configure_allocator() {}
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn trim_allocator_heap() {
     use std::ffi::c_int;
+
+    if mimalloc_version().is_some() {
+        return;
+    }
 
     // SAFETY: glibc on Linux exports `malloc_trim(size_t) -> int` from libc.
     unsafe extern "C" {
@@ -482,6 +512,14 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
                 .with(fmt_layer.with_filter(filter))
                 .init();
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(version) = mimalloc_version() {
+        info!(
+            version,
+            "using preloaded mimalloc allocator; glibc heap tuning disabled"
+        );
     }
 
     if options.software_rendering {

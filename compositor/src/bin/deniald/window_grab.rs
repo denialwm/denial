@@ -236,12 +236,101 @@ fn window_accepts_grab_updates(data: &RuntimeState, window: &Window) -> bool {
             .is_some_and(|frontend| frontend.window_accepts_grab_updates(window))
 }
 
+/// Distance in logical pixels a pointer must travel before dragging a snapped
+/// or maximized window releases its snapped or maximized geometry.
+const DEFERRED_RESTORE_DRAG_THRESHOLD: f64 = 4.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DeferredMoveRestore {
+    pub(super) normal_size: Size<i32, Logical>,
+    pub(super) was_maximized: bool,
+}
+
+/// Computes the content rectangle for a snapped or maximized window once a drag
+/// pulls it back to its free size.
+///
+/// The outer frame is centered on the pointer, wherever the snapped window was
+/// held.
+pub(super) fn centered_restored_content_geometry(
+    current_content: Rectangle<i32, Logical>,
+    current_margins: super::wayland_frontend::ShellFrame,
+    normal_margins: super::wayland_frontend::ShellFrame,
+    restored_content_size: Size<i32, Logical>,
+    pointer_current: Point<f64, Logical>,
+) -> Rectangle<i32, Logical> {
+    let current_frame =
+        super::wayland_frontend::shell_frame_geometry(current_content, current_margins);
+    let restored_frame_size: Size<i32, Logical> = Size::from((
+        restored_content_size
+            .w
+            .saturating_add(normal_margins.width())
+            .max(1),
+        restored_content_size
+            .h
+            .saturating_add(normal_margins.height())
+            .max(1),
+    ));
+    let frame_x = if pointer_current.x.is_finite() {
+        round_to_i32_saturating(
+            pointer_current.x - 0.5 * f64::from(restored_frame_size.w),
+            current_frame.loc.x,
+        )
+    } else {
+        current_frame.loc.x
+    };
+    let frame_y = if pointer_current.y.is_finite() {
+        round_to_i32_saturating(
+            pointer_current.y - 0.5 * f64::from(restored_frame_size.h),
+            current_frame.loc.y,
+        )
+    } else {
+        current_frame.loc.y
+    };
+    let content_loc = Point::from((
+        frame_x.saturating_add(normal_margins.left),
+        frame_y.saturating_add(normal_margins.top),
+    ));
+    Rectangle::new(content_loc, restored_content_size)
+}
+
+/// Where a window centered on the pointer comes to rest: moved down when its
+/// frame would start above the work area, where nothing could take its title
+/// bar.
+pub(super) fn resting_below_top_edge(
+    content: Rectangle<i32, Logical>,
+    frame_top: i32,
+    work_area_top: i32,
+) -> Rectangle<i32, Logical> {
+    let top = content.loc.y.max(work_area_top.saturating_add(frame_top));
+    Rectangle::new((content.loc.x, top).into(), content.size)
+}
+
+fn pointer_exceeded_drag_threshold(
+    start: Point<f64, Logical>,
+    current: Point<f64, Logical>,
+) -> bool {
+    if !start.x.is_finite()
+        || !start.y.is_finite()
+        || !current.x.is_finite()
+        || !current.y.is_finite()
+    {
+        return false;
+    }
+    let dx = current.x - start.x;
+    let dy = current.y - start.y;
+    dx * dx + dy * dy >= DEFERRED_RESTORE_DRAG_THRESHOLD * DEFERRED_RESTORE_DRAG_THRESHOLD
+}
+
 pub(super) struct MoveSurfaceGrab {
     start_data: GrabStartData<RuntimeState>,
     window: Window,
     initial_location: Point<i32, Logical>,
     last_pointer_location: Point<f64, Logical>,
     forward_buttons: bool,
+    pending_restore: Option<DeferredMoveRestore>,
+    /// The window left its snapped or maximized place in this drag, and has
+    /// been centered on the pointer since.
+    centered: bool,
 }
 
 impl MoveSurfaceGrab {
@@ -249,6 +338,7 @@ impl MoveSurfaceGrab {
         start_data: GrabStartData<RuntimeState>,
         window: Window,
         initial_location: Point<i32, Logical>,
+        pending_restore: Option<DeferredMoveRestore>,
     ) -> Self {
         let last_pointer_location = start_data.location;
         Self {
@@ -257,6 +347,8 @@ impl MoveSurfaceGrab {
             initial_location,
             last_pointer_location,
             forward_buttons: true,
+            pending_restore,
+            centered: false,
         }
     }
 
@@ -267,6 +359,7 @@ impl MoveSurfaceGrab {
         start_data: GrabStartData<RuntimeState>,
         window: Window,
         initial_location: Point<i32, Logical>,
+        pending_restore: Option<DeferredMoveRestore>,
     ) -> Self {
         let last_pointer_location = start_data.location;
         Self {
@@ -275,6 +368,8 @@ impl MoveSurfaceGrab {
             initial_location,
             last_pointer_location,
             forward_buttons: false,
+            pending_restore,
+            centered: false,
         }
     }
 }
@@ -288,6 +383,43 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
         event: &MotionEvent,
     ) {
         handle.motion(data, None, event);
+        if let Some(restore) = self.pending_restore {
+            let valid = window_is_mapped(data, &self.window)
+                && data.wayland.as_ref().is_some_and(|frontend| {
+                    super::wayland_frontend::window_accepts_deferred_move_grab(
+                        frontend,
+                        &self.window,
+                    )
+                });
+            if !valid {
+                handle.unset_grab(self, data, event.serial, event.time, true);
+                return;
+            }
+            if !pointer_exceeded_drag_threshold(self.start_data.location, event.location) {
+                return;
+            }
+            self.pending_restore = None;
+            self.centered = true;
+            let restored = super::wayland_frontend::release_window_for_move_drag(
+                data,
+                &self.window,
+                restore,
+                event.location,
+            );
+            self.initial_location = restored.loc;
+            self.start_data.location = event.location;
+            self.last_pointer_location = event.location;
+            data.frontend_mut().queue_drag_position(event.location);
+            super::wayland_frontend::queue_window_placement(
+                data,
+                &self.window,
+                restored,
+                WindowPlacementPhase::Begin,
+                WindowPlacementChange::Move,
+            );
+            data.scene_sync.mark_dirty();
+            return;
+        }
         if !window_accepts_grab_updates(data, &self.window) {
             handle.unset_grab(self, data, event.serial, event.time, true);
             return;
@@ -305,8 +437,11 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
             let current = frontend.window_geometry_target(&self.window);
             Rectangle::new(location, current.size)
         };
-        data.frontend_mut()
-            .set_window_geometry_target(&self.window, geometry);
+        {
+            let frontend = data.frontend_mut();
+            frontend.set_window_geometry_target(&self.window, geometry);
+            frontend.queue_drag_position(event.location);
+        }
         {
             super::wayland_frontend::queue_window_placement(
                 data,
@@ -348,6 +483,12 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
             data.frontend_mut()
                 .set_compositor_pointer_grab_active(false);
         }
+        if self.pending_restore.is_some() {
+            // The pointer released before moving past the drag threshold, so
+            // the window kept its snapped or maximized presentation and never
+            // began a placement transaction.
+            return;
+        }
         if window_accepts_grab_updates(data, &self.window) {
             let current = data.frontend().window_geometry_target(&self.window);
             let initial = Rectangle::new(self.initial_location, current.size);
@@ -358,6 +499,13 @@ impl PointerGrab<RuntimeState> for MoveSurfaceGrab {
                 self.last_pointer_location,
             ) {
                 initial
+            } else if self.centered {
+                super::wayland_frontend::rest_window_below_top_edge(
+                    data,
+                    &self.window,
+                    current,
+                    self.last_pointer_location,
+                )
             } else {
                 current
             };
@@ -998,8 +1146,13 @@ impl PointerGrab<RuntimeState> for LocalFlutterWindowGrab {
             return;
         }
         self.update_geometry(event.location);
-        data.frontend_mut()
-            .set_local_flutter_window_global_geometry(self.window_id, self.last_geometry);
+        {
+            let frontend = data.frontend_mut();
+            frontend.set_local_flutter_window_global_geometry(self.window_id, self.last_geometry);
+            if self.resize_edges.is_none() {
+                frontend.queue_drag_position(event.location);
+            }
+        }
         super::wayland_frontend::queue_local_flutter_window_placement(
             data,
             self.window_id,
@@ -1250,5 +1403,71 @@ mod tests {
             translated_move_location(initial, start, Point::from((f64::NAN, 151.25))),
             None
         );
+    }
+
+    #[test]
+    fn a_restored_window_is_centered_on_the_pointer() {
+        let title_bar = super::super::wayland_frontend::ShellFrame {
+            left: 0,
+            top: 40,
+            right: 0,
+            bottom: 0,
+        };
+        let maximized = Rectangle::new((0, 72).into(), (1920, 1008).into());
+        let restored = centered_restored_content_geometry(
+            maximized,
+            title_bar,
+            title_bar,
+            Size::from((800, 600)),
+            Point::from((1440.0, 557.0)),
+        );
+        // The frame, title bar included, spans 1040..1840 by 237..877.
+        assert_eq!(
+            restored,
+            Rectangle::new((1040, 277).into(), (800, 600).into())
+        );
+
+        let none = super::super::wayland_frontend::ShellFrame::NONE;
+        let right_half = Rectangle::new((960, 32).into(), (960, 1048).into());
+        let restored = centered_restored_content_geometry(
+            right_half,
+            none,
+            none,
+            Size::from((800, 600)),
+            Point::from((1195.0, 50.0)),
+        );
+        assert_eq!(
+            restored,
+            Rectangle::new((795, -250).into(), (800, 600).into())
+        );
+    }
+
+    #[test]
+    fn a_centered_window_rests_with_its_title_bar_in_the_work_area() {
+        let above = Rectangle::new((795, -250).into(), (800, 600).into());
+        assert_eq!(
+            resting_below_top_edge(above, 40, 32),
+            Rectangle::new((795, 72).into(), (800, 600).into())
+        );
+        let below = Rectangle::new((795, 73).into(), (800, 600).into());
+        assert_eq!(resting_below_top_edge(below, 40, 32), below);
+    }
+
+    #[test]
+    fn pointer_exceeded_drag_threshold_gates_clicks_from_drags() {
+        let start = Point::<f64, Logical>::from((500.0, 20.0));
+        assert!(!pointer_exceeded_drag_threshold(start, start));
+        assert!(!pointer_exceeded_drag_threshold(
+            start,
+            Point::from((502.0, 22.0))
+        ));
+        assert!(pointer_exceeded_drag_threshold(
+            start,
+            Point::from((504.0, 20.0))
+        ));
+        assert!(!pointer_exceeded_drag_threshold(
+            start,
+            Point::from((f64::NAN, 30.0))
+        ));
     }
 }

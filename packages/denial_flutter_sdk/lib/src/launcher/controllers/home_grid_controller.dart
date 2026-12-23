@@ -986,6 +986,7 @@ bool _sameDesktopApp(DesktopApp a, DesktopApp b) {
       a.icon != b.icon ||
       a.iconPath != b.iconPath ||
       a.startupWmClass != b.startupWmClass ||
+      a.description != b.description ||
       a.categories.length != b.categories.length ||
       a.keywords.length != b.keywords.length ||
       a.actions.length != b.actions.length) {

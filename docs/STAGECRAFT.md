@@ -273,10 +273,26 @@ case the same, while the `stagecraft-pso` thread compiles the set; later
 frames use it. `DENIAL_COMPOSER_UNSPECIALIZED=1` keeps every batch on the
 unspecialized programs, for comparisons.
 
+A YCbCr buffer samples through an immutable sampler, which is part of the
+pipeline layout, so each conversion has pipelines of its own, specialized
+the same way. A window drawn from its layers takes the layout with its
+video's sampler at the video's place in the stack; with further layers of
+YCbCr above the lowest one, every sampler of their binding is immutable and
+each such stack has its own layout (`GpuInner::layered_layout`).
+
+A GPU without a conversion for P010 (Turnip has none) samples such a layer
+as two plain textures, its 16-bit luma and chroma planes
+(`Gpu::import_planes`). The chroma takes the next of the draw's four layer
+places and the shader makes RGB of the two (`FEATURE_LAYER_PLANES`), so a
+window with such a video fits one draw with at most three surfaces. Only a
+layered draw does this: elsewhere GLES still copies the buffer.
+
 The pipelines a GPU drew with, unspecialized and specialized, are listed
 beside the pipeline cache in
 `~/.cache/denial/stagecraft-pipelines-VENDOR-DEVICE.txt` (this session's
-first, at most 256). The list outlives a Mesa or shader update, which
+first, at most 256), each with the YCbCr conversion it samples through, if
+any; the stacks above are not listed. The first video of a kind ever drawn
+waits for its unspecialized pipeline. The list outlives a Mesa or shader update, which
 starts a new pipeline cache: at start the same thread builds what it names,
 unspecialized ones first, before the first frames need them (cold, about
 half a second for the six unspecialized programs on the Edge 70; from a

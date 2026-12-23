@@ -4,7 +4,7 @@
 //! policy is keyed by `WindowId` so the rest of the compositor does not need to
 //! care whether the client arrived through XDG shell or Xwayland.
 
-use std::collections::HashMap;
+use denial_stagecraft::fast_map::FastHashMap as HashMap;
 
 use super::*;
 

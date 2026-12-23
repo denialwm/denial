@@ -946,7 +946,7 @@ fn validate_widgets(widgets: &[WidgetDescription]) -> Result<(), WireError> {
     if widgets.len() > MAX_WIDGETS {
         return Err(WireError::Count);
     }
-    let mut widget_ids = HashSet::with_capacity(widgets.len());
+    let mut widget_ids = set_with_capacity(widgets.len());
     for widget in widgets {
         if widget.widget_id == 0 || !widget_ids.insert(widget.widget_id) {
             return Err(WireError::Identity);
@@ -1467,7 +1467,7 @@ pub(super) fn validate_cursor_state_payload(
 }
 
 fn validate_cursor_surface_tree(surfaces: &[SurfaceLayerDescription]) -> Result<(), WireError> {
-    let mut identities = HashSet::with_capacity(surfaces.len());
+    let mut identities = set_with_capacity(surfaces.len());
     let mut previous_order = None;
     for (index, surface) in surfaces.iter().enumerate() {
         if surface.surface_id == 0

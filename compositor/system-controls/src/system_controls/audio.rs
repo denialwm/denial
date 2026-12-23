@@ -1402,7 +1402,7 @@ fn apply_pulse_sink_level(
     if target > 0.0 && state.muted && !mute_pulse_sink(api, connection, sink, false) {
         return None;
     }
-    Some(target.clamp(0.0, 1.0))
+    Some(target)
 }
 
 fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) -> Option<f64> {
@@ -1859,7 +1859,7 @@ pub(super) fn run_audio_worker(
                     level: next,
                     request_serial: serial,
                 } => {
-                    level = Some(next.clamp(0.0, 1.0));
+                    level = Some(next.clamp(0.0, MAX_AUDIO_LEVEL));
                     delta = 0.0;
                     adjusted = false;
                     request_serial = serial;

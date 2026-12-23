@@ -48,6 +48,7 @@ class ReferenceShellState {
     required this.edgePanelDragActive,
     required this.edgePanelScrollActive,
     required this.oskShortcuts,
+    required this.keyboardFieldRides,
     required this.gesturePillsRevealed,
     required this.statusBarRevealed,
     required this.lockLayerVisible,
@@ -74,6 +75,7 @@ class ReferenceShellState {
       edgePanelDragActive: false,
       edgePanelScrollActive: false,
       oskShortcuts: false,
+      keyboardFieldRides: false,
       gesturePillsRevealed: false,
       statusBarRevealed: false,
       lockLayerVisible: platform.locked,
@@ -158,6 +160,11 @@ class ReferenceShellState {
   /// a landscape one always has them at its sides.
   final bool oskShortcuts;
 
+  /// The field the keyboard types into rides above it, with its content laid
+  /// out around the keys, as the app drawer's search: nothing under the
+  /// keyboard needs the scroll strip.
+  final bool keyboardFieldRides;
+
   /// A swipe from the bottom edge brought the gesture pills back over a
   /// full-screen app, for a while: see [gesturePillsTucked].
   final bool gesturePillsRevealed;
@@ -198,6 +205,7 @@ class ReferenceShellState {
     bool? edgePanelDragActive,
     bool? edgePanelScrollActive,
     bool? oskShortcuts,
+    bool? keyboardFieldRides,
     bool? gesturePillsRevealed,
     bool? statusBarRevealed,
     bool? lockLayerVisible,
@@ -239,6 +247,7 @@ class ReferenceShellState {
       edgePanelScrollActive:
           edgePanelScrollActive ?? this.edgePanelScrollActive,
       oskShortcuts: oskShortcuts ?? this.oskShortcuts,
+      keyboardFieldRides: keyboardFieldRides ?? this.keyboardFieldRides,
       gesturePillsRevealed: gesturePillsRevealed ?? this.gesturePillsRevealed,
       statusBarRevealed: statusBarRevealed ?? this.statusBarRevealed,
       lockLayerVisible: lockLayerVisible ?? this.lockLayerVisible,
@@ -310,6 +319,7 @@ class ReferenceShellState {
   /// it, so the strip, its thumb and its input region are not there.
   bool get keyboardScrollStripVisible =>
       edgePanelVisible &&
+      !keyboardFieldRides &&
       !(inputWindow != null &&
           primaryWindowHandlesKeyboard &&
           !quickSettingsEngaged);

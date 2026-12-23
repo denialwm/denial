@@ -4,7 +4,7 @@ run-name: Phone packages from Phonewave main
 # The phones' own packages: Phonewave's image/pack recipes and denial-gaming's
 # tools/pack recipes, built from Phonewave, denial-apps, gpui and
 # denial-gaming main on the armed builder, signed with the release key and
-# published as the denial-phone Pacman repository at
+# published as the denial-phone and denial-featured Pacman repositories at
 # packages.denialwm.org/phone/aarch64. A version already published is
 # downloaded, not built, and keeps its published bytes. Started by
 # tools/denial-builder phone-packages.

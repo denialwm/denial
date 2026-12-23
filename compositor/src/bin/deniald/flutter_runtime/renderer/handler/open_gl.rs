@@ -102,11 +102,15 @@ impl FlutterGlHandler {
                     };
                     let context = lock(&self.render_context);
                     // As smithay's GlesRenderer: a layout EGL cannot render
-                    // to is sampled only as an external texture.
-                    let external = !context
-                        .display()
-                        .dmabuf_render_formats()
-                        .contains(&dmabuf.format());
+                    // to is sampled only as an external texture. So is YCbCr
+                    // that it can render to (Adreno, linear NV12): a plain
+                    // texture samples it without the conversion to RGB.
+                    let external =
+                        denial_stagecraft::plane_candidates::yuv(dmabuf.format().code)
+                            || !context
+                                .display()
+                                .dmabuf_render_formats()
+                                .contains(&dmabuf.format());
                     let target = if external {
                         gl::TEXTURE_EXTERNAL_OES
                     } else {

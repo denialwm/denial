@@ -454,11 +454,56 @@ fn frame_thread_name(name: &str, extra: &[String]) -> bool {
     flutter_frame_thread(name)
         // Mesa's gallium driver submit queue: "<process>:gdrvN".
         || name.contains(":gdrv")
+        // Gecko WebRender render backend ("WRRenderBackend#N" -> "WRRende~ckend#N")
+        // and high-priority scene builder ("WRSceneBuilder#N" -> "WRScene~ilder#N"),
+        // excluding low-priority "WRScene~derLP#N" background builders.
+        || name.starts_with("WRRende")
+        || name.starts_with("WRScene~ilder")
         || matches!(
             name,
-            "Renderer" | "RenderThread" | "QSGRenderThread" | "VizCompositorTh"
+            "Renderer"
+                | "RenderThread"
+                | "QSGRenderThread"
+                | "VizCompositorTh"
+                | "Compositor"
+                | "wayland-proxy"
         )
         || extra.iter().any(|extra| extra == name)
+}
+
+/// Recognizes child processes whose main thread paints or handles input for a
+/// focused browser while WebRender or GPU work lives in a sibling process.
+fn content_main_thread(name: &str) -> bool {
+    matches!(name, "Isolated Web Co" | "Web Content")
+}
+
+/// Picks the threads of one process in a focused application's tree that should
+/// receive the frame CPU floor: always the root process's main thread, any
+/// recognized frame thread, and a child process's main thread when that child
+/// itself owns a frame thread or is a browser content process.
+fn select_frame_tids(
+    pid: libc::pid_t,
+    is_root: bool,
+    tasks: &[(libc::pid_t, String)],
+    extra: &[String],
+) -> Vec<libc::pid_t> {
+    let mut matched = Vec::new();
+    let mut main_is_content = false;
+    let mut has_main = false;
+    for (tid, name) in tasks {
+        if *tid == pid {
+            has_main = true;
+            main_is_content = content_main_thread(name);
+        }
+        if frame_thread_name(name, extra) {
+            matched.push(*tid);
+        }
+    }
+    let include_main = is_root || !matched.is_empty() || main_is_content;
+    if include_main && has_main && !matched.contains(&pid) {
+        matched.push(pid);
+    }
+    matched
 }
 
 /// Flutter engine threads are named "io.flutter[.N].ui" and
@@ -690,9 +735,11 @@ impl Worker {
         let mut focused_floor = 0;
         if let Some(process) = next {
             self.pending.retain(|(pending, _)| *pending != process);
+            // Restore background caps before raising the floor: the kernel
+            // rejects sched_util_min > sched_util_max with EINVAL.
+            self.restore_focused(process, &topology);
             let floor = self.current_floor(&topology);
             self.apply_frame_floor(process, floor);
-            self.restore_focused(process, &topology);
             if self.boosting {
                 focused_floor = floor;
             }
@@ -888,13 +935,20 @@ impl Worker {
             return;
         }
         let (scanned, tids) = self.frame_threads.remove(&process).unwrap_or_else(|| {
-            let tids = threads(process.pid)
-                .into_iter()
-                .filter(|(tid, name)| {
-                    *tid == process.pid || frame_thread_name(name, &self.config.extra_names)
-                })
-                .map(|(tid, _)| tid)
-                .collect();
+            let children = process_children();
+            let mut tids = Vec::new();
+            for pid in self.subtree(&children, process.pid) {
+                if self.game.as_ref().is_some_and(|game| game.owns(pid)) {
+                    continue;
+                }
+                let tasks = threads(pid);
+                tids.extend(select_frame_tids(
+                    pid,
+                    pid == process.pid,
+                    &tasks,
+                    &self.config.extra_names,
+                ));
+            }
             (now, tids)
         });
         let mut exited = false;
@@ -1270,8 +1324,13 @@ mod tests {
             "io.flutter.1.ui",
             "io.flutter.1.ra",
             "firefox:gdrv0",
+            "browser :gdrv0",
             "deniald:gdrv0",
             "Renderer",
+            "Compositor",
+            "WRRende~ckend#0",
+            "WRScene~ilder#0",
+            "wayland-proxy",
             "QSGRenderThread",
             "MyRender",
         ] {
@@ -1285,10 +1344,57 @@ mod tests {
             "io.worker.1",
             "gdrv0",
             "DartWorker",
+            "WRScene~derLP#0",
+            "WRWorkerLP#0",
+            "page",
             "firefox",
         ] {
             assert!(!frame_thread_name(name, &extra), "{name}");
         }
+    }
+
+    #[test]
+    fn selects_frame_and_content_threads_without_boosting_unrelated_children() {
+        let extra = Vec::new();
+        // Root process always gets its main thread plus recognized frame threads.
+        let root_tasks = vec![
+            (100, "browser".to_owned()),
+            (101, "wayland-proxy".to_owned()),
+            (102, "worker".to_owned()),
+        ];
+        assert_eq!(
+            select_frame_tids(100, true, &root_tasks, &extra),
+            [101, 100]
+        );
+
+        // A child process owning frame threads (such as embedded firefox-bin)
+        // gets those frame threads and its own main thread, not background pools.
+        let gecko_tasks = vec![
+            (200, "firefox-bin".to_owned()),
+            (201, "Renderer".to_owned()),
+            (202, "WRRende~ckend#0".to_owned()),
+            (203, "WRScene~ilder#0".to_owned()),
+            (204, "WRScene~derLP#0".to_owned()),
+            (205, "Compositor".to_owned()),
+            (206, "firefox:gdrv0".to_owned()),
+            (207, "Timer".to_owned()),
+        ];
+        assert_eq!(
+            select_frame_tids(200, false, &gecko_tasks, &extra),
+            [201, 202, 203, 205, 206, 200]
+        );
+
+        // A browser content child gets only its main thread.
+        let content_tasks = vec![
+            (300, "Isolated Web Co".to_owned()),
+            (301, "Timer".to_owned()),
+            (302, "TaskCon~ller #0".to_owned()),
+        ];
+        assert_eq!(select_frame_tids(300, false, &content_tasks, &extra), [300]);
+
+        // Unrelated child processes (such as a terminal's job) get nothing.
+        let job_tasks = vec![(400, "rustc".to_owned()), (401, "rayon-0".to_owned())];
+        assert!(select_frame_tids(400, false, &job_tasks, &extra).is_empty());
     }
 
     #[test]
@@ -1728,5 +1834,49 @@ mod tests {
         assert_eq!(reused.sched_policy, before.sched_policy);
         finish();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn refocusing_a_demoted_app_while_boosting_raises_its_floor_above_the_old_cap() {
+        let app = App::start();
+        let before = get_attr(app.root.pid).unwrap();
+        if before.sched_policy != libc::SCHED_OTHER as u32 {
+            return;
+        }
+        match set_clamp(app.root.pid, Some(0), Some(364), false) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("kernel must accept a utilization cap: {error}"),
+        }
+        set_clamp(app.root.pid, Some(0), Some(UTIL_MAX), false).unwrap();
+
+        let domain = sched_getaffinity(Pid::from_raw(std::process::id() as i32)).unwrap();
+        let mut worker = Worker::new(Config::from_lookup(|key| match key {
+            "DENIAL_CPU_HINTS_BOOST" => Some("365".to_owned()),
+            "DENIAL_CPU_HINTS_BACKGROUND_MAX" => Some("364".to_owned()),
+            "DENIAL_CPU_HINTS_PIN" => Some("0".to_owned()),
+            "DENIAL_GPU_HINTS" => Some("0".to_owned()),
+            _ => None,
+        }));
+        worker.topology = Some(Topology {
+            domain,
+            little: None,
+        });
+
+        worker.focus(Some(app.root.pid));
+        worker.focus(None);
+        demote_pending(&mut worker);
+        let demoted = get_attr(app.root.pid).unwrap();
+        assert_eq!((demoted.sched_util_min, demoted.sched_util_max), (0, 364));
+
+        // Refocus while interaction boost (365) exceeds the background cap (364).
+        worker.boosting = true;
+        worker.focus(Some(app.root.pid));
+        let refocused = get_attr(app.root.pid).unwrap();
+        assert_eq!(
+            (refocused.sched_util_min, refocused.sched_util_max),
+            (365, UTIL_MAX)
+        );
+        assert!(!worker.warned);
     }
 }

@@ -137,36 +137,484 @@ impl ShmPixelFormat {
 
 /// Convert tightly packed `src` pixels in `format` into tightly packed RGBA8
 /// inside `dst`. Both slices must have the same length (a multiple of 4).
+///
+/// Uses 128-bit/256-bit SIMD burst stores (and 32-bit word tail stores) so
+/// callers writing directly into Write-Combining Vulkan staging memory
+/// (`staging.mapped`) never issue byte-at-a-time stores.
 pub fn copy_shm_as_rgba8(src: &[u8], dst: &mut [u8], format: ShmPixelFormat) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert_eq!(src.len() % 4, 0);
-    match format {
-        ShmPixelFormat::Rgba8 => dst.copy_from_slice(src),
-        ShmPixelFormat::Rgbx8 => {
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                d[0] = s[0];
-                d[1] = s[1];
-                d[2] = s[2];
-                d[3] = 255;
+    let len = src.len().min(dst.len()) & !3;
+    if len == 0 {
+        return;
+    }
+    if format == ShmPixelFormat::Rgba8 {
+        dst[..len].copy_from_slice(&src[..len]);
+        return;
+    }
+    let swap_rb = format.is_bgra();
+    let force_opaque = format.is_opaque();
+    let mut s = src.as_ptr();
+    let mut d = dst.as_mut_ptr();
+    let mut pixels = len / 4;
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        use std::arch::aarch64::{
+            vbslq_u8, vdupq_n_u32, vld1q_u8, vorrq_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+            vreinterpretq_u16_u8, vrev32q_u16, vst1q_u8,
+        };
+        // Swap R and B inside [B, G, R, A] using rev32.8h ([R, A, B, G]) + bsl
+        // with mask [0x00, 0xff, 0x00, 0xff]. Unlike vqtbl1q_u8 (tbl), both
+        // rev32 and bsl run at full SIMD throughput on narrow in-order cores
+        // (Cortex-A520) and out-of-order cores (Cortex-A720) alike.
+        // SAFETY: AArch64 guarantees baseline NEON.
+        let (keep_ga, opaque) = unsafe {
+            (
+                vreinterpretq_u8_u32(vdupq_n_u32(0xff00_ff00)),
+                vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000)),
+            )
+        };
+        if swap_rb && !force_opaque {
+            while pixels >= 16 {
+                // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let a0 = vld1q_u8(s);
+                    let a1 = vld1q_u8(s.add(16));
+                    let a2 = vld1q_u8(s.add(32));
+                    let a3 = vld1q_u8(s.add(48));
+                    let r0 = vbslq_u8(
+                        keep_ga,
+                        a0,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a0))),
+                    );
+                    let r1 = vbslq_u8(
+                        keep_ga,
+                        a1,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a1))),
+                    );
+                    let r2 = vbslq_u8(
+                        keep_ga,
+                        a2,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a2))),
+                    );
+                    let r3 = vbslq_u8(
+                        keep_ga,
+                        a3,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a3))),
+                    );
+                    vst1q_u8(d, r0);
+                    vst1q_u8(d.add(16), r1);
+                    vst1q_u8(d.add(32), r2);
+                    vst1q_u8(d.add(48), r3);
+                    s = s.add(64);
+                    d = d.add(64);
+                }
+                pixels -= 16;
             }
-        }
-        ShmPixelFormat::Bgra8 => {
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
+            while pixels >= 4 {
+                // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let a = vld1q_u8(s);
+                    let r = vbslq_u8(
+                        keep_ga,
+                        a,
+                        vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))),
+                    );
+                    vst1q_u8(d, r);
+                    s = s.add(16);
+                    d = d.add(16);
+                }
+                pixels -= 4;
             }
-        }
-        ShmPixelFormat::Bgrx8 => {
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
+        } else if swap_rb {
+            while pixels >= 16 {
+                // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let a0 = vld1q_u8(s);
+                    let a1 = vld1q_u8(s.add(16));
+                    let a2 = vld1q_u8(s.add(32));
+                    let a3 = vld1q_u8(s.add(48));
+                    let r0 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a0,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a0))),
+                        ),
+                        opaque,
+                    );
+                    let r1 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a1,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a1))),
+                        ),
+                        opaque,
+                    );
+                    let r2 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a2,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a2))),
+                        ),
+                        opaque,
+                    );
+                    let r3 = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a3,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a3))),
+                        ),
+                        opaque,
+                    );
+                    vst1q_u8(d, r0);
+                    vst1q_u8(d.add(16), r1);
+                    vst1q_u8(d.add(32), r2);
+                    vst1q_u8(d.add(48), r3);
+                    s = s.add(64);
+                    d = d.add(64);
+                }
+                pixels -= 16;
+            }
+            while pixels >= 4 {
+                // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let a = vld1q_u8(s);
+                    let r = vorrq_u8(
+                        vbslq_u8(
+                            keep_ga,
+                            a,
+                            vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(a))),
+                        ),
+                        opaque,
+                    );
+                    vst1q_u8(d, r);
+                    s = s.add(16);
+                    d = d.add(16);
+                }
+                pixels -= 4;
+            }
+        } else {
+            // Rgbx8: preserve RGB, force alpha = 0xff in 128-bit bursts.
+            while pixels >= 16 {
+                // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let v0 = vorrq_u8(vld1q_u8(s), opaque);
+                    let v1 = vorrq_u8(vld1q_u8(s.add(16)), opaque);
+                    let v2 = vorrq_u8(vld1q_u8(s.add(32)), opaque);
+                    let v3 = vorrq_u8(vld1q_u8(s.add(48)), opaque);
+                    vst1q_u8(d, v0);
+                    vst1q_u8(d.add(16), v1);
+                    vst1q_u8(d.add(32), v2);
+                    vst1q_u8(d.add(48), v3);
+                    s = s.add(64);
+                    d = d.add(64);
+                }
+                pixels -= 16;
+            }
+            while pixels >= 4 {
+                // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+                unsafe {
+                    let v = vorrq_u8(vld1q_u8(s), opaque);
+                    vst1q_u8(d, v);
+                    s = s.add(16);
+                    d = d.add(16);
+                }
+                pixels -= 4;
             }
         }
     }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 checked at runtime; `s` and `d` cover `pixels * 4` bytes.
+            pixels = unsafe { copy_shm_as_rgba8_avx2(&mut s, &mut d, pixels, swap_rb, force_opaque) };
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 checked at runtime; `s` and `d` cover `pixels * 4` bytes.
+            pixels =
+                unsafe { copy_shm_as_rgba8_ssse3(&mut s, &mut d, pixels, swap_rb, force_opaque) };
+        } else {
+            // SAFETY: SSE2 is baseline on x86_64; `s` and `d` cover `pixels * 4` bytes.
+            pixels =
+                unsafe { copy_shm_as_rgba8_sse2(&mut s, &mut d, pixels, swap_rb, force_opaque) };
+        }
+    }
+
+    // 32-bit word tail (never byte-at-a-time into WC staging memory).
+    for _ in 0..pixels {
+        // SAFETY: one 4-byte pixel remains in both `s` and `d`.
+        unsafe {
+            let px = s.cast::<[u8; 4]>().read_unaligned();
+            let out = match format {
+                ShmPixelFormat::Rgba8 => px,
+                ShmPixelFormat::Rgbx8 => [px[0], px[1], px[2], 255],
+                ShmPixelFormat::Bgra8 => [px[2], px[1], px[0], px[3]],
+                ShmPixelFormat::Bgrx8 => [px[2], px[1], px[0], 255],
+            };
+            d.cast::<u32>().write_unaligned(u32::from_ne_bytes(out));
+            s = s.add(4);
+            d = d.add(4);
+        }
+    }
+}
+
+/// AVX2 256-bit WC-burst RGBA8 conversion.
+///
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")`. `src` and `dst` must
+/// cover `remaining * 4` non-overlapping bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_shm_as_rgba8_avx2(
+    src: &mut *const u8,
+    dst: &mut *mut u8,
+    mut remaining: usize,
+    swap_rb: bool,
+    force_opaque: bool,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32,
+        _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    };
+    let mut s = *src;
+    let mut d = *dst;
+    let opaque256 = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+    let opaque128 = _mm_set1_epi32(0xff00_0000_u32 as i32);
+
+    if swap_rb {
+        let shuf256 = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, // lane 0
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, // lane 1
+        );
+        let shuf128 = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        while remaining >= 16 {
+            // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let mut v0 = _mm256_shuffle_epi8(_mm256_loadu_si256(s.cast()), shuf256);
+                let mut v1 = _mm256_shuffle_epi8(_mm256_loadu_si256(s.add(32).cast()), shuf256);
+                if force_opaque {
+                    v0 = _mm256_or_si256(v0, opaque256);
+                    v1 = _mm256_or_si256(v1, opaque256);
+                }
+                _mm256_storeu_si256(d.cast(), v0);
+                _mm256_storeu_si256(d.add(32).cast(), v1);
+                s = s.add(64);
+                d = d.add(64);
+            }
+            remaining -= 16;
+        }
+        while remaining >= 8 {
+            // SAFETY: 8 pixels (32 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let mut v = _mm256_shuffle_epi8(_mm256_loadu_si256(s.cast()), shuf256);
+                if force_opaque {
+                    v = _mm256_or_si256(v, opaque256);
+                }
+                _mm256_storeu_si256(d.cast(), v);
+                s = s.add(32);
+                d = d.add(32);
+            }
+            remaining -= 8;
+        }
+        while remaining >= 4 {
+            // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let mut v = _mm_shuffle_epi8(_mm_loadu_si128(s.cast()), shuf128);
+                if force_opaque {
+                    v = _mm_or_si128(v, opaque128);
+                }
+                _mm_storeu_si128(d.cast(), v);
+                s = s.add(16);
+                d = d.add(16);
+            }
+            remaining -= 4;
+        }
+    } else {
+        while remaining >= 16 {
+            // SAFETY: 16 pixels (64 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let v0 = _mm256_or_si256(_mm256_loadu_si256(s.cast()), opaque256);
+                let v1 = _mm256_or_si256(_mm256_loadu_si256(s.add(32).cast()), opaque256);
+                _mm256_storeu_si256(d.cast(), v0);
+                _mm256_storeu_si256(d.add(32).cast(), v1);
+                s = s.add(64);
+                d = d.add(64);
+            }
+            remaining -= 16;
+        }
+        while remaining >= 8 {
+            // SAFETY: 8 pixels (32 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let v = _mm256_or_si256(_mm256_loadu_si256(s.cast()), opaque256);
+                _mm256_storeu_si256(d.cast(), v);
+                s = s.add(32);
+                d = d.add(32);
+            }
+            remaining -= 8;
+        }
+        while remaining >= 4 {
+            // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let v = _mm_or_si128(_mm_loadu_si128(s.cast()), opaque128);
+                _mm_storeu_si128(d.cast(), v);
+                s = s.add(16);
+                d = d.add(16);
+            }
+            remaining -= 4;
+        }
+    }
+
+    *src = s;
+    *dst = d;
+    remaining
+}
+
+/// SSSE3 128-bit WC-burst RGBA8 conversion.
+///
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("ssse3")`. `src` and `dst` must
+/// cover `remaining * 4` non-overlapping bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn copy_shm_as_rgba8_ssse3(
+    src: &mut *const u8,
+    dst: &mut *mut u8,
+    mut remaining: usize,
+    swap_rb: bool,
+    force_opaque: bool,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setr_epi8, _mm_shuffle_epi8,
+        _mm_storeu_si128,
+    };
+    let mut s = *src;
+    let mut d = *dst;
+    let opaque = _mm_set1_epi32(0xff00_0000_u32 as i32);
+
+    if swap_rb {
+        let shuf = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        while remaining >= 8 {
+            // SAFETY: 8 pixels (32 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let mut v0 = _mm_shuffle_epi8(_mm_loadu_si128(s.cast()), shuf);
+                let mut v1 = _mm_shuffle_epi8(_mm_loadu_si128(s.add(16).cast()), shuf);
+                if force_opaque {
+                    v0 = _mm_or_si128(v0, opaque);
+                    v1 = _mm_or_si128(v1, opaque);
+                }
+                _mm_storeu_si128(d.cast(), v0);
+                _mm_storeu_si128(d.add(16).cast(), v1);
+                s = s.add(32);
+                d = d.add(32);
+            }
+            remaining -= 8;
+        }
+        while remaining >= 4 {
+            // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let mut v = _mm_shuffle_epi8(_mm_loadu_si128(s.cast()), shuf);
+                if force_opaque {
+                    v = _mm_or_si128(v, opaque);
+                }
+                _mm_storeu_si128(d.cast(), v);
+                s = s.add(16);
+                d = d.add(16);
+            }
+            remaining -= 4;
+        }
+    } else {
+        while remaining >= 8 {
+            // SAFETY: 8 pixels (32 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let v0 = _mm_or_si128(_mm_loadu_si128(s.cast()), opaque);
+                let v1 = _mm_or_si128(_mm_loadu_si128(s.add(16).cast()), opaque);
+                _mm_storeu_si128(d.cast(), v0);
+                _mm_storeu_si128(d.add(16).cast(), v1);
+                s = s.add(32);
+                d = d.add(32);
+            }
+            remaining -= 8;
+        }
+        while remaining >= 4 {
+            // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let v = _mm_or_si128(_mm_loadu_si128(s.cast()), opaque);
+                _mm_storeu_si128(d.cast(), v);
+                s = s.add(16);
+                d = d.add(16);
+            }
+            remaining -= 4;
+        }
+    }
+
+    *src = s;
+    *dst = d;
+    remaining
+}
+
+/// SSE2 128-bit WC-burst RGBA8 conversion fallback.
+///
+/// # Safety
+/// SSE2 is baseline on x86_64. `src` and `dst` must cover `remaining * 4`
+/// non-overlapping bytes.
+#[cfg(target_arch = "x86_64")]
+unsafe fn copy_shm_as_rgba8_sse2(
+    src: &mut *const u8,
+    dst: &mut *mut u8,
+    mut remaining: usize,
+    swap_rb: bool,
+    force_opaque: bool,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_slli_epi32,
+        _mm_srli_epi32, _mm_storeu_si128,
+    };
+    let mut s = *src;
+    let mut d = *dst;
+    // SAFETY: SSE2 is always available on x86_64.
+    let (ga, low, opaque) = unsafe {
+        (
+            _mm_set1_epi32(0xff00_ff00_u32 as i32),
+            _mm_set1_epi32(0xff),
+            _mm_set1_epi32(if force_opaque {
+                0xff00_0000_u32 as i32
+            } else {
+                0
+            }),
+        )
+    };
+    if swap_rb {
+        while remaining >= 4 {
+            // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let v = _mm_loadu_si128(s.cast());
+                let kept = _mm_and_si128(v, ga);
+                let red = _mm_and_si128(_mm_srli_epi32::<16>(v), low);
+                let blue = _mm_slli_epi32::<16>(_mm_and_si128(v, low));
+                let out = _mm_or_si128(_mm_or_si128(kept, opaque), _mm_or_si128(red, blue));
+                _mm_storeu_si128(d.cast(), out);
+                s = s.add(16);
+                d = d.add(16);
+            }
+            remaining -= 4;
+        }
+    } else {
+        while remaining >= 4 {
+            // SAFETY: 4 pixels (16 bytes) remain in both non-overlapping slices.
+            unsafe {
+                let out = _mm_or_si128(_mm_loadu_si128(s.cast()), opaque);
+                _mm_storeu_si128(d.cast(), out);
+                s = s.add(16);
+                d = d.add(16);
+            }
+            remaining -= 4;
+        }
+    }
+    *src = s;
+    *dst = d;
+    remaining
 }
 
 pub fn convert_shm_to_rgba8(src: &[u8], format: ShmPixelFormat) -> Vec<u8> {
@@ -922,5 +1370,47 @@ mod tests {
         assert!(!old_id.names(&second));
         assert_eq!(second.previous_revision(), Some(1));
         assert_eq!(second.dirty_rects(), Some(&[[0, 0, 1, 1]][..]));
+    }
+
+    #[test]
+    fn simd_copy_shm_as_rgba8_matches_scalar_across_formats_lengths_and_alignments() {
+        let formats = [
+            ShmPixelFormat::Rgba8,
+            ShmPixelFormat::Rgbx8,
+            ShmPixelFormat::Bgra8,
+            ShmPixelFormat::Bgrx8,
+        ];
+        for pixels in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67] {
+            let bytes = pixels * 4;
+            let mut src_buf = vec![0u8; bytes + 16];
+            for (i, b) in src_buf.iter_mut().enumerate() {
+                *b = (i.wrapping_mul(53) ^ 0x3a) as u8;
+            }
+            for src_off in [0usize, 1, 4, 7] {
+                for dst_off in [0usize, 1, 4, 11] {
+                    let src = &src_buf[src_off..src_off + bytes];
+                    for format in formats {
+                        let mut dst_buf = vec![0x5au8; bytes + 16];
+                        copy_shm_as_rgba8(src, &mut dst_buf[dst_off..dst_off + bytes], format);
+                        assert!(dst_buf[..dst_off].iter().all(|&b| b == 0x5a));
+                        assert!(dst_buf[dst_off + bytes..].iter().all(|&b| b == 0x5a));
+                        for p in 0..pixels {
+                            let s = &src[p * 4..p * 4 + 4];
+                            let d = &dst_buf[dst_off + p * 4..dst_off + p * 4 + 4];
+                            let expected = match format {
+                                ShmPixelFormat::Rgba8 => [s[0], s[1], s[2], s[3]],
+                                ShmPixelFormat::Rgbx8 => [s[0], s[1], s[2], 255],
+                                ShmPixelFormat::Bgra8 => [s[2], s[1], s[0], s[3]],
+                                ShmPixelFormat::Bgrx8 => [s[2], s[1], s[0], 255],
+                            };
+                            assert_eq!(
+                                d, &expected,
+                                "format={format:?} pixels={pixels} src_off={src_off} dst_off={dst_off} p={p}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

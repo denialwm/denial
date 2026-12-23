@@ -7,6 +7,8 @@ precision highp int;
 // evaluating its exact GlassFlat color + overlay shading per downsampled texel
 // and running the child's separable Gaussian blur in LDS (radius <= 12).
 // Eliminates the intervening full-resolution target store, downsample, and load.
+// Packed UNORM8 (4 bytes/texel) keeps total LDS under 10 KiB (< 16 KiB min)
+// for maximum Adreno occupancy while matching R8G8B8A8_UNORM frost storage.
 #include "glass_color.glsl"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -36,6 +38,7 @@ shared uint tile_in[40][41];
 shared uint tile_h[40][17];
 shared float wx[13];
 shared float wy[13];
+shared float inv_wy_shared;
 
 mediump vec4 sampleParent(ivec2 coord) {
   const vec2 uv = clamp(
@@ -55,32 +58,16 @@ void main() {
   const uint rx_u = pass.rx_ry_flags & 0xffu;
   const uint ry_u = (pass.rx_ry_flags >> 8u) & 0xffu;
 
-  if (gl_LocalInvocationIndex == 0u) {
+  // Compute unnormalized discrete Gaussian weights in parallel across
+  // invocations 0..=rx_u (X) and 16..=16+ry_u (Y), avoiding serial exp() loops.
+  const uint lid = gl_LocalInvocationIndex;
+  if (lid <= rx_u) {
     const float falloff_x = -0.5 / (pass.sigma_x * pass.sigma_x);
-    float total_x = 1.0;
-    wx[0] = 1.0;
-    for (uint k = 1u; k <= rx_u; ++k) {
-      const float w = exp(float(k * k) * falloff_x);
-      wx[k] = w;
-      total_x += 2.0 * w;
-    }
-    const float inv_x = 1.0 / total_x;
-    for (uint k = 0u; k <= rx_u; ++k) {
-      wx[k] *= inv_x;
-    }
-  } else if (gl_LocalInvocationIndex == 1u) {
+    wx[lid] = (lid == 0u) ? 1.0 : exp(float(lid * lid) * falloff_x);
+  } else if (lid >= 16u && lid <= 16u + ry_u) {
+    const uint k = lid - 16u;
     const float falloff_y = -0.5 / (pass.sigma_y * pass.sigma_y);
-    float total_y = 1.0;
-    wy[0] = 1.0;
-    for (uint k = 1u; k <= ry_u; ++k) {
-      const float w = exp(float(k * k) * falloff_y);
-      wy[k] = w;
-      total_y += 2.0 * w;
-    }
-    const float inv_y = 1.0 / total_y;
-    for (uint k = 0u; k <= ry_u; ++k) {
-      wy[k] *= inv_y;
-    }
+    wy[k] = (k == 0u) ? 1.0 : exp(float(k * k) * falloff_y);
   }
 
   const ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 16;
@@ -112,32 +99,44 @@ void main() {
   memoryBarrierShared();
   barrier();
 
-  const mediump float wx0 = wx[0];
+  if (lid == 0u) {
+    float total_y = 1.0;
+    for (int k = 1; k <= ry; ++k) {
+      total_y += 2.0 * wy[k];
+    }
+    inv_wy_shared = 1.0 / total_y;
+  }
+
+  float total_x = 1.0;
+  for (int k = 1; k <= rx; ++k) {
+    total_x += 2.0 * wx[k];
+  }
+  const mediump float inv_wx = 1.0 / total_x;
   for (int oy = 0; oy < 40; oy += 16) {
     const int ty = ly + oy;
     if (ty < min_ty || ty >= max_ty) {
       continue;
     }
-    mediump vec4 acc = unpackUnorm4x8(tile_in[ty][lx + 12]) * wx0;
+    mediump vec4 acc = unpackUnorm4x8(tile_in[ty][lx + 12]);
     for (int k = 1; k <= rx; ++k) {
       const mediump float w = wx[k];
       acc += (unpackUnorm4x8(tile_in[ty][lx + 12 - k]) +
               unpackUnorm4x8(tile_in[ty][lx + 12 + k])) * w;
     }
-    tile_h[ty][lx] = packUnorm4x8(acc);
+    tile_h[ty][lx] = packUnorm4x8(acc * inv_wx);
   }
   memoryBarrierShared();
   barrier();
 
   const ivec2 out_coord = wg_origin + ivec2(lx, ly);
   if (out_coord.x < int(pass.out_size.x) && out_coord.y < int(pass.out_size.y)) {
-    const mediump float wy0 = wy[0];
-    mediump vec4 acc = unpackUnorm4x8(tile_h[ly + 12][lx]) * wy0;
+    const mediump float inv_wy = inv_wy_shared;
+    mediump vec4 acc = unpackUnorm4x8(tile_h[ly + 12][lx]);
     for (int k = 1; k <= ry; ++k) {
       const mediump float w = wy[k];
       acc += (unpackUnorm4x8(tile_h[ly + 12 - k][lx]) +
               unpackUnorm4x8(tile_h[ly + 12 + k][lx])) * w;
     }
-    imageStore(dst, out_coord, acc);
+    imageStore(dst, out_coord, acc * inv_wy);
   }
 }
