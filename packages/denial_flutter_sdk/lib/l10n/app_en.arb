@@ -6858,7 +6858,7 @@
   "@lockPinAfterRestart": {
     "description": "Hint under the lock screen PIN entry: fingerprint unlock waits for the first PIN or password after Denial starts."
   },
-  "lockPinAfterFingerprints": "PIN required after too many wrong fingerprints",
+  "lockPinAfterFingerprints": "Too many failed fingerprint attempts",
   "@lockPinAfterFingerprints": {
     "description": "Lock screen banner, and hint under its PIN entry: fingerprint unlock waits for the PIN or password after five wrong fingers."
   },

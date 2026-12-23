@@ -2,11 +2,12 @@
 //!
 //! Each scan uses the shared system-bus connection and is pinned to one daemon
 //! owner and one lock epoch. Neither Flutter nor an unsolicited bus signal can
-//! supply an authentication result. When a scan ends, the claimed reader is
-//! stopped and released on a helper thread before the next scan can claim it.
+//! supply an authentication result. A scan leaves the reader claimed; it is
+//! let go once its result is out and nothing else here needs it.
 //!
 //! Wrong fingers are counted here, where every reader's answer arrives. After
-//! too many only a typed credential unlocks, and the reader stays claimed
+//! too many only a typed credential unlocks: any finger then opens the keypad,
+//! whatever the reader says of it, and between scans the reader stays claimed
 //! while the session is locked so no other client can try fingers.
 
 use super::*;
@@ -68,19 +69,16 @@ pub(super) trait FingerprintBackend {
     /// at a time, so nothing else can try fingers on it meanwhile.
     fn hold(&mut self);
 
-    /// Lets go of a reader that a rejected finger or `hold` left claimed.
+    /// Lets go of a reader that a scan or `hold` left claimed.
     fn release(&mut self);
 }
 
 #[derive(Default)]
 pub(super) struct FprintBackend {
-    /// The reader, still claimed after a rejected finger: the worker decides
-    /// whether to scan again, hold it or let it go, with no gap between.
+    /// The reader, still claimed after a scan: the worker acts on the result
+    /// first, since fprintd answers VerifyStop only once its driver has
+    /// cleaned up, then scans again, holds the reader or lets it go.
     claimed: Option<Proxy<'static>>,
-    /// The reader a verification left claimed, stopped and released off the
-    /// result path: fprintd answers VerifyStop only once its driver has
-    /// cleaned up.
-    releasing: Option<JoinHandle<()>>,
 }
 
 impl FingerprintBackend for FprintBackend {
@@ -92,27 +90,12 @@ impl FingerprintBackend for FprintBackend {
         changed: &Wakeup,
     ) -> Verification {
         self.release();
-        // The next scan claims the reader only once the last one let it go.
-        if let Some(releasing) = self.releasing.take() {
-            let _ = releasing.join();
-        }
         let result = (|| {
             let connection = denial_platform::bus::blocking_system()?;
             let result = verify_connection(&connection, armed, scanning, cancelled, changed);
-            // Release any claimed reader on a helper thread so the next scan
-            // joins it before claiming again, while keeping the shared bus open.
             match result {
-                Ok((Verification::NoMatch, Some(device))) => {
-                    self.claimed = Some(device);
-                    Ok(Verification::NoMatch)
-                }
                 Ok((verification, Some(device))) => {
-                    let releasing = thread::Builder::new()
-                        .name("fingerprint-release".into())
-                        .spawn(move || {
-                            stop_and_release(&device);
-                        });
-                    self.releasing = releasing.ok();
+                    self.claimed = Some(device);
                     Ok(verification)
                 }
                 result => result.map(|(verification, _)| verification),
@@ -140,9 +123,6 @@ impl FingerprintBackend for FprintBackend {
         if let Some(device) = &self.claimed {
             let _ = device.call::<_, _, ()>("VerifyStop", &());
             return;
-        }
-        if let Some(releasing) = self.releasing.take() {
-            let _ = releasing.join();
         }
         let claimed = denial_platform::bus::blocking_system().and_then(|connection| {
             let device = find_reader(&connection, &|| false)?.ok();
@@ -350,26 +330,38 @@ fn cancelled(shared: &SharedAuthentication, epoch: u64) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Mode {
     Lock(u64),
+    /// Too many wrong fingers in this lock: a touch only opens the keypad.
+    Pin(u64),
     App(u64),
 }
 
 fn current_mode(shared: &SharedAuthentication, state: &AuthenticationState) -> Option<Mode> {
-    if state.stopping || !state.fingerprint_allowed() {
+    if state.stopping || !state.fingerprint_configured() {
         return None;
     }
     if shared.locked.load(Ordering::Acquire) {
         // An application's request waits for the unlock.
-        (state.fingerprint_unlock.is_none() && state.fingerprint_offered)
-            .then_some(Mode::Lock(state.lock_epoch))
+        (state.fingerprint_unlock.is_none() && state.fingerprint_offered).then_some(
+            if state.fingerprint_exhausted() {
+                Mode::Pin(state.lock_epoch)
+            } else {
+                Mode::Lock(state.lock_epoch)
+            },
+        )
     } else {
-        state.app_request.map(Mode::App)
+        state
+            .app_request
+            .filter(|_| !state.fingerprint_exhausted())
+            .map(Mode::App)
     }
 }
 
 fn mode_cancelled(shared: &SharedAuthentication, mode: Mode) -> bool {
     match mode {
         Mode::Lock(epoch) => cancelled(shared, epoch),
-        Mode::App(_) => current_mode(shared, &lock_unpoisoned(&shared.state)) != Some(mode),
+        Mode::Pin(_) | Mode::App(_) => {
+            current_mode(shared, &lock_unpoisoned(&shared.state)) != Some(mode)
+        }
     }
 }
 
@@ -378,7 +370,8 @@ fn mode_cancelled(shared: &SharedAuthentication, mode: Mode) -> bool {
 enum Step {
     Stop,
     Scan(Mode),
-    /// Too many wrong fingers while locked: keep the reader from everyone.
+    /// Too many wrong fingers, and the keypad is open: keep the reader from
+    /// everyone.
     Hold,
     /// Too many wrong fingers: an application asks for the PIN instead.
     Refuse(u64),
@@ -389,8 +382,11 @@ fn next_step(shared: &SharedAuthentication, state: &AuthenticationState) -> Step
     if state.stopping {
         return Step::Stop;
     }
+    if let Some(mode) = current_mode(shared, state) {
+        return Step::Scan(mode);
+    }
     if !state.fingerprint_exhausted() {
-        return current_mode(shared, state).map_or(Step::Idle, Step::Scan);
+        return Step::Idle;
     }
     if shared.locked.load(Ordering::Acquire) {
         Step::Hold
@@ -437,14 +433,24 @@ fn next_scan(shared: &SharedAuthentication, backend: &mut impl FingerprintBacken
 }
 
 /// A wrong finger counts whomever it was for, also when the scan's lock or
-/// request ended meanwhile, so ending one early buys no free try.
-fn count_rejection(shared: &SharedAuthentication) {
+/// request ended meanwhile, so ending one early buys no free try. True when
+/// it was one too many.
+fn count_rejection(shared: &SharedAuthentication) -> bool {
     let mut state = lock_unpoisoned(&shared.state);
     state.fingerprint_rejections = state.fingerprint_rejections.saturating_add(1);
     if state.fingerprint_exhausted() {
         info!("too many wrong fingers; only the PIN or password unlocks");
         shared.push_event(credential_event(shared, &state));
+        return true;
     }
+    false
+}
+
+/// After too many wrong fingers the lock screen opens its keypad, lighting
+/// the screen first where it is dark.
+fn require_pin(shared: &SharedAuthentication, epoch: u64) {
+    shared.fingerprint_pin_wake.store(true, Ordering::Release);
+    publish_feedback(shared, epoch, "pin-required");
 }
 
 pub(super) fn run_worker(
@@ -500,6 +506,17 @@ pub(super) fn run_worker(
             .is_some_and(|armed| armed.elapsed() >= HEALTHY_ARMED);
         let epoch = match mode {
             Mode::Lock(epoch) => epoch,
+            Mode::Pin(epoch) => {
+                // Whose finger it was does not matter, so nothing says it.
+                if matches!(result, Verification::Match | Verification::NoMatch) {
+                    if !mode_cancelled(shared, mode) {
+                        require_pin(shared, epoch);
+                    }
+                    unavailable_attempts = 0;
+                    continue;
+                }
+                epoch
+            }
             Mode::App(request) => {
                 finish_app_scan(shared, request, result, healthy);
                 if result == Verification::NoMatch {
@@ -513,14 +530,18 @@ pub(super) fn run_worker(
             continue;
         }
         if result == Verification::NoMatch {
-            if !cancelled(shared, epoch) {
-                publish_no_match(shared, epoch);
+            let current = !cancelled(shared, epoch);
+            if count_rejection(shared) {
+                if current {
+                    require_pin(shared, epoch);
+                }
+            } else if current {
+                publish_feedback(shared, epoch, "no-match");
             }
-            count_rejection(shared);
             unavailable_attempts = 0;
             continue;
         }
-        if cancelled(shared, epoch) {
+        if mode_cancelled(shared, mode) {
             continue;
         }
         // A rejected scan, short of the limit, or a reader that listened
@@ -541,6 +562,7 @@ pub(super) fn run_worker(
                 unavailable_retry(unavailable_attempts)
             }
         };
+        backend.release();
         let state = lock_unpoisoned(&shared.state);
         let _ = shared
             .condition
@@ -687,7 +709,9 @@ fn unavailable_retry(attempts: u32) -> Duration {
     Duration::from_secs(1u64 << attempts.saturating_sub(2).min(5)).min(MAX_UNAVAILABLE_RETRY)
 }
 
-fn publish_no_match(shared: &SharedAuthentication, epoch: u64) {
+/// What the lock screen shows of a finger that did not unlock: `no-match`, or
+/// `pin-required` to open its keypad.
+fn publish_feedback(shared: &SharedAuthentication, epoch: u64, message: &str) {
     let state = lock_unpoisoned(&shared.state);
     if state.stopping || state.lock_epoch != epoch || !shared.locked.load(Ordering::Acquire) {
         return;
@@ -701,13 +725,17 @@ fn publish_no_match(shared: &SharedAuthentication, epoch: u64) {
     shared.push_event(AuthenticationEvent {
         kind: AuthenticationEventKind::FingerprintFeedback,
         state: snapshot_locked(shared, &state, Instant::now()),
-        message: "no-match".into(),
+        message: message.into(),
     });
 }
 
 fn complete_match(shared: &SharedAuthentication, epoch: u64) -> bool {
     let mut state = lock_unpoisoned(&shared.state);
-    if state.stopping || state.lock_epoch != epoch || !shared.locked.load(Ordering::Acquire) {
+    if state.stopping
+        || state.lock_epoch != epoch
+        || state.fingerprint_exhausted()
+        || !shared.locked.load(Ordering::Acquire)
+    {
         return false;
     }
     // Cancel any password prompt and invalidate its eventual result before

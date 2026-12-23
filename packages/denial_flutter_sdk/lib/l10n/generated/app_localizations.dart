@@ -9178,7 +9178,7 @@ abstract class AppLocalizations {
   /// Lock screen banner, and hint under its PIN entry: fingerprint unlock waits for the PIN or password after five wrong fingers.
   ///
   /// In en, this message translates to:
-  /// **'PIN required after too many wrong fingerprints'**
+  /// **'Too many failed fingerprint attempts'**
   String get lockPinAfterFingerprints;
 
   /// Title above the lock screen PIN entry.

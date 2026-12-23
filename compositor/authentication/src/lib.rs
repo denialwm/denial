@@ -997,7 +997,7 @@ impl AuthenticationState {
     }
 
     /// Fingerprint unlock is on, but after too many wrong fingers it waits
-    /// for a typed unlock.
+    /// for a typed unlock; until then any finger only opens the keypad.
     fn fingerprint_exhausted(&self) -> bool {
         self.fingerprint_configured() && self.fingerprint_rejections >= FINGERPRINT_LIMIT
     }
@@ -1014,6 +1014,8 @@ struct SharedAuthentication {
     security_gate_locked: AtomicBool,
     events_pending: AtomicBool,
     fingerprint_unlock_pending: AtomicBool,
+    /// A finger asked for the PIN: the screen has to light for the keypad.
+    fingerprint_pin_wake: AtomicBool,
     state: Mutex<AuthenticationState>,
     condition: Condvar,
     /// Wakes the logind worker when the lock state changes or it must stop.
@@ -1134,6 +1136,7 @@ impl AuthenticationController {
             security_gate_locked: AtomicBool::new(start_locked),
             events_pending: AtomicBool::new(false),
             fingerprint_unlock_pending: AtomicBool::new(false),
+            fingerprint_pin_wake: AtomicBool::new(false),
             changed: denial_platform::wakeup::Wakeup::new()?,
             capability_stop: denial_platform::wakeup::Wakeup::new()?,
             fingerprint_changed: denial_platform::wakeup::Wakeup::new()?,
@@ -1230,6 +1233,16 @@ impl AuthenticationController {
         self.shared
             .fingerprint_unlock_pending
             .load(Ordering::Acquire)
+    }
+
+    /// Whether a finger asked for the PIN since the last call, after too many
+    /// wrong ones: the screen wakes to show the keypad.
+    pub fn take_fingerprint_pin_wake(&self) -> bool {
+        self.shared.fingerprint_pin_wake.load(Ordering::Relaxed)
+            && self
+                .shared
+                .fingerprint_pin_wake
+                .swap(false, Ordering::AcqRel)
     }
 
     pub fn security_gate_locked(&self) -> bool {
@@ -1333,7 +1346,7 @@ impl AuthenticationController {
     pub fn fingerprint_marked(&self) -> bool {
         let state = lock_unpoisoned(&self.shared.state);
         (state.fingerprint_known || !state.fingerprint_tried)
-            && state.fingerprint_allowed()
+            && state.fingerprint_configured()
             && state.fingerprint_sensor.is_some()
     }
 
@@ -1844,13 +1857,13 @@ fn load_pin(
 
 /// What can unlock besides the password: the PIN length as the argument, and
 /// fingerprint readiness with the sensor location as a JSON payload, or
-/// `fingerprint_after_typed` while fingerprints wait for a typed unlock, or
-/// `fingerprint_exhausted` when too many wrong fingers ask for one.
+/// `fingerprint_after_typed` while fingerprints wait for a typed unlock.
+/// `fingerprint_exhausted` says that too many wrong fingers ask for one.
 fn credential_event(
     shared: &SharedAuthentication,
     state: &AuthenticationState,
 ) -> AuthenticationEvent {
-    let message = if state.fingerprint_known && state.fingerprint_allowed() {
+    let message = if state.fingerprint_known && state.fingerprint_configured() {
         let sensor = state.fingerprint_sensor.map_or_else(
             || serde_json::json!({}),
             |[x, y, width, height]| {
@@ -1866,7 +1879,8 @@ fn credential_event(
                 "ready": state.fingerprint_ready,
                 "scanning": state.fingerprint_scanning,
                 "wanted": state.fingerprint_wanted,
-            }
+            },
+            "fingerprint_exhausted": state.fingerprint_exhausted(),
         })
         .to_string()
     } else if state.fingerprint_after_typed() {
