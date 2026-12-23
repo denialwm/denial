@@ -1,17 +1,16 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:denial_flutter_sdk/effects.dart';
+import 'package:denial_flutter_sdk/glass_configuration.dart';
 import 'package:denial_flutter_sdk/input.dart' show KeyboardOnTap;
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/rendering.dart' show ShellMouseCursors;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
-/// The app drawer's search field: a pill in the dark of the drawer's sheet.
-///
-/// It is nearly opaque rather than glass of its own: apps scroll under it,
-/// and glass over the sheet's glass would be blurred again on every frame
-/// the drawer slides.
+/// The app drawer's search field: a pill of the shell's glass, live like the
+/// keyboard's, so the apps that scroll under it show through frosted.
 class HomeDrawerSearchBar extends StatelessWidget {
   const HomeDrawerSearchBar({
     super.key,
@@ -35,7 +34,21 @@ class HomeDrawerSearchBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = context.shellTheme.accentPalette;
+    final theme = context.shellTheme;
+    final accent = theme.accentPalette;
+    final radius = theme.borderRadius(height / 2);
+    final frosted =
+        theme.effectivePanelOpacity < 1 &&
+        theme.backdropBlurEnabled &&
+        (theme.transparencyMode == ShellTransparencyMode.glass ||
+            theme.backdropBlurSigma > 0);
+    // Dark in a light theme too, as the drawer is: its text is white. With
+    // nothing to frost the apps beneath, it hides them instead.
+    final backing = frosted
+        ? ShellMediaColors.darkSurface.withValues(
+            alpha: theme.effectivePanelOpacity,
+          )
+        : ShellMediaColors.glassSurfaceStrong;
     final l10n = context.l10n;
     final style = ShellText.base.copyWith(
       color: ShellMediaColors.lightForeground,
@@ -50,92 +63,98 @@ class HomeDrawerSearchBar extends StatelessWidget {
         onTap: focusNode.requestFocus,
         child: SizedBox(
           height: height,
-          child: ListenableBuilder(
-            listenable: Listenable.merge([controller, focusNode]),
-            builder: (context, field) {
-              final hasQuery = controller.text.isNotEmpty;
-              return DecoratedBox(
-                decoration: BoxDecoration(
-                  color: ShellMediaColors.glassSurfaceStrong,
-                  borderRadius: context.shellTheme.borderRadius(height / 2),
-                  border: Border.all(
-                    color: focusNode.hasFocus
-                        ? accent.primary
-                        : ShellMediaColors.lightOutline,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    const SizedBox(width: 24),
-                    const Icon(
-                      Icons.search_rounded,
-                      size: 30,
-                      color: ShellMediaColors.lightForegroundSecondary,
+          child: ShellBackdropBlur(
+            separateChild: true,
+            blur: frosted,
+            borderRadius: radius,
+            child: ListenableBuilder(
+              listenable: Listenable.merge([controller, focusNode]),
+              builder: (context, field) {
+                final hasQuery = controller.text.isNotEmpty;
+                return DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: backing,
+                    borderRadius: radius,
+                    border: Border.all(
+                      color: focusNode.hasFocus
+                          ? accent.primary
+                          : ShellMediaColors.lightOutline,
                     ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Stack(
-                        alignment: AlignmentDirectional.centerStart,
-                        children: [
-                          if (!hasQuery)
-                            IgnorePointer(
-                              child: ExcludeSemantics(
-                                child: Text(
-                                  l10n.desktopSearchApplications,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: style.copyWith(
-                                    color: ShellMediaColors
-                                        .lightForegroundSecondary,
+                  ),
+                  child: Row(
+                    children: [
+                      const SizedBox(width: 24),
+                      const Icon(
+                        Icons.search_rounded,
+                        size: 30,
+                        color: ShellMediaColors.lightForegroundSecondary,
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Stack(
+                          alignment: AlignmentDirectional.centerStart,
+                          children: [
+                            if (!hasQuery)
+                              IgnorePointer(
+                                child: ExcludeSemantics(
+                                  child: Text(
+                                    l10n.desktopSearchApplications,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: style.copyWith(
+                                      color: ShellMediaColors
+                                          .lightForegroundSecondary,
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                          field!,
-                        ],
+                            field!,
+                          ],
+                        ),
                       ),
-                    ),
-                    if (hasQuery)
-                      Semantics(
-                        button: true,
-                        label: l10n.desktopClearApplicationSearch,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: controller.clear,
-                          child: const SizedBox.square(
-                            dimension: height,
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 28,
-                              color: ShellMediaColors.lightForegroundSecondary,
+                      if (hasQuery)
+                        Semantics(
+                          button: true,
+                          label: l10n.desktopClearApplicationSearch,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: controller.clear,
+                            child: const SizedBox.square(
+                              dimension: height,
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 28,
+                                color:
+                                    ShellMediaColors.lightForegroundSecondary,
+                              ),
                             ),
                           ),
-                        ),
-                      )
-                    else
-                      const SizedBox(width: 24),
-                  ],
-                ),
-              );
-            },
-            child: KeyboardOnTap(
-              focusNode: focusNode,
-              child: EditableText(
-                controller: controller,
+                        )
+                      else
+                        const SizedBox(width: 24),
+                    ],
+                  ),
+                );
+              },
+              child: KeyboardOnTap(
                 focusNode: focusNode,
-                mouseCursor: ShellMouseCursors.text,
-                maxLines: 1,
-                keyboardType: TextInputType.text,
-                textInputAction: TextInputAction.search,
-                // The search key opens an app; it does not end the search.
-                onEditingComplete: () {},
-                onSubmitted: (_) => onSubmit(),
-                style: style,
-                cursorColor: accent.primary,
-                backgroundCursorColor:
-                    ShellMediaColors.lightForegroundSecondary,
-                selectionColor: accent.selection,
-                inputFormatters: _inputFormatters,
+                child: EditableText(
+                  controller: controller,
+                  focusNode: focusNode,
+                  mouseCursor: ShellMouseCursors.text,
+                  maxLines: 1,
+                  keyboardType: TextInputType.text,
+                  textInputAction: TextInputAction.search,
+                  // The search key opens an app; it does not end the search.
+                  onEditingComplete: () {},
+                  onSubmitted: (_) => onSubmit(),
+                  style: style,
+                  cursorColor: accent.primary,
+                  backgroundCursorColor:
+                      ShellMediaColors.lightForegroundSecondary,
+                  selectionColor: accent.selection,
+                  inputFormatters: _inputFormatters,
+                ),
               ),
             ),
           ),
