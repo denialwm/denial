@@ -1,3 +1,10 @@
+This guide cross-builds every part by hand, for a sysroot and a payload of your
+own. For Denial's own ARM64 packages the build tools do it:
+`DENIAL_TARGET_ARCH=aarch64 tools/denial-pc build`, with `DENIAL_ARM64_SYSROOT`
+naming an Arch Linux ARM root made by `tools/alarm-sysroot update ROOT`. See
+[Building Denial](docs/BUILDING.md). To install Denial without building it, use
+the [published ARM64 packages](docs/INSTALL.md).
+
 ### 1. Install prerequisites
 
 On the x86-64 build machine, install:

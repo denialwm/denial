@@ -10,7 +10,7 @@ All completed captures here used `DENIA_RENDER_AUDIT=1` and PID 21063.
 The baseline averages 1511 µs raster time despite only 1.47% frame damage and
 no full-output damage. Its GPU stage audit contains no backdrop or blur work.
 The investigation found two opportunities in ordinary scene rendering, recorded
-as findings 18 and 19 in the [review](../../../ASTRA_REVIEW_2026-09-04.md).
+as findings 18 and 19 in the review of 2026-09-04, which is not kept in the tree.
 Neither has been implemented or measured as a speedup.
 
 - **Preparation traversal:** both display-list passes ran in all 719 inventory

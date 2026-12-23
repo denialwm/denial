@@ -132,4 +132,3 @@ introduced.
 Maximized or fullscreen clients, locked shell geometry, mobile sessions, and
 windows undergoing an interactive grab are not resized. Local Flutter windows
 use their normal native placement path; shell fullscreen remains protected.
-Preset cycling is outside this version of the feature.

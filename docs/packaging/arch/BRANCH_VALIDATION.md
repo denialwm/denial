@@ -8,12 +8,13 @@ trigger the owner-operated builder.
 independently verifies an installable development candidate, the Arch
 packages for x86-64 and aarch64, within about ten minutes. That candidate
 uses package release `0` and is explicitly ineligible for signing or
-publication. Its Rust is built for speed (`compile_mode=fast-release`: the development
-profile of `tools/lib/denial-architecture.sh`, no LTO, incremental, eight
-codegen units), it skips the Debian, RPM and Alpine archives, and
-a push whose changes since the last built, green `dev` commit touch only
+publication. Its Rust is built for speed (`compile_mode=fast-release`: the
+development profile of `tools/lib/denial-architecture.sh`, no LTO, incremental,
+eight codegen units), it skips the Debian, RPM and Alpine archives, and a push
+whose changes since the last built, green `dev` commit touch only
 files no build, test or audit step reads (most of `docs/`, the phone package
-workflow and tools) reuses that validation without building.
+workflow and tools) reuses that validation without building or starting the
+builder.
 
 A push to `main` builds nothing. A GitHub-hosted authorization job accepts
 only a two-parent merge whose tree is exactly its validated `dev` parent,
@@ -66,10 +67,10 @@ from a worktree of the same commit, in the background while the x86-64 steps
 run (`tools/build-denial-aarch64-candidate`), with its own build and Rust
 target folders, using the same tools against the Arch Linux ARM root in
 `/srv/denial-builder/sysroot/aarch64`. That root is a pacman root of
-`packaging/aarch64-sysroot.packages` and their dependencies: `tools/denial-builder`
-brings it to the live Arch Linux ARM repositories with `tools/alarm-sysroot`,
-as root on the builder, before it arms the runner, and arms nothing when that
-fails. The runner only reads it. Its engine is the locked aarch64 engine
+`packaging/aarch64-sysroot.packages` and their dependencies: a root service on
+the builder brings it to the live Arch Linux ARM repositories with
+`tools/alarm-sysroot` before it registers the runner, and registers none when
+that fails. The runner only reads it. Its engine is the locked aarch64 engine
 in `prebuilt/flutter-engine/linux-arm64-release`. Nothing runs on aarch64:
 the tests stay x86-64 only, and there is no aarch64 Alpine or Nix output. Its
 provenance records the build machine and a digest of the packages installed
@@ -95,7 +96,7 @@ the actual final APK publication verifier as root. They use the synthetic
 local tag `v0.0.0` and a one-day disposable signing key, so the release-only
 mechanics are proven before a public version tag exists.
 
-The CachyOS host does not need to boot Alpine. `tools/package-denial-apk`
+The builder does not need to boot Alpine. `tools/package-denial-apk`
 verifies a pinned official Alpine 3.24.1 minirootfs, enters it through rootless
 Bubblewrap, installs declared build dependencies, then disables networking
 while `abuild` compiles the two small musl bridges and assembles the APKs.
@@ -121,29 +122,27 @@ refuses a `dev` artifact even when it was built from an identical source tree.
 
 ## Development and main flow
 
-The self-hosted runner is ephemeral. Arm one job immediately before each
-`dev` push that changes build inputs:
+The self-hosted runner is ephemeral. The workflow starts the builder for the
+job and stops it afterwards, so nothing is armed by hand:
 
 ```sh
-tools/denial-builder install
-
-tools/denial-builder arm
 git push origin dev
 
 # After dev is green, merge the exact validated dev tree into main without
 # squashing or rebasing. The merge needs no runner: it builds nothing.
 ```
 
-The builder host must run on mains power: on battery its power profile caps
-the CPU and a validation takes twice as long.
+How the builder is started, and the host that can stand in for it, are described
+in the [builder runbook](BUILDER.md).
 
-`install` creates the credential-free persistent engine cache under
-`/srv/denial-builder/cache/flutter-engine` and configures the root-owned Nix
-daemon with Denial's public Cachix URL and signing key. The workflow populates
+The credential-free persistent engine cache lives under
+`/srv/denial-builder/cache/flutter-engine`, and the root-owned Nix daemon knows
+Denial's public Cachix URL and signing key. The workflow populates
 the engine cache from the committed fork source lock. The runner validates or
 provisions an exact, detached Flutter/Skia projection; it never inherits an
 editable source checkout. Exact artifact hits are checksum-verified no-ops,
 while compatible build outputs and locked projections may still be reused.
+
 ## Nix packages
 
 Main's Nix packages and checks (`.#denial`, `.#denial-unstable`, the engine,
@@ -152,12 +151,12 @@ workflow, `.github/workflows/nix-cache.yml`, on the same builder, which
 pushes the exact output paths to the public Denial Cachix cache. Nothing
 starts that workflow by itself, because it costs 15 to 24 minutes of the
 builder's CPU: run it by hand, on main, with `tools/denial-builder
-nix-cache`, which arms a runner and watches it. It does not gate a release;
+nix-cache`, which dispatches and watches it. It does not gate a release;
 `tools/denial-builder release` only notes when the tagged commit has no
 green Nix run. Until one runs, Nix users build Denial themselves. Every push
 still evaluates the flake and builds the lock and module checks on a hosted
-runner. Fix a failed Nix run on `dev` like any other failure. While it
-runs, its runner keeps `arm` from registering another.
+runner. Fix a failed Nix run on `dev` like any other failure. It uses the same
+builder, so start nothing else there while it runs.
 
 The Cachix write token is a repository Actions secret available only inside
 the disposable Nix job. The workflow realizes its Cachix CLI from the flake's
@@ -168,15 +167,15 @@ Test the downloadable development artifact when a change warrants a live
 session check. Do not repair a failed `main` production build directly on
 `main`; fix it on `dev`, prove the fix there, and promote it again.
 
-Either branch can also be built and watched through the controller. Both
-commands arm a fresh one-job runner:
+Either branch can also be built and watched through the controller:
 
 ```sh
 tools/denial-builder validate-dev
 tools/denial-builder validate
 ```
 
-After a workflow finishes, remove any unexpected remaining registration with:
+The workflow removes stale registrations itself. To remove one by hand, or to
+stop a runner on the fallback host:
 
 ```sh
 tools/denial-builder cancel
@@ -194,7 +193,7 @@ After choosing and pushing a clean signed tag on that exact commit, run:
 tools/denial-builder release vMAJOR.MINOR.PATCH
 ```
 
-This controller does not arm the builder. `.github/workflows/release.yml`
+This controller does not use the builder. `.github/workflows/release.yml`
 resolves the successful exact-commit `main` dispatched run, promotes its retained
 payloads to tag-derived `pkgver`/`pkgrel` metadata, verifies payload identity,
 signs in the protected `release-signing` environment, independently verifies

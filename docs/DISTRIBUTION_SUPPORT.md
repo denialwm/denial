@@ -2,18 +2,19 @@
 
 Denial targets Linux rather than one distribution. Arch Linux, CachyOS,
 Omarchy 4.0, Alpine Linux 3.24, Fedora 44, Debian 13, NixOS 26.05, Void Linux,
-Ubuntu 24.04 LTS, and openSUSE Tumbleweed have completed runtime validation.
+Ubuntu 24.04 LTS, and openSUSE Tumbleweed have completed runtime validation on
+x86-64.
 
 ## Architecture support
 
 | Architecture | Working | Binaries available |
 | --- | :---: | :---: |
 | x86-64 | ✅ | ✅ |
-| ARM64 (AArch64) | ✅ | ❌ |
+| ARM64 (AArch64) | ✅ | ✅ |
 
-Both architectures are fully supported. The first-party repository and
-release pipeline currently publish binaries only for x86-64; ARM64 users build
-the same compositor, Flutter engine, and shell from source.
+Both architectures are fully supported. The Pacman, APT, and DNF repositories
+carry packages for both; Pacman serves the ARM64 ones to Arch Linux ARM. The
+Alpine APKs and the NixOS binary cache are x86-64 only.
 
 | Distro | Working | Binaries available |
 | --- | :---: | :---: |
@@ -22,6 +23,7 @@ the same compositor, Flutter engine, and shell from source.
 | Omarchy 4.0 | ✅ | ✅ |
 | Debian 13 (trixie) | ✅ | ✅ |
 | Ubuntu 24.04 LTS (noble) | ✅ | ✅ |
+| Ubuntu 26.04 LTS (resolute) | ✅ (user reports) | ✅ |
 | Fedora 44 | ✅ | ✅ |
 | Fedora 45 | Installs; session not yet validated | ✅ |
 | openSUSE Tumbleweed | ✅ | ❌ |
@@ -31,8 +33,8 @@ the same compositor, Flutter engine, and shell from source.
 
 Debian-family, Fedora, and openSUSE package adapters consume one byte-identical
 runtime staging tree. Signed APT repositories serve Debian 13 and Ubuntu
-24.04, and signed DNF repositories serve Fedora 44 and 45; the same packages are
-retained as direct GitHub Release downloads. The openSUSE adapter currently
+24.04 and 26.04, and signed DNF repositories serve Fedora 44 and 45; the same
+packages are retained as direct GitHub Release downloads. The openSUSE adapter currently
 produces local RPMs but is not yet part of a published Zypper repository or
 GitHub Release. Arch Linux, CachyOS, and Omarchy use the signed Pacman
 repository. Alpine packages are retained as signed direct GitHub Release
@@ -42,6 +44,12 @@ from the public [`denial.cachix.org`](https://denial.cachix.org) binary cache;
 there is no conventional Nix binary repository to configure separately. Void
 does not yet have a first-party binary repository. The packaging boundary
 remains reusable for other distributions.
+
+Ubuntu 26.04 LTS works according to user reports, including
+[daily use on an ARM64 tablet](https://github.com/denialwm/denial/issues/297)
+with the user's own build of Denial 0.6.8, and an installation of the published
+packages through the official setup script. The script configures the Ubuntu
+24.04 suite (`noble`) on 26.04. We have not run our own validation on 26.04 yet.
 
 Omarchy 4.0 was validated with Denial owning DRM/KMS and the Wayland session,
 including the optimized Flutter shell, a native Wayland client, Xwayland, and
@@ -70,11 +78,10 @@ by the seventh port are recorded in the
 
 ## Current limitations
 
-- First-party packages and the public release CI lane are currently x86-64
-  only. This is a binary-delivery limitation, not a Denial runtime support
-  limitation; ARM64 is fully supported from source.
-- The Rust compositor is built against the builder's host libraries. The
-  current first-party x86-64 binary requires glibc 2.39, so it cannot run on Debian 12;
+- The Alpine APKs and the Nix flake output are x86-64 only. The ARM64 packages
+  are cross-built, and the automated tests run on x86-64 only.
+- The Rust compositor is built against the builder's host libraries. The current
+  first-party x86-64 binary requires glibc 2.39, so it cannot run on Debian 12;
   Debian 13 can load it, but a future rolling-distribution build could raise
   that requirement again. The Flutter engine itself currently requires glibc
   2.18 and Fontconfig for distribution-native system-font discovery.
@@ -114,13 +121,12 @@ by the seventh port are recorded in the
 
 ## Native package delivery
 
-One version-neutral x86-64 build supplies the locked Flutter engine and Denial
-payload. The shared staging pass enforces the oldest supported ABI baseline,
-currently glibc 2.39 from Ubuntu 24.04, before thin adapters add Debian or
-distribution-specific RPM metadata. Package assembly does not require booting
-the target distribution.
-The adapters preserve compiled bytes and independently compare every extracted
-file and mode with the staging manifest.
+One version-neutral build per architecture supplies the locked Flutter engine
+and Denial payload. The shared staging pass enforces the oldest supported ABI
+baseline, currently glibc 2.39 from Ubuntu 24.04, before thin adapters add
+Debian or distribution-specific RPM metadata. Package assembly does not require
+booting the target distribution. The adapters preserve compiled bytes and
+independently compare every extracted file and mode with the staging manifest.
 
 The packages install a complete usable compositor: binaries and Flutter
 bundle, session launcher and Wayland session entry, default configuration,

@@ -14,12 +14,18 @@ default. A first bootstrap needs network access; later development builds
 reuse the pinned cache.
 
 The native [scene/presentation transfer boundary](GPU_TRANSFER.md) supports
-GLES Flutter rendering on a GPU different from the selected KMS output owner.
+rendering on a GPU different from the selected KMS output owner.
 
 The turnkey helper and paths below document the current x86-64 reference build.
 An ARM64 build uses the same locked Denial, Flutter, and Skia sources with an
 architecture-matched Flutter engine and shell bundle; do not reuse the x86-64
-engine artifacts on ARM64. First-party ARM64 packages are not published yet.
+engine artifacts on ARM64. On an x86-64 machine, `DENIAL_TARGET_ARCH=aarch64`
+cross-builds the same `tools/denial-pc` commands (`bootstrap`, `build` and the
+package commands) against the Arch Linux ARM root that `DENIAL_ARM64_SYSROOT`
+names; `tools/alarm-sysroot update ROOT` creates that root and keeps it current.
+To install Denial without building it, the
+first-party Pacman, APT, and DNF repositories carry both x86-64 and ARM64
+packages: see [INSTALL.md](INSTALL.md).
 
 ## Building with your local engine
 
@@ -128,7 +134,7 @@ and records actual fork revisions, dirty-input hashes and compiler inventory.
 Its default `locked-release` mode still requires the source lock and committed
 engine checksum. Never change the source lock, spoof metadata, or create a
 pinned source projection to prepare a development kit. See
-[plugin build-input provenance](PLUGIN_DEVELOPMENT.md#build-input-provenance).
+[the build kit of a package](PLUGIN_DEVELOPMENT.md#the-build-kit-of-a-package).
 
 ## Quick start
 
@@ -374,11 +380,11 @@ reproducibility. See:
 - [build trust model](BUILD_TRUST.md);
 - [production packaging design](packaging/arch/PUBLISHING.md).
 
-The dedicated x86-64 host and its manually armed one-job GitHub runner are
-documented in the [builder runbook](packaging/arch/BUILDER.md). Every trusted
-push to `dev` that changes build inputs builds and independently verifies an
-installable, unsigned, non-releasable development candidate when the
-ephemeral runner is armed. `main` independently produces the production
+The x86-64 builder, which the workflows start and stop by themselves, and its
+one-job GitHub runner are documented in the
+[builder runbook](packaging/arch/BUILDER.md). Every trusted push to `dev` that
+changes build inputs builds and independently verifies an installable, unsigned,
+non-releasable development candidate. `main` independently produces the production
 candidate when `tools/denial-builder validate` dispatches it before a
 release. Both use package release `0`. Only after `main` is
 green is a version chosen: the signed-tag workflow promotes those exact

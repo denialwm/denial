@@ -2,9 +2,9 @@
 
 > Status: Stage 1, the private pipeline rehearsal, the resource and structure
 > review, and the clean repository root completed on 2026-07-25. Denial 0.1.0
-> activated the signed public-beta repository on 2026-07-26. Every trusted
-> `main` push can produce an unsigned, independently checked production
-> candidate when the ephemeral runner is armed. Only after that candidate is
+> activated the signed public-beta repository on 2026-07-26. Before a release,
+> `tools/denial-builder validate` builds an unsigned, independently checked
+> production candidate from `main`. Only after that candidate is
 > green is a version chosen; the clean signed tag promotes its exact compiled
 > payloads through the separate hosted release, signing, verification, and
 > Pages path without rebuilding them. The Flutter 3.50.3 release engines are
@@ -49,7 +49,7 @@ The build and distribution system is introduced in four deliberate stages:
 | Stage | Purpose | Dependency control | Distribution |
 |---|---|---|---|
 | 1. Prototype build | Prove the source build and package split | Pinned top-level revisions, but online acquisition and existing caches are allowed | Local `pacman -U` testing only |
-| 1.5. Signed public beta | Give early users ordinary Pacman install and update semantics with explicit limits | Stage 1 inputs plus a clean signed version tag, locked package set, release evidence, and a separate signing job | Signed x86_64 first-party repository |
+| 1.5. Signed public beta | Give early users ordinary Pacman install and update semantics with explicit limits | Stage 1 inputs plus a clean signed version tag, locked package set, release evidence, and a separate signing job | Signed first-party repositories, x86_64 first and aarch64 since |
 | 2. Pinned build | Make the build repeatable and reviewable | All effective inputs are fixed, declared, and checked | Clean-chroot and testing repository |
 | 3. Secured build | Harden releases after adoption justifies the cost | Offline closure, reproducibility, independent comparison, SBOM, audit, and recovery exercises | Hardened public repository |
 
@@ -68,12 +68,13 @@ Architectures advance through the gates independently:
 
 ```text
 x86_64:  Stage 1 ──▶ Public beta ──▶ Stage 2 ──▶ Stage 3
-aarch64:                     Stage 1 ──▶ Stage 2 ──▶ Stage 3
+aarch64: Stage 1 ──▶ Public beta ──▶ Stage 2 ──▶ Stage 3
 ```
 
-The first active lane is x86_64. The public repository advertises only that
-lane. AArch64 work starts later and follows its own gates; adding it does not
-require rebuilding or redesigning x86_64.
+x86_64 was the first active lane. AArch64 followed into the public beta: its
+packages are cross-built on the x86-64 builder from the same commit, and the
+Pacman, APT and DNF repositories serve both. Each lane still passes the later
+gates on its own.
 
 ## Public-beta release contract
 
@@ -121,7 +122,7 @@ The release system must provide:
 - exact coupling between Flutter, Dart, the engine, AOT output, and the Rust
   embedder bindings;
 - separate signed packages for every architecture advertised by the
-  repository, beginning with `x86_64` and later adding `aarch64`;
+  repository, now `x86_64` and `aarch64`;
 - rare Flutter-generation releases and inexpensive routine Denial releases;
 - clean-chroot builds with reproducibility checks;
 - atomic, signed Pacman repository publication;
@@ -849,15 +850,16 @@ The release authority should use:
 - a clean native AArch64 builder using an Arch-compatible AArch64 userspace;
 - real x86-64 and ARM64 hardware for compositor smoke tests.
 
-The initial x86-64 authority is a dedicated, maintainer-owned Arch Linux
-laptop. Ownership is disclosed and is not presented as an independent trust
-domain. It accepts only explicitly armed trusted `dev` and `main` build jobs.
-Signed-tag promotion, signing, and publication use hosted jobs instead. The
-laptop never runs pull-request or fork code, contains no production signing
-key, and registers as an ephemeral one-job runner. The public operating
-contract and bring-up procedure are recorded in [BUILDER.md](BUILDER.md).
+The current x86-64 authority is a cloud virtual machine the maintainer operates
+and the workflows start for one job. Who controls it is disclosed and is not
+presented as an independent trust domain. It accepts only trusted `dev` and
+`main` build jobs. Signed-tag promotion, signing, and publication use hosted
+jobs instead. The builder never runs pull-request or fork code, contains no
+production signing key, and registers as an ephemeral one-job runner. The public
+operating contract and bring-up procedure are recorded in
+[BUILDER.md](BUILDER.md).
 
-Two clean builds on that laptop test determinism but are reported as
+Two clean builds on that builder test determinism but are reported as
 same-builder reproduction. Only a byte-identical result from infrastructure
 outside the maintainer's control is reported as independent reproduction.
 
@@ -1173,7 +1175,7 @@ Installation and upgrades remain ordinary Pacman transactions:
 sudo pacman -Syu denial
 ```
 
-Pacman substitutes `$arch`; the public beta currently serves only `x86_64`.
+Pacman substitutes `$arch`; the public beta serves `x86_64` and `aarch64`.
 Do not instruct users to use `TrustAll`, `SigLevel = Optional`, or
 `SigLevel = Never`.
 
@@ -1214,9 +1216,8 @@ The repository has not yet implemented the complete production design:
   the exact commits are locked directly and their
   promoted engine passes the x86_64 source build, engine unit tests, and
   real-hardware validation;
-- the two Stage 1 PKGBUILDs are `x86_64`-only and package artifacts produced
-  by the cache-backed prototype build rather than compiling their complete
-  source closure inside `build()`;
+- the Stage 1 PKGBUILDs package artifacts produced by the cache-backed prototype
+  build rather than compiling their complete source closure inside `build()`;
 - development candidates still use VCS-derived package versions. The
   production `main` candidate is built before a public version is chosen; the
   public-beta path accepts only a clean `vMAJOR.MINOR.PATCH` tag on that exact
@@ -1226,8 +1227,6 @@ The repository has not yet implemented the complete production design:
   third-party license inventory remains pending;
 - the prototype `denial` package retains production symbols with
   `options=('!strip')`;
-- `tools/denial-pc` hardcodes the x64 Flutter target, bundle path, ICU path,
-  and ignored local engine staging path;
 - the validated source-built engine still uses the legacy working-tree
   handoff under `prebuilt/flutter-engine/linux-x64-release/`;
 - there is no `denial-flutter` split package base;
@@ -1331,7 +1330,7 @@ user-facing release.
 
 ### Stage 1.5 — signed public beta
 
-Goal: make the validated x86-64 packages installable and updatable through
+Goal: make the validated packages installable and updatable through
 ordinary Pacman while describing the owner-operated build boundary precisely.
 
 Denial 0.1.0 completed the initial publication path on 2026-07-26. The same
@@ -1388,7 +1387,7 @@ Stage 1.5 explicitly does not claim:
 - byte-for-byte package reproducibility;
 - an independent build;
 - generated SBOM or attestation coverage;
-- AArch64 binary packages.
+- validation on native AArch64 builders: those packages are cross-built.
 
 Stage 1.5 passes for each release when a fresh or existing x86-64 Arch system
 rejects altered content, accepts the published key and signed databases,

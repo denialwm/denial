@@ -180,7 +180,7 @@ exact_file_state() {
 apt_config() {
   printf 'Types: deb\n'
   printf 'URIs: %s\n' "$1"
-  printf 'Suites: %s\n' "$suite"
+  printf 'Suites: %s\n' "$2"
   printf 'Components: main\n'
   printf 'Architectures: %s\n' "$apt_architecture"
   printf 'Signed-By: %s\n' "$APT_KEYRING"
@@ -217,6 +217,7 @@ mode=''
 suite=''
 install_command=''
 compatibility_note=''
+former_suite=''
 case "$os_id:$os_version:$os_codename" in
   arch:* | archarm:* | cachyos:* | endeavouros:* | manjaro:*)
     mode='pacman'
@@ -236,6 +237,13 @@ case "$os_id:$os_version:$os_codename" in
   ubuntu:24.04:* | ubuntu:*:noble)
     mode='apt'
     suite='noble'
+    install_command='sudo apt update && sudo apt install denial'
+    ;;
+  ubuntu:26.04:* | ubuntu:*:resolute)
+    mode='apt'
+    suite='noble'
+    # Before this script knew 26.04, it set it up as a Debian derivative.
+    former_suite='trixie'
     install_command='sudo apt update && sudo apt install denial'
     ;;
   fedora:44:* | fedora:45:*)
@@ -267,7 +275,7 @@ if [ -z "$mode" ]; then
       compatibility_note="$os_id uses the Debian 13 package repository on a best-effort basis."
       ;;
     *)
-      fail "Unsupported distribution: ${os_id:-unknown} ${os_version:-unknown} (${os_codename:-no-codename}). Supported: Arch, Debian 13, Ubuntu 24.04, Fedora 44 and 45, and derivatives of Arch, Debian and Ubuntu."
+      fail "Unsupported distribution: ${os_id:-unknown} ${os_version:-unknown} (${os_codename:-no-codename}). Supported: Arch, Debian 13, Ubuntu 24.04 and 26.04, Fedora 44 and 45, and derivatives of Arch, Debian and Ubuntu."
       ;;
   esac
 fi
@@ -317,8 +325,8 @@ case "$mode" in
     configuration_name="[denial] entry in $PACMAN_CONFIG"
     ;;
   apt)
-    apt_config "$APT_SERVER" >"$expected_config"
-    apt_config "$PAGES_APT_SERVER" >"$pages_config"
+    apt_config "$APT_SERVER" "$suite" >"$expected_config"
+    apt_config "$PAGES_APT_SERVER" "$suite" >"$pages_config"
     repository_state="$(exact_file_state "$APT_SOURCES" "$expected_config")"
     configuration_name="$APT_SOURCES"
     ;;
@@ -333,9 +341,15 @@ if [ "$repository_state" = invalid ] && [ "$mode" != pacman ] \
     && [ "$(exact_file_state "$configuration_name" "$pages_config")" = valid ]; then
   repository_state='pages'
 fi
+if [ "$repository_state" = invalid ] && [ -n "$former_suite" ]; then
+  apt_config "$APT_SERVER" "$former_suite" >"$work_tmp/former-suite.conf"
+  if [ "$(exact_file_state "$APT_SOURCES" "$work_tmp/former-suite.conf")" = valid ]; then
+    repository_state='former-suite'
+  fi
+fi
 
 case "$repository_state" in
-  absent | valid | pages) ;;
+  absent | valid | pages | former-suite) ;;
   *)
     fail "The existing Denial repository configuration at $configuration_name is not the exact supported configuration. Review it manually before continuing."
     ;;
@@ -355,6 +369,9 @@ if [ "$repository_state" = valid ]; then
 elif [ "$repository_state" = pages ]; then
   printf '  2. Move the repository at %s to packages.denialwm.org.\n' \
     "$configuration_name"
+elif [ "$repository_state" = former-suite ]; then
+  printf '  2. Switch the repository at %s from suite %s to %s.\n' \
+    "$configuration_name" "$former_suite" "$suite"
 else
   printf '  2. Add the signed repository configuration at %s.\n' \
     "$configuration_name"

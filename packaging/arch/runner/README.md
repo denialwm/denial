@@ -1,7 +1,11 @@
 # Denial one-job GitHub runner
 
-These files define the owner-operated x86-64 runner host. They intentionally
-separate reusable host installation from per-job GitHub registration.
+These files define a runner host: the locked account, the pinned runner and the
+service that confines it. They intentionally separate reusable host installation
+from per-job GitHub registration. The workflows' own builder is a cloud virtual
+machine they start and stop; the
+[builder runbook](../../../docs/packaging/arch/BUILDER.md) describes it and when
+the host below, reached over SSH, stands in for it.
 
 ## Files
 
@@ -22,8 +26,8 @@ manually during normal operation.
 
 ## Credential model
 
-No long-lived GitHub credential is installed on the builder. The operator
-workstation requests a repository registration token, sends it over SSH on
+No long-lived GitHub credential is installed on the builder. For a host reached
+over SSH, the operator workstation requests a repository registration token, sends it over SSH on
 standard input, and discards it. GitHub runner credentials exist only inside
 `/srv/denial-builder/runner/current`, which is deleted after the job.
 

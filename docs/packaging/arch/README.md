@@ -1,8 +1,7 @@
 # Arch Linux packaging
 
 Build Denial and create its two required desktop packages plus the optional
-Plugin Manager package from the current
-working tree:
+Plugin Manager package from the current working tree:
 
 ```sh
 tools/denial-pc arch-package
@@ -16,9 +15,11 @@ The packages are written below
 - `denial` owns the compositor, AOT application, Flutter assets, session
   launcher, portals, and machine configuration;
 - `denial-plugin-manager` owns the plugin backend (`denial-plugins`) and the
-  release compiler kit, which Settings' Plugins page uses. It depends on the matching `denial` package and the system `dart` package.
+  release compiler kit, which Settings' Plugins page uses. It depends on the
+  matching `denial` package and brings the Dart that the engine was built with.
 
-Install both in one transaction, with the engine package first:
+Install the two required packages in one transaction, with the engine package
+first:
 
 ```sh
 sudo pacman -U \
@@ -99,17 +100,19 @@ launcher examples are documented in
 
 ## First-party repository
 
-The public-beta workflow publishes a signed x86-64 repository at:
+The public-beta workflow publishes a signed repository for each architecture:
 
 ```text
 https://packages.denialwm.org/arch/x86_64
+https://packages.denialwm.org/arch/aarch64
 ```
 
 The repository is active. Each release contains the two required runtime
 packages and the optional `denial-plugin-manager` package. A compatible future
-generation may also restore the optional `denial-ui-development` package. The exact user setup is in
-[INSTALL.md](INSTALL.md). The operator key boundary, backup, tag-signing,
-rotation, and revocation procedure is in [SIGNING.md](SIGNING.md).
+generation may also restore the optional `denial-ui-development` package. The
+exact user setup is in [INSTALL.md](INSTALL.md). The operator key boundary,
+backup, tag-signing, rotation, and revocation procedure is in
+[SIGNING.md](SIGNING.md).
 
 The completed local package validation is recorded in
 [VALIDATION.md](VALIDATION.md). The public-beta contract and later hardening

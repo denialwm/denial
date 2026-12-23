@@ -8,13 +8,13 @@ package signature, or maintainer-owned builder as proof that a binary is safe.
 
 ## Current status
 
-As of 2026-08-21:
+As of 2026-12-23:
 
 - the x86-64 source-built Flutter Engine and split Pacman package prototype
   have passed source reconstruction, tests, package transactions, and
   real-hardware validation;
-- Denial 0.1.0 was published through the signed-tag workflow and installed
-  successfully from the signed first-party Pages repository;
+- releases are published through the signed-tag workflow to the signed
+  first-party repositories on `packages.denialwm.org`;
 - the permanent release identity
   `AE4108FA5E91E26BE0EE331E0F5B3AD16E023091` is backed up and its signing
   subkey is installed in the GitHub `release-signing` environment;
@@ -24,7 +24,7 @@ As of 2026-08-21:
   runtime/engine pairs from one GLIBC-gated staging tree; the signed-tag path
   republishes those exact payloads through signed APT and DNF repositories and
   as signed GitHub Release downloads without compiling them again;
-- the same CachyOS runner builds Alpine APKs in a checksum-pinned, rootless
+- the same runner builds Alpine APKs in a checksum-pinned, rootless
   Alpine 3.24.1 minirootfs, retains the adapted musl/gcompat payload, and lets
   the tag workflow repackage it without compilation; the first-party APKs are
   OpenPGP-signed direct downloads rather than a native APK repository;
@@ -32,10 +32,12 @@ As of 2026-08-21:
   release;
 - complete offline dependency closure and package reproducibility remain
   Stage 2 and Stage 3 work;
-- the dedicated x86-64 host, locked runner account, and manually armed
-  one-job GitHub registration have passed local and live registration tests;
-- ARM64 (AArch64) is a fully supported runtime architecture, but it is not yet
-  a first-party binary release architecture.
+- the builder is a Google Cloud virtual machine that the workflows start for one
+  job and stop afterwards, with a locked runner account and a one-job GitHub
+  registration;
+- ARM64 (AArch64) packages are cross-built on that builder from the same commit
+  and published in the Pacman, APT and DNF repositories. The tests run on x86-64
+  only, and there is no ARM64 Alpine or Nix output.
 
 The detailed evidence is in
 [the package validation report](packaging/arch/VALIDATION.md). The remaining
@@ -44,14 +46,16 @@ work and release gates are in
 
 ## Builder disclosure
 
-The initial x86-64 release builder is a dedicated CachyOS laptop owned and
-operated by the Denial maintainer. CachyOS is the host; a recreated clean Arch
-environment must become the Stage 2 package build authority. The machine is
-manually armed for one trusted `dev` or `main` build at a time. It never
-executes pull-request, fork, signing, or publication jobs.
+The release builder is an x86-64 virtual machine on Google Cloud, in a project
+the Denial maintainer owns and operates. A recreated clean Arch environment
+must become the Stage 2 package build authority. GitHub Actions starts the
+machine for one trusted `dev` or `main` build at a time and stops it when the
+job ends. It never executes pull-request, fork, signing, or publication jobs.
+Until December 2026 the builder was a laptop of the maintainer's, armed by
+hand.
 
-Machine ownership is disclosed rather than presented as an assurance. The
-builder is one trust domain, so two builds on that machine can demonstrate
+Who controls the machine is disclosed rather than presented as an assurance.
+The builder is one trust domain, so two builds on it can demonstrate
 determinism but not independent reproduction.
 
 For the public beta, the builder must:
@@ -60,8 +64,8 @@ For the public beta, the builder must:
 - receive no production signing key;
 - be registered as an ephemeral one-job GitHub runner;
 - retain no credentials or writable build environment after the job;
-- accept only a reviewed trusted-branch revision after the operator explicitly
-  arms it;
+- accept only a trusted-branch revision that the maintainer pushed or
+  dispatched;
 - run the compositor and Flutter tests before packaging;
 - publish the exact source revision, host package inventory, logs, manifests,
   `.BUILDINFO`, and artifact hashes.
@@ -81,7 +85,7 @@ key. See [the builder runbook](packaging/arch/BUILDER.md).
 | Evidence | Establishes | Does not establish |
 |---|---|---|
 | OpenPGP package signature | Denial approved these exact bytes | The bytes match public source |
-| GitHub artifact attestation | A public workflow associated a digest with a repository, revision, and event | The self-hosted machine was uncompromised |
+| GitHub artifact attestation | A public workflow associated a digest with a repository, revision, and event | The builder was uncompromised |
 | Clean offline build | Compilation used the declared local closure rather than fetching ambient inputs | The builder was honest |
 | Same-builder double build | The inputs appear deterministic in fresh local environments | Independent agreement |
 | Independent byte-identical rebuild | Another trust domain produced the same bytes from the published inputs | That the reviewed source has no vulnerability |
@@ -102,24 +106,22 @@ Every public-beta release publishes:
 - a signed complete SHA-256 manifest;
 - the full public key and fingerprint;
 - explicit non-claims for offline closure, reproducibility, independent
-  rebuilding, SBOMs, and AArch64 binary packages.
+  rebuilding, and SBOMs.
 
-The signed package set contains two Arch archives: one
-`denial-flutter-engine` and one `denial`. It also contains a matching pair for
-Debian-family systems and another pair for Fedora. The optional
-`denial-ui-development` archive is not built for the release-only Flutter
-3.50.3 generation.
-The set also contains a `denial-flutter-engine`/`denial` APK pair for Alpine
-3.24. Those APKs have adjacent OpenPGP signatures; APK-native RSA signatures
-and an APKINDEX are not claimed yet.
-Every archive takes its package identity directly from the verified signed tag. The
-engine's `denial-flutter-engine-abi` capability is an independent
-compatibility contract; its one-time epoch only preserves Pacman ordering
-across the transition from the former Flutter-numbered package. Arch packages
-and repository databases and every direct download receive an adjacent
-detached OpenPGP signature. APT additionally authenticates
-`InRelease`/`Release.gpg`, while DNF authenticates signed `repomd.xml` and the
-embedded signature in each RPM header.
+For x86-64 and for ARM64, the signed package set contains three Arch archives:
+`denial-flutter-engine`, `denial`, and the optional `denial-plugin-manager`. It
+also contains the same three for Debian-family systems and for Fedora. The
+optional `denial-ui-development` archive is not built for the release-only
+Flutter 3.50.3 generation. The set also contains the same three as x86-64 APKs
+for Alpine 3.24. Those APKs have adjacent OpenPGP signatures; APK-native RSA
+signatures and an APKINDEX are not claimed yet. Every archive takes its package
+identity directly from the verified signed tag. The engine's
+`denial-flutter-engine-abi` capability is an independent compatibility contract;
+its one-time epoch only preserves Pacman ordering across the transition from the
+former Flutter-numbered package. Arch packages and repository databases and
+every direct download receive an adjacent detached OpenPGP signature. APT
+additionally authenticates `InRelease`/`Release.gpg`, while DNF authenticates
+signed `repomd.xml` and the embedded signature in each RPM header.
 
 Stage 2 and Stage 3 later add immutable source/tool closures, generated
 `.SRCINFO`, normalized compiler and linker manifests, SBOMs, attestations,
@@ -151,8 +153,7 @@ same-builder reproducible: yes|no
 independently reproduced:  yes|no
 ```
 
-It will never call two builds performed by the owner-operated machine
-“independent.”
+It will never call two builds performed by its own builder “independent.”
 
 ## Workflow policy
 

@@ -1,12 +1,12 @@
 # Install Denial
 
-Denial publishes signed first-party x86-64 repositories for Arch Linux and
-CachyOS, Debian 13 (trixie), Ubuntu 24.04 LTS (noble), and Fedora 44 and 45. Alpine
-Linux 3.24 receives signed direct APK downloads from each GitHub Release;
-NixOS 26.05 has a first-party source flake and module, and Void Linux is
-runtime-tested without a first-party package. openSUSE Tumbleweed has a native
-local RPM adapter but no published package lane yet. Every published binary
-package set uses the permanent release-key fingerprint:
+Denial publishes signed first-party repositories for Arch Linux and CachyOS,
+Debian 13 (trixie), Ubuntu 24.04 LTS (noble) and 26.04 LTS (resolute), and
+Fedora 44 and 45. Alpine Linux 3.24 receives signed direct APK downloads from
+each GitHub Release; NixOS 26.05 has a first-party source flake and module, and
+Void Linux is runtime-tested without a first-party package. openSUSE Tumbleweed
+has a native local RPM adapter but no published package lane yet. Every
+published binary package set uses the permanent release-key fingerprint:
 
 ```text
 AE4108FA5E91E26BE0EE331E0F5B3AD16E023091
@@ -14,7 +14,8 @@ AE4108FA5E91E26BE0EE331E0F5B3AD16E023091
 
 ARM64 (AArch64) packages are published in the same Pacman, APT, and DNF
 repositories as the x86-64 ones, and the setup script configures the machine's
-own architecture. The Alpine APKs are x86-64 only.
+own architecture. On Arch that is Arch Linux ARM. The Alpine APKs are x86-64
+only.
 
 > [!WARNING]
 > Denial does not guarantee compatibility with systems that were originally
@@ -43,7 +44,7 @@ the current distribution.
 sudo pacman -Syu denial
 ```
 
-### Debian 13 or Ubuntu 24.04
+### Debian 13, Ubuntu 24.04 or 26.04
 
 ```sh
 sudo apt update && sudo apt install denial
@@ -66,17 +67,18 @@ requirements, output path, and command.
 ## Optional Plugin Manager
 
 The plugin backend and the release compiler kit, which Settings' Plugins page
-uses, are distributed as the separate `denial-plugin-manager` package. It is not part of the Denial desktop
-package. Install the matching package when you want to discover, install, or
-develop plugins. On Arch Linux, CachyOS, and Omarchy:
+uses, are distributed as the separate `denial-plugin-manager` package. It is not
+part of the Denial desktop package. Install the matching package when you want
+to discover, install, or develop plugins. On Arch Linux, CachyOS, and Omarchy:
 
 ```sh
 sudo pacman -S denial-plugin-manager
 ```
 
-The package brings the Dart that Denial's engine was built with. Alpine's uses the
-`dart` in `PATH`, and Plugins tells the user which version to install. NixOS users
-can set `programs.denial.plugins.enable = true`. The complete authoring and installation workflow is in
+The package brings the Dart that Denial's engine was built with. Alpine's uses
+the `dart` in `PATH`, and Plugins tells the user which version to install.
+NixOS users can set `programs.denial.plugins.enable = true`. The complete
+authoring and installation workflow is in
 [Developing Denial plugins](PLUGIN_DEVELOPMENT.md).
 
 ### Alpine Linux 3.24
@@ -127,8 +129,8 @@ for the flake configuration and current architecture support.
 
 The package manager installs the exactly compatible
 `denial-flutter-engine` package as a dependency. The optional
-`denial-ui-development` binary package is currently published only through
-the Pacman repository.
+`denial-ui-development` package is not published for the current Flutter 3.50.3
+generation; see [UI development](UI_DEVELOPMENT.md#development-package).
 
 ## Repository trust paths
 
@@ -141,8 +143,9 @@ The guided setup installs these exact configurations:
   `main`, with `/etc/apt/keyrings/denial.asc` as `Signed-By`;
 - Debian Forky/Sid: the Debian 13 `trixie` suite on a best-effort basis; this
   rolling target has not completed Denial's full runtime validation;
-- Ubuntu 24.04: the same APT root, suite `noble`, component `main`, and the same
-  scoped keyring;
+- Ubuntu 24.04 and 26.04: the same APT root, suite `noble`, component `main`, and
+  the same scoped keyring; 26.04 works by user reports and has not completed
+  Denial's full runtime validation;
 - Fedora 44 and 45: `https://packages.denialwm.org/rpm/fedora/$releasever/$basearch`,
   with both `gpgcheck=1` for embedded RPM signatures and `repo_gpgcheck=1` for
   signed repository metadata;
@@ -177,12 +180,11 @@ package does not remove repository configuration or imported verification
 keys.
 
 The [Arch-specific guide](packaging/arch/INSTALL.md) documents manual Pacman
-keyring setup, configuration inspection, the optional development package,
-and session validation in more detail.
+keyring setup, configuration inspection, and session validation in more detail.
 
 ## Release trust
 
-Public-beta packages are built on Denial's owner-operated x86-64 runner, which
+Public-beta packages are built on Denial's own x86-64 builder, which
 cross-compiles the AArch64 packages from the same commit, and signed in a
 separate GitHub-hosted job. The tag workflow promotes the retained
 `main` payload without compiling it again, creates the three native repository
