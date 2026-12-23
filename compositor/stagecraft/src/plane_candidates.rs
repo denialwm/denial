@@ -117,11 +117,14 @@ impl PlaneBuffer {
 
     /// Same format, layout, size and placement: what `TEST_ONLY` judges.
     pub fn same_shape(&self, other: &Self) -> bool {
+        self.same_kind(other) && self.source == other.source && self.target == other.target
+    }
+
+    /// Same format, layout, size and conversion, wherever it is shown.
+    fn same_kind(&self, other: &Self) -> bool {
         self.dmabuf.format() == other.dmabuf.format()
             && (self.dmabuf.width(), self.dmabuf.height())
                 == (other.dmabuf.width(), other.dmabuf.height())
-            && self.source == other.source
-            && self.target == other.target
             && self.ycbcr == other.ycbcr
     }
 
@@ -502,7 +505,25 @@ impl Observed {
     /// only whether anything does counts: the shell's draw count changes
     /// with every animation.
     fn same(&self, other: &Self, allow_overlay: bool) -> bool {
-        let cover = match (&self.cover, &other.cover) {
+        self.same_cover(other, allow_overlay) && self.same_videos(other, PlaneBuffer::same_shape)
+    }
+
+    /// Nothing new to log: the same arrangement, except that its videos may
+    /// have moved. A sliding or dragged video moves in every frame.
+    fn reads_the_same(&self, other: &Self, allow_overlay: bool) -> bool {
+        self.same_cover(other, allow_overlay) && self.same_videos(other, PlaneBuffer::same_kind)
+    }
+
+    fn same_videos(&self, other: &Self, same: fn(&PlaneBuffer, &PlaneBuffer) -> bool) -> bool {
+        self.videos.len() == other.videos.len()
+            && self.videos.iter().zip(&other.videos).all(|(a, b)| {
+                same(&a.buffer, &b.buffer)
+                    && (a.layers > 0, a.above > 0) == (b.layers > 0, b.above > 0)
+            })
+    }
+
+    fn same_cover(&self, other: &Self, allow_overlay: bool) -> bool {
+        match (&self.cover, &other.cover) {
             (Cover::Absent, Cover::Absent) => true,
             (Cover::Refused(a), Cover::Refused(b)) => a == b,
             (
@@ -577,13 +598,7 @@ impl Observed {
                 }
             }
             _ => false,
-        };
-        cover
-            && self.videos.len() == other.videos.len()
-            && self.videos.iter().zip(&other.videos).all(|(a, b)| {
-                a.buffer.same_shape(&b.buffer)
-                    && (a.layers > 0, a.above > 0) == (b.layers > 0, b.above > 0)
-            })
+        }
     }
 }
 
@@ -941,8 +956,8 @@ fn views() -> std::sync::MutexGuard<'static, Vec<View>> {
     crate::lock(&VIEWS)
 }
 
-/// What `view_id`'s composed frame showed. The serial moves on, and the
-/// arrangement is logged, only when the arrangement changes. The frame goes
+/// What `view_id`'s composed frame showed. The serial moves on only when the
+/// arrangement changes; it is logged then, unless only a video moved. The frame goes
 /// direct when its arrangement allows it, was accepted and held; it keeps
 /// the overlay on screen when that holds its overlay's `key`. The view keeps
 /// the arrangement without its guards: only the frame holds the buffer.
@@ -967,7 +982,9 @@ fn publish(
         Some(index) => {
             let view = &mut views[index];
             if !view.observed.same(&observed, allow_overlay) {
-                info!(view = view_id, "planes: {observed}");
+                if !view.observed.reads_the_same(&observed, allow_overlay) {
+                    info!(view = view_id, "planes: {observed}");
+                }
                 let bare_direct_keep = view.was_direct
                     && matches!(
                         (&view.observed.cover, &observed.cover),
@@ -2901,6 +2918,41 @@ mod tests {
             .direct((size, size), false, true)
             .expect("goes direct");
         assert!(direct.buffer.guard.is_none());
+    }
+
+    /// A video sliding under a refused cover is a new arrangement for the
+    /// probe in every frame, and one line in the log.
+    #[test]
+    fn a_moving_video_is_judged_again_but_not_logged_again() {
+        let (buffer, _) = held_buffer(64);
+        let showing = |buffer: PlaneBuffer, above: u32| Observed {
+            cover: Cover::Refused("client image has alpha"),
+            videos: vec![Video {
+                buffer,
+                layers: 1,
+                above,
+            }],
+        };
+        let resting = showing(buffer.clone(), 0);
+        let moved = showing(
+            PlaneBuffer {
+                source: [8.5, 0.0, 64.0, 64.0],
+                target: [0, 0, 55, 64],
+                ..buffer.clone()
+            },
+            0,
+        );
+        assert!(!resting.same(&moved, false));
+        assert!(resting.reads_the_same(&moved, false));
+        // Something drawn over it, another video or none is worth a line.
+        assert!(!resting.reads_the_same(&showing(buffer, 1), false));
+        let (larger, _) = held_buffer(128);
+        assert!(!resting.reads_the_same(&showing(larger, 0), false));
+        let none = Observed {
+            cover: Cover::Refused("client image has alpha"),
+            videos: Vec::new(),
+        };
+        assert!(!resting.reads_the_same(&none, false));
     }
 
     #[test]
