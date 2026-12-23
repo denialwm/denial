@@ -163,11 +163,14 @@ void main() {
 
     // Too many wrong fingers leave only the PIN.
     service.emit(
-      _credential(pinLength: 4, payload: '{"fingerprint_exhausted":true}'),
+      _credential(
+        pinLength: 4,
+        payload: '{"fingerprint":{},"fingerprint_exhausted":true}',
+      ),
     );
     state = container.read(authenticationProvider);
     expect(state.fingerprintExhausted, isTrue);
-    expect(state.fingerprintReader, isFalse);
+    expect(state.fingerprintReader, isTrue);
 
     service.emit(_credential(pinLength: 4));
     state = container.read(authenticationProvider);
@@ -208,6 +211,7 @@ void main() {
       expect(container.read(authenticationProvider).busy, isTrue);
       expect(container.read(authenticationProvider).locked, isTrue);
       expect(container.read(authenticationProvider).rateLimited, isFalse);
+      expect(container.read(authenticationProvider).fingerprintPinRequests, 0);
       controller.respond('still-valid');
       expect(service.responses, ['still-valid']);
       await tester.pump(const Duration(seconds: 3));

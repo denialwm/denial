@@ -410,15 +410,17 @@ leave password unlock available. While locked, unavailable-reader retries start
 after one second and back off to at most 30 seconds. This avoids a long initial
 delay when session authorization is still being established during startup.
 Wrong fingers are counted from the last unlock, on the lock screen and for
-applications together, and locking again does not clear them. After five,
-with no delay before that, only the PIN or password unlocks. While the session
-is locked, Denial then keeps fprintd's device claimed without scanning, so no
-other client can try fingers on it; an application that asks once it is
-unlocked hears that the reader is unavailable until the next typed unlock. A
-rejected scan shows a localized “Fingerprint not recognized” banner for four
-seconds, the fifth one that the PIN is required, including before the password
-panel is opened. This advisory event preserves the active password prompt and
-input focus; unlock clears the banner.
+applications together, and locking again does not clear them. The fifth opens
+the PIN keypad, which says why, and from then on only the PIN or password
+unlocks. The lock screen still marks the sensor, but any finger, the right one
+too, only opens the keypad again and lights a dark screen for it. While the
+keypad is open, Denial keeps fprintd's device claimed without scanning, so no
+other client can try fingers on it. An application that asks once the session
+is unlocked hears that the reader is unavailable until the next typed unlock.
+Before the fifth, a rejected scan shows a localized “Fingerprint not
+recognized” banner for four seconds, including before the password panel is
+opened. This advisory event preserves the active password prompt and input
+focus; unlock clears the banner.
 
 The native authentication worker owns each verification and binds it to the
 current lock epoch and fprintd's unique bus owner. Unlock, re-lock, and shutdown

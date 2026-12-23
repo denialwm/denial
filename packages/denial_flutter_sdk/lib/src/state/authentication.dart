@@ -63,6 +63,7 @@ class AuthenticationState {
     this.fingerprintWanted = false,
     this.fingerprintAfterTyped = false,
     this.fingerprintExhausted = false,
+    this.fingerprintPinRequests = 0,
     this.fingerprintSensor,
   });
 
@@ -85,6 +86,7 @@ class AuthenticationState {
       fingerprintWanted = false,
       fingerprintAfterTyped = false,
       fingerprintExhausted = false,
+      fingerprintPinRequests = 0,
       fingerprintSensor = null;
 
   final bool synchronized;
@@ -126,6 +128,11 @@ class AuthenticationState {
   /// After too many wrong fingers only a typed credential unlocks.
   final bool fingerprintExhausted;
 
+  /// Counts the fingers that asked for the PIN: the one that was one too
+  /// many, then each touch until a typed unlock. The lock screen opens its
+  /// PIN entry each time.
+  final int fingerprintPinRequests;
+
   /// Under-display sensor, as fractions of its output as the shell lays it
   /// out now: it follows the screen's rotation, so a mark drawn there stays
   /// on the sensor. Null for readers that sit outside the screen.
@@ -156,6 +163,7 @@ class AuthenticationState {
     bool? fingerprintWanted,
     bool? fingerprintAfterTyped,
     bool? fingerprintExhausted,
+    int? fingerprintPinRequests,
     Rect? fingerprintSensor,
     bool clearFingerprintSensor = false,
   }) {
@@ -183,6 +191,8 @@ class AuthenticationState {
       fingerprintAfterTyped:
           fingerprintAfterTyped ?? this.fingerprintAfterTyped,
       fingerprintExhausted: fingerprintExhausted ?? this.fingerprintExhausted,
+      fingerprintPinRequests:
+          fingerprintPinRequests ?? this.fingerprintPinRequests,
       fingerprintSensor: clearFingerprintSensor
           ? null
           : (fingerprintSensor ?? this.fingerprintSensor),
@@ -266,9 +276,16 @@ class AuthenticationController extends Notifier<AuthenticationState>
     }
     if (packet.kind == AuthenticationPacketKind.fingerprintFeedback) {
       // Feedback is advisory: never alter lock state, PAM prompts or cooldowns.
-      if (state.locked && packet.locked && packet.payload == 'no-match') {
+      final pinRequired = packet.payload == 'pin-required';
+      if (state.locked &&
+          packet.locked &&
+          (pinRequired || packet.payload == 'no-match')) {
         _fingerprintFeedbackTimer?.cancel();
-        state = state.copyWith(fingerprintRejected: true);
+        state = state.copyWith(
+          fingerprintRejected: true,
+          fingerprintPinRequests:
+              state.fingerprintPinRequests + (pinRequired ? 1 : 0),
+        );
         _fingerprintFeedbackTimer = Timer(const Duration(seconds: 4), () {
           if (isBuildGenerationActive(generation)) {
             state = state.copyWith(fingerprintRejected: false);

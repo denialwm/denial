@@ -87,7 +87,7 @@ fn rejection_feedback_is_advisory_and_stale_epochs_are_ignored() {
         let state = lock_unpoisoned(&controller.shared.state);
         (state.generation, state.busy, state.failure_count)
     };
-    publish_no_match(&controller.shared, 0);
+    publish_feedback(&controller.shared, 0, "no-match");
     let event = controller.try_event().unwrap();
     assert_eq!(event.kind, AuthenticationEventKind::FingerprintFeedback);
     assert_eq!(event.encode()[6], KIND_FINGERPRINT_FEEDBACK);
@@ -102,7 +102,7 @@ fn rejection_feedback_is_advisory_and_stale_epochs_are_ignored() {
     drop(state);
     controller.lock();
     while controller.try_event().is_some() {}
-    publish_no_match(&controller.shared, 0);
+    publish_feedback(&controller.shared, 0, "no-match");
     assert!(controller.try_event().is_none());
     assert!(requests.try_recv().is_err());
 }
@@ -298,26 +298,61 @@ fn last_credential(controller: &AuthenticationController) -> String {
     last.expect("a credential event")
 }
 
+fn pin_requests(controller: &AuthenticationController) -> usize {
+    std::iter::from_fn(|| controller.try_event())
+        .filter(|event| event.message == "pin-required")
+        .count()
+}
+
 #[test]
 fn too_many_wrong_fingers_wait_for_a_typed_unlock() {
     let controller = controller(true);
     let (starts, results, held) = controlled_worker(&controller);
-    reject(&starts, &results, FINGERPRINT_LIMIT);
-    wait_until("the reader is held", || held.load(Ordering::SeqCst));
-    // Neither another lock nor the other face of the lock screen helps.
-    controller.lock();
+    reject(&starts, &results, FINGERPRINT_LIMIT - 1);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(pin_requests(&controller), 0);
+    assert!(!controller.take_fingerprint_pin_wake());
+    results.send(Verification::NoMatch).unwrap();
+    // The keypad opens, and the reader still listens on the lock screen.
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(pin_requests(&controller), 1);
+    assert!(controller.take_fingerprint_pin_wake());
+    assert!(!controller.take_fingerprint_pin_wake());
+    // With the keypad open the reader is held.
     controller.offer_fingerprint(false);
+    wait_until("the reader is held", || held.load(Ordering::SeqCst));
+    assert!(starts.recv_timeout(Duration::from_millis(50)).is_err());
+    // After another lock even the right finger only opens the keypad.
     controller.offer_fingerprint(true);
-    assert!(starts.recv_timeout(Duration::from_millis(100)).is_err());
-    assert!(held.load(Ordering::SeqCst));
-    assert!(last_credential(&controller).contains("fingerprint_exhausted"));
+    controller.lock();
+    for result in [Verification::Match, Verification::NoMatch] {
+        while starts.recv_timeout(Duration::from_millis(100)).is_ok() {}
+        results.send(result).unwrap();
+        wait_until("a touch asks for the PIN", || {
+            controller.take_fingerprint_pin_wake()
+        });
+        controller.advance_fingerprint_unlock(Instant::now(), true);
+        assert!(controller.locked());
+        assert!(!controller.fingerprint_unlock_pending());
+    }
+    assert!(!complete_match(&controller.shared, 1));
+    publish_readiness(&controller.shared, true);
+    let credential = last_credential(&controller);
+    assert!(credential.contains(r#""fingerprint_exhausted":true"#));
+    assert!(credential.contains(r#""fingerprint":{"#));
     // A typed unlock forgives them and lets the reader go.
     lock_unpoisoned(&controller.shared.state).fingerprint_rejections = 0;
     controller.shared.locked.store(false, Ordering::Release);
     controller.shared.notify();
     wait_until("the reader is free", || !held.load(Ordering::SeqCst));
+    while starts.try_recv().is_ok() {}
     controller.lock();
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    results.send(Verification::Match).unwrap();
+    wait_until("the match unlocks", || {
+        controller.advance_fingerprint_unlock(Instant::now(), true);
+        !controller.locked()
+    });
 }
 
 #[test]
@@ -349,11 +384,12 @@ fn applications_share_the_count_and_fall_back_to_the_pin() {
     wait_for_app_event(&controller, (request, unavailable));
     let next = controller.request_fingerprint();
     wait_for_app_event(&controller, (next, unavailable));
-    // Unlocked, Settings may still use the reader; a lock takes it.
+    // Unlocked, Settings may still use the reader.
     assert!(!held.load(Ordering::SeqCst));
+    // Locked, the keypad open, nobody else gets it.
     controller.lock();
+    controller.offer_fingerprint(false);
     wait_until("the reader is held", || held.load(Ordering::SeqCst));
-    assert!(starts.recv_timeout(Duration::from_millis(50)).is_err());
 }
 
 #[test]
