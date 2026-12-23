@@ -14,20 +14,6 @@ pools, and Flutter runtime. Invalid client buffers should be isolated to their
 owner. This can preserve surviving applications, but cannot recover unsaved
 state from applications that abort their own GPU process.
 
-## X11 windows require Denial decorations
-
-With Impeller blur enabled, minimizing a managed X11/Xwayland window that
-bypasses Denial's server-side decorations can corrupt blur and render displaced
-duplicate shadows on other windows. Normal managed X11 toplevels must therefore
-keep Denial's frame, including its rounded corners and shadows.
-
-Denial currently mitigates the issue by keeping that frame when an X11 client
-opts out of decorations. A client that draws its own title bar, as Steam does,
-only loses Denial's title bar. Popup-like and override-redirect surfaces stay
-undecorated, and so does a bar or widget that asks for no frame at all and draws
-its own shape with alpha. The underlying Impeller rendering defect remains
-unresolved.
-
 ## Cross-GPU presentation has no CPU copy fallback
 
 Denial can render on a GPU different from the one driving the displays when the
