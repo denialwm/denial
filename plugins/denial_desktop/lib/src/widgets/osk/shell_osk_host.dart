@@ -11,7 +11,7 @@ import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../state/osk_split.dart';
+import '../../state/osk_shape.dart';
 import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_profile.dart';
@@ -151,6 +151,7 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
       onNextLayout = null;
     }
 
+    final shape = ref.watch(oskShapeProvider);
     return ShellOskPanel(
       presentation: widget.presentation,
       layout: oskLetterLayout(layout.layout, layout.variant),
@@ -161,7 +162,8 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
       onSwipeKey: vibrate && swipeVibrate ? haptics.textureTick : null,
       autocorrect: osk.autocorrect,
       showKeyPopup: osk.keyPopup,
-      split: ref.watch(oskSplitProvider),
+      split: shape.split,
+      height: shape.height,
       onKey: (intent) {
         if (!intent.ctrl && !intent.alt) widget.onTyped?.call();
         sendShellOskIntent(activeBridge, intent);

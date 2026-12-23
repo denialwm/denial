@@ -16,7 +16,7 @@ import 'liquid_pill.dart';
 import 'sampled_ink.dart';
 import 'osk/shell_osk_host.dart';
 import '../state/input_deck.dart';
-import '../state/osk_split.dart';
+import '../state/osk_shape.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/effects.dart';
@@ -126,13 +126,13 @@ class _MobileKeyboardViewportState
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
     );
-    final split = ref.watch(oskSplitProvider);
+    final shape = ref.watch(oskShapeProvider);
     return LayoutBuilder(
       builder: (context, constraints) {
         _panelHeight = ReferenceShellMetrics.edgePanelHeight(
           constraints.biggest,
           shortcuts: shortcuts,
-          split: split,
+          shape: shape,
         );
         _syncTranslation();
         return CompositedTranslation(
@@ -202,7 +202,7 @@ class _KeyboardRideState extends ConsumerState<KeyboardRide> {
       shortcuts: ref.watch(
         referenceShellProvider.select((state) => state.oskShortcuts),
       ),
-      split: ref.watch(oskSplitProvider),
+      shape: ref.watch(oskShapeProvider),
     );
     _sync();
     return CompositedTranslation(
@@ -262,14 +262,14 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
     _measure();
   }
 
-  /// The view, the shortcut row or the split choice changed the keyboard's
+  /// The view, the shortcut row or the user's shape changed the keyboard's
   /// height.
   void _measure() {
     final state = ref.read(referenceShellProvider);
     _panelHeight = ReferenceShellMetrics.edgePanelHeight(
       MediaQuery.sizeOf(context),
       shortcuts: state.oskShortcuts,
-      split: ref.read(oskSplitProvider),
+      shape: ref.read(oskShapeProvider),
     );
     _updateTranslation();
     _reportMotion(state.edgePanelVisible);
@@ -349,7 +349,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
       referenceShellProvider.select((state) => state.oskShortcuts),
       (_, _) => _measure(),
     );
-    ref.listen(oskSplitProvider, (_, _) => _measure());
+    ref.listen(oskShapeProvider, (_, _) => _measure());
 
     return SizedBox.expand(
       child: Stack(
@@ -563,7 +563,7 @@ class _EdgePanelScrollStrip extends ConsumerWidget {
     final panelHeight = ReferenceShellMetrics.edgePanelHeight(
       size,
       shortcuts: shortcuts,
-      split: ref.watch(oskSplitProvider),
+      shape: ref.watch(oskShapeProvider),
     );
 
     return Positioned(
@@ -732,11 +732,11 @@ class _EdgePanelSheet extends ConsumerWidget {
     final shortcuts = ref.watch(
       referenceShellProvider.select((state) => state.oskShortcuts),
     );
-    final split = ref.watch(oskSplitProvider);
+    final shape = ref.watch(oskShapeProvider);
     final panelHeight = ReferenceShellMetrics.edgePanelHeight(
       size,
       shortcuts: shortcuts,
-      split: split,
+      shape: shape,
     );
 
     return Align(

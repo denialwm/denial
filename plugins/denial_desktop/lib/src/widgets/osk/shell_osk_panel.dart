@@ -184,6 +184,7 @@ class ShellOskPanel extends StatefulWidget {
     this.autocorrect = true,
     this.showKeyPopup = true,
     this.split = true,
+    this.height = 1.0,
     this.textInputState,
     this.textInputStates,
     this.predictions,
@@ -239,6 +240,9 @@ class ShellOskPanel extends StatefulWidget {
   /// A panel wide enough for it splits in two halves
   /// ([ReferenceShellMetrics.oskSplit]); without it the panel stays whole.
   final bool split;
+
+  /// The keys' height against the tuned one, as the panel around them.
+  final double height;
 
   /// Initial editor state when the keyboard mounts; [textInputStates] delivers
   /// subsequent updates.
@@ -1723,9 +1727,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
                     : _deckFunctionRow)
               : _deckCompactShortcutRow;
         } else {
-          final maxRowHeight = rows.length <= 4
-              ? (compact ? 78.0 : 88.0)
-              : (compact ? 70.0 : 76.0);
+          final maxRowHeight =
+              (rows.length <= 4
+                  ? (compact ? 78.0 : 88.0)
+                  : (compact ? 70.0 : 76.0)) *
+              widget.height;
           // The panel grew by the shortcut row; the other rows keep their size.
           final shortcutSpace = shortcutRow
               ? ReferenceShellMetrics.oskShortcutRowExtent

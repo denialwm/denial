@@ -83,4 +83,24 @@ void main() {
       'osk': {'split': false},
     });
   });
+
+  test(
+    'height starts at the tuned one, stays in range and survives a save',
+    () {
+      expect(const ShellOskSettings().height, 1.0);
+      expect(ShellOskSettings.fromJson({'height': 'tall'}).height, 1.0);
+      expect(ShellOskSettings.fromJson({'height': 9}).height, 1.3);
+      expect(ShellOskSettings.fromJson({'height': 0}).height, 0.8);
+
+      final tall = ShellOskSettings.fromJson({'height': 1.2});
+      expect(tall.toJson()['height'], 1.2);
+      expect(tall.cyclePredictionLanguage().height, 1.2);
+
+      const tuned = ShellSettings();
+      final changed = tuned.copyWith(osk: tuned.osk.copyWith(height: 1.2));
+      expect(changed.differenceFrom(tuned), {
+        'osk': {'height': 1.2},
+      });
+    },
+  );
 }
