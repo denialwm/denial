@@ -1009,7 +1009,12 @@ mod tests {
 
         // iio-sensor-proxy stands in again when steinerd goes.
         steinerd.release_name("org.steinerd").unwrap();
-        until("proxy again", &last_is(Orientation::LeftUp));
+        // The light sensor is claimed after the orientation is read; unwanted
+        // before that, it would never be claimed, nor released.
+        until("proxy again", &|r: &Received| {
+            r.orientations.last() == Some(&Orientation::LeftUp)
+                && count(&log, "proxy release light") == 3
+        });
         assert_eq!(count(&log, "proxy claim accelerometer"), 2);
 
         orientation.set_wanted(false);
