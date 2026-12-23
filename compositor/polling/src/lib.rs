@@ -939,4 +939,48 @@ mod tests {
             poller.delete(&fd).unwrap();
         }
     }
+
+    #[test]
+    fn a_registration_outlives_the_thread_that_waited() {
+        // async-io waits on whichever thread is idle. The kernel cancels the
+        // polls a thread submitted when that thread ends, as each closed D-Bus
+        // connection's does; the other sources must keep waking the poller.
+        for backend in BACKENDS {
+            for mode in [PollMode::Oneshot, PollMode::Level, PollMode::Edge] {
+                let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
+                let fd = eventfd();
+                let mut events = Events::new();
+                // This thread owns the ring first, so the next one shares it.
+                assert_eq!(poller.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+                // SAFETY: `fd` stays open until deleted at the end of this test.
+                unsafe {
+                    poller
+                        .add_with_mode(&fd, Event::readable(7), mode)
+                        .unwrap();
+                }
+                let waiter = Arc::clone(&poller);
+                std::thread::spawn(move || {
+                    let mut events = Events::new();
+                    assert_eq!(waiter.wait(&mut events, Some(Duration::ZERO)).unwrap(), 0);
+                })
+                .join()
+                .unwrap();
+                // The cancellation arrives a moment after the thread is gone.
+                assert_eq!(
+                    poller
+                        .wait(&mut events, Some(Duration::from_millis(50)))
+                        .unwrap(),
+                    0
+                );
+
+                signal_eventfd(&fd);
+                let n = poller
+                    .wait(&mut events, Some(Duration::from_secs(2)))
+                    .unwrap();
+                assert_eq!(n, 1, "backend={backend:?} mode={mode:?}");
+                assert_eq!(events.iter().collect::<Vec<_>>(), [Event::readable(7)]);
+                poller.delete(&fd).unwrap();
+            }
+        }
+    }
 }

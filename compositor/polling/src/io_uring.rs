@@ -935,7 +935,17 @@ fn drain_cqes(state: &mut RingState, events: &mut Events) -> bool {
 
         if !still_armed {
             entry.kernel_token = None;
+            // Our own cancellations never get here: they take the token first.
+            // The kernel cancels the polls a thread submitted when it ends,
+            // though the sources may be others'; the next wait arms them again.
+            let submitter_ended = cqe.res == -libc::ECANCELED;
             match mode {
+                _ if submitter_ended && entry.desired_armed => {
+                    if !entry.in_dirty {
+                        entry.in_dirty = true;
+                        push_dirty = true;
+                    }
+                }
                 PollMode::Level | PollMode::Edge if entry.desired_armed && cqe.res >= 0 => {
                     if !entry.in_dirty {
                         entry.in_dirty = true;
