@@ -41,6 +41,38 @@ void main() {
     expect(jsonDecode(document.encode(projection)), decoded);
   });
 
+  test('lock-screen keys the shell does not know survive its saves', () {
+    final document = SettingsDocumentProjection();
+    document.remember(
+      revision: 1,
+      document: jsonEncode({
+        'lockScreen': {
+          'wallpaper': 'file:/lock.png',
+          'alwaysOnDisplay': false,
+          'fingerprintWhileDark': false,
+          // From a later version: the shell sends no value for it.
+          'alwaysOnContent': 'hologram',
+          'wallpaperPlacement': {'x': .1, 'later': 2},
+        },
+      }),
+    );
+    final saved = jsonDecode(
+      document.encode({
+        'lockScreen': {
+          'wallpaper': '',
+          'wallpaperPlacement': {'x': 0.0, 'y': 0.0, 'zoom': 1.0},
+        },
+      }),
+    ) as Map;
+    expect(saved['lockScreen'], {
+      'wallpaper': '',
+      'alwaysOnDisplay': false,
+      'fingerprintWhileDark': false,
+      'alwaysOnContent': 'hologram',
+      'wallpaperPlacement': {'x': 0.0, 'y': 0.0, 'zoom': 1.0, 'later': 2},
+    });
+  });
+
   test('removing environment overrides does not resurrect saved entries', () {
     final document = SettingsDocumentProjection();
     document.remember(

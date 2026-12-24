@@ -62,11 +62,14 @@ export 'src/settings/settings_store.dart'
         SettingsStore;
 export 'src/settings/shell_settings.dart'
     show
+        AlwaysOnContent,
         ClipboardTrayEdge,
         DesktopColorSchemePreference,
         DesktopWindowLayout,
         LockClockStyle,
+        LiveWallpaperPlaces,
         LockPadSide,
+        LockWallpaperPlacement,
         MinimizedWindowPlacement,
         MobileShadeStyle,
         ScrollingLayoutWheelUpDirection,

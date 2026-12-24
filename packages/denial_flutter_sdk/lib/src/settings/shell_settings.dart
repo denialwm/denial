@@ -355,6 +355,7 @@ class ShellAppearanceSettings {
     this.liquidAnimations = true,
     this.hideGesturePills = false,
     this.appsRealGlass = true,
+    this.liveWallpaperOn = LiveWallpaperPlaces.both,
     this.windowTransparencyAccepted = false,
     this.homeLabelSize = defaultHomeLabelSize,
     this.focusedWindowBorderEnabled = true,
@@ -404,6 +405,10 @@ class ShellAppearanceSettings {
   /// default.
   final bool appsRealGlass;
 
+  /// Where a phone shows its wallpaper client, such as a video
+  /// (`appearance.liveWallpaperOn`). On home and the lock screen by default.
+  final LiveWallpaperPlaces liveWallpaperOn;
+
   /// Whether the user accepted, in Settings, that translucent windows are heavy
   /// on a machine with little memory. Until then the window opacity does not
   /// apply there (`appearance.windowTransparencyAccepted`).
@@ -451,6 +456,7 @@ class ShellAppearanceSettings {
     bool? liquidAnimations,
     bool? hideGesturePills,
     bool? appsRealGlass,
+    LiveWallpaperPlaces? liveWallpaperOn,
     bool? windowTransparencyAccepted,
     double? homeLabelSize,
     bool? focusedWindowBorderEnabled,
@@ -484,6 +490,7 @@ class ShellAppearanceSettings {
       liquidAnimations: liquidAnimations ?? this.liquidAnimations,
       hideGesturePills: hideGesturePills ?? this.hideGesturePills,
       appsRealGlass: appsRealGlass ?? this.appsRealGlass,
+      liveWallpaperOn: liveWallpaperOn ?? this.liveWallpaperOn,
       windowTransparencyAccepted:
           windowTransparencyAccepted ?? this.windowTransparencyAccepted,
       homeLabelSize: homeLabelSize ?? this.homeLabelSize,
@@ -521,6 +528,7 @@ class ShellAppearanceSettings {
       'liquidAnimations': liquidAnimations,
       'hideGesturePills': hideGesturePills,
       'appsRealGlass': appsRealGlass,
+      'liveWallpaperOn': liveWallpaperOn.name,
       'windowTransparencyAccepted': windowTransparencyAccepted,
       'homeLabelSize': homeLabelSize,
       'focusedWindowBorderEnabled': focusedWindowBorderEnabled,
@@ -553,6 +561,7 @@ class ShellAppearanceSettings {
         other.liquidAnimations == liquidAnimations &&
         other.hideGesturePills == hideGesturePills &&
         other.appsRealGlass == appsRealGlass &&
+        other.liveWallpaperOn == liveWallpaperOn &&
         other.windowTransparencyAccepted == windowTransparencyAccepted &&
         other.homeLabelSize == homeLabelSize &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
@@ -584,6 +593,7 @@ class ShellAppearanceSettings {
       liquidAnimations,
       hideGesturePills,
       appsRealGlass,
+      liveWallpaperOn,
       windowTransparencyAccepted,
       homeLabelSize,
     ),
@@ -955,6 +965,78 @@ class ShellOverlaySettings {
   );
 }
 
+/// Where a phone shows its wallpaper client, such as a video
+/// (`appearance.liveWallpaperOn`). Elsewhere the picture under it shows.
+enum LiveWallpaperPlaces {
+  both,
+  home,
+  lock;
+
+  bool get onHome => this != LiveWallpaperPlaces.lock;
+  bool get onLock => this != LiveWallpaperPlaces.home;
+}
+
+/// What the always-on display shows beside the fingerprint mark
+/// (`lockScreen.alwaysOnContent`).
+enum AlwaysOnContent {
+  /// The lock screen's picture, darkened, with its subject, the time and the
+  /// date.
+  wallpaper,
+
+  /// The time and the date on black.
+  clock,
+
+  /// The picture the app [ShellLockScreenSettings.alwaysOnApp] draws, with
+  /// the time and the date on black. Without one, as [clock].
+  app,
+}
+
+/// Where the lock screen's own picture sits
+/// (`lockScreen.wallpaperPlacement`): covering the screen, the point [x], [y]
+/// kept in place (-1 to 1, as `Alignment`), enlarged by [zoom] about it.
+@immutable
+class LockWallpaperPlacement {
+  const LockWallpaperPlacement({this.x = 0, this.y = 0, this.zoom = 1});
+
+  static const double maximumZoom = 4;
+
+  final double x;
+  final double y;
+  final double zoom;
+
+  LockWallpaperPlacement copyWith({double? x, double? y, double? zoom}) =>
+      LockWallpaperPlacement(
+        x: x ?? this.x,
+        y: y ?? this.y,
+        zoom: zoom ?? this.zoom,
+      );
+
+  Map<String, Object> toJson() => <String, Object>{
+    'x': x,
+    'y': y,
+    'zoom': zoom,
+  };
+
+  factory LockWallpaperPlacement.fromJson(Object? value) {
+    final json = _map(value);
+    return LockWallpaperPlacement(
+      x: _number(json['x'], 0, -1, 1),
+      y: _number(json['y'], 0, -1, 1),
+      zoom: _number(json['zoom'], 1, 1, maximumZoom),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is LockWallpaperPlacement &&
+      other.x == x &&
+      other.y == y &&
+      other.zoom == zoom;
+
+  @override
+  int get hashCode => Object.hash(x, y, zoom);
+}
+
 /// Which side of a tablet's landscape lock screen keeps the PIN pad.
 enum LockPadSide { left, right }
 
@@ -966,6 +1048,9 @@ class ShellLockScreenSettings {
   const ShellLockScreenSettings({
     this.useSystemWallpaper = true,
     this.wallpaper = '',
+    this.wallpaperPlacement = const LockWallpaperPlacement(),
+    this.alwaysOnContent,
+    this.alwaysOnApp = '',
     this.dimAmount = 0.24,
     this.blurRadius = 8,
     this.clockStyle = LockClockStyle.classic,
@@ -994,6 +1079,19 @@ class ShellLockScreenSettings {
 
   /// Persisted wallpaper resource. Empty follows the desktop wallpaper.
   final String wallpaper;
+
+  /// Where [wallpaper] sits. A followed wallpaper keeps its own place.
+  final LockWallpaperPlacement wallpaperPlacement;
+
+  /// What the always-on display shows; deniald reads it too. Null, the key
+  /// is missing: an app's picture when one offers it, the clock alone over a
+  /// moving wallpaper, else the wallpaper.
+  final AlwaysOnContent? alwaysOnContent;
+
+  /// The desktop entry, without `.desktop`, of the app that draws the
+  /// always-on display with [AlwaysOnContent.app]. deniald hands the shell
+  /// that app's picture and no other's.
+  final String alwaysOnApp;
   final double dimAmount;
   final double blurRadius;
   final LockClockStyle clockStyle;
@@ -1027,6 +1125,9 @@ class ShellLockScreenSettings {
   ShellLockScreenSettings copyWith({
     bool? useSystemWallpaper,
     String? wallpaper,
+    LockWallpaperPlacement? wallpaperPlacement,
+    AlwaysOnContent? alwaysOnContent,
+    String? alwaysOnApp,
     double? dimAmount,
     double? blurRadius,
     LockClockStyle? clockStyle,
@@ -1043,6 +1144,9 @@ class ShellLockScreenSettings {
     return ShellLockScreenSettings(
       useSystemWallpaper: useSystemWallpaper ?? this.useSystemWallpaper,
       wallpaper: wallpaper ?? this.wallpaper,
+      wallpaperPlacement: wallpaperPlacement ?? this.wallpaperPlacement,
+      alwaysOnContent: alwaysOnContent ?? this.alwaysOnContent,
+      alwaysOnApp: alwaysOnApp ?? this.alwaysOnApp,
       dimAmount: dimAmount ?? this.dimAmount,
       blurRadius: blurRadius ?? this.blurRadius,
       clockStyle: clockStyle ?? this.clockStyle,
@@ -1062,6 +1166,9 @@ class ShellLockScreenSettings {
     return <String, Object>{
       'useSystemWallpaper': useSystemWallpaper,
       'wallpaper': wallpaper,
+      'wallpaperPlacement': wallpaperPlacement.toJson(),
+      'alwaysOnContent': ?alwaysOnContent?.name,
+      'alwaysOnApp': alwaysOnApp,
       'dimAmount': dimAmount,
       'blurRadius': blurRadius,
       'clockStyle': clockStyle.name,
@@ -1082,6 +1189,9 @@ class ShellLockScreenSettings {
     return other is ShellLockScreenSettings &&
         other.useSystemWallpaper == useSystemWallpaper &&
         other.wallpaper == wallpaper &&
+        other.wallpaperPlacement == wallpaperPlacement &&
+        other.alwaysOnContent == alwaysOnContent &&
+        other.alwaysOnApp == alwaysOnApp &&
         other.dimAmount == dimAmount &&
         other.blurRadius == blurRadius &&
         other.clockStyle == clockStyle &&
@@ -1100,6 +1210,9 @@ class ShellLockScreenSettings {
   int get hashCode => Object.hash(
     useSystemWallpaper,
     wallpaper,
+    wallpaperPlacement,
+    alwaysOnContent,
+    alwaysOnApp,
     dimAmount,
     blurRadius,
     clockStyle,
@@ -2342,6 +2455,11 @@ class ShellSettings {
         appsRealGlass: appearanceJson['appsRealGlass'] is bool
             ? appearanceJson['appsRealGlass'] as bool
             : defaults.appearance.appsRealGlass,
+        liveWallpaperOn: _enumValue(
+          LiveWallpaperPlaces.values,
+          appearanceJson['liveWallpaperOn'],
+          defaults.appearance.liveWallpaperOn,
+        ),
         windowTransparencyAccepted:
             appearanceJson['windowTransparencyAccepted'] is bool
             ? appearanceJson['windowTransparencyAccepted'] as bool
@@ -2533,6 +2651,16 @@ class ShellSettings {
         wallpaper: lockJson['wallpaper'] is String
             ? lockJson['wallpaper'] as String
             : defaults.lockScreen.wallpaper,
+        wallpaperPlacement: LockWallpaperPlacement.fromJson(
+          lockJson['wallpaperPlacement'],
+        ),
+        alwaysOnContent: _nullableEnumValue(
+          AlwaysOnContent.values,
+          lockJson['alwaysOnContent'],
+        ),
+        alwaysOnApp: lockJson['alwaysOnApp'] is String
+            ? lockJson['alwaysOnApp'] as String
+            : defaults.lockScreen.alwaysOnApp,
         dimAmount: _number(
           lockJson['dimAmount'],
           defaults.lockScreen.dimAmount,
