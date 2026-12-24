@@ -218,7 +218,7 @@ class ShellOutputWallpaper extends ConsumerWidget {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            _WallpaperImage(
+            PlacedWallpaperImage(
               key: ValueKey<String>('wallpaper-image-output-${output.name}'),
               resource: assignment.forOutput(output.name),
               targetPixelSize: output.pixelSize,
@@ -268,7 +268,7 @@ class WallpaperScene extends StatelessWidget {
         if (outputs.isEmpty)
           Positioned.fromRect(
             rect: spanRect,
-            child: _WallpaperImage(
+            child: PlacedWallpaperImage(
               key: const ValueKey<String>('wallpaper-image-fallback'),
               resource: assignment.all,
               targetPixelSize: spanPixelSize,
@@ -285,7 +285,7 @@ class WallpaperScene extends StatelessWidget {
               rect: output.logicalRect,
               child: _filled(
                 context,
-                _WallpaperImage(
+                PlacedWallpaperImage(
                   key: ValueKey<String>(
                     'wallpaper-image-output-${output.name}',
                   ),
@@ -343,13 +343,16 @@ class _WallpaperDarknessLayer extends StatelessWidget {
   }
 }
 
-class _WallpaperImage extends StatefulWidget {
-  const _WallpaperImage({
+/// One picture covering its box, placed by [alignment] and enlarged by [zoom]
+/// about the same point ([wallpaperSourceRect]).
+class PlacedWallpaperImage extends StatefulWidget {
+  const PlacedWallpaperImage({
     super.key,
     required this.resource,
     required this.targetPixelSize,
     this.alignment = Alignment.center,
     this.zoom = 1.0,
+    this.errorBuilder,
   });
 
   final WallpaperResource resource;
@@ -359,15 +362,19 @@ class _WallpaperImage extends StatefulWidget {
   /// Enlarges the covering image about [alignment]'s point.
   final double zoom;
 
+  /// Shown when [resource] cannot be decoded; the default wallpaper without
+  /// it.
+  final WidgetBuilder? errorBuilder;
+
   /// The size to decode at: zoomed in steps of a half, so a zoom being
   /// changed decodes the picture again only now and then.
   Size get _decodeSize => targetPixelSize * ((zoom * 2).ceil() / 2);
 
   @override
-  State<_WallpaperImage> createState() => _WallpaperImageState();
+  State<PlacedWallpaperImage> createState() => _PlacedWallpaperImageState();
 }
 
-class _WallpaperImageState extends State<_WallpaperImage> {
+class _PlacedWallpaperImageState extends State<PlacedWallpaperImage> {
   /// How long a wallpaper stays unchanged before its screen-sized copy is
   /// drawn. Until then it is painted from the decoded picture, which follows
   /// an alignment or zoom being changed at once.
@@ -411,7 +418,7 @@ class _WallpaperImageState extends State<_WallpaperImage> {
   }
 
   @override
-  void didUpdateWidget(covariant _WallpaperImage oldWidget) {
+  void didUpdateWidget(covariant PlacedWallpaperImage oldWidget) {
     super.didUpdateWidget(oldWidget);
     _update();
   }
@@ -525,6 +532,9 @@ class _WallpaperImageState extends State<_WallpaperImage> {
       return _screenImage(screen);
     }
     if (_failed) {
+      if (widget.errorBuilder case final builder?) {
+        return builder(context);
+      }
       return Image(
         image: wallpaperImageProvider(
           WallpaperResource.defaultWallpaper,

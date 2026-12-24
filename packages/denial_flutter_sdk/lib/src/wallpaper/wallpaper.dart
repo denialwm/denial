@@ -221,6 +221,11 @@ class WallpaperAssignment {
     return outputName == null ? spanAlignment : alignmentForOutput(outputName);
   }
 
+  double zoomForTarget(WallpaperTarget target) {
+    final outputName = target.outputName;
+    return outputName == null ? zoom : zoomForOutput(outputName);
+  }
+
   double darknessForOutput(String outputName) {
     return outputDarknessOverrides[outputName] ?? allDarkness;
   }

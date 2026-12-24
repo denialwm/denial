@@ -382,8 +382,8 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         final allowsSwipe =
             widget.authenticationEnabled && !widget.desktop && !credentialShown;
         final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
-        // The time, the date and the subject leave with the rest when the
-        // always-on picture keeps only the fingerprint mark.
+        // The time and the date leave with the rest when the always-on
+        // picture keeps only the fingerprint mark.
         final clockAmbient = widget.fingerprintOnly
             ? _ambientHidden
             : kAlwaysCompleteAnimation;
@@ -452,15 +452,22 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   ],
                 ),
               ),
-              // The subject stays put while the clock slides behind it.
+              // The subject stays put while the clock slides behind it. Only
+              // the wallpaper's always-on picture keeps it.
               if (!widget.desktop &&
                   (widget.authenticationEnabled || widget.ambientOnly))
                 _AmbientHidden(
-                  opacity: clockAmbient,
+                  opacity: widget.subjectFalloff
+                      ? kAlwaysCompleteAnimation
+                      : _ambientHidden,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      const _LockDepthForeground(),
+                      _LockDepthForeground(
+                        ambient: widget.subjectFalloff
+                            ? widget.ambient
+                            : kAlwaysDismissedAnimation,
+                      ),
                       if (widget.subjectFalloff)
                         CustomPaint(
                           painter: _AmbientFalloffPainter(

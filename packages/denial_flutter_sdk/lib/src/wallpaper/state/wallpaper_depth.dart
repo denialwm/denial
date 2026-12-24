@@ -10,6 +10,7 @@ import '../../launcher/launcher_providers.dart';
 import '../../launcher/runtime_paths.dart';
 import '../../settings/settings_controller.dart';
 import '../../state/display_layout.dart';
+import '../lock_wallpaper.dart';
 import '../wallpaper.dart';
 import 'wallpaper_controller.dart';
 
@@ -40,7 +41,12 @@ class WallpaperDepth extends Notifier<int> {
     unawaited(_follow());
     ref.listen(
       shellSettingsProvider.select((settings) => settings.lockScreen.wallpaper),
-      (_, _) => pickerClosed(),
+      (_, _) {
+        // Pictures tried in the open picker wait for it to close.
+        if (!ref.read(wallpaperControllerProvider).selectorVisible) {
+          pickerClosed();
+        }
+      },
     );
     return 0;
   }
@@ -72,18 +78,15 @@ class WallpaperDepth extends Notifier<int> {
   }
 
   /// Makes the mask for the wallpaper the lock screen shows, once the picker
-  /// has closed.
+  /// has closed: its own picture, or home's while it follows home.
   void pickerClosed() {
     final paths = ref.read(runtimePathsProvider);
     if (_program(paths) == null) return;
-    final custom = WallpaperResource.fromPersistenceValue(
-      ref.read(shellSettingsProvider).lockScreen.wallpaper,
-    );
-    final assignment = ref.read(wallpaperControllerProvider).assignment;
-    final output = ref.read(displayLayoutProvider)?.mainOutput?.name;
-    final resource =
-        custom ??
-        (output == null ? assignment.all : assignment.forOutput(output));
+    final resource = lockWallpaper(
+      ref.read(shellSettingsProvider).lockScreen,
+      ref.read(wallpaperControllerProvider).assignment,
+      ref.read(displayLayoutProvider)?.mainOutput?.name,
+    ).resource;
     if (resource.kind == WallpaperResourceKind.file) {
       _request(resource.path);
     }

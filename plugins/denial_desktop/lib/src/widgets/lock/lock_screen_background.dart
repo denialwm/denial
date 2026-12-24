@@ -1,9 +1,20 @@
 part of 'lock_screen_layer.dart';
 
 class _LockBackdrop extends ConsumerWidget {
-  const _LockBackdrop({this.output});
+  const _LockBackdrop({
+    this.output,
+    this.clientShown = kAlwaysCompleteAnimation,
+    this.stillOnly = false,
+  });
 
   final DisplayOutput? output;
+
+  /// 1 while a wallpaper client shows, 0 where the always-on picture keeps
+  /// the still under it. At 0 nothing asks the client for frames.
+  final Animation<double> clientShown;
+
+  /// Only the shell's picture, whatever client covers it: the depth cut's.
+  final bool stillOnly;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -11,11 +22,19 @@ class _LockBackdrop extends ConsumerWidget {
       shellSettingsProvider.select((value) => value.lockScreen),
     );
     final output = this.output;
-    final custom = WallpaperResource.fromPersistenceValue(settings.wallpaper);
+    final picture = lockWallpaper(
+      settings,
+      ref.watch(
+        wallpaperControllerProvider.select((state) => state.assignment),
+      ),
+      output?.name,
+    );
     // A phone's wallpaper client, such as a video, shows unblurred over the
     // captured picture, under the same dim.
     final client =
-        output == null && ref.watch(mobileWallpaperClientProvider) != null;
+        !stillOnly &&
+        output == null &&
+        ref.watch(lockWallpaperClientProvider) != null;
     final desktopWallpaper = output == null
         ? const ShellWallpaper()
         : ShellOutputWallpaper(output: output);
@@ -39,19 +58,18 @@ class _LockBackdrop extends ConsumerWidget {
                 sigmaY: settings.blurRadius,
                 tileMode: TileMode.clamp,
               ),
-              child: custom == null
+              child: !picture.own
                   ? desktopWallpaper
                   : LayoutBuilder(
-                      builder: (context, constraints) => Image(
-                        image: wallpaperImageProvider(
-                          custom,
-                          targetPixelSize:
-                              output?.pixelSize ??
-                              constraints.biggest *
-                                  MediaQuery.devicePixelRatioOf(context),
-                        ),
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => desktopWallpaper,
+                      builder: (context, constraints) => PlacedWallpaperImage(
+                        resource: picture.resource,
+                        targetPixelSize:
+                            output?.pixelSize ??
+                            constraints.biggest *
+                                MediaQuery.devicePixelRatioOf(context),
+                        alignment: picture.alignment,
+                        zoom: picture.zoom,
+                        errorBuilder: (_) => desktopWallpaper,
                       ),
                     ),
             ),
@@ -73,12 +91,17 @@ class _LockBackdrop extends ConsumerWidget {
       fit: StackFit.expand,
       children: [
         backdrop,
-        const MobileWallpaperClient(),
+        FadeTransition(
+          opacity: clientShown,
+          child: const MobileWallpaperClient(onLock: true),
+        ),
+        // The client's dim goes with it: the still has its own.
         CustomPaint(
           painter: _LockFillPainter(
             color: ShellMediaColors.darkness.withValues(
               alpha: settings.dimAmount,
             ),
+            opacity: clientShown,
           ),
         ),
       ],
@@ -89,21 +112,29 @@ class _LockBackdrop extends ConsumerWidget {
 /// Uses round-rect geometry with an imperceptible radius so the backdrop obeys
 /// lock-stage transforms without entering Impeller's UberSDF rect path.
 class _LockFillPainter extends CustomPainter {
-  const _LockFillPainter({required this.color});
+  const _LockFillPainter({
+    required this.color,
+    this.opacity = kAlwaysCompleteAnimation,
+  }) : super(repaint: opacity);
 
   final Color color;
+  final Animation<double> opacity;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final shown = opacity.value;
+    if (shown <= 0.0) {
+      return;
+    }
     canvas.drawRRect(
       RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(0.01)),
-      Paint()..color = color,
+      Paint()..color = color.withValues(alpha: color.a * shown),
     );
   }
 
   @override
   bool shouldRepaint(covariant _LockFillPainter oldDelegate) {
-    return oldDelegate.color != color;
+    return oldDelegate.color != color || oldDelegate.opacity != opacity;
   }
 }
 
@@ -940,8 +971,17 @@ class _LockDepthMaskCache {
 /// sidecar naming the wallpaper it belongs to. This layer is the backdrop
 /// again, kept where the mask is, with the mask blurred like the backdrop:
 /// away from the clock it matches the backdrop under it exactly.
+///
+/// Over a wallpaper client there is no cut on the lit lock screen: its
+/// picture is not the shell's. With `lockScreen.alwaysOnContent` at
+/// `wallpaper` the always-on picture is the still under the client, and the
+/// cut comes with it, by [ambient].
 class _LockDepthForeground extends ConsumerStatefulWidget {
-  const _LockDepthForeground({this.spread = 0.0, this.warmOnly = false});
+  const _LockDepthForeground({
+    this.spread = 0.0,
+    this.warmOnly = false,
+    this.ambient = kAlwaysDismissedAnimation,
+  });
 
   /// Blur beyond the backdrop's, in logical pixels: a spread mask lights
   /// the scene around the subject instead of cutting the subject out.
@@ -950,6 +990,10 @@ class _LockDepthForeground extends ConsumerStatefulWidget {
   /// Only load and bake the mask into [_LockDepthMaskCache], without mounting
   /// a painted backdrop layer.
   final bool warmOnly;
+
+  /// 1 while the always-on picture shows the still a client covers. Unused
+  /// without a client.
+  final Animation<double> ambient;
 
   @override
   ConsumerState<_LockDepthForeground> createState() =>
@@ -1016,8 +1060,8 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
     final settings = ref.watch(
       shellSettingsProvider.select((value) => value.lockScreen),
     );
-    // The cut belongs to the shell's picture, not to a wallpaper client's.
-    if (ref.watch(mobileWallpaperClientProvider) != null) {
+    final client = ref.watch(lockWallpaperClientProvider) != null;
+    if (client && settings.alwaysOnContent != AlwaysOnContent.wallpaper) {
       return const SizedBox.shrink();
     }
     final outputName = ref.watch(
@@ -1027,24 +1071,9 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
     final assignment = ref.watch(
       wallpaperControllerProvider.select((state) => state.assignment),
     );
-    final custom = WallpaperResource.fromPersistenceValue(settings.wallpaper);
-    final resource =
-        custom ??
-        (outputName == null
-            ? assignment.all
-            : assignment.forOutput(outputName));
-    final alignment = custom != null
-        ? const WallpaperSpanAlignment()
-        : outputName == null
-        ? assignment.spanAlignment
-        : assignment.alignmentForOutput(outputName);
-    final zoom = custom != null
-        ? 1.0
-        : outputName == null
-        ? assignment.zoom
-        : assignment.zoomForOutput(outputName);
-    final wallpaper = resource.kind == WallpaperResourceKind.file
-        ? resource.path
+    final picture = lockWallpaper(settings, assignment, outputName);
+    final wallpaper = picture.resource.kind == WallpaperResourceKind.file
+        ? picture.resource.path
         : null;
     // A new mask may be for this wallpaper: read the cache again.
     final masks = ref.watch(wallpaperDepthProvider);
@@ -1059,11 +1088,14 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         if (source == null || size.isEmpty) {
           return const SizedBox.shrink();
         }
-        // Covered, then zoomed about the alignment's point, as the
-        // wallpaper is drawn.
-        final cover =
-            math.max(size.width / source.width, size.height / source.height) *
-            zoom;
+        // The part of the mask the screen shows, by the picture's own rule.
+        final shown = wallpaperSourceRect(
+          imageSize: Size(source.width.toDouble(), source.height.toDouble()),
+          screenSize: size,
+          alignment: picture.alignment,
+          zoom: picture.zoom,
+        );
+        final cover = size.width / shown.width;
         final sigma = (settings.blurRadius + widget.spread) / cover;
         final mask = _LockDepthMaskCache.maskFor(source, sigma);
         if (widget.warmOnly) {
@@ -1075,17 +1107,22 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         if (mask == null) {
           return const SizedBox.shrink();
         }
-        final tx = (size.width - source.width * cover) * (alignment.x + 1) / 2;
-        final ty =
-            (size.height - source.height * cover) * (alignment.y + 1) / 2;
-        return IgnorePointer(
-          child: RepaintBoundary(
-            child: ShaderMask(
-              blendMode: BlendMode.dstIn,
-              shaderCallback: _shaderCallbackFor(mask, cover, tx, ty),
-              child: const _LockBackdrop(),
+        final cut = RepaintBoundary(
+          child: ShaderMask(
+            blendMode: BlendMode.dstIn,
+            shaderCallback: _shaderCallbackFor(
+              mask,
+              cover,
+              -shown.left * cover,
+              -shown.top * cover,
             ),
+            child: const _LockBackdrop(stillOnly: true),
           ),
+        );
+        return IgnorePointer(
+          child: client
+              ? FadeTransition(opacity: widget.ambient, child: cut)
+              : cut,
         );
       },
     );

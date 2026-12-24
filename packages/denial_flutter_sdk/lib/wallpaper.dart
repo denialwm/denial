@@ -2,6 +2,7 @@
 library;
 
 export 'src/theme/wallpaper_accent.dart' show WallpaperAccent;
+export 'src/wallpaper/lock_wallpaper.dart' show LockWallpaper, lockWallpaper;
 export 'src/wallpaper/providers/local_wallpaper_provider.dart'
     show LocalWallpaperProvider;
 export 'src/wallpaper/providers/wallhaven_wallpaper_provider.dart'
@@ -49,4 +50,7 @@ export 'src/wallpaper/wallpaper_provider.dart'
         WallpaperProvider;
 export 'src/wallpaper/wallpaper_status.dart' show WallpaperStatus;
 export 'src/wallpaper/widgets/wallpaper_image.dart'
-    show wallpaperCandidateImageProvider, wallpaperImageProvider;
+    show
+        wallpaperCandidateImageProvider,
+        wallpaperImageProvider,
+        wallpaperSourceRect;

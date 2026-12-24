@@ -20,6 +20,7 @@ export 'src/widgets/shell_cursor.dart' show StagecraftCursor, ShellMouseCursors;
 export 'src/widgets/shell_fade_scale.dart' show ShellFadeScale;
 export 'src/widgets/shell_wallpaper.dart'
     show
+        PlacedWallpaperImage,
         ShellOutputWallpaper,
         ShellWallpaper,
         WallpaperScene,
