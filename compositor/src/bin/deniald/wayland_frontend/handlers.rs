@@ -2621,6 +2621,20 @@ impl XdgShellHandler for RuntimeState {
     }
 }
 
+/// Decides whether an `xdg_activation_v1` request may focus and raise its
+/// target window or should degrade to a wants-attention hint.
+const fn xdg_activation_allows_focus(
+    stale: bool,
+    attention_only: bool,
+    window_on_phone: bool,
+    recent_phone_press: bool,
+) -> bool {
+    if stale {
+        return false;
+    }
+    !attention_only || (window_on_phone && recent_phone_press)
+}
+
 /// Marks an activation token that came without user interaction.
 struct AttentionOnly;
 
@@ -2689,15 +2703,21 @@ impl XdgActivationHandler for RuntimeState {
             debug!(app_id = ?data.app_id, "ignored XDG activation for an unmanaged surface");
             return;
         };
-        if data.user_data.get::<AttentionOnly>().is_some()
-            || data.timestamp.elapsed() > XDG_ACTIVATION_TOKEN_LIFETIME
-        {
+        let stale = data.timestamp.elapsed() > XDG_ACTIVATION_TOKEN_LIFETIME;
+        let attention_only = data.user_data.get::<AttentionOnly>().is_some();
+        let window_on_phone = self.frontend().window_on_phone(&window);
+        let recent_phone_press = self.frontend().recent_phone_press(MOBILE_ACTIVATION_GRACE);
+        if !xdg_activation_allows_focus(stale, attention_only, window_on_phone, recent_phone_press) {
             // The app may not take the focus, but the user can hear about it.
             if self.frontend_mut().set_wants_attention(&window, true) {
                 self.scene_sync.mark_dirty();
             }
         } else if activate_window(self, &window, SERIAL_COUNTER.next_serial()) {
-            debug!(app_id = ?data.app_id, "honored XDG activation request");
+            debug!(
+                app_id = ?data.app_id,
+                mobile_fallback = attention_only && window_on_phone && recent_phone_press,
+                "honored XDG activation request"
+            );
         }
     }
 }
@@ -2788,5 +2808,25 @@ fn handle_xdg_commit(
         // drained. Reject that popup without escalating a stale resource into
         // a compositor-wide panic.
         warn!(%error, surface_id = ?surface.id(), "initial XDG popup configure failed");
+    }
+}
+
+#[cfg(test)]
+mod xdg_activation_policy_tests {
+    use super::xdg_activation_allows_focus;
+
+    #[test]
+    fn desktop_attention_only_tokens_never_steal_focus() {
+        assert!(!xdg_activation_allows_focus(false, true, false, true));
+        assert!(!xdg_activation_allows_focus(false, true, false, false));
+        assert!(xdg_activation_allows_focus(false, false, false, false));
+    }
+
+    #[test]
+    fn phone_honors_attention_only_tokens_only_after_recent_press() {
+        assert!(xdg_activation_allows_focus(false, true, true, true));
+        assert!(!xdg_activation_allows_focus(false, true, true, false));
+        assert!(!xdg_activation_allows_focus(true, true, true, true));
+        assert!(!xdg_activation_allows_focus(true, false, true, true));
     }
 }

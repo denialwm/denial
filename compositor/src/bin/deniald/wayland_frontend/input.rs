@@ -2738,6 +2738,18 @@ fn process_input_event(
             _ => None,
         };
         frontend.note_press_output(output);
+        match &event {
+            InputEvent::TouchDown { .. } | InputEvent::TouchUp { .. } => {
+                frontend.note_phone_interaction(touch_output_id);
+            }
+            InputEvent::Keyboard { event, .. }
+                if event.state() == smithay::backend::input::KeyState::Pressed =>
+            {
+                let press_output = frontend.last_press_output;
+                frontend.note_phone_interaction(press_output);
+            }
+            _ => {}
+        }
         if matches!(&event, InputEvent::TouchDown { .. })
             && output.is_some_and(|output| state.idle_policy.phone_output() == Some(output))
         {

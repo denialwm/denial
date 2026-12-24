@@ -317,6 +317,10 @@ pub(crate) use window_rules::WindowRule;
 
 const MAX_PENDING_DMABUF_IMPORTS: usize = 128;
 const XDG_ACTIVATION_TOKEN_LIFETIME: Duration = Duration::from_secs(10);
+/// On a phone there is no taskbar to flash when an already-open app asks for
+/// attention. An activation request arriving right after a user press on the
+/// phone still brings that window to the front.
+const MOBILE_ACTIVATION_GRACE: Duration = Duration::from_secs(3);
 /// How often a window or layer surface the composer hides gets its frame
 /// callbacks: once a second, a little early so a client timing them lands
 /// within it.
@@ -734,6 +738,9 @@ pub(super) struct WaylandFrontend {
     dark_panels: Vec<String>,
     /// The output under the last touch down or button press.
     last_press_output: Option<OutputId>,
+    /// When the user last pressed on the phone's screen (or a key while the
+    /// phone had focus), for mobile activation grace.
+    last_phone_press_at: Option<std::time::Instant>,
     idle_inhibitors: IdleInhibitors,
     idle_inhibition_dirty: bool,
     /// Windows were shown, hidden, opened or closed since bypass charging
