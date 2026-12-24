@@ -28,6 +28,7 @@ class MobilePrimaryWindowStage extends StatefulWidget {
     this.resizeApps = false,
     this.lookupWindow,
     this.animateInitial = false,
+    this.onArrival,
   });
 
   final DenialWindow currentWindow;
@@ -48,6 +49,10 @@ class MobilePrimaryWindowStage extends StatefulWidget {
   /// transition already owning it.
   final bool animateInitial;
 
+  /// Told how far the app in front has come in, 0 to 1, when it did not come
+  /// by a home-icon flight or the deck.
+  final ValueChanged<double>? onArrival;
+
   @override
   State<MobilePrimaryWindowStage> createState() =>
       _MobilePrimaryWindowStageState();
@@ -63,10 +68,19 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
     damping: 26.5,
   );
 
-  late final AnimationController _switchProgress = AnimationController(
-    vsync: this,
-    value: 1.0,
-  )..addStatusListener(_onSwitchStatus);
+  late final AnimationController _switchProgress =
+      AnimationController(vsync: this, value: 1.0)
+        ..addListener(_reportArrival)
+        ..addStatusListener(_onSwitchStatus);
+
+  /// The arrival [_switchProgress] started from. Only the first app comes
+  /// from home; a switch in mid-arrival goes on from there.
+  double _arrivedFrom = 1.0;
+
+  double get _arrival =>
+      _arrivedFrom + (1.0 - _arrivedFrom) * _switchProgress.value;
+
+  void _reportArrival() => widget.onArrival?.call(_arrival);
 
   bool _initialized = false;
   DenialWindow? _outgoing;
@@ -90,9 +104,9 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
   }) {
     _outgoing = outgoing;
     _style = style;
-    _switchProgress
-      ..stop(canceled: true)
-      ..value = 0.0;
+    _switchProgress.stop(canceled: true);
+    _arrivedFrom = style == MobileAppSwitchStyle.enter ? 0.0 : _arrival;
+    _switchProgress.value = 0.0;
     springTo(
       _switchProgress,
       1.0,
@@ -106,11 +120,14 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
         _style != MobileAppSwitchStyle.none ||
         _switchProgress.value != 1.0 ||
         _switchProgress.isAnimating) {
+      _outgoing = null;
+      _style = MobileAppSwitchStyle.none;
+      // The app itself is in place at once. An arrival runs on: the home
+      // wallpaper still follows it.
+      if (_switchProgress.isAnimating && _arrival < 1.0) return;
       _switchProgress
         ..stop(canceled: true)
         ..value = 1.0;
-      _outgoing = null;
-      _style = MobileAppSwitchStyle.none;
     }
   }
 
@@ -170,6 +187,7 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
     _switchProgress
       ..removeStatusListener(_onSwitchStatus)
       ..dispose();
+    widget.onArrival?.call(1.0);
     super.dispose();
   }
 

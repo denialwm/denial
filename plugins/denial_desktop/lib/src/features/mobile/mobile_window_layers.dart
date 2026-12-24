@@ -18,6 +18,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'mobile_primary_window_stage.dart';
 import 'mobile_split_window_stage.dart';
+import '../../state/app_presence.dart';
 import '../../state/phone_desk.dart';
 
 /// The app (or mobile split group) in front at rest. While the deck presents,
@@ -37,6 +38,16 @@ class _MobilePrimaryWindowLayerState
 
   DenialWindow? _lookupWindow(int objectId) =>
       ref.read(referenceShellProvider).openAppWindowsByObjectId[objectId];
+
+  late final AppPresence _presence;
+
+  @override
+  void initState() {
+    super.initState();
+    _presence = ref.read(appPresenceProvider);
+  }
+
+  void _reportArrival(double arrival) => _presence.arrival = arrival;
 
   @override
   Widget build(BuildContext context) {
@@ -117,6 +128,7 @@ class _MobilePrimaryWindowLayerState
                     resizeApps: resizeApps,
                     lookupWindow: _lookupWindow,
                     animateInitial: animateInitial,
+                    onArrival: _reportArrival,
                   ),
           ),
         );
