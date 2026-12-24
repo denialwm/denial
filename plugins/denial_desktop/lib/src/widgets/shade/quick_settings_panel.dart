@@ -3,7 +3,6 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:denial_flutter_sdk/popups.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
@@ -56,6 +55,7 @@ import 'volume_detail_surface.dart';
 
 import 'mobile_notification_history.dart';
 import 'shade_backdrop_scene.dart';
+import 'shade_dialog_motion.dart';
 import 'shade_dismiss_gesture.dart';
 import 'shade_expansion_motion.dart';
 import 'shade_live_scope.dart';
@@ -1353,14 +1353,14 @@ class _WifiQuickTile extends LiveGatedConsumerWidget {
       onTap: networkController.toggleWireless,
       onLongPress: () => ConnectionSettingsPage.wifi.open(ref),
       onDetails: () {
-        ref
-            .read(shellPopupControllerProvider.notifier)
-            .show(
-              keyName: 'wifi-details',
-              debugLabel: 'Wi-Fi details',
-              builder: (_, handle) =>
-                  WifiDetailSurface(onClose: handle.close, quickSettings: true),
-            );
+        showShadeDialog(
+          ref,
+          context,
+          keyName: 'wifi-details',
+          debugLabel: 'Wi-Fi details',
+          builder: (_, handle) =>
+              WifiDetailSurface(onClose: handle.close, quickSettings: true),
+        );
       },
       wide: true,
     );
@@ -1411,14 +1411,13 @@ class _BluetoothQuickTile extends LiveGatedConsumerWidget {
       onTap: bluetoothController.togglePower,
       onLongPress: () => ConnectionSettingsPage.bluetooth.open(ref),
       onDetails: () {
-        ref
-            .read(shellPopupControllerProvider.notifier)
-            .show(
-              keyName: 'bluetooth-details',
-              debugLabel: 'Bluetooth details',
-              builder: (_, handle) =>
-                  BluetoothDetailSurface(onClose: handle.close),
-            );
+        showShadeDialog(
+          ref,
+          context,
+          keyName: 'bluetooth-details',
+          debugLabel: 'Bluetooth details',
+          builder: (_, handle) => BluetoothDetailSurface(onClose: handle.close),
+        );
       },
       wide: true,
     );
@@ -1675,13 +1674,13 @@ class _FlashlightQuickTile extends LiveGatedConsumerWidget {
       },
       onLongPress: () {
         ref.read(hapticsServiceProvider).heavyClick();
-        ref
-            .read(shellPopupControllerProvider.notifier)
-            .show(
-              keyName: 'flashlight-details',
-              debugLabel: 'Flashlight details',
-              builder: (_, _) => const FlashlightDetailSurface(),
-            );
+        showShadeDialog(
+          ref,
+          context,
+          keyName: 'flashlight-details',
+          debugLabel: 'Flashlight details',
+          builder: (_, _) => const FlashlightDetailSurface(),
+        );
       },
     );
   }
@@ -1798,14 +1797,14 @@ class _BrightnessRangeBar extends LiveGatedConsumerWidget {
     return LiquidRangeBar(
       onLongPress: () {
         ref.read(hapticsServiceProvider).heavyClick();
-        ref
-            .read(shellPopupControllerProvider.notifier)
-            .show(
-              keyName: 'display-details',
-              debugLabel: 'Display details',
-              builder: (_, handle) =>
-                  DisplayDetailSurface(part: part, onClose: handle.close),
-            );
+        showShadeDialog(
+          ref,
+          context,
+          keyName: 'display-details',
+          debugLabel: 'Display details',
+          builder: (_, handle) =>
+              DisplayDetailSurface(part: part, onClose: handle.close),
+        );
       },
       iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.brightness_6_rounded,
@@ -1838,14 +1837,13 @@ class _VolumeRangeBar extends LiveGatedConsumerWidget {
     return LiquidRangeBar(
       onLongPress: () {
         ref.read(hapticsServiceProvider).heavyClick();
-        ref
-            .read(shellPopupControllerProvider.notifier)
-            .show(
-              keyName: 'volume-details',
-              debugLabel: 'Sound details',
-              builder: (_, handle) =>
-                  VolumeDetailSurface(onClose: handle.close),
-            );
+        showShadeDialog(
+          ref,
+          context,
+          keyName: 'volume-details',
+          debugLabel: 'Sound details',
+          builder: (_, handle) => VolumeDetailSurface(onClose: handle.close),
+        );
       },
       iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.volume_up_rounded,

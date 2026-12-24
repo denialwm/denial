@@ -44,6 +44,10 @@ or follow a finger start from here.
   clamped to 1/30 s.
 - The touch area is the resting shape, slightly inflated, and never moves
   with the animation: the input layout is published once on show.
+- A shade dialog comes out of the tile or slider held (`showShadeDialog`):
+  its panel's shape goes from the tile's to its own, and its contents keep
+  their size and show through it. Its glass is never under an opacity
+  layer, where it would show only once the dialog is open.
 - Reduced motion settles every spring at once. So does the Liquid
   animations switch (`appearance.liquidAnimations`, on by default): a
   liquid widget reads both through `liquidMotionReducedOf(context)`, and

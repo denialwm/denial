@@ -6,6 +6,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/state.dart';
 
 import 'liquid_range_bar.dart';
+import 'shade_dialog_motion.dart';
 
 /// Floating vertical torch brightness slider shown when long-pressing the
 /// flashlight quick tile. Tapping outside the slider dismisses the popup.
@@ -26,13 +27,15 @@ class FlashlightDetailSurface extends ConsumerWidget {
         child: SizedBox(
           width: 112,
           height: 280,
-          child: LiquidRangeBar(
-            icon: Icons.flashlight_on_rounded,
-            iconScale: 1.35,
-            value: sliderValue,
-            trackColor: context.shellColors.brightnessTrack,
-            onChanged: controller.setLevel,
-            onChangeEnd: controller.commitLevel,
+          child: ShadeDialogBead(
+            child: LiquidRangeBar(
+              icon: Icons.flashlight_on_rounded,
+              iconScale: 1.35,
+              value: sliderValue,
+              trackColor: context.shellColors.brightnessTrack,
+              onChanged: controller.setLevel,
+              onChangeEnd: controller.commitLevel,
+            ),
           ),
         ),
       ),
