@@ -3,7 +3,10 @@ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart' show Motion, springTo;
 import 'package:denial_flutter_sdk/rendering.dart';
+import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:flutter/widgets.dart';
+
+import 'mobile_app_switch_motion.dart';
 
 /// The app in front, filling the screen at rest. Whenever the apps move,
 /// the app deck draws them instead and this stage stays laid out but
@@ -11,13 +14,20 @@ import 'package:flutter/widgets.dart';
 ///
 /// A window opened over apps, such as a dialog, draws over them: [behind]
 /// holds them, the farthest first.
-class MobilePrimaryWindowStage extends StatelessWidget {
+///
+/// Direct app-to-app switches (one app opening another, or waking an already
+/// running app in the background) run a short depth handoff here so they do
+/// not hard-cut. Transitions already driven by home's flight layer or the app
+/// deck leave this stage untouched.
+class MobilePrimaryWindowStage extends StatefulWidget {
   const MobilePrimaryWindowStage({
     super.key,
     required this.currentWindow,
     this.behind = const <DenialWindow>[],
     required this.opacity,
     this.resizeApps = false,
+    this.lookupWindow,
+    this.animateInitial = false,
   });
 
   final DenialWindow currentWindow;
@@ -29,33 +39,241 @@ class MobilePrimaryWindowStage extends StatelessWidget {
   /// stretched to cover the keys.
   final bool resizeApps;
 
+  /// Resolves the live snapshot of a window by `objectId`, or `null` once the
+  /// window has closed and its last frame has been released.
+  final DenialWindow? Function(int objectId)? lookupWindow;
+
+  /// Animates the first window into place when it appeared directly (for
+  /// example from a notification on Home) without a home-icon flight or deck
+  /// transition already owning it.
+  final bool animateInitial;
+
+  @override
+  State<MobilePrimaryWindowStage> createState() =>
+      _MobilePrimaryWindowStageState();
+}
+
+class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _switchProgress = AnimationController(
+    vsync: this,
+    value: 1.0,
+  )..addStatusListener(_onSwitchStatus);
+
+  bool _initialized = false;
+  DenialWindow? _outgoing;
+  MobileAppSwitchStyle _style = MobileAppSwitchStyle.none;
+
+  void _onSwitchStatus(AnimationStatus status) {
+    if ((status == AnimationStatus.completed ||
+            status == AnimationStatus.dismissed) &&
+        _switchProgress.value >= 1.0 &&
+        (_outgoing != null || _style != MobileAppSwitchStyle.none)) {
+      setState(() {
+        _outgoing = null;
+        _style = MobileAppSwitchStyle.none;
+      });
+    }
+  }
+
+  void _startTransition({
+    required DenialWindow? outgoing,
+    required MobileAppSwitchStyle style,
+  }) {
+    _outgoing = outgoing;
+    _style = style;
+    _switchProgress
+      ..stop(canceled: true)
+      ..value = 0.0;
+    springTo(
+      _switchProgress,
+      1.0,
+      spring: Motion.gentle,
+      telemetryLabel: 'mobile_app_switch',
+    );
+  }
+
+  void _clearTransition() {
+    if (_outgoing != null ||
+        _style != MobileAppSwitchStyle.none ||
+        _switchProgress.value != 1.0 ||
+        _switchProgress.isAnimating) {
+      _switchProgress
+        ..stop(canceled: true)
+        ..value = 1.0;
+      _outgoing = null;
+      _style = MobileAppSwitchStyle.none;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_initialized) {
+      _initialized = true;
+      if (widget.animateInitial &&
+          widget.opacity > 0.0 &&
+          !MediaQuery.disableAnimationsOf(context)) {
+        _startTransition(outgoing: null, style: MobileAppSwitchStyle.enter);
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(MobilePrimaryWindowStage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.opacity <= 0.0) {
+      _clearTransition();
+      return;
+    }
+    if (oldWidget.currentWindow.objectId != widget.currentWindow.objectId) {
+      final isTransientToggle =
+          widget.behind.any(
+            (app) => app.objectId == oldWidget.currentWindow.objectId,
+          ) ||
+          oldWidget.behind.any(
+            (app) => app.objectId == widget.currentWindow.objectId,
+          );
+      final liveOutgoing = widget.lookupWindow != null
+          ? widget.lookupWindow!(oldWidget.currentWindow.objectId)
+          : oldWidget.currentWindow;
+      final style = selectMobileAppSwitchStyle(
+        wasVisible: oldWidget.opacity > 0.0,
+        isVisible: widget.opacity > 0.0,
+        animationsDisabled: MediaQuery.disableAnimationsOf(context),
+        isTransientToggle: isTransientToggle,
+        outgoingStillOpen: liveOutgoing != null,
+      );
+      if (style == MobileAppSwitchStyle.none) {
+        _clearTransition();
+        return;
+      }
+      _startTransition(
+        outgoing: style == MobileAppSwitchStyle.handoff ? liveOutgoing : null,
+        style: style,
+      );
+    } else if (_outgoing != null && widget.lookupWindow != null) {
+      _outgoing = widget.lookupWindow!(_outgoing!.objectId);
+    }
+  }
+
+  @override
+  void dispose() {
+    _switchProgress
+      ..removeStatusListener(_onSwitchStatus)
+      ..dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final window = currentWindow;
+    final window = widget.currentWindow;
+    final windowRadius = context.shellTheme.windowRadius;
     // The parent chain stays stable whether the deck or the stage shows the
-    // app: rebuilding it would recreate a transparent app's glass.
+    // app, and across app-switch transitions: rebuilding it would recreate a
+    // transparent app's glass.
     return Opacity(
-      opacity: opacity,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          for (final app in behind)
-            WindowContentRect(
-              contentPadding: const EdgeInsets.only(
-                top: ReferenceShellMetrics.statusBarHeight,
+      opacity: widget.opacity,
+      child: AnimatedBuilder(
+        animation: _switchProgress,
+        builder: (context, _) {
+          final frame = sampleMobileAppSwitch(
+            _style,
+            _switchProgress.value,
+            windowRadius: windowRadius,
+          );
+          final outgoing = _outgoing;
+          final liveOutgoing = outgoing == null
+              ? null
+              : widget.lookupWindow != null
+              ? widget.lookupWindow!(outgoing.objectId)
+              : outgoing;
+          final outRadius = frame.outgoingRadius > 0.05
+              ? BorderRadius.circular(frame.outgoingRadius)
+              : BorderRadius.zero;
+          final inTransform =
+              (frame.incomingScale == 1.0 && frame.incomingOffsetY == 0.0)
+              ? Matrix4.identity()
+              : (Matrix4.diagonal3Values(
+                  frame.incomingScale,
+                  frame.incomingScale,
+                  1.0,
+                )..setTranslationRaw(0.0, frame.incomingOffsetY, 0.0));
+          final inRadius = frame.incomingRadius > 0.05
+              ? BorderRadius.circular(frame.incomingRadius)
+              : BorderRadius.zero;
+
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              if (liveOutgoing != null && frame.outgoingOpacity > 0.001)
+                IgnorePointer(
+                  child: Opacity(
+                    opacity: frame.outgoingOpacity,
+                    child: Transform(
+                      alignment: Alignment.center,
+                      transform: Matrix4.diagonal3Values(
+                        frame.outgoingScale,
+                        frame.outgoingScale,
+                        1.0,
+                      ),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          WindowContentRect(
+                            key: ValueKey<int>(liveOutgoing.objectId),
+                            contentPadding: const EdgeInsets.only(
+                              top: ReferenceShellMetrics.statusBarHeight,
+                            ),
+                            window: liveOutgoing,
+                            borderRadius: outRadius,
+                            fitWidth:
+                                widget.resizeApps && liveOutgoing.keyboardInset,
+                          ),
+                          if (frame.outgoingDimAlpha > 0.0)
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Color.fromRGBO(
+                                  0,
+                                  0,
+                                  0,
+                                  frame.outgoingDimAlpha,
+                                ),
+                                borderRadius: outRadius,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              for (final app in widget.behind)
+                WindowContentRect(
+                  contentPadding: const EdgeInsets.only(
+                    top: ReferenceShellMetrics.statusBarHeight,
+                  ),
+                  key: ValueKey<int>(app.objectId),
+                  window: app,
+                  fitWidth: widget.resizeApps && app.keyboardInset,
+                ),
+              Opacity(
+                opacity: frame.incomingOpacity,
+                child: Transform(
+                  alignment: Alignment.center,
+                  transform: inTransform,
+                  child: _KeyboardResizeMotion(
+                    key: ValueKey<int>(window.objectId),
+                    window: window,
+                    borderRadius: inRadius,
+                    fitWidth: widget.resizeApps && window.keyboardInset,
+                    // Glass would hide the apps it opened over.
+                    applyBackdrop: widget.behind.isEmpty,
+                  ),
+                ),
               ),
-              key: ValueKey<int>(app.objectId),
-              window: app,
-              fitWidth: resizeApps && app.keyboardInset,
-            ),
-          _KeyboardResizeMotion(
-            key: ValueKey<int>(window.objectId),
-            window: window,
-            fitWidth: resizeApps && window.keyboardInset,
-            // Glass would hide the apps it opened over.
-            applyBackdrop: behind.isEmpty,
-          ),
-        ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -70,11 +288,13 @@ class _KeyboardResizeMotion extends StatefulWidget {
     required this.window,
     required this.fitWidth,
     required this.applyBackdrop,
+    this.borderRadius = BorderRadius.zero,
   });
 
   final DenialWindow window;
   final bool fitWidth;
   final bool applyBackdrop;
+  final BorderRadius borderRadius;
 
   @override
   State<_KeyboardResizeMotion> createState() => _KeyboardResizeMotionState();
@@ -131,6 +351,7 @@ class _KeyboardResizeMotionState extends State<_KeyboardResizeMotion>
           top: ReferenceShellMetrics.statusBarHeight,
         ),
         window: widget.window,
+        borderRadius: widget.borderRadius,
         fitWidth: widget.fitWidth,
         heightPerWidth: widget.fitWidth && _aspect.value > 0.0
             ? _aspect.value

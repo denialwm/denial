@@ -22,17 +22,31 @@ import '../../state/phone_desk.dart';
 
 /// The app (or mobile split group) in front at rest. While the deck presents,
 /// it draws the cards instead.
-class MobilePrimaryWindowLayer extends ConsumerWidget {
+class MobilePrimaryWindowLayer extends ConsumerStatefulWidget {
   const MobilePrimaryWindowLayer({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<MobilePrimaryWindowLayer> createState() =>
+      _MobilePrimaryWindowLayerState();
+}
+
+class _MobilePrimaryWindowLayerState
+    extends ConsumerState<MobilePrimaryWindowLayer> {
+  bool _mountedOnce = false;
+  bool _suppressNextMountAnimation = false;
+
+  DenialWindow? _lookupWindow(int objectId) =>
+      ref.read(referenceShellProvider).openAppWindowsByObjectId[objectId];
+
+  @override
+  Widget build(BuildContext context) {
     final visual = ref.watch(
       referenceShellProvider.select(
         (state) => _PrimaryWindowVisual(
           window: state.primaryWindow,
           behind: state.windowsBehindPrimary,
           homeActive: state.homeTransitionActive,
+          launchActive: state.launchTransitionActive,
           splitGroupId: state.activeSplitGroupId,
           splitWindows: state.activeSplitWindows,
           splitDividers: state.activeSplitDividers,
@@ -42,9 +56,8 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
         ),
       ),
     );
-    final window = visual.window;
-    if (window == null) return const SizedBox.shrink();
     final deck = ref.read(referenceShellProvider.notifier).deck;
+    final window = visual.window;
     final topInset = ref.watch(mobilePresentationTopInsetProvider);
     final resizeApps = ref.watch(
       shellSettingsProvider.select((settings) => settings.osk.resizeApps),
@@ -57,7 +70,18 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
     return ValueListenableBuilder<bool>(
       valueListenable: deck.presenting,
       builder: (context, presenting, _) {
+        final shellDriven =
+            visual.launchActive || visual.homeActive || presenting || inSplit;
+        if (window == null) {
+          _suppressNextMountAnimation = shellDriven;
+          _mountedOnce = true;
+          return const SizedBox.shrink();
+        }
         final hidden = presenting || visual.homeActive;
+        final animateInitial =
+            _mountedOnce && !_suppressNextMountAnimation && !hidden && !inSplit;
+        _suppressNextMountAnimation = shellDriven;
+        _mountedOnce = true;
         // An in-bundle app's widget tree can live in one place at a time.
         if (hidden &&
             (window.isLocalFlutter ||
@@ -91,6 +115,8 @@ class MobilePrimaryWindowLayer extends ConsumerWidget {
                     behind: visual.behind,
                     opacity: hidden ? 0.0 : 1.0,
                     resizeApps: resizeApps,
+                    lookupWindow: _lookupWindow,
+                    animateInitial: animateInitial,
                   ),
           ),
         );
@@ -177,6 +203,7 @@ class _PrimaryWindowVisual {
     required this.window,
     required this.behind,
     required this.homeActive,
+    required this.launchActive,
     required this.splitGroupId,
     required this.splitWindows,
     required this.splitDividers,
@@ -188,6 +215,7 @@ class _PrimaryWindowVisual {
   final DenialWindow? window;
   final List<DenialWindow> behind;
   final bool homeActive;
+  final bool launchActive;
   final int splitGroupId;
   final List<DenialWindow> splitWindows;
   final List<DenialSplitDivider> splitDividers;
@@ -201,6 +229,7 @@ class _PrimaryWindowVisual {
       other is _PrimaryWindowVisual &&
           other.window == window &&
           other.homeActive == homeActive &&
+          other.launchActive == launchActive &&
           other.splitGroupId == splitGroupId &&
           other.splitFullscreen == splitFullscreen &&
           other.focusedRootObjectId == focusedRootObjectId &&
@@ -213,6 +242,7 @@ class _PrimaryWindowVisual {
   int get hashCode => Object.hash(
     window,
     homeActive,
+    launchActive,
     splitGroupId,
     splitFullscreen,
     focusedRootObjectId,
