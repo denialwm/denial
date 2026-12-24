@@ -152,7 +152,7 @@ pub(super) fn synchronize_system_control_events(
         return Ok(());
     }
     if events.secure_session_locked() {
-        let ringing = events.phone_call_ringing();
+        let rings = events.ringing();
         for request in runtime.drain_audio_requests() {
             match request {
                 system_controls::AudioRequest::ReadCallVolume
@@ -161,8 +161,10 @@ pub(super) fn synchronize_system_control_events(
                         controls.handle_audio_request(request);
                     }
                 }
-                system_controls::AudioRequest::SetRingVolume(percent) if ringing => {
-                    apply_ring_volume_request(events, percent);
+                system_controls::AudioRequest::SetRingVolume { ringing, percent }
+                    if rings == Some(ringing) =>
+                {
+                    apply_ring_volume_request(events, ringing, percent);
                 }
                 _ => {}
             }
@@ -193,8 +195,8 @@ pub(super) fn synchronize_system_control_events(
     } else {
         for request in runtime.drain_audio_requests() {
             match request {
-                system_controls::AudioRequest::SetRingVolume(percent) => {
-                    apply_ring_volume_request(events, percent);
+                system_controls::AudioRequest::SetRingVolume { ringing, percent } => {
+                    apply_ring_volume_request(events, ringing, percent);
                 }
                 other => {
                     if let Some(controls) = events.system_controls.as_ref() {
@@ -230,7 +232,7 @@ pub(super) fn synchronize_system_control_events(
                             | system_controls::AudioRequest::SetCallVolume(_)
                             | system_controls::AudioRequest::ReadCallVolume
                             | system_controls::AudioRequest::SetAnyCallVolume(_)
-                            | system_controls::AudioRequest::SetRingVolume(_)
+                            | system_controls::AudioRequest::SetRingVolume { .. }
                             | system_controls::AudioRequest::SetStreamLevel { .. }
                             | system_controls::AudioRequest::SetDevice { .. } => None,
                         };
@@ -280,8 +282,9 @@ pub(super) fn synchronize_system_control_events(
             }
         }
     }
-    while let Some((previous, percent)) = events.pending_ring_volume_events.pop_front() {
+    while let Some((ringing, previous, percent)) = events.pending_ring_volume_events.pop_front() {
         runtime.send_system_control_event(&system_controls::SystemControlEvent::RingVolume {
+            ringing,
             previous,
             percent,
         })?;
@@ -290,7 +293,6 @@ pub(super) fn synchronize_system_control_events(
         return Ok(());
     };
     let mut audio_activity = None;
-    let ringing = events.phone_call_ringing();
     if controls.take_event_signal() {
         while let Some(mut event) = controls.try_event() {
             if let system_controls::SystemControlEvent::AudioActivity(activity) = &mut event {
@@ -312,18 +314,6 @@ pub(super) fn synchronize_system_control_events(
                 wayland.name_stream_apps(streams);
             }
             resolve_system_control_waits(&mut events.control.system_waits, &event);
-            if ringing
-                && matches!(
-                    event,
-                    system_controls::SystemControlEvent::AudioLevel {
-                        from_key: false,
-                        request_serial: 0,
-                        ..
-                    }
-                )
-            {
-                continue;
-            }
             runtime.send_system_control_event(&event)?;
         }
     }
@@ -333,19 +323,23 @@ pub(super) fn synchronize_system_control_events(
     Ok(())
 }
 
-fn apply_ring_volume_request(events: &mut RuntimeState, percent: u8) {
+fn apply_ring_volume_request(
+    events: &mut RuntimeState,
+    ringing: system_controls::Ringing,
+    percent: u8,
+) {
     let Some(frontend) = events.wayland.as_mut() else {
         return;
     };
     match frontend
         .settings
-        .set_ring_volume(f64::from(percent.min(100)) / 100.0)
+        .set_ringing_volume(ringing, f64::from(percent.min(100)) / 100.0)
     {
         Ok(_) => {
             events.ring_settings_sync_pending = true;
         }
         Err(error) => {
-            warn!(%error, "could not set ring volume");
+            warn!(%error, "could not set the volume of what rings");
         }
     }
 }

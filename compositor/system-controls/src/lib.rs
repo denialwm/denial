@@ -93,6 +93,13 @@ pub struct AudioInputState {
     pub streams: Vec<AudioStreamState>,
 }
 
+/// What rings, each at a volume of its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ringing {
+    Call,
+    Alarm,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SystemControlEvent {
     AudioLevel {
@@ -113,6 +120,7 @@ pub enum SystemControlEvent {
         maximum: u32,
     },
     RingVolume {
+        ringing: Ringing,
         previous: u8,
         percent: u8,
     },
@@ -141,7 +149,10 @@ pub enum AudioRequest {
     SetCallVolume(u32),
     ReadCallVolume,
     SetAnyCallVolume(u32),
-    SetRingVolume(u8),
+    SetRingVolume {
+        ringing: Ringing,
+        percent: u8,
+    },
     RequestStreams,
     SetStreamLevel { stream_id: u32, level: f64 },
     RequestDevices,
@@ -267,12 +278,19 @@ pub fn decode_audio_request(packet: &[u8]) -> Result<AudioRequest, AudioRequestD
         [11, percent] => Ok(AudioRequest::Change(AudioChange::InputLevel {
             percent: (*percent).min(100),
         })),
-        [12, percent] => Ok(AudioRequest::SetRingVolume((*percent).min(100))),
+        [command @ (12 | 15), percent] => Ok(AudioRequest::SetRingVolume {
+            ringing: if *command == 12 {
+                Ringing::Call
+            } else {
+                Ringing::Alarm
+            },
+            percent: (*percent).min(100),
+        }),
         [13] => Ok(AudioRequest::ReadCallVolume),
         [14, a, b, c, d] => Ok(AudioRequest::SetAnyCallVolume(u32::from_le_bytes([
             *a, *b, *c, *d,
         ]))),
-        [command, ..] if matches!(*command, 0..=14) || packet.is_empty() => {
+        [command, ..] if matches!(*command, 0..=15) || packet.is_empty() => {
             Err(AudioRequestDecodeError::InvalidSize(packet.len()))
         }
         [command, ..] => Err(AudioRequestDecodeError::UnsupportedCommand(*command)),
@@ -813,7 +831,7 @@ impl SystemControls {
             AudioRequest::SetCallVolume(step) => AudioCommand::SetCallVolume(step),
             AudioRequest::ReadCallVolume => AudioCommand::ReadCallVolume,
             AudioRequest::SetAnyCallVolume(step) => AudioCommand::SetAnyCallVolume(step),
-            AudioRequest::SetRingVolume(_) => return true,
+            AudioRequest::SetRingVolume { .. } => return true,
             AudioRequest::RequestStreams => AudioCommand::RequestStreams,
             AudioRequest::SetStreamLevel { stream_id, level } => {
                 AudioCommand::SetStreamLevel { stream_id, level }
@@ -1010,6 +1028,8 @@ mod brightness;
 mod call_volume;
 #[path = "system_controls/flashlight.rs"]
 mod flashlight;
+#[path = "system_controls/raised_output.rs"]
+mod raised_output;
 #[path = "system_controls/session.rs"]
 mod session;
 
@@ -1081,11 +1101,24 @@ mod audio_request_tests {
         );
         assert_eq!(
             decode_audio_request(&[12, 80]),
-            Ok(AudioRequest::SetRingVolume(80))
+            Ok(AudioRequest::SetRingVolume {
+                ringing: Ringing::Call,
+                percent: 80,
+            })
         );
         assert_eq!(
             decode_audio_request(&[12, 120]),
-            Ok(AudioRequest::SetRingVolume(100))
+            Ok(AudioRequest::SetRingVolume {
+                ringing: Ringing::Call,
+                percent: 100,
+            })
+        );
+        assert_eq!(
+            decode_audio_request(&[15, 40]),
+            Ok(AudioRequest::SetRingVolume {
+                ringing: Ringing::Alarm,
+                percent: 40,
+            })
         );
         assert_eq!(
             decode_audio_request(&[13]),

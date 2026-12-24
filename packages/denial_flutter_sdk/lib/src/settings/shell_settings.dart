@@ -1669,6 +1669,11 @@ const double vibrationStrengthDefault = 1;
 const double ringVolumeMinimum = 0;
 const double ringVolumeMaximum = 1;
 const double ringVolumeDefault = 0.8;
+const double notificationVolumeDefault = 0.6;
+
+/// An alarm at 0 would wake nobody.
+const double alarmVolumeMinimum = 0.15;
+const double alarmVolumeDefault = 0.8;
 
 @immutable
 class ShellSoundSettings {
@@ -1678,6 +1683,8 @@ class ShellSoundSettings {
     this.vibration = true,
     this.vibrationStrength = vibrationStrengthDefault,
     this.ringVolume = ringVolumeDefault,
+    this.notificationVolume = notificationVolumeDefault,
+    this.alarmVolume = alarmVolumeDefault,
   });
 
   /// The on-screen keyboard's keys pulse the vibration motor.
@@ -1697,12 +1704,20 @@ class ShellSoundSettings {
   /// Incoming-call ring volume, 0 (silent) to 1 (full).
   final double ringVolume;
 
+  /// Volume of messages and notifications, 0 (silent) to 1 (full).
+  final double notificationVolume;
+
+  /// Volume of alarms and timers, [alarmVolumeMinimum] to 1 (full).
+  final double alarmVolume;
+
   ShellSoundSettings copyWith({
     bool? keyboardVibration,
     bool? swipeVibration,
     bool? vibration,
     double? vibrationStrength,
     double? ringVolume,
+    double? notificationVolume,
+    double? alarmVolume,
   }) {
     return ShellSoundSettings(
       keyboardVibration: keyboardVibration ?? this.keyboardVibration,
@@ -1710,6 +1725,8 @@ class ShellSoundSettings {
       vibration: vibration ?? this.vibration,
       vibrationStrength: vibrationStrength ?? this.vibrationStrength,
       ringVolume: ringVolume ?? this.ringVolume,
+      notificationVolume: notificationVolume ?? this.notificationVolume,
+      alarmVolume: alarmVolume ?? this.alarmVolume,
     );
   }
 
@@ -1719,6 +1736,8 @@ class ShellSoundSettings {
     'vibration': vibration,
     'vibrationStrength': vibrationStrength,
     'ringVolume': ringVolume,
+    'notificationVolume': notificationVolume,
+    'alarmVolume': alarmVolume,
   };
 
   factory ShellSoundSettings.fromJson(Object? value) {
@@ -1746,6 +1765,18 @@ class ShellSoundSettings {
         ringVolumeMinimum,
         ringVolumeMaximum,
       ),
+      notificationVolume: _number(
+        json['notificationVolume'],
+        defaults.notificationVolume,
+        0,
+        1,
+      ),
+      alarmVolume: _number(
+        json['alarmVolume'],
+        defaults.alarmVolume,
+        alarmVolumeMinimum,
+        1,
+      ),
     );
   }
 
@@ -1756,7 +1787,9 @@ class ShellSoundSettings {
         other.swipeVibration == swipeVibration &&
         other.vibration == vibration &&
         other.vibrationStrength == vibrationStrength &&
-        other.ringVolume == ringVolume;
+        other.ringVolume == ringVolume &&
+        other.notificationVolume == notificationVolume &&
+        other.alarmVolume == alarmVolume;
   }
 
   @override
@@ -1766,6 +1799,8 @@ class ShellSoundSettings {
     vibration,
     vibrationStrength,
     ringVolume,
+    notificationVolume,
+    alarmVolume,
   );
 }
 

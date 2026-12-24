@@ -270,6 +270,8 @@ void main() {
         'vibration': false,
         'vibrationStrength': 9,
         'ringVolume': 0.65,
+        'notificationVolume': 0.25,
+        'alarmVolume': 0,
       },
     });
 
@@ -286,6 +288,8 @@ void main() {
     expect(settings.sound.vibration, isFalse);
     expect(settings.sound.vibrationStrength, vibrationStrengthMaximum);
     expect(settings.sound.ringVolume, 0.65);
+    expect(settings.sound.notificationVolume, 0.25);
+    expect(settings.sound.alarmVolume, alarmVolumeMinimum);
     expect(ShellSettings.fromJson(settings.toJson()), settings);
   });
 

@@ -41,9 +41,11 @@ of these that plays, as a `Notification` stream at `sound.notificationVolume`:
 2. The tone in `sound.notificationTone`, unless that is `none`.
 3. On a phone, `denial:Notification`, unless the tone is `none`.
 
-Denial's own tones are code, not files: Phonewave's `denial-sounds play NAME`
-makes one and plays it, and without that program they are silent. Files play
-with PipeWire's `pw-play`.
+Phonewave's `denial-sounds` plays them at that volume, whatever the media
+volume is: when the output is lower it raises it for the sound, with whatever
+else plays silent meanwhile, and puts it back. Denial's own tones are code in
+it, not files. Without it files play with PipeWire's `pw-play`, under the media
+volume, and Denial's own tones are silent.
 
 A desktop has no default tone and plays nothing, a notification's own sound
 included, until `sound.notificationTone` names one.
@@ -60,7 +62,8 @@ What stays silent:
 
 One sound plays at a time and the next starts a second after it at the
 soonest; a notification that arrives before that shows without a sound of its
-own. A sound ends after 10 seconds. Without `pw-play` notifications are silent.
+own. A sound ends after 10 seconds. Without
+either program notifications are silent.
 
 A messaging app sets its sound on each new message, also when it replaces
 the conversation's notification, and `suppress-sound` when messages are to be

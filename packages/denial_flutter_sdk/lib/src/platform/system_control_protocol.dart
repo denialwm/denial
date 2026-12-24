@@ -57,6 +57,7 @@ abstract final class SystemControlProtocol {
     ..setUint8(0, 14)
     ..setUint32(1, step.clamp(0, 0xffffffff), Endian.little);
 
+  /// The volume of a ringing call or alarm.
   static DenialRingVolume? decodeRingVolume(ByteData? data) {
     if (data == null || data.lengthInBytes != 2) return null;
     final previous = data.getUint8(0);
@@ -67,6 +68,10 @@ abstract final class SystemControlProtocol {
 
   static ByteData setRingVolume(int percent) => ByteData(2)
     ..setUint8(0, 12)
+    ..setUint8(1, percent.clamp(0, 100));
+
+  static ByteData setAlarmVolume(int percent) => ByteData(2)
+    ..setUint8(0, 15)
     ..setUint8(1, percent.clamp(0, 100));
 
   static List<DenialAudioStream>? decodeAudioStreams(ByteData? data) =>

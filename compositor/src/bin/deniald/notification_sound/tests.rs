@@ -169,27 +169,32 @@ fn do_not_disturb_and_a_call_silence_everything() {
 }
 
 #[test]
-fn the_player_gets_a_linear_amplitude_and_the_file_as_it_is() {
-    let file = Sound::File("/tones/My tone.ogg".into());
-    let arguments = |sound: &Sound, volume| {
-        player_command(sound, volume)
+fn the_players_get_the_sound_as_it_is() {
+    let arguments = |command: Command| {
+        command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
     };
+    let path = Path::new("/tones/My tone.ogg");
+    for (sound, named) in [
+        (Sound::File(path.into()), "/tones/My tone.ogg"),
+        (Sound::Denial("Spark".into()), "Spark"),
+    ] {
+        let expected = ["play", "notification", named];
+        assert_eq!(arguments(player_command(&sound)), expected);
+    }
+    let volume = |volume| arguments(file_player_command(path, volume))[2].clone();
     assert_eq!(
-        arguments(&file, 0.6),
+        arguments(file_player_command(path, 0.6)),
         [
             "/tones/My tone.ogg",
             "--media-role=Notification",
             "--volume=0.2160"
         ]
     );
-    assert_eq!(arguments(&file, 1.0)[2], "--volume=1.0000");
-    assert_eq!(arguments(&file, 7.0)[2], "--volume=1.0000");
-    let own = Sound::Denial("Spark".into());
-    assert_eq!(player_command(&own, 1.0).get_program(), DENIAL_PLAYER);
-    assert_eq!(arguments(&own, 1.0)[..2], ["play", "Spark"]);
+    assert_eq!(volume(1.0), "--volume=1.0000");
+    assert_eq!(volume(7.0), "--volume=1.0000");
 }
 
 #[test]

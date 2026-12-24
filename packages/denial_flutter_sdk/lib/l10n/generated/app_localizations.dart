@@ -6566,6 +6566,12 @@ abstract class AppLocalizations {
   /// **'In-call volume'**
   String get callVolumeTitle;
 
+  /// Volume of alarms and timers, shown when the volume buttons adjust it.
+  ///
+  /// In en, this message translates to:
+  /// **'Alarm volume'**
+  String get alarmVolumeTitle;
+
   /// Incoming-call ringtone volume, shown when the volume buttons adjust it.
   ///
   /// In en, this message translates to:
@@ -6589,6 +6595,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Media'**
   String get quickSettingsMedia;
+
+  /// Label of the notification volume bar in the quick-settings sound dialog. It has the width of a bar: a short word.
+  ///
+  /// In en, this message translates to:
+  /// **'Alerts'**
+  String get quickSettingsNotificationVolume;
+
+  /// Label of the alarm volume bar in the quick-settings sound dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Alarm'**
+  String get quickSettingsAlarm;
 
   /// Label of the ringtone volume bar in the quick-settings sound dialog.
   ///

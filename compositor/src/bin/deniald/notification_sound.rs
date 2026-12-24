@@ -25,15 +25,18 @@ use super::notification_server::{NotificationEvent, NotificationEventKind};
 const DENIAL_PREFIX: &str = "denial:";
 /// A phone's notification tone, one of Denial's own.
 const DEFAULT_TONE: &str = "denial:Notification";
-/// Plays a file.
-const PLAYER: &str = "pw-play";
-/// Makes one of Denial's own tones and becomes the player: they are code, in
-/// Phonewave's denial-sounds. Without it they are silent.
-const DENIAL_PLAYER: &str = "denial-sounds";
+/// Phonewave's denial-sounds plays a file or one of Denial's own tones, which
+/// are code in it, at the notification volume whatever the media volume is.
+const PLAYER: &str = "denial-sounds";
+/// Plays a file where that is not installed, under the media volume. Denial's
+/// own tones are silent there.
+const FILE_PLAYER: &str = "pw-play";
 /// From the start of one sound to the start of the next at the soonest.
 const MINIMUM_GAP: Duration = Duration::from_secs(1);
 /// A longer file ends here, and so does a player that hangs.
 const LONGEST: Duration = Duration::from_secs(10);
+/// A player told to end has this long: it puts the output's volume back.
+const ENDING: Duration = Duration::from_secs(2);
 
 /// Something to play.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,13 +151,16 @@ fn played(sound: &Sound, volume: f64) -> bool {
     if matches!(sound, Sound::File(file) if !is_regular(file)) {
         return false;
     }
-    match run(&mut player_command(sound, volume), LONGEST) {
+    let mut result = run(&mut player_command(sound), LONGEST);
+    if let Sound::File(file) = sound
+        && result.as_ref().is_err_and(is_missing)
+    {
+        result = run(&mut file_player_command(file, volume), LONGEST);
+    }
+    match result {
         Ok(()) => true,
-        // Denial's own tones are optional.
-        Err(error)
-            if matches!(sound, Sound::Denial(_)) && error.kind() == io::ErrorKind::NotFound =>
-        {
-            debug!("no {DENIAL_PLAYER}: a notification is silent");
+        Err(error) if is_missing(&error) => {
+            debug!("no {PLAYER}: a notification is silent");
             false
         }
         Err(error) => {
@@ -164,32 +170,42 @@ fn played(sound: &Sound, volume: f64) -> bool {
     }
 }
 
+fn is_missing(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+}
+
 /// Never a pipe or a device, which could hold the player or make noise.
 fn is_regular(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|metadata| metadata.is_file())
 }
 
-fn player_command(sound: &Sound, volume: f64) -> Command {
+/// It reads the volume from the settings itself.
+fn player_command(sound: &Sound) -> Command {
+    let mut command = Command::new(PLAYER);
+    command.args(["play", "notification"]);
+    match sound {
+        Sound::File(file) => command.arg(file),
+        Sound::Denial(name) => command.arg(name),
+    };
+    quiet(command)
+}
+
+fn file_player_command(file: &Path, volume: f64) -> Command {
     // pw-play takes a linear amplitude; a volume as the ear and every slider
     // here have it is its cube root.
     let amplitude = volume.clamp(0.0, 1.0).powi(3);
-    let mut command = match sound {
-        Sound::File(file) => {
-            let mut command = Command::new(PLAYER);
-            command.arg(file);
-            command
-        }
-        Sound::Denial(name) => {
-            let mut command = Command::new(DENIAL_PLAYER);
-            command.args(["play", name]);
-            command
-        }
-    };
+    let mut command = Command::new(FILE_PLAYER);
     command
+        .arg(file)
         .arg("--media-role=Notification")
         .arg(format!("--volume={amplitude:.4}"))
         // pw-play reads the volume with the locale's decimal separator.
-        .env("LC_ALL", "C")
+        .env("LC_ALL", "C");
+    quiet(command)
+}
+
+fn quiet(mut command: Command) -> Command {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -206,8 +222,12 @@ fn run(command: &mut Command, longest: Duration) -> io::Result<()> {
     crate::memory_protection::drop_for_child(child.id());
     if !ended_within(&child, longest) {
         debug!("ending a notification sound that is too long");
-        // Fails only when it has just ended.
-        let _ = child.kill();
+        // SAFETY: the child is not reaped yet, so the number is its own.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        if !ended_within(&child, ENDING) {
+            // Fails only when it has just ended.
+            let _ = child.kill();
+        }
         child.wait()?;
         return Ok(());
     }

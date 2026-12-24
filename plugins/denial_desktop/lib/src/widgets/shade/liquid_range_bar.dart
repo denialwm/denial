@@ -37,6 +37,7 @@ class LiquidRangeBar extends StatefulWidget {
     this.onChangeStart,
     this.onLongPress,
     this.iconScale = 1,
+    this.least = 0,
     this.valueText,
   });
 
@@ -48,6 +49,9 @@ class LiquidRangeBar extends StatefulWidget {
   final VoidCallback? onChangeStart;
   final VoidCallback? onLongPress;
   final double iconScale;
+
+  /// The lowest level that can be set.
+  final double least;
 
   /// What a level reads as to a screen reader; a percentage without it.
   final String Function(double value)? valueText;
@@ -122,8 +126,8 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   void _dragUpdated(DragUpdateDetails details, double height) {
     _dragTravel += details.delta.dy;
     final raw = _dragStart - _dragTravel / math.max(1.0, height);
-    _motion.follow(raw, height, _reach);
-    widget.onChanged(raw.clamp(0.0, 1.0).toDouble());
+    _motion.follow(raw, height, _reach, widget.least);
+    widget.onChanged(raw.clamp(widget.least, 1.0).toDouble());
   }
 
   void _dragEnded() {
@@ -136,7 +140,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   void _tapped(TapUpDetails details, double height) {
     if (height <= 0) return;
     final value = (1 - details.localPosition.dy / height)
-        .clamp(0.0, 1.0)
+        .clamp(widget.least, 1.0)
         .toDouble();
     widget.onChangeStart?.call();
     _motion.pour(value, tug: true);
@@ -145,7 +149,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   }
 
   void _adjust(double delta) {
-    final next = (_motion.target + delta).clamp(0.0, 1.0).toDouble();
+    final next = (_motion.target + delta).clamp(widget.least, 1.0).toDouble();
     if (next == _motion.target) return;
     widget.onChangeStart?.call();
     _motion.pour(next, tug: true);
@@ -416,9 +420,9 @@ class _LiquidBarMotion extends ChangeNotifier {
     _start();
   }
 
-  void follow(double raw, double height, double reach) {
+  void follow(double raw, double height, double reach, double least) {
     _height = height;
-    final value = raw.clamp(0.0, 1.0).toDouble();
+    final value = raw.clamp(least, 1.0).toDouble();
     final dt = math.max(_frameDt, 1 / 240);
     _level.velocity = LiquidTuning.fingerVelocity(
       _level.velocity,
@@ -426,7 +430,7 @@ class _LiquidBarMotion extends ChangeNotifier {
     );
     _level.value = value;
     _level.target = value;
-    final over = raw > 1 ? raw - 1 : (raw < 0 ? raw : 0.0);
+    final over = raw > 1 ? raw - 1 : (raw < least ? raw - least : 0.0);
     final rubber = LiquidTuning.rubber(over * height, reach: reach);
     _stretch
       ..value = rubber

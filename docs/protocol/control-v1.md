@@ -293,6 +293,7 @@ from the effective document at `$XDG_RUNTIME_DIR/denial/settings.json`.
 | `sound.messageTone` | `""` | Tone of new messages, which the Messages notifier hands to deniald with each message |
 | `sound.notificationTone` | `""` | Tone of other notifications; deniald plays it |
 | `sound.notificationVolume` | `0.6` | Volume of messages and notifications, 0 to 1 |
+| `sound.alarmVolume` | `0.8` | Volume of alarms and timers, 0.15 to 1: it is never silent |
 | `sound.alarmTone` | `""` | Tone a new alarm starts with in Clock |
 
 A tone is `""` for the default one, `"none"` for silence, `"denial:NAME"` for

@@ -3517,6 +3517,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get callVolumeTitle => '通话音量';
 
   @override
+  String get alarmVolumeTitle => '闹钟音量';
+
+  @override
   String get ringVolumeTitle => '铃声音量';
 
   @override
@@ -3527,6 +3530,12 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get quickSettingsMedia => '媒体';
+
+  @override
+  String get quickSettingsNotificationVolume => '通知';
+
+  @override
+  String get quickSettingsAlarm => '闹钟';
 
   @override
   String get quickSettingsRing => '铃声';

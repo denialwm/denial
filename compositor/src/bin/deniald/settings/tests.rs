@@ -2016,14 +2016,14 @@ fn tones_survive_shell_updates_native_saves_and_a_restart() {
         .unwrap();
     manager.commit(update).unwrap();
     // The volume keys write the same section on their own.
-    manager.set_ring_volume(0.5).unwrap();
+    manager.set_ringing_volume(Ringing::Call, 0.5).unwrap();
     drop(manager);
 
     let manager = SettingsManager::load_path(temporary.settings_path()).unwrap();
     assert_eq!(manager.notification_tone(), "/tones/Bloom.wav");
     assert!((manager.notification_volume() - 0.25).abs() < 1e-6);
     assert!(manager.do_not_disturb());
-    assert!((manager.ring_volume() - 0.5).abs() < 1e-6);
+    assert!((manager.ringing_volume(Ringing::Call) - 0.5).abs() < 1e-6);
     for source in [
         serde_json::from_str::<Value>(&manager.document_json().unwrap()).unwrap(),
         runtime_copy(&temporary),
@@ -2039,12 +2039,12 @@ fn ring_volume_defaults_clamps_and_publishes_runtime_immediately() {
     let temporary = TemporaryDirectory::new("settings-ring-volume");
     let (mut manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);
     manager.enable_background_persist(Duration::from_secs(10));
-    assert!((manager.ring_volume() - 0.8).abs() < 1e-6);
+    assert!((manager.ringing_volume(Ringing::Call) - 0.8).abs() < 1e-6);
 
-    let (prev, next) = manager.set_ring_volume(0.354).unwrap();
+    let (prev, next) = manager.set_ringing_volume(Ringing::Call, 0.354).unwrap();
     assert!((prev - 0.8).abs() < 1e-6);
     assert!((next - 0.35).abs() < 1e-6);
-    assert!((manager.ring_volume() - 0.35).abs() < 1e-6);
+    assert!((manager.ringing_volume(Ringing::Call) - 0.35).abs() < 1e-6);
 
     // The runtime copy must reflect the new ring volume before the 10 s disk
     // debounce elapses so live ringtone adjustments react immediately.
@@ -2057,8 +2057,15 @@ fn ring_volume_defaults_clamps_and_publishes_runtime_immediately() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    let (_, clamped_low) = manager.set_ring_volume(-0.2).unwrap();
+    let (_, clamped_low) = manager.set_ringing_volume(Ringing::Call, -0.2).unwrap();
     assert_eq!(clamped_low, 0.0);
-    let (_, clamped_high) = manager.set_ring_volume(1.5).unwrap();
+    let (_, clamped_high) = manager.set_ringing_volume(Ringing::Call, 1.5).unwrap();
     assert_eq!(clamped_high, 1.0);
+
+    // An alarm has its own, and is never silent.
+    assert_eq!(manager.ringing_volume(Ringing::Alarm), 0.8);
+    let (_, lowest) = manager.set_ringing_volume(Ringing::Alarm, 0.0).unwrap();
+    assert_eq!(lowest, 0.15);
+    assert_eq!(manager.ringing_volume(Ringing::Alarm), 0.15);
+    assert_eq!(manager.ringing_volume(Ringing::Call), 1.0);
 }

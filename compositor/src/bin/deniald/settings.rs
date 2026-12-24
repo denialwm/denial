@@ -28,6 +28,7 @@ use denial_core::portal_protocol::{DesktopColorSchemePreference, DesktopThemeSna
 use denial_core::topology::OutputTransform;
 
 use super::atomic_file::{self, AtomicFileError};
+use super::system_controls::Ringing;
 use super::window_layout::{
     DEFAULT_SCROLLING_COLUMN_FRACTION, MIN_SCROLLING_COLUMN_FRACTION, WindowLayoutKind,
 };
@@ -38,6 +39,15 @@ pub(super) const MIN_WORKSPACE_COUNT: u8 = 2;
 pub(super) const MAX_WORKSPACE_COUNT: u8 = 9;
 pub(super) const DEFAULT_WORKSPACE_COUNT: u8 = 4;
 pub(super) const DEFAULT_CALLS_APP: &str = "org.denialwm.Calls";
+/// Where the volume of `ringing` is under `sound`, and the least it can be:
+/// an alarm at 0 would wake nobody. Phonewave's denial-sounds has the same.
+fn ringing_volume_key(ringing: Ringing) -> (&'static str, f64) {
+    match ringing {
+        Ringing::Call => ("ringVolume", 0.0),
+        Ringing::Alarm => ("alarmVolume", 0.15),
+    }
+}
+
 pub(super) const DEFAULT_CLOCK_APP: &str = "org.denialwm.Clock";
 pub(super) const DEFAULT_CAMERA_APP: &str = "org.denialwm.Camera";
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
@@ -1532,17 +1542,18 @@ impl SettingsManager {
             .unwrap_or(DEFAULT_CAMERA_APP)
     }
 
-    /// Incoming-call ring volume (`sound.ringVolume`, 0 to 1, default 0.8).
-    pub(super) fn ring_volume(&self) -> f64 {
-        const DEFAULT_RING_VOLUME: f64 = 0.8;
+    /// How loud `ringing` is, 0 to 1: `sound.ringVolume` for calls,
+    /// `sound.alarmVolume` for alarms and timers.
+    pub(super) fn ringing_volume(&self, ringing: Ringing) -> f64 {
+        const DEFAULT: f64 = 0.8;
+        let (key, least) = ringing_volume_key(ringing);
         self.document
             .get("sound")
-            .and_then(Value::as_object)
-            .and_then(|sound| sound.get("ringVolume"))
+            .and_then(|sound| sound.get(key))
             .and_then(Value::as_f64)
             .filter(|value| value.is_finite())
-            .map(|value| value.clamp(0.0, 1.0))
-            .unwrap_or(DEFAULT_RING_VOLUME)
+            .unwrap_or(DEFAULT)
+            .clamp(least, 1.0)
     }
 
     /// The sound of notifications (`sound.notificationTone`): empty for the
@@ -1577,17 +1588,22 @@ impl SettingsManager {
             .unwrap_or(false)
     }
 
-    /// Persists a new `sound.ringVolume` (0 to 1, quantized to whole percents)
+    /// Persists a new volume of `ringing` (0 to 1, quantized to whole percents)
     /// and returns `(previous, applied)`.
-    pub(super) fn set_ring_volume(&mut self, level: f64) -> Result<(f64, f64), SettingsError> {
-        let previous = self.ring_volume();
-        let applied = (level.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+    pub(super) fn set_ringing_volume(
+        &mut self,
+        ringing: Ringing,
+        level: f64,
+    ) -> Result<(f64, f64), SettingsError> {
+        let (key, least) = ringing_volume_key(ringing);
+        let previous = self.ringing_volume(ringing);
+        let applied = (level.clamp(least, 1.0) * 100.0).round() / 100.0;
         if (applied - previous).abs() < 1e-6
             && self
                 .document
                 .get("sound")
                 .and_then(Value::as_object)
-                .and_then(|sound| sound.get("ringVolume"))
+                .and_then(|sound| sound.get(key))
                 .is_some()
         {
             return Ok((previous, applied));
@@ -1598,7 +1614,7 @@ impl SettingsManager {
             document.insert("sound".to_owned(), Value::Object(Map::new()));
         }
         if let Some(sound) = document.get_mut("sound").and_then(Value::as_object_mut) {
-            sound.insert("ringVolume".to_owned(), Value::from(applied));
+            sound.insert(key.to_owned(), Value::from(applied));
         }
         let prepared = self.prepare(document, self.typed.clone())?;
         self.commit(prepared)?;

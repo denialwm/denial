@@ -147,9 +147,9 @@ pub(super) struct RuntimeState {
     pub(super) input_devices: InputDevices,
     pub(super) input_device_capabilities_changed: bool,
     pub(super) settings_external_change_pending: bool,
-    /// Pending `(previous_percent, applied_percent)` ring-volume HUD updates.
-    pub(super) pending_ring_volume_events: VecDeque<(u8, u8)>,
-    /// Native updated `sound.ringVolume`; push the new settings document to Flutter.
+    /// Pending `(what rings, previous_percent, applied_percent)` HUD updates.
+    pub(super) pending_ring_volume_events: VecDeque<(system_controls::Ringing, u8, u8)>,
+    /// Native updated `sound.ringVolume` or `sound.alarmVolume`; push the new settings document to Flutter.
     pub(super) ring_settings_sync_pending: bool,
     /// The PIN unlocked the encrypted home that was locked when Denial
     /// started: its files are read at the next Flutter event batch.
@@ -441,6 +441,24 @@ impl RuntimeState {
                 .values()
                 .any(|call| call.ringing && call.app == calls_app)
         })
+    }
+
+    /// What rings now, whose volume the volume keys change. An alarm counts
+    /// on a phone, where denial-sounds plays it at the alarm volume, and not
+    /// over a call, whose voice the keys change.
+    pub(super) fn ringing(&self) -> Option<system_controls::Ringing> {
+        if self.phone_call_ringing() {
+            return Some(system_controls::Ringing::Call);
+        }
+        let frontend = self.wayland.as_ref()?;
+        let clock_app = frontend.settings.clock_app();
+        (frontend.mobile_shell()
+            && self
+                .alarm_notifications
+                .values()
+                .any(|app| app == clock_app)
+            && !self.phone_call_under_way())
+        .then_some(system_controls::Ringing::Alarm)
     }
 
     /// Whether a call of the calls app goes on, past its ringing, on a phone.

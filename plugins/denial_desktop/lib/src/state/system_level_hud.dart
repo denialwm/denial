@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/platform.dart';
+import 'package:denial_flutter_sdk/settings.dart' show alarmVolumeMinimum;
 import 'package:denial_flutter_sdk/state.dart';
 
 final systemLevelHudVisibleDurationProvider = Provider<Duration>(
@@ -17,6 +18,7 @@ typedef SystemLevelHudSignals = ({
   Stream<DenialAudioState> audio,
   Stream<DenialCallVolume> calls,
   Stream<DenialRingVolume> ring,
+  Stream<DenialRingVolume> alarm,
   Stream<DenialBrightnessState> brightness,
 });
 
@@ -26,6 +28,7 @@ final systemLevelHudSignalsProvider = Provider<SystemLevelHudSignals>((ref) {
     audio: bridge.audioStates,
     calls: bridge.callVolumes,
     ring: bridge.ringVolumes,
+    alarm: bridge.alarmVolumes,
     brightness: bridge.brightnessStates,
   );
 });
@@ -65,7 +68,7 @@ final systemLevelHudProvider =
 
 enum SystemLevelHudKind { brightness, audio }
 
-enum SystemLevelAudioTarget { media, call, ring }
+enum SystemLevelAudioTarget { media, call, ring, alarm }
 
 @immutable
 class SystemLevelHudState {
@@ -152,20 +155,25 @@ class SystemLevelHudController extends Notifier<SystemLevelHudState?>
         );
       }),
     );
-    cancelOnDispose(
-      signals.ring.listen((ring) {
-        if (!isBuildGenerationActive(generation)) return;
-        final level = ring.level.clamp(0.0, 1.0).toDouble();
-        _show(
-          kind: SystemLevelHudKind.audio,
-          audioTarget: SystemLevelAudioTarget.ring,
-          level: level,
-          previousLevel: ring.previous.clamp(0.0, 1.0).toDouble(),
-          muted: level <= 0,
-          limitReached: level <= 0 || level >= 1,
-        );
-      }),
-    );
+    for (final (volumes, target, lowest) in [
+      (signals.ring, SystemLevelAudioTarget.ring, 0.0),
+      (signals.alarm, SystemLevelAudioTarget.alarm, alarmVolumeMinimum),
+    ]) {
+      cancelOnDispose(
+        volumes.listen((volume) {
+          if (!isBuildGenerationActive(generation)) return;
+          final level = volume.level.clamp(0.0, 1.0).toDouble();
+          _show(
+            kind: SystemLevelHudKind.audio,
+            audioTarget: target,
+            level: level,
+            previousLevel: volume.previous.clamp(0.0, 1.0).toDouble(),
+            muted: level <= 0,
+            limitReached: level <= lowest || level >= 1,
+          );
+        }),
+      );
+    }
     ref.onDispose(() {
       _hideTimer?.cancel();
       _hideTimer = null;
@@ -209,7 +217,7 @@ class SystemLevelHudController extends Notifier<SystemLevelHudState?>
     // PulseAudio republishes the sink level for stream lifecycle events.
     // Reconciliation reads establish the baseline without presenting the HUD.
     // A Pulse notification (including a profile switch or ringtone boost) must
-    // not replace the call or ring slider. The first media key after hangup
+    // not replace the call, ring or alarm slider. The first media key after hangup
     // can replace it.
     final showingNonMedia =
         state != null &&

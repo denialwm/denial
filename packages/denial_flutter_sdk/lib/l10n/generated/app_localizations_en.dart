@@ -3689,6 +3689,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get callVolumeTitle => 'In-call volume';
 
   @override
+  String get alarmVolumeTitle => 'Alarm volume';
+
+  @override
   String get ringVolumeTitle => 'Ring volume';
 
   @override
@@ -3699,6 +3702,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get quickSettingsMedia => 'Media';
+
+  @override
+  String get quickSettingsNotificationVolume => 'Alerts';
+
+  @override
+  String get quickSettingsAlarm => 'Alarm';
 
   @override
   String get quickSettingsRing => 'Ringtone';

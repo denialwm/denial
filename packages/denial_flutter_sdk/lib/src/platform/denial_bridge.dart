@@ -112,6 +112,7 @@ class DenialBridge {
       'denial/call_volume_state': _audio.handleCallVolume,
       'denial/call_volume_snapshot': _audio.handleCallVolumeSnapshot,
       'denial/ring_volume_state': _audio.handleRingVolume,
+      'denial/alarm_volume_state': _audio.handleAlarmVolume,
       'denial/audio_state': _audio.handleState,
       'denial/audio_streams_state': _audio.handleStreams,
       'denial/audio_devices_state': _audio.handleDevices,
@@ -292,6 +293,7 @@ class DenialBridge {
   Stream<DenialCallVolumeSnapshot> get callVolumeSnapshots =>
       _audio.callVolumeSnapshots;
   Stream<DenialRingVolume> get ringVolumes => _audio.ringVolumes;
+  Stream<DenialRingVolume> get alarmVolumes => _audio.alarmVolumes;
   Stream<DenialAudioState> get audioStates => _audio.audioStates;
 
   Stream<List<DenialAudioStream>> get audioStreamStates =>
@@ -974,6 +976,8 @@ class DenialBridge {
   void setAnyCallVolume(int step) => _audio.setAnyCallVolume(step);
 
   void setRingVolume(int percent) => _audio.setRingVolume(percent);
+
+  void setAlarmVolume(int percent) => _audio.setAlarmVolume(percent);
 
   void setAudioLevel(int percent, {required int requestSerial}) =>
       _audio.setAudioLevel(percent, requestSerial: requestSerial);

@@ -1,3 +1,4 @@
+use super::raised_output::RaisedOutput;
 use super::*;
 
 #[repr(C)]
@@ -1357,78 +1358,27 @@ fn apply_operation(
     ) && lock_unpoisoned(&query.state).success
 }
 
-type RingtoneStreamQuery = PulseQuery<RingtoneStreamQueryState, ProplistGetsFn>;
-
-#[derive(Default)]
-struct RingtoneStreamQueryState {
-    done: bool,
-    found: bool,
-}
-
-unsafe extern "C" fn on_ringtone_stream_list(
-    _context: *mut PaContext,
-    info: *const PaSinkInputInfoPrefix,
-    end_of_list: c_int,
-    userdata: *mut c_void,
-) {
-    if userdata.is_null() {
-        return;
-    }
-    // SAFETY: query remains live until the list operation completes.
-    let query = unsafe { &*userdata.cast::<RingtoneStreamQuery>() };
-    let mut state = lock_unpoisoned(&query.state);
-    if end_of_list != 0 {
-        state.done = true;
-    } else if !info.is_null() && !state.found {
-        // SAFETY: libpulse supplies the stable sink-input prefix for callback life.
-        let proplist = unsafe { (*info).proplist };
-        if !proplist.is_null() {
-            // SAFETY: proplist is valid for callback life.
-            let role = unsafe { (query.extra)(proplist, c"media.role".as_ptr()) };
-            if !role.is_null() {
-                // SAFETY: PulseAudio strings are NUL-terminated for callback life.
-                state.found = unsafe { CStr::from_ptr(role) } == c"ringtone";
-            }
-        }
-    }
-    let done = state.done;
-    drop(state);
-    if done {
-        // SAFETY: this is the live mainloop associated with the query.
-        unsafe { query.signal() };
-    }
-}
-
-/// Whether a `media.role=ringtone` playback stream is currently connected.
-fn has_ringtone_stream(api: &PulseApi, connection: &PulseConnection) -> bool {
-    let query = RingtoneStreamQuery::with_extra(
-        api,
-        connection,
-        api.proplist_gets,
-        RingtoneStreamQueryState::default(),
-    );
-    if !run_operation(
-        api,
-        connection,
-        &query,
-        |state| state.done,
-        |context, data| {
-            // SAFETY: run_operation holds the mainloop lock and keeps `query`
-            // live until wait_for_operation finishes or cancels the operation.
-            unsafe {
-                (api.context_get_sink_input_info_list)(context, Some(on_ringtone_stream_list), data)
-            }
-        },
-    ) {
-        return false;
-    }
-    lock_unpoisoned(&query.state).found
-}
-
 fn read_pulse_state(api: &PulseApi, connection: &PulseConnection) -> Option<(f64, bool)> {
     let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
+    let state = query_media_volume(api, connection, &sink)?;
     Some((pulse_level(api, &state.volume), state.muted))
+}
+
+/// The output `sink` with the media volume: its own, or the one it goes back
+/// to while something raised it.
+fn query_media_volume(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    sink: &CStr,
+) -> Option<PulseSinkState> {
+    let mut state = query_sink(api, connection, sink)?;
+    if let Some(raised) = RaisedOutput::of(sink) {
+        state.muted = raised.muted;
+        for (value, noted) in state.volume.values.iter_mut().zip(&raised.volume) {
+            *value = *noted;
+        }
+    }
+    Some(state)
 }
 
 fn pulse_volume(api: &PulseApi, channels: u8, level: f64) -> PaCVolume {
@@ -1459,6 +1409,11 @@ fn apply_pulse_sink_level(
 ) -> Option<f64> {
     let target = target.clamp(0.0, MAX_AUDIO_LEVEL);
     let volume = pulse_volume(api, state.channels, target);
+    if let Some(mut raised) = RaisedOutput::of(sink) {
+        raised.volume = volume.values[..usize::from(volume.channels)].to_vec();
+        raised.muted &= target <= 0.0;
+        return raised.note().is_ok().then_some(target);
+    }
     // SAFETY: see apply_operation.
     let applied = apply_operation(api, connection, |context, done, data| unsafe {
         (api.context_set_sink_volume_by_name)(context, sink.as_ptr(), &volume, done, data)
@@ -1481,13 +1436,17 @@ fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) ->
 
 fn adjust_pulse_level(api: &PulseApi, connection: &PulseConnection, delta: f64) -> Option<f64> {
     let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
+    let state = query_media_volume(api, connection, &sink)?;
     // SAFETY: state.volume is a valid pa_cvolume copied from libpulse.
     let current = f64::from(unsafe { (api.cvolume_avg)(&state.volume) }) / 65_536.0;
     apply_pulse_sink_level(api, connection, &sink, &state, current + delta)
 }
 
 fn mute_pulse_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr, muted: bool) -> bool {
+    if let Some(mut raised) = RaisedOutput::of(sink) {
+        raised.muted = muted;
+        return raised.note().is_ok();
+    }
     // SAFETY: see apply_operation.
     apply_operation(api, connection, |context, done, data| unsafe {
         (api.context_set_sink_mute_by_name)(context, sink.as_ptr(), c_int::from(muted), done, data)
@@ -1496,7 +1455,7 @@ fn mute_pulse_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr, mu
 
 fn toggle_pulse_mute(api: &PulseApi, connection: &PulseConnection) -> Option<()> {
     let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
+    let state = query_media_volume(api, connection, &sink)?;
     mute_pulse_sink(api, connection, &sink, !state.muted).then_some(())
 }
 
@@ -2086,11 +2045,7 @@ pub(super) fn run_audio_worker(
             }
         }
         if !operation_failed && state_requested {
-            let unsolicited = !adjusted && request_serial == 0 && level.is_none() && !toggle_mute;
-            if unsolicited && has_ringtone_stream(api, active) {
-                // calls-manager temporarily boosts the default output while a
-                // ringtone plays; ignore that transient sink jump for Media.
-            } else if let Some((level, muted)) = read_pulse_state(api, active) {
+            if let Some((level, muted)) = read_pulse_state(api, active) {
                 events.try_send(SystemControlEvent::AudioLevel {
                     level,
                     muted,

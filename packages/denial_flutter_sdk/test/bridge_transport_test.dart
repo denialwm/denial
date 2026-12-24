@@ -108,6 +108,10 @@ void main() {
       12,
       100,
     ]);
+    expect(SystemControlProtocol.setAlarmVolume(40).buffer.asUint8List(), [
+      15,
+      40,
+    ]);
   });
 
   test('native replies are available without a window subscription', () async {

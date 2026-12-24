@@ -668,6 +668,18 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     _update(state.copyWith(sound: state.sound.copyWith(ringVolume: clamped)));
   }
 
+  void setNotificationVolume(double value) {
+    final clamped = (value.clamp(0, 1) * 100).round() / 100.0;
+    _update(
+      state.copyWith(sound: state.sound.copyWith(notificationVolume: clamped)),
+    );
+  }
+
+  void setAlarmVolume(double value) {
+    final clamped = (value.clamp(alarmVolumeMinimum, 1) * 100).round() / 100.0;
+    _update(state.copyWith(sound: state.sound.copyWith(alarmVolume: clamped)));
+  }
+
   void setIdleLockTimeoutSeconds(int value) {
     _update(
       state.copyWith(

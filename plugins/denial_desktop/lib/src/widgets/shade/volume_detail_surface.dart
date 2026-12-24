@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/widgets.dart';
@@ -20,8 +21,8 @@ import 'quick_settings_tiles.dart';
 import 'shade_reference_geometry.dart';
 
 /// The sound dialog, opened by a long press on the shade's volume bar:
-/// Call (on devices with call audio), Ringtone, and Media volume side by side,
-/// plus a shortcut to the Sound settings page.
+/// Call (on devices with call audio), Ringtone, Notification, Alarm and Media
+/// volume side by side, plus a shortcut to the Sound settings page.
 class VolumeDetailSurface extends ConsumerWidget {
   const VolumeDetailSurface({required this.onClose, super.key});
 
@@ -140,8 +141,14 @@ class _VolumeControlsState extends ConsumerState<_VolumeControls> {
         (state) => (volume: state.volume, muted: state.muted),
       ),
     );
-    final ringVolume = ref.watch(
-      shellSettingsProvider.select((settings) => settings.sound.ringVolume),
+    final (ringVolume, notificationVolume, alarmVolume) = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => (
+          settings.sound.ringVolume,
+          settings.sound.notificationVolume,
+          settings.sound.alarmVolume,
+        ),
+      ),
     );
     final quickController = ref.read(quickSettingsProvider.notifier);
     final settingsController = ref.read(shellSettingsProvider.notifier);
@@ -149,9 +156,9 @@ class _VolumeControlsState extends ConsumerState<_VolumeControls> {
     final track = context.shellColors.volumeTrack;
     final call = _callVolume;
 
-    final bars = <Widget>[
+    final bars = <({String label, Widget bar})>[
       if (call != null && call.available && call.maximum > 0)
-        _LabeledVolumeBar(
+        (
           label: l10n.quickSettingsCall,
           bar: LiquidRangeBar(
             iconScale: iconScale,
@@ -163,20 +170,45 @@ class _VolumeControlsState extends ConsumerState<_VolumeControls> {
             onChangeEnd: (value) => _commitCallVolume(call, value),
           ),
         ),
-      _LabeledVolumeBar(
+      (
         label: l10n.quickSettingsRing,
         bar: LiquidRangeBar(
           iconScale: iconScale,
           icon: ringVolume <= 0.005
-              ? Icons.notifications_off_rounded
-              : Icons.notifications_active_rounded,
+              ? Icons.phone_disabled_rounded
+              : Icons.ring_volume_rounded,
           value: ringVolume,
           trackColor: track,
           onChanged: settingsController.setRingVolume,
           onChangeEnd: settingsController.setRingVolume,
         ),
       ),
-      _LabeledVolumeBar(
+      (
+        label: l10n.quickSettingsNotificationVolume,
+        bar: LiquidRangeBar(
+          iconScale: iconScale,
+          icon: notificationVolume <= 0.005
+              ? Icons.notifications_off_rounded
+              : Icons.notifications_rounded,
+          value: notificationVolume,
+          trackColor: track,
+          onChanged: settingsController.setNotificationVolume,
+          onChangeEnd: settingsController.setNotificationVolume,
+        ),
+      ),
+      (
+        label: l10n.quickSettingsAlarm,
+        bar: LiquidRangeBar(
+          iconScale: iconScale,
+          icon: Icons.alarm_rounded,
+          value: alarmVolume,
+          least: alarmVolumeMinimum,
+          trackColor: track,
+          onChanged: settingsController.setAlarmVolume,
+          onChangeEnd: settingsController.setAlarmVolume,
+        ),
+      ),
+      (
         label: l10n.quickSettingsMedia,
         bar: LiquidRangeBar(
           iconScale: iconScale,
@@ -207,19 +239,32 @@ class _VolumeControlsState extends ConsumerState<_VolumeControls> {
         ),
         SizedBox(height: grid.gutter),
         Expanded(
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (final bar in bars)
-                SizedBox(
-                  width: grid.pitch,
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(horizontal: grid.gutter / 2),
-                    child: bar,
-                  ),
-                ),
-            ],
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              // As wide as a tile, or what fits when there are more of them.
+              final cell = math.min(
+                grid.pitch,
+                constraints.maxWidth / bars.length,
+              );
+              final gap = grid.gutter * cell / grid.pitch;
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final bar in bars)
+                    SizedBox(
+                      width: cell,
+                      child: _LabeledVolumeBar(
+                        label: bar.label,
+                        bar: Padding(
+                          padding: EdgeInsets.symmetric(horizontal: gap / 2),
+                          child: bar.bar,
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         ),
         ShadeDialogMoreSettings(onPressed: widget.onMoreSettings),
@@ -246,7 +291,7 @@ class _LabeledVolumeBar extends StatelessWidget {
         overflow: TextOverflow.ellipsis,
         textAlign: TextAlign.center,
         style: ShellText.base.copyWith(
-          fontSize: 14,
+          fontSize: 13,
           fontWeight: FontWeight.w500,
           color: context.shellColors.textSecondary,
         ),

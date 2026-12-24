@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/localization.dart';
+import 'package:denial_flutter_sdk/settings.dart' show alarmVolumeMinimum;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/state.dart' show denialBridgeProvider;
 import 'package:denial_flutter_sdk/system_services.dart';
@@ -89,9 +90,11 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     _lastCallStep = hud.callVolumeMax == null
         ? null
         : (hud.level * hud.callVolumeMax!).round();
-    _lastRingPercent = hud.audioTarget == SystemLevelAudioTarget.ring
-        ? (hud.level * 100).round().clamp(0, 100)
-        : null;
+    _lastRingPercent = switch (hud.audioTarget) {
+      SystemLevelAudioTarget.ring ||
+      SystemLevelAudioTarget.alarm => (hud.level * 100).round().clamp(0, 100),
+      _ => null,
+    };
     _muted = hud.muted;
     _motion.reduced = liquidMotionReducedOf(context);
     _motion.muted = hud.muted;
@@ -126,6 +129,10 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     });
   }
 
+  /// How far down the level goes.
+  double get _least =>
+      _audioTarget == SystemLevelAudioTarget.alarm ? alarmVolumeMinimum : 0;
+
   double _trackHeight(Rect rest) => rest.height * 0.92;
 
   void _pointerDown(PointerDownEvent event, Rect rest) {
@@ -146,9 +153,10 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     if (event.pointer != _pointer) return;
     _dragTravel += event.delta.dy;
     final raw = _dragStartLevel - _dragTravel / _trackHeight(rest);
-    final level = raw.clamp(0.0, 1.0).toDouble();
-    _motion.follow(raw < 0 || raw > 1 ? raw : _snap(level));
-    final atLimit = raw <= 0 || raw >= 1;
+    final least = _least;
+    final level = raw.clamp(least, 1.0).toDouble();
+    _motion.follow(raw < least || raw > 1 ? raw : _snap(level), least: least);
+    final atLimit = raw <= least || raw >= 1;
     if (atLimit && !_atLimit) ref.read(hapticsServiceProvider).tick();
     _atLimit = atLimit;
     _setLevel(level, commit: false);
@@ -166,7 +174,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
       // A tap pours the level to where the finger was.
       final track = _trackHeight(rest);
       final bottom = rest.height - (rest.height - track) / 2;
-      level = ((bottom - localInRest.dy) / track).clamp(0.0, 1.0).toDouble();
+      level = ((bottom - localInRest.dy) / track).clamp(_least, 1.0).toDouble();
       _motion.pour(_snap(level));
     }
     _motion.release();
@@ -189,13 +197,18 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
           ref.read(denialBridgeProvider).setCallVolume(step);
         }
       }
-    } else if (_audioTarget == SystemLevelAudioTarget.ring) {
+    } else if (_audioTarget != SystemLevelAudioTarget.media) {
       final percent = (level * 100).round().clamp(0, 100);
       _muted = percent == 0;
       _motion.muted = _muted;
       if (_lastRingPercent != percent || commit) {
         _lastRingPercent = percent;
-        ref.read(denialBridgeProvider).setRingVolume(percent);
+        final bridge = ref.read(denialBridgeProvider);
+        if (_audioTarget == SystemLevelAudioTarget.alarm) {
+          bridge.setAlarmVolume(percent);
+        } else {
+          bridge.setRingVolume(percent);
+        }
       }
     } else if (commit) {
       ref.read(quickSettingsProvider.notifier).commitDashboardVolume(level);
@@ -205,7 +218,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
   }
 
   void _step(double delta) {
-    final level = (_motion.levelTarget + delta).clamp(0.0, 1.0).toDouble();
+    final level = (_motion.levelTarget + delta).clamp(_least, 1.0).toDouble();
     _motion.pour(level);
     _setLevel(level, commit: true);
     _armHide();
@@ -288,6 +301,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
                   context.l10n.outputVolumeSemantics,
                 SystemLevelAudioTarget.call => context.l10n.callVolumeTitle,
                 SystemLevelAudioTarget.ring => context.l10n.ringVolumeTitle,
+                SystemLevelAudioTarget.alarm => context.l10n.alarmVolumeTitle,
               },
               value: context.l10n.percentCompact(_muted ? 0 : percent),
               increasedValue: context.l10n.percentCompact(
@@ -546,8 +560,8 @@ class _VolumeMotion extends ChangeNotifier {
 
   /// The finger sets the level itself; past either end the capsule is
   /// pulled like rubber instead.
-  void follow(double raw) {
-    final level = raw.clamp(0.0, 1.0).toDouble();
+  void follow(double raw, {double least = 0}) {
+    final level = raw.clamp(least, 1.0).toDouble();
     final dt = math.max(_frameDt, 1 / 240);
     final velocity = (level - _level.value) / dt;
     // Smooth the finger's speed so the surface leans with it, not with
@@ -555,7 +569,7 @@ class _VolumeMotion extends ChangeNotifier {
     _level.velocity = LiquidTuning.fingerVelocity(_level.velocity, velocity);
     _level.value = level;
     _level.target = level;
-    final over = raw > 1 ? raw - 1 : (raw < 0 ? raw : 0.0);
+    final over = raw > 1 ? raw - 1 : (raw < least ? raw - least : 0.0);
     final pull = over * height;
     final rubber = LiquidTuning.rubber(pull);
     _stretch
@@ -913,6 +927,8 @@ class _VolumeCapsulePainter extends CustomPainter {
           : baseInk.withValues(alpha: baseInk.a * contents);
       if (audioTarget == SystemLevelAudioTarget.ring) {
         _paintBell(canvas, iconCentre, size.width * 0.42, ink, mute);
+      } else if (audioTarget == SystemLevelAudioTarget.alarm) {
+        _paintAlarmClock(canvas, iconCentre, size.width * 0.42, ink);
       } else {
         _paintSpeaker(canvas, iconCentre, size.width * 0.42, ink, level, mute);
       }
@@ -1055,6 +1071,35 @@ class _VolumeCapsulePainter extends CustomPainter {
         _filledRoundedSegmentPath(from, Offset.lerp(from, to, mute)!, 2),
         fillPaint,
       );
+    }
+    canvas.restore();
+  }
+
+  void _paintAlarmClock(Canvas canvas, Offset centre, double size, Color ink) {
+    final unit = size / 24;
+    canvas.save();
+    canvas.translate(centre.dx - 12 * unit, centre.dy - 12 * unit);
+    canvas.scale(unit);
+    final paint = Paint()
+      ..color = ink
+      ..style = PaintingStyle.fill;
+    const face = Offset(12, 13);
+    canvas.drawPath(
+      Path()
+        ..fillType = PathFillType.evenOdd
+        ..addOval(Rect.fromCircle(center: face, radius: 8.6))
+        ..addOval(Rect.fromCircle(center: face, radius: 6.6)),
+      paint,
+    );
+    // The two bells, then the hands, which must not cross: the ink can be
+    // translucent.
+    for (final (from, to) in const [
+      (Offset(3, 5.6), Offset(6.4, 2.8)),
+      (Offset(21, 5.6), Offset(17.6, 2.8)),
+      (Offset(12, 8.6), Offset(12, 13.2)),
+      (Offset(13.7, 14.3), Offset(15.4, 15.5)),
+    ]) {
+      canvas.drawPath(_filledRoundedSegmentPath(from, to, 2), paint);
     }
     canvas.restore();
   }
