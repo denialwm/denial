@@ -179,7 +179,7 @@ class ShadeStatusBar extends ConsumerStatefulWidget {
 
 class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
   double _screenHeight = 0;
-  double _closedHitHeight = 0;
+  double _coveredHeight = 0;
   bool _covered = false;
   bool _shadeActive = false;
 
@@ -195,7 +195,7 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
   bool _isCovered() {
     final progress = widget.shadeProgress?.value ?? 0;
     return widget.underSheet
-        ? _closedHitHeight > 0 && progress * _screenHeight >= _closedHitHeight
+        ? _coveredHeight > 0 && progress * _screenHeight >= _coveredHeight
         : progress > 0;
   }
 
@@ -239,7 +239,7 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
     final geometry = _StatusGeometry.of(context);
     final screenSize = MediaQuery.sizeOf(context);
     _screenHeight = screenSize.height;
-    _closedHitHeight = geometry.closedHitHeight;
+    _coveredHeight = geometry.collapsedTop + _StatusGeometry.collapsedHeight;
     _covered = _isCovered();
     _shadeActive = _isShadeActive();
     final hidden = ref.watch(

@@ -7681,6 +7681,10 @@ struct PassRecorder<'a> {
     /// Shapes from this one on are not drawn: a backdrop sample's redraw
     /// stops below the surface that asked (`SampleJob`).
     shapes_end: Option<u32>,
+    /// Optional target-space clip box for sub-rect passes without fresh frosts
+    /// (such as backdrop samples and partial damage redraws), skipping steps
+    /// and direct records completely outside the pass's render area.
+    cull_area: Option<[i32; 4]>,
     #[cfg(test)]
     draw_calls: u32,
     #[cfg(test)]
@@ -7762,6 +7766,7 @@ impl<'a> PassRecorder<'a> {
             current_scissor: vk::Rect2D::default(),
             skip_shapes_before: None,
             shapes_end: None,
+            cull_area: None,
             #[cfg(test)]
             draw_calls: 0,
             #[cfg(test)]
@@ -8957,6 +8962,7 @@ impl<'a> PassRecorder<'a> {
     }
 
     unsafe fn draw_shapes_step(&mut self, first: u32, count: u32) -> Result<()> {
+        let cull = self.cull_area;
         // SAFETY: upheld by caller.
         unsafe {
             self.draw_direct_runs(
@@ -8964,7 +8970,10 @@ impl<'a> PassRecorder<'a> {
                 count,
                 |this, idx| {
                     let s = &this.scene.shapes[idx as usize];
-                    if this.shape_skipped(idx) || s.quad == [0.0; 4] {
+                    if this.shape_skipped(idx)
+                        || s.quad == [0.0; 4]
+                        || cull.is_some_and(|r| !this.quad_overlaps_padded(s.quad, r))
+                    {
                         None
                     } else {
                         Some(this.shape_program(s))
@@ -8985,6 +8994,7 @@ impl<'a> PassRecorder<'a> {
         if count == 0 {
             return Ok(());
         }
+        let cull = self.cull_area;
         // SAFETY: upheld by caller.
         unsafe {
             self.draw_direct_runs(
@@ -8992,7 +9002,9 @@ impl<'a> PassRecorder<'a> {
                 count,
                 |this, idx| {
                     let tq = &this.scene.tex_quads[idx as usize];
-                    if tq.quad == [0.0; 4] {
+                    if tq.quad == [0.0; 4]
+                        || cull.is_some_and(|r| !this.quad_overlaps_padded(tq.quad, r))
+                    {
                         None
                     } else {
                         Some(this.tex_program(tq))
@@ -9016,6 +9028,7 @@ impl<'a> PassRecorder<'a> {
         if count == 0 {
             return Ok(());
         }
+        let cull = self.cull_area;
         // SAFETY: upheld by caller.
         unsafe {
             self.draw_direct_runs(
@@ -9023,7 +9036,9 @@ impl<'a> PassRecorder<'a> {
                 count,
                 |this, idx| {
                     let tq = &this.scene.tex_quads[idx as usize];
-                    if tq.quad == [0.0; 4] {
+                    if tq.quad == [0.0; 4]
+                        || cull.is_some_and(|r| !this.quad_overlaps_padded(tq.quad, r))
+                    {
                         None
                     } else {
                         Some(this.tex_program_bindless(tq))
@@ -9421,11 +9436,16 @@ impl<'a> PassRecorder<'a> {
         self.bound_layout = vk::PipelineLayout::null();
         self.invalidate_descriptors();
         self.skip_shapes_before = None;
+        let full_target = area.offset.x == 0
+            && area.offset.y == 0
+            && area.extent.width == self.size.0
+            && area.extent.height == self.size.1;
+        let area_rect = self.target_rect(area);
+        self.cull_area = (!frosts && !full_target).then_some(area_rect);
 
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
-        let area_rect = self.target_rect(area);
         let first_overwrites = !preserve_existing && self.first_overwrites(steps, area_rect);
         let clear_fold =
             if !preserve_existing && self.from == 0 && self.from_step == 0 && !first_overwrites {
@@ -9589,6 +9609,11 @@ impl<'a> PassRecorder<'a> {
                                 && self.frosts
                                 && !scratch.frost_done[step_index]
                     )
+                {
+                    continue;
+                }
+                if let Some(cull) = self.cull_area
+                    && !self.step_overlaps(step, cull)
                 {
                     continue;
                 }

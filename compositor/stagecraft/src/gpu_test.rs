@@ -4022,6 +4022,7 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
                     below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
                     dim: meta.map(|f| f.dim).unwrap_or_default(),
                     glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
+                    chained_key: meta.and_then(|f| f.chained_key),
                     made: m.made,
                     stale: false,
                     idle_frames: 0,
@@ -5216,6 +5217,7 @@ fn superset_frost_reuses_under_outside_tracked_damage_and_invalidates_on_overlap
                     below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
                     dim: meta.map(|f| f.dim).unwrap_or_default(),
                     glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
+                    chained_key: meta.and_then(|f| f.chained_key),
                     made: m.made,
                     stale: false,
                     idle_frames: 0,
@@ -9443,4 +9445,342 @@ fn thick_bevel_rounded_glass_corner_has_no_diagonal_crease_or_center_pinch() {
             "center-line seam on narrow square bar at x={x}: {above:?} -> {below:?} (jump {jump})"
         );
     }
+}
+
+/// Folding a matching translucent AA filled RRect (such as a tile or slider
+/// track) directly into a thick-bevel `MODE_GLASS`'s `overlay` must match
+/// drawing the glass and translucent RRect separately within 1 LSB everywhere,
+/// including across the bevel and 1px rounded edge.
+#[test]
+#[ignore = "needs a GPU"]
+fn full_glass_rrect_overlay_fold_matches_unfolded_draw() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 3 + y * 2) % 256) as u8,
+            ((y * 4 + 40) % 256) as u8,
+            ((x * 2 + 120) % 256) as u8,
+            255,
+        ]
+    });
+    let tile_rect = [32.0, 16.0, 224.0, 112.0];
+    let tile_radii = [[24.0, 24.0]; 4];
+    let mut mat = record::tests::glass_material(tile_rect, tile_radii);
+    mat.sigma = [8.0, 8.0];
+    if let Some(g) = mat.glass.as_mut() {
+        g.thickness = 30.0;
+        g.bevel_width_scale = 1.0;
+        g.refraction = 0.4;
+        g.refraction_depth_scale = 1.1;
+        g.tint_strength = 0.0;
+    }
+    let draw = record::material(
+        &mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("glass")
+    .expect("visible");
+    assert!(
+        draw.glass.flat_cover(&[], &[], rig.target.size).is_none()
+            || draw.glass.opaque_inscribed_rects(&[], &[], rig.target.size)[0].is_some(),
+        "thick-bevel rounded tile must provide opaque inscribed rects"
+    );
+    let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+    let overlay_shape = record::Shape::rrect(tile_rect, tile_radii, [0.05, 0.08, 0.12, 0.25], 0.0, true);
+
+    let make = || {
+        let mut staged = empty_staged(1);
+        let (draws, mut steps) = steps_with(&rig, &draw, &frost, true);
+        staged.draws = draws;
+        staged.glasses.push(draw.glass);
+        staged.outputs.push(draw.output);
+        staged.shapes.push(overlay_shape);
+        steps.push(Step::Shapes { first: 0, count: 1 });
+        staged.steps = steps;
+        staged
+    };
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let run = |staged: &super::Staged, frame: &mut Frame, serial: u64| {
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &rig.target,
+                &staged.draws,
+                &staged.glasses,
+                &staged.flat_overlays,
+                None,
+                &staged.clips,
+                &staged.edges,
+                &staged.shapes,
+                &staged.grad_stops,
+                &staged.tex_quads,
+                &staged.grades,
+                staged.direct_ndc,
+                &staged.merges,
+                &staged.steps,
+                &staged.uploads,
+                &staged.look_uploads,
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        read_target(&rig)
+    };
+
+    let reference = make();
+    let ref_pixels = run(&reference, &mut frame, 1);
+
+    let mut folded = make();
+    let mut scratch = super::SubmitScratch::default();
+    super::fold_glass_flat_overlays_from_with_scratch(&mut folded, rig.target.size, 0, &mut scratch);
+    assert!(folded.glasses[0].has_overlay(), "matching RRect must fold into Glass.overlay");
+    assert_eq!(folded.shapes[0].quad, [0.0; 4], "folded RRect draw must be elided");
+    let folded_pixels = run(&folded, &mut frame, 2);
+
+    let mut max_diff = 0u8;
+    for (a, b) in ref_pixels.iter().zip(folded_pixels.iter()) {
+        for c in 0..4 {
+            max_diff = max_diff.max(a[c].abs_diff(b[c]));
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "full-glass RRect overlay fold differed from unfolded draw by {max_diff} LSB"
+    );
+}
+
+/// An opaque thick-bevel `MODE_GLASS` tile whose `flat_cover` is `None` still
+/// supplies corner-free `opaque_inscribed_rects`, letting `cull_after_frosts`
+/// split the underlying draw bit-identically.
+#[test]
+#[ignore = "needs a GPU"]
+fn thick_bevel_glass_culls_covered_draws_bit_identically() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 5 + y) % 256) as u8,
+            ((y * 3 + 50) % 256) as u8,
+            ((x + y * 4) % 256) as u8,
+            255,
+        ]
+    });
+    let mut mat = record::tests::glass_material([16.0, 8.0, 240.0, 120.0], [[18.0, 18.0]; 4]);
+    mat.sigma = [8.0, 8.0];
+    if let Some(g) = mat.glass.as_mut() {
+        // Thick bevel wider than half-height so `flat_cover` is None.
+        g.thickness = 56.0;
+        g.bevel_width_scale = 1.0;
+    }
+    let draw = record::material(
+        &mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("glass")
+    .expect("visible");
+    assert!(
+        draw.glass.flat_cover(&[], &[], rig.target.size).is_none(),
+        "test requires thick bevel with no flat_cover"
+    );
+    let frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    let (draws_init, steps_init) = steps_with(&rig, &draw, &frost, true);
+    submit_and_wait(&rig, &mut frame, &draws_init, &[draw.glass], &steps_init);
+    let ref_pixels = read_target(&rig);
+
+    let (draws_cached, steps_cached) = steps_with(&rig, &draw, &frost, false);
+    let mut staged = empty_staged(1);
+    staged.draws = draws_cached;
+    staged.glasses.push(draw.glass);
+    staged.outputs.push(draw.output);
+    staged.steps = steps_cached;
+    super::cull_after_frosts(&mut staged, rig.target.size);
+    assert!(
+        staged.split_draws >= 1,
+        "thick-bevel opaque glass must split underlying draw via opaque_inscribed_rects"
+    );
+    submit_and_wait(&rig, &mut frame, &staged.draws, &staged.glasses, &staged.steps);
+    let culled_pixels = read_target(&rig);
+    assert_eq!(
+        culled_pixels, ref_pixels,
+        "thick-bevel glass occlusion culling must match unculled render bit-for-bit"
+    );
+}
+
+/// `plan_direct_source_frosts_with` peels a uniform translucent dim scrim over
+/// an opaque hardware underlay into `Glass`'s frost affine, avoiding a target
+/// render pass + copy while matching the target-rendered backdrop within 1 LSB.
+#[test]
+#[ignore = "needs a GPU"]
+fn direct_source_frost_peels_dim_scrim_within_one_lsb() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let mut ul_buf = allocate(&gbm);
+    fill_with(&mut ul_buf, |x, y| {
+        [
+            ((x * 3 + 20) % 256) as u8,
+            ((y * 4 + 30) % 256) as u8,
+            (((x + y) * 2) % 256) as u8,
+            255,
+        ]
+    });
+    let ul_img = gpu
+        .import(&ul_buf.export().unwrap(), Usage::Target, None)
+        .expect("underlay import");
+    let target_buf = allocate(&gbm);
+    let target_img = gpu
+        .import(&target_buf.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let mut mat = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    mat.sigma = [12.0, 12.0];
+    if let Some(g) = mat.glass.as_mut() {
+        g.thickness = 8.0;
+    }
+    let draw = record::material(
+        &mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &output_from_scene,
+        (W, H),
+    )
+    .expect("glass")
+    .expect("visible");
+    let frost_ref = Arc::new(Frost::new(&gpu, draw.plan).expect("frost ref"));
+    let frost_opt = Arc::new(Frost::new(&gpu, draw.plan).expect("frost opt"));
+    let dim_shape = record::Shape::rect([0.0, 0.0, W as f32, H as f32], [0.0, 0.0, 0.0, 0.2], false);
+
+    let make = |frost: &Arc<Frost>| {
+        let mut staged = empty_staged(1);
+        staged.output_from_scene = output_from_scene;
+        staged.direct_ndc = direct_ndc;
+        staged.tex_quads.push(record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        });
+        staged.steps.push(Step::TexQuads {
+            image: Arc::clone(&ul_img),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 1,
+        });
+        staged.shapes.push(dim_shape);
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+        staged.glasses.push(draw.glass);
+        staged.outputs.push(draw.output);
+        staged.backdrop_tokens.push(None);
+        staged.steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: draw.plan,
+            frost: Some(Arc::clone(frost)),
+            fresh: true,
+            below: 0,
+            made: 1,
+            window: None,
+            frozen: None,
+            shared_with_leader: None,
+            chain_from: None,
+            direct_source: None,
+            visible: Vec::new(),
+        }));
+        staged
+    };
+    let read_pixels = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map target")
+    };
+    let mut frame = Frame::new(&gpu).expect("frame");
+    let run = |staged: &super::Staged, frame: &mut Frame, serial: u64| {
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &target_img,
+                &staged.draws,
+                &staged.glasses,
+                &staged.flat_overlays,
+                None,
+                &staged.clips,
+                &staged.edges,
+                &staged.shapes,
+                &staged.grad_stops,
+                &staged.tex_quads,
+                &staged.grades,
+                staged.direct_ndc,
+                &staged.merges,
+                &staged.steps,
+                &staged.uploads,
+                &staged.look_uploads,
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        read_pixels(&target_buf)
+    };
+
+    let reference = make(&frost_ref);
+    let ref_pixels = run(&reference, &mut frame, 1);
+
+    let mut direct = make(&frost_opt);
+    super::plan_direct_source_frosts_from(&mut direct, (W, H), Some((1, &ul_img)));
+    assert!(
+        matches!(direct.steps.last(), Some(Step::Material(m)) if m.direct_source.is_some()),
+        "glass over opaque underlay + dim scrim must use DirectFrostSource"
+    );
+    let direct_pixels = run(&direct, &mut frame, 2);
+
+    let mut max_diff = 0u8;
+    for (a, b) in ref_pixels.iter().zip(direct_pixels.iter()) {
+        for c in 0..4 {
+            max_diff = max_diff.max(a[c].abs_diff(b[c]));
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "direct-source frost peeling dim scrim differed from target backdrop by {max_diff} LSB"
+    );
 }

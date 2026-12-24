@@ -1054,10 +1054,14 @@ class _TilePour extends ChangeNotifier {
     final calm = math.min(1.0, math.min(level, 1 - level) * 6);
     final scale = (width / 76).clamp(1.0, 2.0);
     final bulge = surface * calm * scale;
+    if (bulge.abs() < 0.05) {
+      _pointsSize = size;
+      return _points = [Offset(0, y), Offset(width, y)];
+    }
     final tilt = bulge.abs() * 0.4 * math.sin(_time * 22);
     final wave = bulge.abs() * 0.3;
     final spread = (width * 0.22).clamp(14.0, 26.0);
-    const steps = 20;
+    final steps = width > 120 ? 12 : 8;
     final points = <Offset>[];
     for (var i = 0; i <= steps; i += 1) {
       final t = i / steps;

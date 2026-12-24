@@ -356,10 +356,13 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
             context.shellColors.panelBackground,
             context.shellColors.panelBackgroundBottom,
           );
+    final sheetRadius = offset != null
+        ? BorderRadius.vertical(bottom: Radius.circular(theme.panelRadius))
+        : BorderRadius.zero;
     // Scale the fill's own alpha instead of wrapping a full-screen
     // RepaintBoundary in FadeTransition: avoids pushing a 1080x2400
     // OpacityLayer slice fallback during shade motion and lets Stagecraft fold
-    // the solid glass backing directly into glass_flat.frag.
+    // the solid glass backing directly into Glass.overlay / glass_flat.frag.
     final background = AnimatedBuilder(
       animation: progress,
       builder: (context, _) {
@@ -367,6 +370,7 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
         if (opacity <= 0) return const SizedBox.shrink();
         return DecoratedBox(
           decoration: BoxDecoration(
+            borderRadius: sheetRadius == BorderRadius.zero ? null : sheetRadius,
             color: backing == null
                 ? null
                 : opacity >= 1
@@ -461,9 +465,6 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
     if (offset != null) {
       // One sheet: its glass, rounded at the bottom like a panel, the
       // header and the contents move together over the status row.
-      final radius = BorderRadius.vertical(
-        bottom: Radius.circular(theme.panelRadius),
-      );
       return RepaintBoundary(
         child: _slide(
           context,
@@ -478,8 +479,8 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
               children: [
                 ShadeBackdropRegion(
                   occludesNotifications: false,
-                  borderRadius: radius,
-                  child: glass(background, radius),
+                  borderRadius: sheetRadius,
+                  child: glass(background, sheetRadius),
                 ),
                 if (!widget.headerAboveChild) header,
                 child,
@@ -824,12 +825,22 @@ class _ShadePagerState extends State<_ShadePager>
               fit: StackFit.expand,
               children: [
                 // Zero-draw anchor captures the shared BackdropGroup frost before either page paints.
+                // Start below the expanded header clock so it never overlaps
+                // notifications' clock glyphs when headerAboveChild is false,
+                // and extend through the upper tile rows so it stays on screen
+                // during sheet slides and precedes active non-glass QS tiles.
                 if (context.shellTheme.effectivePanelOpacity < 1)
                   Positioned(
-                    left: 0,
-                    top: 0,
+                    left: 24,
+                    top:
+                        ShadeHeaderClock.blockHeight *
+                            ShadeReferenceGeometry.inverseScaleOf(context) +
+                        16,
                     width: 1,
-                    height: 1,
+                    height: math.max(
+                      1.0,
+                      math.min(constraints.maxHeight * 0.4, 300.0),
+                    ),
                     child: IgnorePointer(
                       child: ShellBackdropBlur(
                         grouped: true,
