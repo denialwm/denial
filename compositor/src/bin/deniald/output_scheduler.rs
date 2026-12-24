@@ -91,12 +91,18 @@ const ADAPTIVE_LATCH_STEP_MARGIN: Duration = Duration::from_micros(750);
 /// zero on two clean hits.
 const ADAPTIVE_LATCH_MISS_WEIGHT: u8 = 2;
 const ADAPTIVE_LATCH_WIDEN_THRESHOLD: u8 = 4;
+/// Consecutive on-time presentations before stepping `extra` down toward zero
+/// so transient startup or post-idle misses do not inflate `submit_lead` for
+/// the entire session.
+const ADAPTIVE_LATCH_DECAY_STREAK: u32 = 120;
+const ADAPTIVE_LATCH_DECAY_STEP: Duration = Duration::from_micros(250);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct AdaptiveSubmitLead {
     extra: Duration,
     miss_score: u8,
     max_missed_lead: Duration,
+    clean_streak: u32,
 }
 
 impl AdaptiveSubmitLead {
@@ -104,6 +110,7 @@ impl AdaptiveSubmitLead {
         self.extra = Duration::ZERO;
         self.miss_score = 0;
         self.max_missed_lead = Duration::ZERO;
+        self.clean_streak = 0;
     }
 
     fn effective(&self, blanking: Duration, period: Duration) -> Duration {
@@ -125,8 +132,16 @@ impl AdaptiveSubmitLead {
             if self.miss_score == 0 {
                 self.max_missed_lead = Duration::ZERO;
             }
+            if self.extra > Duration::ZERO {
+                self.clean_streak = self.clean_streak.saturating_add(1);
+                if self.clean_streak >= ADAPTIVE_LATCH_DECAY_STREAK {
+                    self.clean_streak = 0;
+                    self.extra = self.extra.saturating_sub(ADAPTIVE_LATCH_DECAY_STEP);
+                }
+            }
             return None;
         }
+        self.clean_streak = 0;
         let missed_lead = submit_to_pres - period;
         if missed_lead <= ADAPTIVE_LATCH_MISS_MARGIN || missed_lead > max_lead {
             return None;
@@ -4139,24 +4154,34 @@ impl OutputScheduler {
                     .tick
                     .effective_interval
                     .max(Duration::from_millis(1));
-                let submit_to_pres = completion
-                    .observed_at
-                    .saturating_duration_since(presented.submitted_at);
-                let base_lead = kms_submit_lead(pipeline.blanking, period);
-                if let Some(new_lead) = pipeline.latch_lead.observe(
-                    submit_to_pres,
-                    period,
-                    base_lead,
-                    presented.used_submit_lead,
-                ) {
-                    info!(
-                        output = scanouts[pipeline.scanout_index].output.name,
-                        submit_lead_us = new_lead.as_micros(),
-                        base_lead_us = base_lead.as_micros(),
-                        submit_to_pres_us = submit_to_pres.as_micros(),
-                        period_us = period.as_micros(),
-                        "output scheduler widened KMS submit lead after GPU-ready latch misses"
-                    );
+                // Do not let the first frame after an idle pause (whose phase
+                // has not yet re-locked to the panel crystal) widen submit_lead.
+                let from_idle = pipeline.last_presented_edge.is_none_or(|last| {
+                    presented
+                        .submitted_at
+                        .saturating_duration_since(last)
+                        > period * 4
+                });
+                if !from_idle {
+                    let submit_to_pres = completion
+                        .observed_at
+                        .saturating_duration_since(presented.submitted_at);
+                    let base_lead = kms_submit_lead(pipeline.blanking, period);
+                    if let Some(new_lead) = pipeline.latch_lead.observe(
+                        submit_to_pres,
+                        period,
+                        base_lead,
+                        presented.used_submit_lead,
+                    ) {
+                        info!(
+                            output = scanouts[pipeline.scanout_index].output.name,
+                            submit_lead_us = new_lead.as_micros(),
+                            base_lead_us = base_lead.as_micros(),
+                            submit_to_pres_us = submit_to_pres.as_micros(),
+                            period_us = period.as_micros(),
+                            "output scheduler widened KMS submit lead after GPU-ready latch misses"
+                        );
+                    }
                 }
             }
             pipeline.last_presented_edge = Some(completion.observed_at);
@@ -5095,6 +5120,18 @@ mod submit_lead_tests {
         assert_eq!(widened, base_lead + ADAPTIVE_LATCH_STEP_MARGIN);
         assert_eq!(lead.effective(blanking, period), widened);
         assert!(widened > Duration::from_micros(1_500));
+
+        // Sustained clean presentations gradually decay extra lead back down.
+        for _ in 0..ADAPTIVE_LATCH_DECAY_STREAK {
+            assert_eq!(
+                lead.observe(Duration::from_micros(1_100), period, base_lead, widened),
+                None
+            );
+        }
+        assert_eq!(
+            lead.effective(blanking, period),
+            widened - ADAPTIVE_LATCH_DECAY_STEP
+        );
 
         // Further misses widen again, capped at half the physical period.
         for _ in 0..10 {
