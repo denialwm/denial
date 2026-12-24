@@ -19,12 +19,10 @@
 //!   game is in front. Each demotion remembers the processes it moved, so
 //!   a job that left the tree, such as a build a terminal detached, comes
 //!   back with its application, or when that application exits.
-//! - For the same interaction hold, a GPU that its platform lets Denial raise
-//!   runs at no less than half its highest frequency, unless something caps
-//!   it. See `gpu_floor`. The shell also reports its own motion: a finger
-//!   dragging it, and its animations, such as an arriving banner, which no
-//!   input drives. Those hold the GPU's highest frequency, for the motion and
-//!   a short hold after it.
+//! - For the same interaction hold, and while the shell itself moves (a finger
+//!   dragging it, or an animation such as an arriving banner plus a short hold
+//!   after), a GPU that its platform lets Denial raise runs at no less than
+//!   half its highest frequency, unless something caps it. See `gpu_floor`.
 //!
 //! Configuration is read once:
 //! - DENIAL_CPU_HINTS=0 disables the CPU hints, DENIAL_GPU_HINTS=0 the GPU
@@ -38,7 +36,7 @@ use super::GameReport;
 use super::ShellMotion;
 use super::capacity::SchedAttr;
 use super::game::{Game, Source};
-use super::gpu_floor::{GpuFloor, Level};
+use super::gpu_floor::GpuFloor;
 use denial_core::cpu_affinity::{self, CpuSet, Groups, Pid, sched_getaffinity, sched_setaffinity};
 use denial_frame_demand::Clamp;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -827,10 +825,9 @@ impl Worker {
             (moved && motion == ShellMotion::Still).then(|| Instant::now() + ANIMATION_HOLD);
     }
 
-    /// Holds the GPU's shell floor while the shell moves: a drag for as long
-    /// as input arrives, an animation up to [`ANIMATION_LIMIT`], and
-    /// [`ANIMATION_HOLD`] after either. Other input and its hold get the
-    /// input floor.
+    /// Holds the GPU floor while the shell moves (a drag for as long as input
+    /// arrives, an animation up to [`ANIMATION_LIMIT`], and [`ANIMATION_HOLD`]
+    /// after either) or during other unpaced input and its hold.
     fn update_gpu(&mut self) {
         let Some(gpu) = &mut self.gpu else {
             return;
@@ -842,10 +839,8 @@ impl Worker {
             .is_some_and(|start| now < start + ANIMATION_LIMIT)
             || (self.dragging && self.boosting)
             || self.animation_hold.is_some();
-        if shell {
-            gpu.raise(Level::Shell);
-        } else if self.boosting && !PACED.load(Ordering::Relaxed) {
-            gpu.raise(Level::Input);
+        if shell || (self.boosting && !PACED.load(Ordering::Relaxed)) {
+            gpu.raise();
         } else {
             gpu.lower();
         }

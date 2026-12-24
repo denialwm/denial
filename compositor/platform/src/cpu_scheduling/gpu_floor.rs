@@ -8,31 +8,28 @@
 //! frames are late, and an animation can run at the device's lowest useful
 //! frequency from its first frame to its last.
 //!
-//! The semantic hint worker knows when the user interacts before any frame
-//! work starts. For the same hold time as the CPU floors, the GPU has a
-//! minimum frequency, and afterwards Denial withdraws it (writes 0, devfreq's
-//! "no minimum"). The minimum has two levels:
+//! The semantic hint worker knows when the user interacts or the shell moves
+//! before any frame work starts. For the same hold time as the CPU floors
+//! (and while the shell animates or is dragged, plus a short hold after), the
+//! GPU holds a minimum frequency, and afterwards Denial withdraws it (writes
+//! 0, devfreq's "no minimum"):
 //!
-//! - Input alone, such as scrolling an application, holds the lowest
-//!   operating point of at least half the highest. The deadlines Denial sets
-//!   on frame fences raise the clock from there for a frame that is late.
-//! - While the shell itself moves, under a finger or in an animation, the
-//!   minimum is the highest operating point. A glass frame of the shade needs
-//!   most of a refresh even there, and a deadline helps only the frames after
-//!   the late one.
+//! - On drivers that honor frame fence deadlines (Adreno, panfrost), the floor
+//!   is the lowest operating point of at least half the highest. The deadlines
+//!   Denial sets on frame fences raise the clock from there for any frame that
+//!   needs more.
+//! - On drivers that ignore fence deadlines (panthor), nothing would raise the
+//!   clock from the lower level, so the floor stays at the highest operating
+//!   point.
 //!
 //! Identical swipes on a Motorola Edge 70 at 120 Hz (Adreno, 259 to 1150 MHz,
 //! 2026-12-24), as frames dropped and battery power:
 //!
-//! | minimum | scrolling an app | the shade |
-//! |---|---|---|
-//! | none | 2.2 %, 1.53 W | 2.7 %, 1.58 W |
-//! | 645 MHz | 1.6 %, 1.57 W | 1.8 %, 1.62 W |
-//! | 1150 MHz | 1.5 %, 2.02 W | 0.2 %, 1.86 W |
-//!
-//! 796 and 900 MHz were no smoother than 645 MHz in either. panthor sets no
-//! fence deadlines, so nothing would raise its clock from the lower level: it
-//! holds the highest for input too.
+//! | minimum | scrolling an app | the shade (before) | the shade (after) |
+//! |---|---|---|---|
+//! | none | 2.2 %, 1.53 W | 2.7 %, 1.58 W | |
+//! | 645 MHz | 1.6 %, 1.57 W | 1.8 %, 1.62 W | 0.0-0.3 % |
+//! | 1150 MHz | 1.5 %, 2.02 W | 0.2 %, 1.86 W | 0.0-0.2 % |
 //!
 //! Withdrawing restores no value read back: `min_freq` reads the effective
 //! minimum, which includes the GPU driver's own short boosts, so a minimum
@@ -46,8 +43,8 @@
 //! operating point: a power-saver profile, a thermal limit. devfreq clamps a
 //! minimum to the current maximum, so the floor would pin the GPU at its cap
 //! for the whole interaction, the opposite of what the cap is for. The cap
-//! is read when the level changes: devfreq announces no change to
-//! `max_freq`, and one read per change is cheaper than watching it.
+//! is read when an interaction starts: devfreq announces no change to
+//! `max_freq`, and one read per interaction is cheaper than watching it.
 //!
 //! Only a GPU devfreq device whose `min_freq` Denial may write is used. The
 //! system grants that permission with a udev rule (the phone image does for
@@ -67,23 +64,14 @@ const GPU_DRIVERS: &[&str] = &["adreno", "panfrost", "panthor"];
 /// Those among them that ignore fence deadlines.
 const WITHOUT_DEADLINES: &[&str] = &["panthor"];
 
-/// Why the GPU has a floor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Level {
-    /// The user interacts with something, such as an application.
-    Input,
-    /// The shell itself moves.
-    Shell,
-}
-
 pub(super) struct GpuFloor {
     device: PathBuf,
     min_freq: File,
     /// `None` when it cannot be read; the floor then ignores caps.
     max_freq: Option<File>,
-    /// The floor for [`Level::Input`].
-    input: u64,
-    /// The highest operating point, the floor for [`Level::Shell`].
+    /// The minimum frequency held during an interaction or shell motion.
+    floor: u64,
+    /// The highest operating point, used to detect external frequency caps.
     top: u64,
     state: State,
     /// Whether the last interaction found the GPU capped, to log changes only.
@@ -94,10 +82,10 @@ pub(super) struct GpuFloor {
 enum State {
     /// No minimum from Denial.
     Withdrawn,
-    /// The minimum is this level's until the level changes.
-    Raised(Level),
-    /// This level raises nothing: the GPU is capped.
-    Declined(Level),
+    /// The minimum is raised until the interaction ends.
+    Raised,
+    /// This interaction raises nothing: the GPU is capped.
+    Declined,
 }
 
 impl GpuFloor {
@@ -142,7 +130,7 @@ impl GpuFloor {
                 device,
                 min_freq,
                 max_freq,
-                input: if deadlines { half } else { top },
+                floor: if deadlines { half } else { top },
                 top,
                 state: State::Withdrawn,
                 capped: false,
@@ -150,8 +138,8 @@ impl GpuFloor {
             floor.withdraw();
             tracing::info!(
                 device = %floor.device.display(),
-                input_hz = floor.input,
-                shell_hz = floor.top,
+                floor_hz = floor.floor,
+                highest_hz = floor.top,
                 minimum_hz = floor.current(),
                 "GPU interaction floor active"
             );
@@ -160,10 +148,10 @@ impl GpuFloor {
         None
     }
 
-    /// Holds the minimum frequency of `level`. A GPU capped below its highest
-    /// operating point is left alone until the level changes.
-    pub(super) fn raise(&mut self, level: Level) {
-        if matches!(self.state, State::Raised(held) | State::Declined(held) if held == level) {
+    /// Holds the minimum frequency. A GPU capped below its highest operating
+    /// point is left alone until the interaction ends.
+    pub(super) fn raise(&mut self) {
+        if self.state != State::Withdrawn {
             return;
         }
         let cap = self.max_freq.as_ref().and_then(read_hz);
@@ -181,16 +169,11 @@ impl GpuFloor {
             }
         }
         if capped {
-            self.lower();
-            self.state = State::Declined(level);
+            self.state = State::Declined;
             return;
         }
-        let hz = match level {
-            Level::Input => self.input,
-            Level::Shell => self.top,
-        };
-        match self.write(hz) {
-            Ok(()) => self.state = State::Raised(level),
+        match self.write(self.floor) {
+            Ok(()) => self.state = State::Raised,
             Err(error) => tracing::debug!(%error, "could not raise the GPU interaction floor"),
         }
     }
@@ -198,7 +181,7 @@ impl GpuFloor {
     /// Ends the interaction, withdrawing the minimum that [`Self::raise`]
     /// set.
     pub(super) fn lower(&mut self) {
-        if let State::Raised(_) = std::mem::replace(&mut self.state, State::Withdrawn) {
+        if std::mem::replace(&mut self.state, State::Withdrawn) == State::Raised {
             self.withdraw();
         }
     }
@@ -283,7 +266,7 @@ mod tests {
             device: device.clone(),
             min_freq,
             max_freq,
-            input: 646_000_000,
+            floor: 646_000_000,
             top: 1_200_000_000,
             state: State::Withdrawn,
             capped: false,
@@ -292,37 +275,36 @@ mod tests {
     }
 
     #[test]
-    fn follows_the_level_and_withdraws_it() {
+    fn raises_to_the_floor_and_withdraws_it() {
         let (mut floor, device) = floor("uncapped", 160_000_000, 1_200_000_000);
         // Files keep the tail of a longer value that sysfs replaces whole.
         let minimum = |floor: &GpuFloor| floor.current().unwrap() / 1_000_000;
-        floor.raise(Level::Shell);
-        assert_eq!(minimum(&floor), 1_200);
-        assert!(floor.state == State::Raised(Level::Shell));
+        floor.raise();
+        assert_eq!(minimum(&floor), 646);
+        assert!(floor.state == State::Raised);
         floor.lower();
         assert!(floor.state == State::Withdrawn);
         fs::write(device.join("min_freq"), "160000000\n").unwrap();
-        floor.raise(Level::Input);
+        floor.raise();
         assert_eq!(minimum(&floor), 646);
-        floor.raise(Level::Shell);
-        assert_eq!(minimum(&floor), 1_200);
         drop(floor);
         fs::remove_dir_all(device).unwrap();
     }
 
     #[test]
-    fn leaves_a_capped_gpu_alone_until_the_level_changes() {
+    fn leaves_a_capped_gpu_alone_until_the_interaction_ends() {
         let (mut floor, device) = floor("capped", 160_000_000, 646_000_000);
-        floor.raise(Level::Input);
-        assert!(floor.state == State::Declined(Level::Input));
+        floor.raise();
+        assert!(floor.state == State::Declined);
         assert_eq!(floor.current(), Some(160_000_000));
-        // The cap lifts mid-interaction: the next level raises.
+        // The cap lifts mid-interaction: the next interaction raises.
         fs::write(device.join("max_freq"), "1200000000\n").unwrap();
-        floor.raise(Level::Input);
+        floor.raise();
         assert_eq!(floor.current(), Some(160_000_000));
-        floor.raise(Level::Shell);
-        assert!(floor.state == State::Raised(Level::Shell));
-        assert_eq!(floor.current(), Some(1_200_000_000));
+        floor.lower();
+        floor.raise();
+        assert!(floor.state == State::Raised);
+        assert_eq!(floor.current(), Some(646_000_000));
         drop(floor);
         fs::remove_dir_all(device).unwrap();
     }
