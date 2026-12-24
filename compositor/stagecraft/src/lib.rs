@@ -2167,6 +2167,7 @@ impl SceneComposer {
     pub fn add_target(&self, framebuffer: u32, dmabuf: &Dmabuf) {
         match self.gpu.import(dmabuf, Usage::Target, None) {
             Ok(image) => {
+                self.gpu.0.warm_target_format(image.format);
                 lock(&self.state).targets.insert(framebuffer, image);
             }
             Err(error) => warn!(framebuffer, %error, "output buffer stays on GLES composition"),
@@ -2252,10 +2253,33 @@ impl SceneComposer {
     }
 
     fn reap_vulkan_locked(state: &mut State, dropped: Vec<SliceKey>) -> Vec<Arc<Image>> {
+        // Submissions on the single Vulkan graphics queue complete in strict
+        // FIFO order of `frame.serial`. Poll in-flight frames oldest-first and
+        // stop at the first busy fence so we do not issue redundant
+        // `vkGetFenceStatus` (`DRM_IOCTL_SYNCOBJ_WAIT`) ioctls on newer frames
+        // that cannot have completed yet.
         let mut completed = state.completed;
-        for frame in &mut state.frames {
+        let mut in_flight: [(u64, usize); 8] = [(0, 0); 8];
+        let mut in_flight_count = 0usize;
+        for (idx, frame) in state.frames.iter_mut().enumerate() {
+            if frame.in_flight {
+                if in_flight_count < in_flight.len() {
+                    in_flight[in_flight_count] = (frame.serial, idx);
+                    in_flight_count += 1;
+                } else if frame.idle() {
+                    completed = completed.max(frame.serial);
+                }
+            } else if frame.idle() {
+                completed = completed.max(frame.serial);
+            }
+        }
+        in_flight[..in_flight_count].sort_unstable_by_key(|&(serial, _)| serial);
+        for &(_, idx) in &in_flight[..in_flight_count] {
+            let frame = &mut state.frames[idx];
             if frame.idle() {
                 completed = completed.max(frame.serial);
+            } else {
+                break;
             }
         }
         state.completed = completed;
@@ -2701,13 +2725,15 @@ impl SceneComposer {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return None;
         }
-        // Reclaim slices the engine dropped and the GPU finished before
-        // checking the pool so rewrites immediately reuse them.
-        self.reap_vulkan();
-        // The engine renders into storage at least its size. A pooled image
-        // a little larger serves: slices change size as the shell moves
-        // (recents cards, the overview).
-        let pooled = self.slice_pool.take(width, height);
+        // Try the slice pool before polling Vulkan fences: when a warm slice
+        // already waits in the pool we avoid redundant per-slice
+        // `vkGetFenceStatus` (`DRM_IOCTL_SYNCOBJ_WAIT`) ioctls. Only reap on a
+        // pool miss so recently dropped/finished slices are reclaimed before
+        // falling back to a fresh Vulkan allocation.
+        let pooled = self.slice_pool.take(width, height).or_else(|| {
+            self.reap_vulkan();
+            self.slice_pool.take(width, height)
+        });
         let max_target = {
             let mut state = lock(&self.state);
             state.tally.slices_pooled += u64::from(pooled.is_some());

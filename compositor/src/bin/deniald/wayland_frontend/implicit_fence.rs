@@ -61,7 +61,7 @@ pub(super) fn export(dmabuf: &Dmabuf) -> std::io::Result<Option<OwnedFd>> {
     Ok(fence.filter(|fence| !signalled(fence)))
 }
 
-fn signalled(fence: &OwnedFd) -> bool {
+pub(super) fn signalled(fence: &OwnedFd) -> bool {
     let mut poll = libc::pollfd {
         fd: fence.as_fd().as_raw_fd(),
         events: libc::POLLIN,

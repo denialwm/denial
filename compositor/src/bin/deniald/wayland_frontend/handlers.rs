@@ -589,6 +589,20 @@ fn count_game_frame_when_ready(
     acquire_point: &smithay::wayland::drm_syncobj::DrmSyncPoint,
 ) -> bool {
     let counted = surface.clone();
+    if let Ok(fence) = acquire_point.export_sync_file() {
+        if super::implicit_fence::signalled(&fence) {
+            return false;
+        }
+        let (_, source) = super::implicit_fence::wait(fence);
+        return loop_handle
+            .insert_source(source, move |_, _, state| {
+                if counted.is_alive() {
+                    state.frontend_mut().count_game_frame(&counted);
+                }
+                Ok(())
+            })
+            .is_ok();
+    }
     acquire_point
         .generate_blocker()
         .ok()
@@ -788,10 +802,35 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             .map(|target| target.deadline)
             .or_else(|| state.frontend().client_buffer_deadline(surface));
         if let Some(acquire_point) = acquire_point {
-            if let Some(deadline) = buffer_deadline
-                && let Ok(fence) = acquire_point.export_sync_file()
-            {
-                hint_client_fence_deadline(fence.as_fd(), deadline);
+            // Export the timeline point's sync_file once:
+            // - If the fence is already materialized and signaled, complete the
+            //   commit inline with zero eventfd/epoll wakeups.
+            // - If materialized and still pending, set the deadline hint and
+            //   wait on the sync_file directly instead of creating a separate
+            //   eventfd via `generate_blocker()`.
+            // - If not yet materialized (future timeline point), fall back to
+            //   `generate_blocker()` (`DRM_IOCTL_SYNCOBJ_EVENTFD`).
+            if let Ok(fence) = acquire_point.export_sync_file() {
+                if super::implicit_fence::signalled(&fence) {
+                    complete_ready(state, count_game_frame);
+                    return;
+                }
+                if let Some(deadline) = buffer_deadline {
+                    hint_client_fence_deadline(fence.as_fd(), deadline);
+                }
+                let (blocker, source) = super::implicit_fence::wait(fence);
+                install_acquire_blocker(
+                    state,
+                    &loop_handle,
+                    surface,
+                    &client,
+                    blocker,
+                    source,
+                    count_game_frame,
+                    frame_target,
+                    "explicit DMA-BUF acquire fence",
+                );
+                return;
             }
             let (blocker, source) = match acquire_point.generate_blocker() {
                 Ok(pair) => pair,

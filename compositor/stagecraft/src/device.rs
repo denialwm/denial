@@ -1451,6 +1451,9 @@ pub(super) struct GpuInner {
     pipeline_cache_path: Option<std::path::PathBuf>,
     /// Graphics pipelines, compute warmup, and the thread that compiles them.
     pipelines: PipelineStore,
+    /// Target formats whose core unspecialized desktop pipelines have already
+    /// been queued for startup warmup on `stagecraft-pso`.
+    warmed_formats: Mutex<Vec<vk::Format>>,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
     /// Samples P010 as its planes though it has a conversion for it.
@@ -1968,6 +1971,7 @@ impl Gpu {
             pipeline_cache: vk::PipelineCache::null(),
             pipeline_cache_path: pipeline_cache_path(&properties),
             pipelines: PipelineStore::new(),
+            warmed_formats: Mutex::new(Vec::new()),
             ycbcr_conversion,
             #[cfg(test)]
             force_planes: Default::default(),
@@ -2582,6 +2586,69 @@ impl GpuInner {
             layout: self.program_layout(program),
             features: FEATURES_ALL,
         })
+    }
+
+    /// Queues core unspecialized (`FEATURES_ALL`) desktop graphics pipelines
+    /// for `format` onto `stagecraft-pso` once per output target format so
+    /// first app opens and glass surfaces do not stall `io.flutter.rast` on
+    /// cold sessions or after driver/shader updates.
+    pub(super) fn warm_target_format(&self, format: vk::Format) {
+        {
+            let mut warmed = lock(&self.warmed_formats);
+            if warmed.contains(&format) {
+                return;
+            }
+            warmed.push(format);
+        }
+        const CORE_SHARED: [Program; 17] = [
+            Program::SliceSimple,
+            Program::SliceSimpleOpaque,
+            Program::SliceSimpleBatch,
+            Program::ComposeSingle,
+            Program::ComposeLayered,
+            Program::Glass,
+            Program::GlassFlat,
+            Program::GlassFlatOpaque,
+            Program::WindowGlass,
+            Program::WindowGlassFlat,
+            Program::Shape,
+            Program::ShapeRect,
+            Program::ShapeRectOpaque,
+            Program::ShapeSimple,
+            Program::ShapeSimpleClipped,
+            Program::ShapeLinearClipped,
+            Program::ShapePath,
+        ];
+        const CORE_BINDLESS: [Program; 4] = [
+            Program::SliceSimpleBatchBindless,
+            Program::DirectTexBindless,
+            Program::DirectTexImageBindless,
+            Program::DirectTexGlyphBindless,
+        ];
+        const CORE_FALLBACK_TEX: [Program; 3] = [
+            Program::DirectTex,
+            Program::DirectTexImage,
+            Program::DirectTexGlyph,
+        ];
+        let mut keys = Vec::with_capacity(CORE_SHARED.len() + CORE_BINDLESS.len());
+        let extra: &[Program] = if self.bindless_slots > 0 {
+            &CORE_BINDLESS
+        } else {
+            &CORE_FALLBACK_TEX
+        };
+        for &program in CORE_SHARED.iter().chain(extra.iter()) {
+            let layout = self.program_layout(program);
+            if layout == vk::PipelineLayout::null() {
+                continue;
+            }
+            keys.push(PipelineKey {
+                program,
+                format,
+                layout,
+                features: FEATURES_ALL,
+            });
+        }
+        self.pipelines.warm_keys(keys);
     }
 
     /// The pipeline of `program` on `layout` specialized for draws that need
@@ -4882,7 +4949,7 @@ pub(super) struct Frame {
     /// sync file could not be exported or copied.
     fence: vk::Fence,
     /// A submission was made and has not been seen complete.
-    in_flight: bool,
+    pub(super) in_flight: bool,
     /// `signal` was signalled with nothing to wait for it (its export
     /// failed): it is replaced before the next submission.
     signal_spent: bool,

@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 
 use super::device::Image;
 
-/// A pooled image unused this long is destroyed.
-const IDLE: Duration = Duration::from_secs(1);
+/// A pooled image unused this long is destroyed. Five seconds keeps slice
+/// images warm across interactive bursts (overview, launcher, workspace
+/// switches) without triggering kernel shmem page zeroing after every 1s
+/// pause, while still returning memory to the OS cleanly when idle.
+const IDLE: Duration = Duration::from_secs(5);
 
 /// How long the janitor thread stays alive after the pool becomes empty
 /// before exiting cleanly.

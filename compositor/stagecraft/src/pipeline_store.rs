@@ -507,6 +507,38 @@ impl PipelineStore {
         built
     }
 
+    /// Enqueues unspecialized (`FEATURES_ALL`) core desktop pipelines for
+    /// `format` onto `stagecraft-pso` ahead of first app windows or glass
+    /// surfaces, skipping any already built, compiling, or queued.
+    pub(super) fn warm_keys(&self, keys: impl IntoIterator<Item = PipelineKey>) {
+        if self.worker.is_none() {
+            return;
+        }
+        let shared = &*self.shared;
+        let slots = lock(&shared.slots);
+        let mut queue = lock(&shared.queue);
+        let mut added = false;
+        for key in keys {
+            if slots.map.contains_key(&key) {
+                continue;
+            }
+            let queued = queue.urgent.contains(&key)
+                || queue
+                    .backlog
+                    .iter()
+                    .any(|item| matches!(item, BacklogItem::Graphics(existing) if *existing == key));
+            if !queued {
+                queue.backlog.push_back(BacklogItem::Graphics(key));
+                added = true;
+            }
+        }
+        drop(queue);
+        drop(slots);
+        if added {
+            shared.wake.notify_one();
+        }
+    }
+
     /// `key`'s specialized pipeline when it is built. Otherwise None, and
     /// the compile thread builds it unless it is already on it: draw with
     /// the unspecialized pipeline meanwhile.
