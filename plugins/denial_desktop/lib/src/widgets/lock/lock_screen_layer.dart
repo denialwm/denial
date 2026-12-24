@@ -123,6 +123,7 @@ class LockScreenLayer extends ConsumerStatefulWidget {
     required this.unlockProgress,
     this.animateDesktopEntrance = true,
     this.ambientOnly = false,
+    this.onDarkened,
   });
 
   /// Transition progress is intentionally a listenable rather than a scalar.
@@ -135,6 +136,10 @@ class LockScreenLayer extends ConsumerStatefulWidget {
   /// phone goes dark, then it fades in whole, already dark, and has no
   /// authentication, gestures or keyboard.
   final bool ambientOnly;
+
+  /// The always-on picture covers everything: what a lock that comes dark
+  /// keeps beneath its fade can go, before the frame the panel keeps.
+  final VoidCallback? onDarkened;
 
   @override
   ConsumerState<LockScreenLayer> createState() => _LockScreenLayerState();
@@ -155,6 +160,12 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   /// A wallpaper client's share of the lock screen while the always-on
   /// picture keeps the still under it.
   late final Animation<double> _clientShown = ReverseAnimation(_ambient);
+
+  /// Its share where the picture is on black instead: whole until the black
+  /// covers it, then nothing, so the panel never holds a frame of it.
+  late final Animation<double> _clientUnderBlack = _ambient.drive(
+    Animatable<double>.fromCallback((ambient) => ambient < 1.0 ? 1.0 : 0.0),
+  );
 
   /// The [LockScreenLayer.ambientOnly] picture's fade over the phone, and
   /// the lock screen's own when it comes up already dark.
@@ -279,14 +290,17 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       _reveal.value = 0.0;
     }
     fade.animateTo(1.0, curve: Curves.easeInOutCubic).then((_) async {
+      if (mounted && fade.value == 1.0) {
+        widget.onDarkened?.call();
+      }
       // If the depth mask cache was still warming (such as on the first lock
       // after a wallpaper change), wait briefly so the panel does not latch
       // the always-on frame without the subject focus.
       if (_look == _AmbientLook.picture) {
         await _LockDepthMaskCache.waitPending();
       }
-      // The last fade frame is drawn at the end of this one and handed to
-      // the display by the next.
+      // The last fade frame is drawn at the end of this one, and what came
+      // off beneath it by the next. deniald waits until both are shown.
       await SchedulerBinding.instance.endOfFrame;
       await SchedulerBinding.instance.endOfFrame;
       final bridge = ref.read(denialBridgeProvider);
@@ -407,7 +421,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                 _LockBackdrop(
                   clientShown: _look == _AmbientLook.picture
                       ? _clientShown
-                      : kAlwaysCompleteAnimation,
+                      : _clientUnderBlack,
                 ),
                 if (!desktop)
                   CustomPaint(

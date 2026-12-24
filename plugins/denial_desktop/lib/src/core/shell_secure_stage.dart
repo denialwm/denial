@@ -117,8 +117,9 @@ class UnlockTransitionHost extends StatefulWidget {
   /// the scene as it was, which stays in place beneath it for that fade.
   final bool lockingDark;
 
-  /// How long the scene stays beneath a lock that comes dark: the lock
-  /// screen's fade to its always-on picture, and a frame or two.
+  /// The longest the scene stays beneath a lock that comes dark. The lock
+  /// screen ends it as its always-on picture covers everything, so the frame
+  /// the panel keeps has nothing of the scene, a video under it least of all.
   static const Duration darkLockFade = Duration(milliseconds: 520);
 
   final bool locked;
@@ -209,6 +210,12 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
     super.dispose();
   }
 
+  void _darkened() {
+    if (_darkLock == null) return;
+    _darkLock?.cancel();
+    setState(() => _darkLock = null);
+  }
+
   @override
   Widget build(BuildContext context) {
     final lockLayer = widget.lockLayerVisible
@@ -217,6 +224,7 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
                 unlockProgress: _controller,
                 animateDesktopEntrance:
                     !_preparedLockFrame && !widget.animateLock,
+                onDarkened: _darkened,
               )
         : null;
     return AnimatedBuilder(
