@@ -360,9 +360,9 @@ impl RuntimeState {
             on_call: self.phone_call_ringing() || self.phone_call_under_way(),
         };
         for event in events {
-            let files = notification_sound::sound_for(event, policy);
+            let sounds = notification_sound::sounds_for(event, policy);
             self.notification_sounds
-                .play(files, settings.notification_volume());
+                .play(sounds, settings.notification_volume());
         }
     }
 

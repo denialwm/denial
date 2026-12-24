@@ -1546,7 +1546,7 @@ impl SettingsManager {
     }
 
     /// The sound of notifications (`sound.notificationTone`): empty for the
-    /// default, `none`, or a file's absolute path.
+    /// default, `none`, `denial:NAME`, or a file's absolute path.
     pub(super) fn notification_tone(&self) -> &str {
         self.document
             .get("sound")

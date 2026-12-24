@@ -1,8 +1,8 @@
-//! Plays what a notification sounds like: its own `sound-file`, else the
-//! person's `sound.notificationTone`. `docs/protocol/NOTIFICATION_HINTS.md`
+//! Plays what a notification sounds like: its own sound, else the person's
+//! `sound.notificationTone`. `docs/protocol/NOTIFICATION_HINTS.md`
 //! says what sounds and what does not.
 //!
-//! A sound is one short run of `pw-play` that a thread of its own watches.
+//! A sound is one short run of a player that a thread of its own watches.
 //! One plays at a time, and what arrives with it or right after it is covered
 //! by it.
 
@@ -20,18 +20,46 @@ use tracing::{debug, warn};
 
 use super::notification_server::{NotificationEvent, NotificationEventKind};
 
-/// A phone's notification tone, from Phonewave's denial-sounds package.
-const DEFAULT_TONE: &str = "/usr/share/sounds/denial/notifications/Notification.wav";
+/// What one of Denial's own tones starts with, in a setting as in
+/// `sound-name`. No freedesktop sound name has a colon.
+const DENIAL_PREFIX: &str = "denial:";
+/// A phone's notification tone, one of Denial's own.
+const DEFAULT_TONE: &str = "denial:Notification";
+/// Plays a file.
 const PLAYER: &str = "pw-play";
+/// Makes one of Denial's own tones and becomes the player: they are code, in
+/// Phonewave's denial-sounds. Without it they are silent.
+const DENIAL_PLAYER: &str = "denial-sounds";
 /// From the start of one sound to the start of the next at the soonest.
 const MINIMUM_GAP: Duration = Duration::from_secs(1);
 /// A longer file ends here, and so does a player that hangs.
 const LONGEST: Duration = Duration::from_secs(10);
 
+/// Something to play.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Sound {
+    File(PathBuf),
+    /// One of Denial's own tones, by name.
+    Denial(String),
+}
+
+impl Sound {
+    /// What `tone` names: an absolute path or `denial:NAME`.
+    fn named(tone: &str) -> Option<Self> {
+        if tone.starts_with('/') {
+            Some(Self::File(PathBuf::from(tone)))
+        } else {
+            tone.strip_prefix(DENIAL_PREFIX)
+                .map(|name| Self::Denial(name.to_owned()))
+        }
+    }
+}
+
 /// What decides whether a notification sounds, besides the notification.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Policy<'a> {
-    /// `sound.notificationTone`: empty for the default, `none`, or a path.
+    /// `sound.notificationTone`: empty for the default, `none`, a path or
+    /// `denial:NAME`.
     pub(super) tone: &'a str,
     pub(super) phone: bool,
     pub(super) do_not_disturb: bool,
@@ -39,13 +67,14 @@ pub(super) struct Policy<'a> {
     pub(super) on_call: bool,
 }
 
-/// The files `event` may play, the first that is there first; none for a
-/// silent one.
-pub(super) fn sound_for(event: &NotificationEvent, policy: Policy<'_>) -> Vec<PathBuf> {
+/// What `event` may play, the first that plays; none for a silent one.
+pub(super) fn sounds_for(event: &NotificationEvent, policy: Policy<'_>) -> Vec<Sound> {
     let Some(notification) = &event.notification else {
         return Vec::new();
     };
-    let own = Some(&notification.sound_file).filter(|file| file.starts_with('/'));
+    let own = [&notification.sound_file, &notification.sound_name]
+        .into_iter()
+        .find_map(|sound| Sound::named(sound));
     let posted = match event.kind {
         // A quiet one, or one a restarted shell is told of again.
         NotificationEventKind::Added => notification.alert,
@@ -54,7 +83,8 @@ pub(super) fn sound_for(event: &NotificationEvent, policy: Policy<'_>) -> Vec<Pa
         NotificationEventKind::Closed => false,
     };
     // A desktop has no default tone, and no sound at all without a tone.
-    let enabled = policy.phone || policy.tone.starts_with('/');
+    let chosen = Sound::named(policy.tone);
+    let enabled = policy.phone || chosen.is_some();
     if !posted
         || !enabled
         || notification.suppress_sound
@@ -67,17 +97,10 @@ pub(super) fn sound_for(event: &NotificationEvent, policy: Policy<'_>) -> Vec<Pa
     {
         return Vec::new();
     }
-    let mut files = Vec::new();
-    files.extend(own.map(PathBuf::from));
-    if policy.tone != "none" {
-        if policy.tone.starts_with('/') {
-            files.push(PathBuf::from(policy.tone));
-        }
-        if policy.phone {
-            files.push(PathBuf::from(DEFAULT_TONE));
-        }
-    }
-    files
+    let default = Some(DEFAULT_TONE)
+        .filter(|_| policy.phone && policy.tone != "none")
+        .and_then(Sound::named);
+    own.into_iter().chain(chosen).chain(default).collect()
 }
 
 #[derive(Default)]
@@ -87,10 +110,10 @@ pub(super) struct NotificationSounds {
 }
 
 impl NotificationSounds {
-    /// Plays the first of `files` that is a regular file, at `volume` (0 to
-    /// 1). Returns at once: files and the player are a thread's business.
-    pub(super) fn play(&self, files: Vec<PathBuf>, volume: f64) {
-        if files.is_empty() || volume <= 0.0 || self.busy.swap(true, Ordering::AcqRel) {
+    /// Plays the first of `sounds` that plays, at `volume` (0 to 1). Returns
+    /// at once: files and the player are a thread's business.
+    pub(super) fn play(&self, sounds: Vec<Sound>, volume: f64) {
+        if sounds.is_empty() || volume <= 0.0 || self.busy.swap(true, Ordering::AcqRel) {
             return;
         }
         let busy = Busy(Arc::clone(&self.busy));
@@ -100,11 +123,8 @@ impl NotificationSounds {
                 let _busy = busy;
                 crate::cpu_scheduling::normalize_current_worker("notifications");
                 let started = Instant::now();
-                let Some(file) = files.iter().find(|file| is_regular(file)) else {
+                if !sounds.iter().any(|sound| played(sound, volume)) {
                     return;
-                };
-                if let Err(error) = run(&mut player_command(file, volume), LONGEST) {
-                    warn!(%error, file = %file.display(), "could not play a notification sound");
                 }
                 thread::sleep(MINIMUM_GAP.saturating_sub(started.elapsed()));
             });
@@ -123,20 +143,51 @@ impl Drop for Busy {
     }
 }
 
+/// Plays `sound` to its end. False when it cannot be played.
+fn played(sound: &Sound, volume: f64) -> bool {
+    if matches!(sound, Sound::File(file) if !is_regular(file)) {
+        return false;
+    }
+    match run(&mut player_command(sound, volume), LONGEST) {
+        Ok(()) => true,
+        // Denial's own tones are optional.
+        Err(error)
+            if matches!(sound, Sound::Denial(_)) && error.kind() == io::ErrorKind::NotFound =>
+        {
+            debug!("no {DENIAL_PLAYER}: a notification is silent");
+            false
+        }
+        Err(error) => {
+            warn!(%error, ?sound, "could not play a notification sound");
+            false
+        }
+    }
+}
+
 /// Never a pipe or a device, which could hold the player or make noise.
 fn is_regular(file: &Path) -> bool {
     std::fs::metadata(file).is_ok_and(|metadata| metadata.is_file())
 }
 
-fn player_command(file: &Path, volume: f64) -> Command {
+fn player_command(sound: &Sound, volume: f64) -> Command {
     // pw-play takes a linear amplitude; a volume as the ear and every slider
     // here have it is its cube root.
     let amplitude = volume.clamp(0.0, 1.0).powi(3);
-    let mut command = Command::new(PLAYER);
+    let mut command = match sound {
+        Sound::File(file) => {
+            let mut command = Command::new(PLAYER);
+            command.arg(file);
+            command
+        }
+        Sound::Denial(name) => {
+            let mut command = Command::new(DENIAL_PLAYER);
+            command.args(["play", name]);
+            command
+        }
+    };
     command
         .arg("--media-role=Notification")
         .arg(format!("--volume={amplitude:.4}"))
-        .arg(file)
         // pw-play reads the volume with the locale's decimal separator.
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -164,7 +215,7 @@ fn run(command: &mut Command, longest: Duration) -> io::Result<()> {
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("{PLAYER}: {status}")))
+        Err(io::Error::other(format!("the player ended with {status}")))
     }
 }
 

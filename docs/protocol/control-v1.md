@@ -290,15 +290,17 @@ from the effective document at `$XDG_RUNTIME_DIR/denial/settings.json`.
 | `sound.ringtone` | `""` | Tone of incoming calls; Phonewave's calls-manager plays it |
 | `sound.ringVolume` | `0.8` | Ring volume, 0 to 1 |
 | `sound.vibrateForCalls` | `true` | Whether an incoming call vibrates |
-| `sound.messageTone` | `""` | Tone of new messages, which the Messages notifier hands to deniald as `sound-file` |
+| `sound.messageTone` | `""` | Tone of new messages, which the Messages notifier hands to deniald with each message |
 | `sound.notificationTone` | `""` | Tone of other notifications; deniald plays it |
 | `sound.notificationVolume` | `0.6` | Volume of messages and notifications, 0 to 1 |
 | `sound.alarmTone` | `""` | Tone a new alarm starts with in Clock |
 
-A tone is `""` for the default one, `"none"` for silence, or a sound file's
-absolute path; a file that is gone means the default. The installed tones are
-in `/usr/share/sounds/denial/{ringtones,notifications,alarms}`, the person's
-own in the same folders under `$XDG_DATA_HOME/sounds/denial`. deniald keeps
+A tone is `""` for the default one, `"none"` for silence, `"denial:NAME"` for
+one of Denial's own, such as `"denial:Tide"`, or a sound file's absolute path;
+a file that is gone means the default. Denial's own are code, not files, in
+Phonewave's denial-sounds: `denial-sounds list ringtones|notifications|alarms`
+names them. The person's files are in those three folders under
+`$XDG_DATA_HOME/sounds/denial`. deniald keeps
 the keys it does not read itself as they are.
 [Notification hints](NOTIFICATION_HINTS.md) says which notifications sound.
 

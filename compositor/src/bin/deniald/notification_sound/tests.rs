@@ -31,34 +31,38 @@ fn message(notification: &mut Notification) {
     notification.sound_file = "/tones/Message.wav".into();
 }
 
-fn files(event: &NotificationEvent, policy: Policy<'_>) -> Vec<String> {
-    sound_for(event, policy)
+/// The sounds as a setting has them.
+fn sounds(event: &NotificationEvent, policy: Policy<'_>) -> Vec<String> {
+    sounds_for(event, policy)
         .iter()
-        .map(|file| file.display().to_string())
+        .map(|sound| match sound {
+            Sound::File(file) => file.display().to_string(),
+            Sound::Denial(name) => format!("{DENIAL_PREFIX}{name}"),
+        })
         .collect()
 }
 
 #[test]
 fn a_phone_plays_the_tone_or_its_default() {
     let plain = added(|_| {});
-    assert_eq!(files(&plain, PHONE), [DEFAULT_TONE]);
+    assert_eq!(sounds(&plain, PHONE), [DEFAULT_TONE]);
     let chosen = Policy {
-        tone: "/tones/Bloom.wav",
+        tone: "denial:Bloom",
         ..PHONE
     };
     // The default stands in for a file that is gone.
-    assert_eq!(files(&plain, chosen), ["/tones/Bloom.wav", DEFAULT_TONE]);
+    assert_eq!(sounds(&plain, chosen), ["denial:Bloom", DEFAULT_TONE]);
     let none = Policy {
         tone: "none",
         ..PHONE
     };
-    assert!(files(&plain, none).is_empty());
+    assert!(sounds(&plain, none).is_empty());
 }
 
 #[test]
 fn a_desktop_is_silent_until_a_tone_is_set() {
     let chosen = Policy {
-        tone: "/tones/Bloom.wav",
+        tone: "denial:Bloom",
         ..DESKTOP
     };
     let none = Policy {
@@ -66,20 +70,20 @@ fn a_desktop_is_silent_until_a_tone_is_set() {
         ..DESKTOP
     };
     for event in [added(|_| {}), added(message)] {
-        assert!(files(&event, DESKTOP).is_empty());
-        assert!(files(&event, none).is_empty());
+        assert!(sounds(&event, DESKTOP).is_empty());
+        assert!(sounds(&event, none).is_empty());
     }
-    assert_eq!(files(&added(|_| {}), chosen), ["/tones/Bloom.wav"]);
+    assert_eq!(sounds(&added(|_| {}), chosen), ["denial:Bloom"]);
     assert_eq!(
-        files(&added(message), chosen),
-        ["/tones/Message.wav", "/tones/Bloom.wav"]
+        sounds(&added(message), chosen),
+        ["/tones/Message.wav", "denial:Bloom"]
     );
 }
 
 #[test]
 fn a_notification_s_own_file_comes_first() {
     assert_eq!(
-        files(&added(message), PHONE),
+        sounds(&added(message), PHONE),
         ["/tones/Message.wav", DEFAULT_TONE]
     );
     // The notification tone being off says nothing about messages.
@@ -87,22 +91,29 @@ fn a_notification_s_own_file_comes_first() {
         tone: "none",
         ..PHONE
     };
-    assert_eq!(files(&added(message), none), ["/tones/Message.wav"]);
+    assert_eq!(sounds(&added(message), none), ["/tones/Message.wav"]);
+    let named = |name: &'static str| added(move |event| event.sound_name = name.into());
+    assert_eq!(
+        sounds(&named("denial:Message"), PHONE),
+        ["denial:Message", DEFAULT_TONE]
+    );
+    // Another program's names are not Denial's tones.
+    assert_eq!(sounds(&named("message-new-instant"), PHONE), [DEFAULT_TONE]);
     let relative = added(|notification| notification.sound_file = "Message.wav".into());
-    assert_eq!(files(&relative, PHONE), [DEFAULT_TONE]);
+    assert_eq!(sounds(&relative, PHONE), [DEFAULT_TONE]);
 }
 
 #[test]
 fn an_update_sounds_only_with_its_own_file() {
     let update = |change: fn(&mut Notification)| event(NotificationEventKind::Replaced, change);
-    assert!(files(&update(|_| {}), PHONE).is_empty());
-    assert!(!files(&update(message), PHONE).is_empty());
+    assert!(sounds(&update(|_| {}), PHONE).is_empty());
+    assert!(!sounds(&update(message), PHONE).is_empty());
     // The same words again are a message all the same.
     let same = update(|notification| {
         message(notification);
         notification.alert = false;
     });
-    assert!(!files(&same, PHONE).is_empty());
+    assert!(!sounds(&same, PHONE).is_empty());
 }
 
 #[test]
@@ -111,14 +122,14 @@ fn quiet_repeated_and_closed_notifications_are_silent() {
         message(notification);
         notification.alert = false;
     });
-    assert!(files(&quiet, PHONE).is_empty());
+    assert!(sounds(&quiet, PHONE).is_empty());
     let closed = NotificationEvent {
         kind: NotificationEventKind::Closed,
         notification: None,
         notification_id: 1,
         close_reason: 1,
     };
-    assert!(files(&closed, PHONE).is_empty());
+    assert!(sounds(&closed, PHONE).is_empty());
 }
 
 #[test]
@@ -127,17 +138,17 @@ fn suppressed_calls_and_alarms_are_silent() {
         message(notification);
         notification.suppress_sound = true;
     });
-    assert!(files(&suppressed, PHONE).is_empty());
+    assert!(sounds(&suppressed, PHONE).is_empty());
     for category in ["call.incoming", "call", "alarm.ringing"] {
         let ringing = added(|notification| {
             message(notification);
             notification.category = category.into();
         });
-        assert!(files(&ringing, PHONE).is_empty(), "{category}");
+        assert!(sounds(&ringing, PHONE).is_empty(), "{category}");
     }
     // A missed alarm says so.
     let missed = added(|notification| notification.category = "alarm".into());
-    assert!(!files(&missed, PHONE).is_empty());
+    assert!(!sounds(&missed, PHONE).is_empty());
 }
 
 #[test]
@@ -152,29 +163,33 @@ fn do_not_disturb_and_a_call_silence_everything() {
             ..PHONE
         },
     ] {
-        assert!(files(&added(|_| {}), policy).is_empty());
-        assert!(files(&added(message), policy).is_empty());
+        assert!(sounds(&added(|_| {}), policy).is_empty());
+        assert!(sounds(&added(message), policy).is_empty());
     }
 }
 
 #[test]
 fn the_player_gets_a_linear_amplitude_and_the_file_as_it_is() {
-    let arguments = |volume| {
-        player_command(Path::new("/tones/My tone.ogg"), volume)
+    let file = Sound::File("/tones/My tone.ogg".into());
+    let arguments = |sound: &Sound, volume| {
+        player_command(sound, volume)
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        arguments(0.6),
+        arguments(&file, 0.6),
         [
+            "/tones/My tone.ogg",
             "--media-role=Notification",
-            "--volume=0.2160",
-            "/tones/My tone.ogg"
+            "--volume=0.2160"
         ]
     );
-    assert_eq!(arguments(1.0)[1], "--volume=1.0000");
-    assert_eq!(arguments(7.0)[1], "--volume=1.0000");
+    assert_eq!(arguments(&file, 1.0)[2], "--volume=1.0000");
+    assert_eq!(arguments(&file, 7.0)[2], "--volume=1.0000");
+    let own = Sound::Denial("Spark".into());
+    assert_eq!(player_command(&own, 1.0).get_program(), DENIAL_PLAYER);
+    assert_eq!(arguments(&own, 1.0)[..2], ["play", "Spark"]);
 }
 
 #[test]
@@ -207,17 +222,18 @@ fn only_regular_files_play() {
 #[test]
 fn nothing_starts_while_a_sound_plays() {
     let sounds = NotificationSounds::default();
+    let gone = || vec![Sound::File("/nonexistent.wav".into())];
     sounds.busy.store(true, Ordering::Release);
     // Neither files that are not there nor silence reach a thread or change
     // who is busy.
-    sounds.play(vec!["/nonexistent.wav".into()], 1.0);
+    sounds.play(gone(), 1.0);
     assert!(sounds.busy.load(Ordering::Acquire));
     sounds.busy.store(false, Ordering::Release);
     sounds.play(Vec::new(), 1.0);
-    sounds.play(vec!["/nonexistent.wav".into()], 0.0);
+    sounds.play(gone(), 0.0);
     assert!(!sounds.busy.load(Ordering::Acquire));
     // No file to play: the thread frees the next sound at once.
-    sounds.play(vec!["/nonexistent.wav".into()], 1.0);
+    sounds.play(gone(), 1.0);
     let deadline = Instant::now() + Duration::from_secs(5);
     while sounds.busy.load(Ordering::Acquire) {
         assert!(Instant::now() < deadline);
