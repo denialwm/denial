@@ -55,6 +55,14 @@ class MobilePrimaryWindowStage extends StatefulWidget {
 
 class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
     with SingleTickerProviderStateMixin {
+  /// Unhurried, near-critically damped spring (~440 ms settle) so app-to-app
+  /// depth handoffs breathe with physical weight while staying responsive.
+  static const SpringDescription _switchSpring = SpringDescription(
+    mass: 1.0,
+    stiffness: 185.0,
+    damping: 26.5,
+  );
+
   late final AnimationController _switchProgress = AnimationController(
     vsync: this,
     value: 1.0,
@@ -88,7 +96,7 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
     springTo(
       _switchProgress,
       1.0,
-      spring: Motion.gentle,
+      spring: _switchSpring,
       telemetryLabel: 'mobile_app_switch',
     );
   }
@@ -188,6 +196,14 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
               : widget.lookupWindow != null
               ? widget.lookupWindow!(outgoing.objectId)
               : outgoing;
+          final outTransform =
+              (frame.outgoingScale == 1.0 && frame.outgoingOffsetY == 0.0)
+              ? Matrix4.identity()
+              : (Matrix4.diagonal3Values(
+                  frame.outgoingScale,
+                  frame.outgoingScale,
+                  1.0,
+                )..setTranslationRaw(0.0, frame.outgoingOffsetY, 0.0));
           final outRadius = frame.outgoingRadius > 0.05
               ? BorderRadius.circular(frame.outgoingRadius)
               : BorderRadius.zero;
@@ -202,6 +218,7 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
           final inRadius = frame.incomingRadius > 0.05
               ? BorderRadius.circular(frame.incomingRadius)
               : BorderRadius.zero;
+          final shadowAlpha = window.isOpaque ? frame.incomingShadowAlpha : 0.0;
 
           return Stack(
             fit: StackFit.expand,
@@ -212,11 +229,7 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
                     opacity: frame.outgoingOpacity,
                     child: Transform(
                       alignment: Alignment.center,
-                      transform: Matrix4.diagonal3Values(
-                        frame.outgoingScale,
-                        frame.outgoingScale,
-                        1.0,
-                      ),
+                      transform: outTransform,
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
@@ -261,13 +274,28 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
                 child: Transform(
                   alignment: Alignment.center,
                   transform: inTransform,
-                  child: _KeyboardResizeMotion(
-                    key: ValueKey<int>(window.objectId),
-                    window: window,
-                    borderRadius: inRadius,
-                    fitWidth: widget.resizeApps && window.keyboardInset,
-                    // Glass would hide the apps it opened over.
-                    applyBackdrop: widget.behind.isEmpty,
+                  child: DecoratedBox(
+                    decoration: shadowAlpha > 0.001
+                        ? BoxDecoration(
+                            borderRadius: inRadius,
+                            boxShadow: <BoxShadow>[
+                              BoxShadow(
+                                color: Color.fromRGBO(0, 0, 0, shadowAlpha),
+                                blurRadius: 36.0,
+                                spreadRadius: -4.0,
+                                offset: const Offset(0.0, 14.0),
+                              ),
+                            ],
+                          )
+                        : const BoxDecoration(),
+                    child: _KeyboardResizeMotion(
+                      key: ValueKey<int>(window.objectId),
+                      window: window,
+                      borderRadius: inRadius,
+                      fitWidth: widget.resizeApps && window.keyboardInset,
+                      // Glass would hide the apps it opened over.
+                      applyBackdrop: widget.behind.isEmpty,
+                    ),
                   ),
                 ),
               ),
