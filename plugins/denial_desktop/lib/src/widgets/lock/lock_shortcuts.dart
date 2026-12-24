@@ -28,9 +28,9 @@ class _LockShortcuts extends ConsumerStatefulWidget {
   /// Opens the app of a desktop entry once the phone is unlocked.
   final ValueChanged<String> onOpenApp;
 
-  static const double _size = 56.0;
-  static const double _sideInset = 28.0;
-  static const double _bottomInset = 32.0;
+  static const double _size = 84.0;
+  static const double _sideInset = 40.0;
+  static const double _bottomInset = 40.0;
 
   /// Between a button and what it keeps clear of.
   static const double _clearance = 12.0;
@@ -138,7 +138,7 @@ class _LockShortcutsState extends ConsumerState<_LockShortcuts> {
       label: app.name,
       onStart: () => widget.onOpenApp(entry),
       child: SizedBox.square(
-        dimension: 32,
+        dimension: 48,
         child: AppIconImage(iconPath: app.iconPath),
       ),
     );
@@ -364,7 +364,7 @@ class _LockShortcutButtonState extends ConsumerState<_LockShortcutButton>
               ),
               child: IconTheme.merge(
                 data: IconThemeData(
-                  size: 26,
+                  size: 38,
                   color: widget.active
                       ? ShellMediaColors.darkSurface
                       : colors.panelText,
