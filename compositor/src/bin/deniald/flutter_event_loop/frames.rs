@@ -1174,20 +1174,33 @@ fn synchronize_plane_color(
     let look = output_color::desktop_look_present();
     let mut rebuild = false;
     let mut crtc_graded = Vec::new();
+    let mut crtc_gamuts = Vec::new();
     for pool in &mut pools.outputs {
         let copies = look && output_color::look_would_copy(pool.output_id, pool.crtc);
+        let gamut_refused =
+            pool.crtc_gamut.is_some() && output_color::crtc_gamut_refused(pool.output_id);
         // A rebuild restarts the shell and shows a black frame on every
         // output. A look that needs the copy gets it at once; a copy the
         // look no longer needs only costs power, so it goes once every
         // output is off, unseen, instead of at each edit that crosses zero.
-        rebuild |= match pool.copies_for_look {
-            Some(false) => copies,
-            Some(true) => !copies && !scanouts.iter().any(|scanout| scanout.powered),
-            None => false,
-        };
+        rebuild |= gamut_refused
+            || match pool.copies_for_look {
+                Some(false) => copies,
+                Some(true) => !copies && !scanouts.iter().any(|scanout| scanout.powered),
+                None => false,
+            };
         // The CRTC shows the grade only once the pool stopped copying it.
         if pool.crtc.any() && pool.copies_for_look == Some(false) && !copies {
             crtc_graded.push((pool.output_id, pool.crtc));
+        }
+        // The CRTC shows SDR gamut correction only while no desktop look
+        // requires the copy and the driver has not refused CRTC gamut.
+        if let Some(matrix) = pool.crtc_gamut
+            && pool.copies_for_look == Some(false)
+            && !copies
+            && !gamut_refused
+        {
+            crtc_gamuts.push((pool.output_id, matrix));
         }
         let Some(color) = &mut pool.plane_color else {
             continue;
@@ -1207,7 +1220,7 @@ fn synchronize_plane_color(
             }
         }
     }
-    if output_color::set_crtc_graded(crtc_graded) {
+    if output_color::set_crtc_graded(crtc_graded) | output_color::set_crtc_gamuts(crtc_gamuts) {
         events.gamma_reapply_requested = true;
     }
     plane_color::set_look_ready(!pools.outputs.iter().any(|pool| {

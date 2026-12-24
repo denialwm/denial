@@ -14,6 +14,7 @@
 
 use super::night_light::NightStage;
 use super::*;
+use smithay::reexports::drm::control::{AtomicCommitFlags, atomic::AtomicModeReq};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::os::fd::AsFd;
@@ -108,6 +109,9 @@ struct OutputGamma {
     calibration: Option<Vec<u16>>,
     /// The desktop grade this CRTC shows (`output_color::crtc_grade`).
     grade: Option<color_grade::Grade>,
+    /// The row-major linear SDR gamut matrix this CRTC shows (`DEGAMMA_LUT` +
+    /// `CTM` + `GAMMA_LUT` encoding linear->sRGB).
+    gamut: Option<[f32; 9]>,
     /// Night light as this output shows it.
     night: NightStage,
     /// The CRTC holds a LUT: ours or the inherited one.
@@ -139,6 +143,8 @@ pub(super) struct GammaController {
     outputs: BTreeMap<OutputId, OutputGamma>,
     /// Every output whose CRTC has a `CTM`, with or without `GAMMA_LUT`.
     matrices: BTreeMap<OutputId, CrtcMatrix>,
+    /// Every output whose CRTC has a usable `DEGAMMA_LUT` (size >= 33).
+    degammas: BTreeMap<OutputId, CrtcDegamma>,
     unsupported: BTreeMap<OutputId, crtc::Handle>,
     internal_levels: BTreeMap<OutputId, f64>,
     /// Night light now, for every output.
@@ -192,6 +198,7 @@ impl GammaController {
 
         self.unpublished = true;
         self.reconcile_matrices(drm, scanouts);
+        self.reconcile_degammas(drm, scanouts);
         self.unsupported
             .retain(|output, _| scanouts.iter().any(|scanout| scanout.output.id == *output));
         if force_reapply {
@@ -269,18 +276,24 @@ impl GammaController {
         drm: &DrmDevice,
         external_changes: impl IntoIterator<Item = (OutputId, Option<Vec<u16>>)>,
         internal_requests: &[SoftwareDimmingRequest],
+        force_reapply: bool,
+        powered: impl Fn(OutputId) -> bool,
         flip: impl Fn(OutputId) -> bool,
     ) -> GammaApplyOutcome {
+        self.ingest_requests(external_changes, internal_requests);
         self.refresh_calibration(output_color::calibration);
         self.refresh_grade(output_color::crtc_grade);
         self.refresh_night(|output| output_color::hdr_output(output).is_some());
+        self.apply_gamut_transitions(drm, force_reapply, powered);
         let changed = self.unpublished || self.outputs.values().any(|state| state.dirty);
         for (&output, state) in &mut self.outputs {
             state.by_flip = state.lut_on_crtc && flip(output);
         }
-        let mut outcome = self.apply_with(external_changes, internal_requests, |state, level| {
-            apply_output(drm, state, level)
-        });
+        let mut outcome = self.apply_with(
+            std::iter::empty::<(OutputId, Option<Vec<u16>>)>(),
+            &[],
+            |state, level| apply_output(drm, state, level),
+        );
         for (&output, state) in &mut self.outputs {
             state.by_flip = false;
             if let Some(blob) = state.flip.take() {
@@ -295,6 +308,27 @@ impl GammaController {
             self.publish();
         }
         outcome
+    }
+
+    fn ingest_requests(
+        &mut self,
+        external_changes: impl IntoIterator<Item = (OutputId, Option<Vec<u16>>)>,
+        internal_requests: &[SoftwareDimmingRequest],
+    ) {
+        for (output, ramp) in external_changes {
+            if let Some(state) = self.outputs.get_mut(&output) {
+                state.external_ramp = ramp;
+                state.dirty = true;
+            }
+        }
+        for request in internal_requests {
+            if let SoftwareDimmingRequest::Set { output, level } = *request {
+                self.internal_levels.insert(output, level.clamp(0.0, 1.0));
+                if let Some(state) = self.outputs.get_mut(&output) {
+                    state.dirty = true;
+                }
+            }
+        }
     }
 
     /// Tells the control side where each display's calibration stands.
@@ -392,20 +426,7 @@ impl GammaController {
         internal_requests: &[SoftwareDimmingRequest],
         mut apply: impl FnMut(&mut OutputGamma, f64) -> Result<(), String>,
     ) -> GammaApplyOutcome {
-        for (output, ramp) in external_changes {
-            if let Some(state) = self.outputs.get_mut(&output) {
-                state.external_ramp = ramp;
-                state.dirty = true;
-            }
-        }
-        for request in internal_requests {
-            if let SoftwareDimmingRequest::Set { output, level } = *request {
-                self.internal_levels.insert(output, level.clamp(0.0, 1.0));
-                if let Some(state) = self.outputs.get_mut(&output) {
-                    state.dirty = true;
-                }
-            }
-        }
+        self.ingest_requests(external_changes, internal_requests);
 
         let mut outcome = GammaApplyOutcome::default();
         let (outputs, internal_levels) = (&mut self.outputs, &self.internal_levels);
@@ -524,10 +545,236 @@ impl GammaController {
         }
     }
 
-    /// Puts each CRTC's share of the desktop grade in its `CTM`, and night
-    /// light and the software dimming where the CRTC has no gamma LUT to
-    /// carry them. A CRTC that refuses its matrix gives them all up: its
-    /// output copies its scene for the grade, and it cannot tint or dim.
+    /// Keeps a `DEGAMMA_LUT` record for each output whose CRTC has one,
+    /// clearing it when an output leaves its CRTC.
+    fn reconcile_degammas(&mut self, drm: &DrmDevice, scanouts: &[Scanout]) {
+        self.degammas.retain(|output, degamma| {
+            let kept = scanouts
+                .iter()
+                .any(|scanout| scanout.output.id == *output && scanout.output.crtc == degamma.crtc);
+            if !kept && let Err(error) = degamma.clear(drm) {
+                warn!(?output, %error, "could not clear DEGAMMA_LUT on a removed CRTC");
+            }
+            kept
+        });
+        for scanout in scanouts {
+            if self.degammas.contains_key(&scanout.output.id) {
+                continue;
+            }
+            if let Some(degamma) = CrtcDegamma::probe(drm, scanout.output.crtc) {
+                self.degammas.insert(scanout.output.id, degamma);
+            }
+        }
+    }
+
+    /// Atomically commits `DEGAMMA_LUT` + `CTM` + `GAMMA_LUT` whenever an
+    /// output transitions into, out of, or across CRTC SDR gamut correction,
+    /// avoiding a 1-frame dark/bright mismatch between degamma and gamma.
+    fn apply_gamut_transitions(
+        &mut self,
+        drm: &DrmDevice,
+        force_reapply: bool,
+        powered: impl Fn(OutputId) -> bool,
+    ) {
+        let Self {
+            outputs,
+            matrices,
+            degammas,
+            internal_levels,
+            ..
+        } = self;
+        for (&output, state) in outputs.iter_mut() {
+            let requested = output_color::crtc_gamut(output);
+            let capable = state.size >= output_color::MIN_CRTC_GAMMA_LUT_SIZE_FOR_GAMUT
+                && matrices.get(&output).is_some_and(|m| !m.refused)
+                && degammas.get(&output).is_some_and(|d| !d.refused);
+            let effective = if requested.is_some() && !capable {
+                warn!(
+                    ?output,
+                    "CRTC lacks usable DEGAMMA_LUT + CTM + GAMMA_LUT for gamut correction; falling back to GPU copy"
+                );
+                output_color::refuse_crtc_gamut(output);
+                None
+            } else {
+                requested
+            };
+            let Some(degamma) = degammas.get_mut(&output) else {
+                if state.gamut.take().is_some() {
+                    state.dirty = true;
+                }
+                continue;
+            };
+            let needs_atomic = state.gamut != effective
+                || degamma.active != effective.is_some()
+                || degamma.inherited_set
+                || (force_reapply && effective.is_some());
+            if !needs_atomic {
+                continue;
+            }
+            let Some(matrix) = matrices.get_mut(&output) else {
+                if effective.is_some() {
+                    output_color::refuse_crtc_gamut(output);
+                }
+                let _ = degamma.clear(drm);
+                state.gamut = None;
+                state.dirty = true;
+                continue;
+            };
+            let previous_gamut = state.gamut;
+            state.gamut = effective;
+            let level = internal_levels
+                .get(&output)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            let ctm_base =
+                effective.or_else(|| output_color::crtc_grade(output).map(|grade| grade.matrix()));
+            let ctm_wanted = held_matrix(matrix.matrix, ctm_base);
+            let ctm_changed = ctm_wanted != matrix.matrix || (force_reapply && effective.is_some());
+
+            let commit = (|| -> Result<(Option<u64>, Option<u64>, Option<u64>), String> {
+                let mut created = Vec::with_capacity(3);
+                let degamma_blob = if effective.is_some() {
+                    let mut bytes = srgb_degamma_drm_lut(degamma.size);
+                    let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                        .map_err(|error| format!("creating DEGAMMA_LUT blob failed: {error}"))?;
+                    let id = u64::from(blob.blob_id);
+                    created.push(id);
+                    Some(id)
+                } else {
+                    None
+                };
+                let ctm_blob = if ctm_changed {
+                    match ctm_wanted {
+                        Some(m) => {
+                            let mut bytes = ctm_bytes(&m);
+                            let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                                .map_err(|error| format!("creating CTM blob failed: {error}"))?;
+                            let id = u64::from(blob.blob_id);
+                            created.push(id);
+                            Some(id)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let gamma_blob = match output_lut(state, level)? {
+                    Some(mut bytes) => {
+                        let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                            .map_err(|error| format!("creating GAMMA_LUT blob failed: {error}"))?;
+                        let id = u64::from(blob.blob_id);
+                        created.push(id);
+                        Some(id)
+                    }
+                    None => None,
+                };
+                let mut request = AtomicModeReq::new();
+                request.add_raw_property(
+                    state.crtc.into(),
+                    degamma.property,
+                    degamma_blob.unwrap_or(0),
+                );
+                if ctm_changed {
+                    request.add_raw_property(
+                        state.crtc.into(),
+                        matrix.property,
+                        ctm_blob.unwrap_or(0),
+                    );
+                }
+                request.add_raw_property(
+                    state.crtc.into(),
+                    state.property,
+                    gamma_blob.unwrap_or(0),
+                );
+                let result = drm
+                    .atomic_commit(AtomicCommitFlags::TEST_ONLY, request.clone())
+                    .and_then(|()| drm.atomic_commit(AtomicCommitFlags::empty(), request));
+                if let Err(error) = result {
+                    for blob in created {
+                        let _ = drm.destroy_property_blob(blob);
+                    }
+                    return Err(format!("atomic CRTC color commit failed: {error}"));
+                }
+                Ok((degamma_blob, ctm_blob, gamma_blob))
+            })();
+
+            match commit {
+                Ok((degamma_blob, ctm_blob, gamma_blob)) => {
+                    if let Some(previous) = std::mem::replace(&mut degamma.blob, degamma_blob) {
+                        let _ = drm.destroy_property_blob(previous);
+                    }
+                    degamma.active = effective.is_some();
+                    degamma.inherited_set = false;
+                    if ctm_changed {
+                        if let Some(previous) = std::mem::replace(&mut matrix.blob, ctm_blob) {
+                            let _ = drm.destroy_property_blob(previous);
+                        }
+                        matrix.matrix = ctm_wanted;
+                    }
+                    let previous_gamma = std::mem::replace(&mut state.installed_blob, gamma_blob);
+                    retire_blob(drm, state, previous_gamma);
+                    state.lut_on_crtc = gamma_blob.is_some();
+                    state.flip = None;
+                    state.set_now = true;
+                    state.dirty = false;
+                    state.failed = false;
+                    if previous_gamut.is_none() && effective.is_some() {
+                        info!(
+                            ?output,
+                            degamma_size = degamma.size,
+                            gamma_size = state.size,
+                            "enabled CRTC hardware gamut correction (DEGAMMA_LUT + CTM + GAMMA_LUT)"
+                        );
+                    } else if previous_gamut.is_some() && effective.is_none() {
+                        info!(?output, "disabled CRTC hardware gamut correction");
+                    }
+                }
+                Err(error) => {
+                    state.gamut = previous_gamut;
+                    if effective.is_some() {
+                        if powered(output) {
+                            warn!(
+                                ?output,
+                                %error,
+                                "the display refused CRTC gamut correction; rebuilding output to copy on the GPU instead"
+                            );
+                            output_color::refuse_crtc_gamut(output);
+                            degamma.refused = true;
+                            state.gamut = None;
+                            state.dirty = true;
+                        } else {
+                            debug!(
+                                ?output,
+                                %error,
+                                "deferring CRTC gamut commit while output is powered off"
+                            );
+                        }
+                    } else {
+                        warn!(?output, %error, "could not atomically clear CRTC gamut correction");
+                        let _ = degamma.clear(drm);
+                        state.gamut = None;
+                        state.dirty = true;
+                    }
+                }
+            }
+        }
+        // Clear any leftover inherited DEGAMMA_LUT on outputs without GAMMA_LUT.
+        for (&output, degamma) in degammas.iter_mut() {
+            if !outputs.contains_key(&output)
+                && (degamma.inherited_set || degamma.active)
+                && let Err(error) = degamma.clear(drm)
+            {
+                warn!(?output, %error, "could not clear inherited DEGAMMA_LUT");
+            }
+        }
+    }
+
+    /// Puts each CRTC's share of the desktop grade or SDR gamut correction in
+    /// its `CTM`, and night light and the software dimming where the CRTC has
+    /// no gamma LUT to carry them. A CRTC that refuses its matrix gives them
+    /// all up: its output copies its scene for the grade, and it cannot tint
+    /// or dim.
     fn apply_matrices(&mut self, drm: &DrmDevice) {
         let Self {
             matrices,
@@ -537,7 +784,9 @@ impl GammaController {
             ..
         } = self;
         for (&output, matrix) in matrices.iter_mut().filter(|(_, matrix)| !matrix.refused) {
-            let grade = output_color::crtc_grade(output).map(|grade| grade.matrix());
+            let active_gamut = outputs.get(&output).and_then(|state| state.gamut);
+            let grade = active_gamut
+                .or_else(|| output_color::crtc_grade(output).map(|grade| grade.matrix()));
             let (level, gains) = if outputs.contains_key(&output) {
                 (1.0, [1.0; 3])
             } else if output_color::hdr_output(output).is_some() {
@@ -555,6 +804,9 @@ impl GammaController {
             if let Err(error) = matrix.set(drm, wanted) {
                 warn!(?output, %error, "the display refused the CTM; the GPU applies the grade instead and the output cannot dim");
                 output_color::refuse_crtc_grade(output);
+                if active_gamut.is_some() {
+                    output_color::refuse_crtc_gamut(output);
+                }
                 matrix.refused = true;
                 if let Err(error) = matrix.clear(drm) {
                     warn!(?output, %error, "could not take the grade's matrix off");
@@ -577,6 +829,14 @@ impl GammaController {
     /// same and spares the next Denial a modeset on its first grade.
     pub(super) fn restore_all(&mut self, drm: &DrmDevice) -> Vec<String> {
         let mut failures = Vec::new();
+        for (output, mut degamma) in std::mem::take(&mut self.degammas) {
+            if let Err(error) = degamma.clear(drm) {
+                failures.push(format!(
+                    "output {} DEGAMMA_LUT restore failed: {error}",
+                    output.0
+                ));
+            }
+        }
         for (output, mut matrix) in std::mem::take(&mut self.matrices) {
             if let Err(error) = matrix.set(drm, None) {
                 failures.push(format!("output {} CTM restore failed: {error}", output.0));
@@ -640,7 +900,18 @@ pub(super) fn synchronize_gamma_control(
             .gamma_control
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let outcome = controller.apply(drm, external_changes, &requests, flip);
+        let outcome = controller.apply(
+            drm,
+            external_changes,
+            &requests,
+            force_reapply,
+            |output| {
+                scanouts
+                    .iter()
+                    .any(|scanout| scanout.output.id == output && scanout.powered)
+            },
+            flip,
+        );
         for scanout in scanouts.iter().filter(|scanout| !scanout.powered) {
             controller.prime_matrix(drm, scanout.output.id);
         }
@@ -764,6 +1035,7 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
         calibration_source: None,
         calibration: None,
         grade: None,
+        gamut: None,
         night: NightStage::OFF,
         lut_on_crtc: original_blob != 0,
         by_flip: false,
@@ -922,6 +1194,91 @@ impl CrtcMatrix {
     }
 }
 
+/// A CRTC's `DEGAMMA_LUT`, used to decode sRGB to linear light ahead of `CTM`
+/// when hardware SDR gamut correction is active.
+#[derive(Debug)]
+struct CrtcDegamma {
+    crtc: crtc::Handle,
+    property: property::Handle,
+    size: u32,
+    active: bool,
+    inherited_set: bool,
+    blob: Option<u64>,
+    refused: bool,
+}
+
+impl CrtcDegamma {
+    fn probe(drm: &DrmDevice, crtc: crtc::Handle) -> Option<Self> {
+        let mut prop = None;
+        let mut size = None;
+        for (handle, value) in drm.get_properties(crtc).ok()? {
+            let Ok(info) = drm.get_property(handle) else {
+                continue;
+            };
+            match info.name().to_bytes() {
+                b"DEGAMMA_LUT" if matches!(info.value_type(), property::ValueType::Blob) => {
+                    prop = Some((handle, value));
+                }
+                b"DEGAMMA_LUT_SIZE"
+                    if matches!(info.value_type(), property::ValueType::UnsignedRange(_, _)) =>
+                {
+                    size = u32::try_from(value).ok();
+                }
+                _ => {}
+            }
+        }
+        let (property, initial_blob) = prop?;
+        let size = size?;
+        if !(output_color::MIN_CRTC_DEGAMMA_LUT_SIZE..=MAX_GAMMA_LUT_ENTRIES).contains(&size) {
+            return None;
+        }
+        Some(Self {
+            crtc,
+            property,
+            size,
+            active: false,
+            inherited_set: initial_blob != 0,
+            blob: None,
+            refused: false,
+        })
+    }
+
+    fn clear(&mut self, drm: &DrmDevice) -> Result<(), String> {
+        if !self.active && !self.inherited_set && self.blob.is_none() {
+            return Ok(());
+        }
+        if let Err(error) =
+            drm.set_property(self.crtc, self.property, property::Value::Blob(0).into())
+        {
+            return Err(format!("clearing DEGAMMA_LUT failed: {error}"));
+        }
+        if let Some(previous) = self.blob.take() {
+            let _ = drm.destroy_property_blob(previous);
+        }
+        self.active = false;
+        self.inherited_set = false;
+        Ok(())
+    }
+}
+
+/// IEC 61966-2-1 sRGB EOTF encoded as `drm_color_lut` entries (equal channels,
+/// monotonically non-decreasing) for `DEGAMMA_LUT`.
+fn srgb_degamma_drm_lut(size: u32) -> Vec<u8> {
+    let size = usize::try_from(size).unwrap_or(0);
+    let last = size.saturating_sub(1).max(1) as f64;
+    let mut bytes = Vec::with_capacity(size.saturating_mul(8));
+    for index in 0..size {
+        let linear = output_color::srgb_to_linear(index as f64 / last);
+        let value = (linear * f64::from(u16::MAX)).round() as u16;
+        let raw = value.to_ne_bytes();
+        bytes.extend_from_slice(&raw);
+        bytes.extend_from_slice(&raw);
+        bytes.extend_from_slice(&raw);
+        bytes.extend_from_slice(&0u16.to_ne_bytes());
+    }
+    bytes
+}
+
 const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 /// The grade's matrix with the software dimming in it. Scaling the matrix
@@ -990,6 +1347,7 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
         .filter(|calibration| calibration.len() == expected);
     let curves = state.grade.map(|grade| grade.curves());
     let curves = curves.as_ref();
+    let gamut_encode = state.gamut.is_some();
     let night = state.night;
     // A client's ramp shows only while night light is on.
     let external = state
@@ -999,7 +1357,7 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
     Ok(Some(match external {
         Some(ramp) if ramp.len() == expected => {
             let ramp = faded_ramp(ramp, size, night.strength);
-            compose_drm_lut(&ramp, size, level, [1.0; 3], calibration, curves)
+            compose_drm_lut(&ramp, size, level, [1.0; 3], calibration, curves, gamut_encode)
         }
         Some(ramp) => {
             return Err(format!(
@@ -1014,10 +1372,13 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
             night.gains,
             calibration,
             curves,
+            gamut_encode,
         ),
         None => match state.original_ramp.as_deref() {
-            Some(ramp) => compose_drm_lut(ramp, size, level, night.gains, None, curves),
-            None if level >= 1.0 && curves.is_none() && !night.tints() => return Ok(None),
+            Some(ramp) => compose_drm_lut(ramp, size, level, night.gains, None, curves, gamut_encode),
+            None if level >= 1.0 && curves.is_none() && !night.tints() && !gamut_encode => {
+                return Ok(None);
+            }
             None => compose_drm_lut(
                 &linear_ramp(state.size),
                 size,
@@ -1025,6 +1386,7 @@ fn output_lut(state: &OutputGamma, level: f64) -> Result<Option<Vec<u8>>, String
                 night.gains,
                 None,
                 curves,
+                gamut_encode,
             ),
         },
     }))
@@ -1047,9 +1409,11 @@ fn faded_ramp(ramp: &[u16], size: usize, strength: f64) -> std::borrow::Cow<'_, 
     )
 }
 
-/// The grade's `curves`, then `base`, then night light's channel `gains`,
-/// then `calibration` (both channel after channel, `size` entries each), then
-/// scaled by the dimmer `level`, as `drm_color_lut` entries.
+/// Optional linear->sRGB encode (when `DEGAMMA_LUT` + `CTM` apply gamut
+/// correction), then the grade's `curves`, then `base`, then night light's
+/// channel `gains`, then `calibration` (both channel after channel, `size`
+/// entries each), then scaled by the dimmer `level`, as `drm_color_lut`
+/// entries.
 fn compose_drm_lut(
     base: &[u16],
     size: usize,
@@ -1057,18 +1421,26 @@ fn compose_drm_lut(
     gains: [f64; 3],
     calibration: Option<&[u16]>,
     curves: Option<&color_grade::Curves>,
+    gamut_encode: bool,
 ) -> Vec<u8> {
     let level = level.clamp(0.0, 1.0);
     let mut bytes = Vec::with_capacity(size.saturating_mul(8));
-    let last = size.saturating_sub(1).max(1) as f32;
+    let last = size.saturating_sub(1).max(1) as f64;
     for index in 0..size {
+        let input = index as f64 / last;
+        let encoded = if gamut_encode {
+            output_color::linear_to_srgb(input)
+        } else {
+            input
+        };
         for channel in 0..3 {
             let base_curve = &base[channel * size..(channel + 1) * size];
             let mut value = match curves {
                 Some(curves) => lookup(
                     base_curve,
-                    f64::from(curves.apply(channel, index as f32 / last)) * f64::from(u16::MAX),
+                    f64::from(curves.apply(channel, encoded as f32)) * f64::from(u16::MAX),
                 ),
+                None if gamut_encode => lookup(base_curve, encoded * f64::from(u16::MAX)),
                 None => f64::from(base_curve[index]),
             };
             value *= gains[channel];
@@ -1134,6 +1506,7 @@ fn install_blob(
 fn restore_output(drm: &DrmDevice, state: &mut OutputGamma) -> Result<(), String> {
     state.external_ramp = None;
     state.grade = None;
+    state.gamut = None;
     // The LUT found at start returns, not the calibration made over it.
     state.calibration_source = None;
     state.calibration = None;
@@ -1177,6 +1550,7 @@ mod tests {
                 calibration_source: None,
                 calibration: None,
                 grade: None,
+                gamut: None,
                 night: NightStage::OFF,
                 lut_on_crtc: false,
                 by_flip: false,
@@ -1224,6 +1598,7 @@ mod tests {
                 calibration_source: None,
                 calibration: None,
                 grade: None,
+                gamut: None,
                 night: NightStage::OFF,
                 lut_on_crtc: false,
                 by_flip: false,
@@ -1342,6 +1717,7 @@ mod tests {
             calibration_source: None,
             calibration: None,
             grade: None,
+            gamut: None,
             night: NightStage::OFF,
             lut_on_crtc: false,
             by_flip: false,
@@ -1377,6 +1753,7 @@ mod tests {
             calibration_source: None,
             calibration,
             grade: None,
+            gamut: None,
             night: NightStage::OFF,
             lut_on_crtc: false,
             by_flip: false,
@@ -1602,10 +1979,64 @@ mod tests {
             [1.0; 3],
             None,
             None,
+            false,
         );
         assert_eq!(
             decode_drm_lut(&bytes, 2),
             Some(vec![50, 100, 150, 200, 250, 300]),
         );
+    }
+
+    #[test]
+    fn crtc_gamut_degamma_and_gamma_luts_round_trip_within_half_lsb() {
+        let size = 512u32;
+        let degamma_bytes = srgb_degamma_drm_lut(size);
+        let degamma = decode_drm_lut(&degamma_bytes, size).expect("valid degamma LUT");
+        let sz = size as usize;
+        // Equal channels and monotonically non-decreasing (i915 requirement).
+        assert_eq!(&degamma[..sz], &degamma[sz..sz * 2]);
+        assert_eq!(&degamma[..sz], &degamma[sz * 2..sz * 3]);
+        assert!(degamma[..sz].windows(2).all(|w| w[0] <= w[1]));
+
+        let mut state = calibrated_state(None);
+        state.size = size;
+        state.gamut = Some(IDENTITY);
+        let gamma_bytes = output_lut(&state, 1.0)
+            .expect("gamut LUT")
+            .expect("gamut_encode must never clear GAMMA_LUT");
+        let gamma = decode_drm_lut(&gamma_bytes, size).expect("valid gamma LUT");
+        assert!(gamma[..sz].windows(2).all(|w| w[0] <= w[1]));
+
+        let mut max_err_8bit = 0.0f64;
+        for k in 0..=255 {
+            let input = f64::from(k) / 255.0 * f64::from(u16::MAX);
+            let linear = lookup(&degamma[..sz], input);
+            let output = lookup(&gamma[..sz], linear) / f64::from(u16::MAX) * 255.0;
+            max_err_8bit = max_err_8bit.max((output - f64::from(k)).abs());
+        }
+        assert!(
+            max_err_8bit < 0.25,
+            "512-entry sRGB degamma+gamma round-trip error {max_err_8bit:.3}/255 exceeded 0.25 LSB"
+        );
+    }
+
+    #[test]
+    fn crtc_gamut_composes_night_light_and_dimming_after_srgb_encode() {
+        let size = 256u32;
+        let mut state = calibrated_state(None);
+        state.size = size;
+        state.gamut = Some(IDENTITY);
+        state.night = NightStage {
+            strength: 1.0,
+            gains: [1.0, 0.8, 0.5],
+        };
+        let bytes = output_lut(&state, 0.5).unwrap().unwrap();
+        let lut = decode_drm_lut(&bytes, size).unwrap();
+        let sz = size as usize;
+        // At full linear input (index = sz - 1), linear_to_srgb(1.0) = 1.0,
+        // multiplied by gains * 0.5 -> [0.5, 0.4, 0.25] * 65535.
+        assert!(lut[sz - 1].abs_diff(32_768) <= 1);
+        assert!(lut[sz * 2 - 1].abs_diff(26_214) <= 1);
+        assert!(lut[sz * 3 - 1].abs_diff(16_384) <= 1);
     }
 }
