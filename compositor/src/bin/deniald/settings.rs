@@ -1444,6 +1444,18 @@ impl SettingsManager {
         self.lock_screen_flag("fingerprintWhileDark")
     }
 
+    /// Whose picture the always-on display shows
+    /// (`lockScreen.alwaysOnContent` and `lockScreen.alwaysOnApp`).
+    pub(super) fn always_on_picture(&self) -> AlwaysOnPicture {
+        let lock = self.document.get("lockScreen").and_then(Value::as_object);
+        let text = |key| lock.and_then(|lock| lock.get(key)).and_then(Value::as_str);
+        match text("alwaysOnContent") {
+            Some("wallpaper" | "clock") => AlwaysOnPicture::Shell,
+            Some("app") => AlwaysOnPicture::App(text("alwaysOnApp").unwrap_or_default().to_owned()),
+            _ => AlwaysOnPicture::Newest,
+        }
+    }
+
     /// A live wallpaper pauses while an app shows over it, translucent or
     /// not (`appearance.pauseLiveWallpaperUnderApps`). Off by default.
     pub(super) fn pause_wallpaper_under_apps(&self) -> bool {
@@ -2201,6 +2213,30 @@ impl SettingsManager {
         commit_bytes_to_disk(&self.path, &bytes, self.persisted_bytes.as_deref())?;
         self.persisted_bytes = Some(bytes);
         Ok(())
+    }
+}
+
+/// Whose picture the always-on display shows beside the clock.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum AlwaysOnPicture {
+    /// No choice made: the newest app that offers one.
+    #[default]
+    Newest,
+    /// No app's: the shell shows the wallpaper or the clock alone.
+    Shell,
+    /// The app with this desktop entry id; without its picture, the clock
+    /// alone.
+    App(String),
+}
+
+impl AlwaysOnPicture {
+    /// Whether the always-on surface with this layer namespace may show.
+    pub(super) fn allows(&self, namespace: &str) -> bool {
+        match self {
+            Self::Newest => true,
+            Self::Shell => false,
+            Self::App(app) => !app.is_empty() && app == namespace,
+        }
     }
 }
 

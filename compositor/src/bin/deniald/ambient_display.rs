@@ -32,9 +32,14 @@
 //! `lockScreen.fingerprintWhileDark` (on by default) keeps only the
 //! fingerprint sensor's mark, where the lock screen marks an under-display
 //! sensor; that picture never changes, so it has no minute refresh. With
-//! neither, the output turns off as usual. Which of the clock's pictures
-//! shows, the wallpaper's or the clock alone over a moving wallpaper, is the
-//! shell's choice.
+//! neither, the output turns off as usual. Beside the clock,
+//! `lockScreen.alwaysOnContent` picks the wallpaper with its subject, nothing,
+//! or the picture of the app `lockScreen.alwaysOnApp` names; without it the
+//! shell chooses: the newest app's picture, the clock alone over a moving
+//! wallpaper, or the wallpaper. The shell draws the choice, and the frontend's
+//! `ambient` keeps the pictures of other apps away from it. The choice is the
+//! one at the blank: a change made while the picture is up waits for the
+//! next.
 //!
 //! The shell may also ask for a frame sooner than the next minute when its
 //! always-on picture changed (REDRAW): the output lights the same way, at
@@ -488,6 +493,15 @@ pub(super) fn hold_power_off(
     }
     if runtime.take_ambient_display_redraw() {
         events.ambient_display.redraw(now);
+    }
+    if events.ambient_display.entered.is_empty()
+        && events
+            .wayland
+            .as_mut()
+            .is_some_and(|frontend| frontend.follow_ambient_choice())
+    {
+        // The shell learns whose picture it has.
+        events.scene_sync.mark_dirty();
     }
     app_frames(events, now);
 

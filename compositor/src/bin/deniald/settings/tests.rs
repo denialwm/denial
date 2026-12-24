@@ -1384,6 +1384,54 @@ fn always_on_display_settings_default_on_and_follow_the_document() {
 }
 
 #[test]
+fn always_on_picture_follows_the_document_and_only_lets_its_app_through() {
+    let temporary = TemporaryDirectory::new("settings-always-on-picture");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let read = |lock_screen: &str| {
+        fs::write(
+            &path,
+            format!(r#"{{"version":30,"lockScreen":{lock_screen}}}"#),
+        )
+        .unwrap();
+        SettingsManager::load_path(path.clone())
+            .unwrap()
+            .always_on_picture()
+    };
+
+    // Not chosen, or a value from a later version: any app, as before the
+    // choice existed.
+    assert_eq!(read("{}"), AlwaysOnPicture::Newest);
+    assert_eq!(
+        read(r#"{"alwaysOnApp":"org.example.Pet"}"#),
+        AlwaysOnPicture::Newest
+    );
+    assert_eq!(
+        read(r#"{"alwaysOnContent":"hologram"}"#),
+        AlwaysOnPicture::Newest
+    );
+    assert!(AlwaysOnPicture::Newest.allows("anything"));
+
+    for content in ["wallpaper", "clock"] {
+        let chosen = read(&format!(
+            r#"{{"alwaysOnContent":"{content}","alwaysOnApp":"org.example.Pet"}}"#
+        ));
+        assert_eq!(chosen, AlwaysOnPicture::Shell);
+        assert!(!chosen.allows("org.example.Pet"));
+    }
+
+    let chosen = read(r#"{"alwaysOnContent":"app","alwaysOnApp":"org.example.Pet"}"#);
+    assert!(chosen.allows("org.example.Pet"));
+    assert!(!chosen.allows("org.example.Other"));
+    assert!(!chosen.allows(""));
+
+    // An app content without an app names nobody, a nameless surface included.
+    let nobody = read(r#"{"alwaysOnContent":"app"}"#);
+    assert!(!nobody.allows(""));
+    assert!(!nobody.allows("org.example.Pet"));
+}
+
+#[test]
 fn background_persist_coalesces_rapid_commits_and_flushes_on_drop() {
     let temporary = TemporaryDirectory::new("settings-bg-persist");
     let path = temporary.settings_path();
