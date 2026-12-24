@@ -95,7 +95,7 @@ impl<T: PoolItem> Entries<T> {
             .filter(|(_, (_, image))| {
                 let (w, h) = image.pool_size();
                 let area = u64::from(w) * u64::from(h);
-                w >= width && h >= height && area * 2 <= needed * 3
+                w >= width && h >= height && area <= needed.saturating_mul(4)
             })
             .min_by_key(|(_, (_, image))| {
                 let (w, h) = image.pool_size();
@@ -200,8 +200,8 @@ impl SlicePool {
         drop(evicted);
     }
 
-    /// The smallest pooled image at least `width`x`height` and at most half
-    /// as large again in area: slices change size as the shell moves.
+    /// The smallest pooled image at least `width`x`height` and at most four
+    /// times the requested area: slices shrink and grow during animations.
     pub(super) fn take(&self, width: u32, height: u32) -> Option<Image> {
         lock(&self.shared).take_item(width, height)
     }
@@ -425,5 +425,70 @@ mod tests {
 
         // Much smaller slice does not waste a full-screen image.
         assert!(entries.take_item(600, 600).is_none());
+    }
+
+    #[test]
+    fn shrink_reuse_accepts_up_to_4x_area_rejects_above_and_picks_smallest() {
+        let mut entries: Entries<DummyImage> = Entries::default();
+        let t0 = Instant::now();
+
+        // 1000x1000 image (area = 1_000_000).
+        entries.put_item(
+            t0,
+            DummyImage {
+                size: (1000, 1000),
+                bytes: 4_000_000,
+            },
+            BYTES,
+        );
+        // Just over 4x area (499x500 = 249_500 -> 4x = 998_000 < 1_000_000) is rejected.
+        assert!(entries.take_item(499, 500).is_none());
+        // Exact 4x area (500x500 = 250_000 -> 4x = 1_000_000) reuses the warm image.
+        let reused_4x = entries
+            .take_item(500, 500)
+            .expect("500x500 (exact 4x) should reuse 1000x1000");
+        assert_eq!(reused_4x.size, (1000, 1000));
+
+        // 2x-3.5x shrink sequence (e.g. window-close animation) reuses without reallocating.
+        entries.put_item(t0, reused_4x, BYTES);
+        let reused_2x = entries
+            .take_item(708, 708)
+            .expect("708x708 (~2x) should reuse 1000x1000");
+        assert_eq!(reused_2x.size, (1000, 1000));
+
+        entries.put_item(t0, reused_2x, BYTES);
+        let reused_3x = entries
+            .take_item(580, 580)
+            .expect("580x580 (~3x) should reuse 1000x1000");
+        assert_eq!(reused_3x.size, (1000, 1000));
+
+        // Dimension check still rejects narrower/shorter images even when area fits 4x.
+        entries.put_item(
+            t0,
+            DummyImage {
+                size: (200, 50),
+                bytes: 40_000,
+            },
+            BYTES,
+        );
+        assert!(entries.take_item(100, 100).is_none());
+        entries.images.clear();
+        entries.total_bytes = 0;
+
+        // When multiple pooled images qualify within 4x, smallest area wins.
+        for (i, (w, h)) in [(1000, 1000), (600, 600), (800, 800)].into_iter().enumerate() {
+            entries.put_item(
+                t0 + Duration::from_millis(i as u64),
+                DummyImage {
+                    size: (w, h),
+                    bytes: u64::from(w) * u64::from(h) * 4,
+                },
+                BYTES,
+            );
+        }
+        assert_eq!(entries.take_item(500, 500).unwrap().size, (600, 600));
+        assert_eq!(entries.take_item(500, 500).unwrap().size, (800, 800));
+        assert_eq!(entries.take_item(500, 500).unwrap().size, (1000, 1000));
+        assert!(entries.take_item(500, 500).is_none());
     }
 }
