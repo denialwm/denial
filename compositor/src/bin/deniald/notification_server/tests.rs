@@ -15,6 +15,11 @@ fn notification(urgency: u8, expire_timeout_ms: i32) -> Notification {
     )
 }
 
+/// An ordinary new notification, for the tests of what follows them.
+pub(crate) fn test_notification() -> Notification {
+    notification(1, -1)
+}
+
 fn transient(urgency: u8, expire_timeout_ms: i32) -> Notification {
     Notification {
         transient: true,

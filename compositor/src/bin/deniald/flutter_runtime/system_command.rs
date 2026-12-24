@@ -1339,7 +1339,8 @@ fn reap_children(receiver: Receiver<TrackedChild>, arrivals: &OwnedFd) {
     }
 }
 
-fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+/// Turns readable when the child `pid`, not reaped yet, ends.
+pub(crate) fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor
     // or -1. The child is not reaped yet, so its PID cannot have been reused.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
@@ -1347,7 +1348,7 @@ fn open_pidfd(pid: u32) -> Option<OwnedFd> {
         // SAFETY: a nonnegative result is a new descriptor owned only here.
         Ok(fd) if fd >= 0 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
         _ => {
-            warn!(pid, error = %io::Error::last_os_error(), "could not watch application process exit");
+            warn!(pid, error = %io::Error::last_os_error(), "could not watch a process exit");
             None
         }
     }

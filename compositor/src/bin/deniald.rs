@@ -78,6 +78,8 @@ mod native_shortcut;
 mod night_light;
 #[path = "deniald/notification_server.rs"]
 mod notification_server;
+#[path = "deniald/notification_sound.rs"]
+mod notification_sound;
 #[path = "deniald/options.rs"]
 mod options;
 #[path = "deniald/orientation_sensor.rs"]

@@ -171,6 +171,7 @@ pub(super) struct RuntimeState {
     pub(super) published_settings_document_revision: Option<u64>,
     pub(super) resolved_theme_accent: DesktopAccentColor,
     pub(super) pending_notification_events: VecDeque<notification_server::NotificationEvent>,
+    pub(super) notification_sounds: notification_sound::NotificationSounds,
     /// The call notifications that stand: the calls app's window shows over
     /// the lock screen while one does.
     pub(super) call_notifications: HashMap<u32, CallNotification>,
@@ -337,6 +338,29 @@ impl RuntimeState {
                     self.alarm_notifications.remove(&event.notification_id);
                 }
             }
+        }
+    }
+
+    /// Plays what the notifications in `events` sound like, once
+    /// [`Self::note_call_notifications`] followed them.
+    pub(super) fn play_notification_sounds<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a notification_server::NotificationEvent>,
+    ) {
+        let Some(frontend) = &self.wayland else {
+            return;
+        };
+        let settings = &frontend.settings;
+        let policy = notification_sound::Policy {
+            tone: settings.notification_tone(),
+            phone: frontend.mobile_shell(),
+            do_not_disturb: settings.do_not_disturb(),
+            on_call: self.phone_call_ringing() || self.phone_call_under_way(),
+        };
+        for event in events {
+            let files = notification_sound::sound_for(event, policy);
+            self.notification_sounds
+                .play(files, settings.notification_volume());
         }
     }
 

@@ -41,6 +41,7 @@ pub(super) fn start_notification_server(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         state.note_call_notifications(queue.iter());
+                        state.play_notification_sounds(queue.iter());
                         state.pending_notification_events.extend(queue.drain(..));
                     }
                 },

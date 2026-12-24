@@ -1966,6 +1966,50 @@ fn an_old_spelling_in_the_user_file_wins_over_a_default() {
 }
 
 #[test]
+fn tones_survive_shell_updates_native_saves_and_a_restart() {
+    let temporary = TemporaryDirectory::new("settings-tones");
+    let (mut manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);
+    assert_eq!(manager.notification_tone(), "");
+    assert!((manager.notification_volume() - 0.6).abs() < 1e-6);
+    assert!(!manager.do_not_disturb());
+
+    let tones = serde_json::json!({
+        "ringtone": "/tones/Aurora.wav",
+        "messageTone": "none",
+        "notificationTone": "/tones/Bloom.wav",
+        "alarmTone": "/tones/Horizon.wav",
+        "notificationVolume": 0.25,
+        "vibrateForCalls": false
+    });
+    let document = shell_document(serde_json::json!({
+        "appearance": {"colorSchemePreference": "preferDark"},
+        "notifications": {"doNotDisturb": true},
+        "sound": tones
+    }));
+    let update = manager
+        .prepare_shell_update(manager.revision(), &document)
+        .unwrap();
+    manager.commit(update).unwrap();
+    // The volume keys write the same section on their own.
+    manager.set_ring_volume(0.5).unwrap();
+    drop(manager);
+
+    let manager = SettingsManager::load_path(temporary.settings_path()).unwrap();
+    assert_eq!(manager.notification_tone(), "/tones/Bloom.wav");
+    assert!((manager.notification_volume() - 0.25).abs() < 1e-6);
+    assert!(manager.do_not_disturb());
+    assert!((manager.ring_volume() - 0.5).abs() < 1e-6);
+    for source in [
+        serde_json::from_str::<Value>(&manager.document_json().unwrap()).unwrap(),
+        runtime_copy(&temporary),
+    ] {
+        for (key, value) in tones.as_object().unwrap() {
+            assert_eq!(&source["sound"][key], value, "{key}");
+        }
+    }
+}
+
+#[test]
 fn ring_volume_defaults_clamps_and_publishes_runtime_immediately() {
     let temporary = TemporaryDirectory::new("settings-ring-volume");
     let (mut manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);

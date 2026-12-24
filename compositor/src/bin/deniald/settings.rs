@@ -1531,6 +1531,38 @@ impl SettingsManager {
             .unwrap_or(DEFAULT_RING_VOLUME)
     }
 
+    /// The sound of notifications (`sound.notificationTone`): empty for the
+    /// default, `none`, or a file's absolute path.
+    pub(super) fn notification_tone(&self) -> &str {
+        self.document
+            .get("sound")
+            .and_then(|sound| sound.get("notificationTone"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
+    /// How loud notifications sound (`sound.notificationVolume`, 0 to 1,
+    /// default 0.6).
+    pub(super) fn notification_volume(&self) -> f64 {
+        const DEFAULT_NOTIFICATION_VOLUME: f64 = 0.6;
+        self.document
+            .get("sound")
+            .and_then(|sound| sound.get("notificationVolume"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map_or(DEFAULT_NOTIFICATION_VOLUME, |value| value.clamp(0.0, 1.0))
+    }
+
+    /// Whether notifications hold back popups and sound
+    /// (`notifications.doNotDisturb`).
+    pub(super) fn do_not_disturb(&self) -> bool {
+        self.document
+            .get("notifications")
+            .and_then(|notifications| notifications.get("doNotDisturb"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// Persists a new `sound.ringVolume` (0 to 1, quantized to whole percents)
     /// and returns `(previous, applied)`.
     pub(super) fn set_ring_volume(&mut self, level: f64) -> Result<(f64, f64), SettingsError> {

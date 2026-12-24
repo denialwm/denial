@@ -15,7 +15,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
@@ -88,12 +88,13 @@ fn mark_own_control_group() {
     }
 }
 
+/// What systemd gives the user's own services. Raising it is always allowed,
+/// and a launch never fails over it.
+const APPLICATION_SCORE: &[u8] = b"200";
+
 /// Takes the inherited exemption away from a launched application. Runs in
 /// its child between fork and exec: syscalls only, no allocation.
 pub(super) fn drop_in_child() {
-    // What systemd gives the user's own services. Raising it is always
-    // allowed, and a launch never fails over it.
-    const APPLICATION_SCORE: &[u8] = b"200";
     // SAFETY: a constant NUL-terminated path, and a write from a constant
     // slice to the descriptor just opened.
     unsafe {
@@ -109,6 +110,15 @@ pub(super) fn drop_in_child() {
             );
             libc::close(file);
         }
+    }
+}
+
+/// [`drop_in_child`] for a child that already runs its own program, where a
+/// hook between fork and exec is not worth a fork.
+pub(super) fn drop_for_child(pid: u32) {
+    if let Err(error) = fs::write(format!("/proc/{pid}/oom_score_adj"), APPLICATION_SCORE) {
+        // It has ended, or it keeps the exemption until it does.
+        debug!(pid, %error, "could not take the memory exemption from a child");
     }
 }
 
@@ -287,6 +297,20 @@ mod tests {
         }
         let output = command.output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "200");
+    }
+
+    #[test]
+    fn a_running_child_is_killable() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        drop_for_child(child.id());
+        let score = fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(score.unwrap().trim(), "200");
     }
 
     #[test]
