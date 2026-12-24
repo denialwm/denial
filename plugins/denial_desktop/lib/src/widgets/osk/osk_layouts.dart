@@ -201,11 +201,17 @@ OskLetterLayout oskLetterLayout(String layout, String variant) => switch ((
     'ש ד ג כ ע י ח ל ך ף',
     'ז ס ב ה נ מ צ ת ץ',
   ]),
-  ('ara', _) => const OskLetterLayout('ar', [
-    'ض ص ث ق ف غ ع ه خ ح ج',
-    'ش س ي ب ل ا ت ن م ك ط',
-    'ذ ء ؤ ر ى ة و ز ظ د',
-  ]),
+  // Shift has the vowel marks where XKB has them, then the letters the rows
+  // have no key for and the punctuation of the script.
+  ('ara', _) => const OskLetterLayout(
+    'ar',
+    ['ض ص ث ق ف غ ع ه خ ح ج', 'ش س ي ب ل ا ت ن م ك ط', 'ذ ء ؤ ر ى ة و ز ظ د'],
+    shifted: [
+      '\u064E \u064B \u064F \u064C ڤ إ \u0670 ÷ × ؛ چ',
+      '\u0650 \u064D ئ پ ٱ أ \u0640 ، / گ "',
+      "\u0651 \u0652 « » آ ' : ژ ؟ !",
+    ],
+  ),
   // Kedmanee, as XKB has it: the digits' row holds letters too.
   ('th', _) => const OskLetterLayout(
     'th',
@@ -225,8 +231,35 @@ OskLetterLayout oskLetterLayout(String layout, String variant) => switch ((
   _ => const OskLetterLayout('en', _qwerty),
 };
 
-/// Accented letters a long press offers, per language.
+/// Accented letters, and other forms of a key, a long press offers, per
+/// language.
 const oskAccents = <String, Map<String, List<String>>>{
+  'ar': {
+    'ا': ['أ', 'إ', 'آ', 'ٱ'],
+    'ى': ['ئ', 'ي'],
+    'ي': ['ئ', 'ى'],
+    'و': ['ؤ'],
+    'ه': ['ة'],
+    'ب': ['پ'],
+    'ج': ['چ'],
+    'ز': ['ژ'],
+    'ف': ['ڤ'],
+    'ك': ['گ'],
+    ',': ['،', '؛'],
+    '.': ['؟', '!'],
+    ';': ['؛'],
+    '?': ['؟'],
+    '0': ['٠'],
+    '1': ['١'],
+    '2': ['٢'],
+    '3': ['٣'],
+    '4': ['٤'],
+    '5': ['٥'],
+    '6': ['٦'],
+    '7': ['٧'],
+    '8': ['٨'],
+    '9': ['٩'],
+  },
   'it': {
     'a': ['à'],
     'e': ['è', 'é'],

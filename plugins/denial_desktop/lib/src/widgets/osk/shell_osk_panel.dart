@@ -1039,7 +1039,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   /// The layout's own accents first, then those of the languages
   /// predictions are installed for.
   List<String> _accentsFor(_OskKeySpec spec) {
-    if (!spec.isLetter) return const [];
+    if (spec.control != null) return const [];
     return {
       for (final language in {_layout.language, ..._languages})
         ...?oskAccents[language]?[spec.value],
