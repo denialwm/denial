@@ -3689,6 +3689,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get callVolumeTitle => 'In-call volume';
 
   @override
+  String get ringVolumeTitle => 'Ring volume';
+
+  @override
+  String get quickSettingsSound => 'Sound';
+
+  @override
+  String get quickSettingsMedia => 'Media';
+
+  @override
+  String get quickSettingsRing => 'Ring';
+
+  @override
   String get volumeTitle => 'Volume';
 
   @override

@@ -3253,12 +3253,42 @@ fn dispatch_system_control_repeat(state: &mut RuntimeState, xkb_keycode: u32) ->
     execute_shortcut_disposition(state, disposition)
 }
 
-fn adjust_locked_call(state: &RuntimeState, disposition: &ShortcutDisposition) -> bool {
+fn adjust_ring_volume(state: &mut RuntimeState, up: bool) -> bool {
+    if !state.phone_call_ringing() {
+        return false;
+    }
+    let Some(frontend) = state.wayland.as_mut() else {
+        return false;
+    };
+    const RING_STEP: f64 = 0.05;
+    let delta = if up { RING_STEP } else { -RING_STEP };
+    let current = frontend.settings.ring_volume();
+    match frontend.settings.set_ring_volume(current + delta) {
+        Ok((previous, applied)) => {
+            let previous_percent = (previous * 100.0).round().clamp(0.0, 100.0) as u8;
+            let applied_percent = (applied * 100.0).round().clamp(0.0, 100.0) as u8;
+            state
+                .pending_ring_volume_events
+                .push_back((previous_percent, applied_percent));
+            state.ring_settings_sync_pending = true;
+            denial_platform::loop_wake::wake();
+        }
+        Err(error) => {
+            warn!(%error, "could not adjust ring volume");
+        }
+    }
+    true
+}
+
+fn adjust_locked_call(state: &mut RuntimeState, disposition: &ShortcutDisposition) -> bool {
     let up = match disposition {
         ShortcutDisposition::RequestVolumeUp => true,
         ShortcutDisposition::RequestVolumeDown => false,
         _ => return false,
     };
+    if adjust_ring_volume(state, up) {
+        return true;
+    }
     if let Some(controls) = &state.system_controls {
         controls.adjust_locked_call(up);
     }
@@ -3652,13 +3682,17 @@ fn execute_shortcut_disposition_at(
             true
         }
         ShortcutDisposition::RequestVolumeUp => {
-            if let Some(controls) = state.system_controls.as_ref() {
+            if !adjust_ring_volume(state, true)
+                && let Some(controls) = state.system_controls.as_ref()
+            {
                 controls.volume_up();
             }
             true
         }
         ShortcutDisposition::RequestVolumeDown => {
-            if let Some(controls) = state.system_controls.as_ref() {
+            if !adjust_ring_volume(state, false)
+                && let Some(controls) = state.system_controls.as_ref()
+            {
                 controls.volume_down();
             }
             true

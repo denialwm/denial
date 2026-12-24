@@ -111,6 +111,9 @@ export 'src/settings/shell_settings.dart'
         scrollingLayoutWheelSpeedDefault,
         scrollingLayoutWheelSpeedMaximum,
         scrollingLayoutWheelSpeedMinimum,
+        ringVolumeDefault,
+        ringVolumeMaximum,
+        ringVolumeMinimum,
         vibrationStrengthDefault,
         vibrationStrengthMaximum,
         vibrationStrengthMinimum;

@@ -22,6 +22,7 @@ export 'src/platform/bridge/user_verification_client.dart'
 export 'src/platform/denial_bridge_models.dart'
     show
         DenialCallVolume,
+        DenialRingVolume,
         DenialAudioDevice,
         DenialAudioState,
         DenialAudioStream,

@@ -107,6 +107,10 @@ pub enum SystemControlEvent {
         step: u32,
         maximum: u32,
     },
+    RingVolume {
+        previous: u8,
+        percent: u8,
+    },
     AudioStreams(Vec<AudioStreamState>),
     AudioDevices(Vec<AudioDeviceState>),
     AudioInputs(AudioInputState),
@@ -130,6 +134,7 @@ pub enum AudioRequest {
     ReadLevel,
     SetLevel { level: f64, request_serial: u32 },
     SetCallVolume(u32),
+    SetRingVolume(u8),
     RequestStreams,
     SetStreamLevel { stream_id: u32, level: f64 },
     RequestDevices,
@@ -255,7 +260,8 @@ pub fn decode_audio_request(packet: &[u8]) -> Result<AudioRequest, AudioRequestD
         [11, percent] => Ok(AudioRequest::Change(AudioChange::InputLevel {
             percent: (*percent).min(100),
         })),
-        [command, ..] if matches!(*command, 0..=11) || packet.is_empty() => {
+        [12, percent] => Ok(AudioRequest::SetRingVolume((*percent).min(100))),
+        [command, ..] if matches!(*command, 0..=12) || packet.is_empty() => {
             Err(AudioRequestDecodeError::InvalidSize(packet.len()))
         }
         [command, ..] => Err(AudioRequestDecodeError::UnsupportedCommand(*command)),
@@ -792,6 +798,7 @@ impl SystemControls {
                 request_serial,
             },
             AudioRequest::SetCallVolume(step) => AudioCommand::SetCallVolume(step),
+            AudioRequest::SetRingVolume(_) => return true,
             AudioRequest::RequestStreams => AudioCommand::RequestStreams,
             AudioRequest::SetStreamLevel { stream_id, level } => {
                 AudioCommand::SetStreamLevel { stream_id, level }
@@ -1057,12 +1064,21 @@ mod audio_request_tests {
                 name: "hdmi".into(),
             }))
         );
+        assert_eq!(
+            decode_audio_request(&[12, 80]),
+            Ok(AudioRequest::SetRingVolume(80))
+        );
+        assert_eq!(
+            decode_audio_request(&[12, 120]),
+            Ok(AudioRequest::SetRingVolume(100))
+        );
         for packet in [
             &[7, 3, 1, 4, 0, 0, 0][..],
             &[7, 1, 1],
             &[8, 4, 0, 0, 0],
             &[10],
             &[11],
+            &[12],
         ] {
             assert_eq!(
                 decode_audio_request(packet),

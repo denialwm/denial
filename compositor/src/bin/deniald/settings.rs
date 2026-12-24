@@ -1053,6 +1053,14 @@ fn run_settings_persist_worker(
             guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
             continue;
         }
+        if let Some(effective) = guard.pending_effective.take() {
+            drop(guard);
+            if let Some(runtime_path) = runtime_path {
+                publish_effective(runtime_path, &effective);
+            }
+            guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
         if !guard.closing
             && let Some(deadline) = guard.debounce_until
         {
@@ -1067,7 +1075,6 @@ fn run_settings_persist_worker(
         }
         let pending_write = guard.pending_write.take();
         let pending_theme = guard.pending_theme.take();
-        let pending_effective = guard.pending_effective.take();
         let known_disk = guard.last_disk_bytes.clone();
         guard.debounce_until = None;
         if pending_write.is_some() {
@@ -1094,9 +1101,6 @@ fn run_settings_persist_worker(
                     );
                 }
             }
-        }
-        if let (Some(runtime_path), Some(effective)) = (runtime_path, pending_effective) {
-            publish_effective(runtime_path, &effective);
         }
         if let (Some(syncer), Some(theme)) = (&theme_syncer, pending_theme) {
             syncer.apply(theme);
@@ -1500,6 +1504,47 @@ impl SettingsManager {
             .and_then(Value::as_str)
             .filter(|app| !app.is_empty())
             .unwrap_or(DEFAULT_CLOCK_APP)
+    }
+
+    /// Incoming-call ring volume (`sound.ringVolume`, 0 to 1, default 0.8).
+    pub(super) fn ring_volume(&self) -> f64 {
+        const DEFAULT_RING_VOLUME: f64 = 0.8;
+        self.document
+            .get("sound")
+            .and_then(Value::as_object)
+            .and_then(|sound| sound.get("ringVolume"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 1.0))
+            .unwrap_or(DEFAULT_RING_VOLUME)
+    }
+
+    /// Persists a new `sound.ringVolume` (0 to 1, quantized to whole percents)
+    /// and returns `(previous, applied)`.
+    pub(super) fn set_ring_volume(&mut self, level: f64) -> Result<(f64, f64), SettingsError> {
+        let previous = self.ring_volume();
+        let applied = (level.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        if (applied - previous).abs() < 1e-6
+            && self
+                .document
+                .get("sound")
+                .and_then(Value::as_object)
+                .and_then(|sound| sound.get("ringVolume"))
+                .is_some()
+        {
+            return Ok((previous, applied));
+        }
+        let mut document = self.document.clone();
+        document.insert("revision".to_owned(), Value::from(self.next_revision()?));
+        if !document.get("sound").is_some_and(Value::is_object) {
+            document.insert("sound".to_owned(), Value::Object(Map::new()));
+        }
+        if let Some(sound) = document.get_mut("sound").and_then(Value::as_object_mut) {
+            sound.insert("ringVolume".to_owned(), Value::from(applied));
+        }
+        let prepared = self.prepare(document, self.typed.clone())?;
+        self.commit(prepared)?;
+        Ok((previous, applied))
     }
 
     /// Where a shoulder trigger touches for an app: a fraction of the phone's

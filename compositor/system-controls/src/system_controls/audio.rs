@@ -1357,6 +1357,74 @@ fn apply_operation(
     ) && lock_unpoisoned(&query.state).success
 }
 
+type RingtoneStreamQuery = PulseQuery<RingtoneStreamQueryState, ProplistGetsFn>;
+
+#[derive(Default)]
+struct RingtoneStreamQueryState {
+    done: bool,
+    found: bool,
+}
+
+unsafe extern "C" fn on_ringtone_stream_list(
+    _context: *mut PaContext,
+    info: *const PaSinkInputInfoPrefix,
+    end_of_list: c_int,
+    userdata: *mut c_void,
+) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: query remains live until the list operation completes.
+    let query = unsafe { &*userdata.cast::<RingtoneStreamQuery>() };
+    let mut state = lock_unpoisoned(&query.state);
+    if end_of_list != 0 {
+        state.done = true;
+    } else if !info.is_null() && !state.found {
+        // SAFETY: libpulse supplies the stable sink-input prefix for callback life.
+        let proplist = unsafe { (*info).proplist };
+        if !proplist.is_null() {
+            // SAFETY: proplist is valid for callback life.
+            let role = unsafe { (query.extra)(proplist, c"media.role".as_ptr()) };
+            if !role.is_null() {
+                // SAFETY: PulseAudio strings are NUL-terminated for callback life.
+                state.found = unsafe { CStr::from_ptr(role) } == c"ringtone";
+            }
+        }
+    }
+    let done = state.done;
+    drop(state);
+    if done {
+        // SAFETY: this is the live mainloop associated with the query.
+        unsafe { query.signal() };
+    }
+}
+
+/// Whether a `media.role=ringtone` playback stream is currently connected.
+fn has_ringtone_stream(api: &PulseApi, connection: &PulseConnection) -> bool {
+    let query = RingtoneStreamQuery::with_extra(
+        api,
+        connection,
+        api.proplist_gets,
+        RingtoneStreamQueryState::default(),
+    );
+    if !run_operation(
+        api,
+        connection,
+        &query,
+        |state| state.done,
+        |context, data| {
+            // SAFETY: run_operation holds the mainloop lock and keeps `query`
+            // live until wait_for_operation finishes or cancels the operation.
+            unsafe {
+                (api.context_get_sink_input_info_list)(context, Some(on_ringtone_stream_list), data)
+            }
+        },
+    ) {
+        return false;
+    }
+    lock_unpoisoned(&query.state).found
+}
+
 fn read_pulse_state(api: &PulseApi, connection: &PulseConnection) -> Option<(f64, bool)> {
     let sink = query_default_sink(api, connection)?;
     let state = query_sink(api, connection, &sink)?;
@@ -2004,7 +2072,11 @@ pub(super) fn run_audio_worker(
             }
         }
         if !operation_failed && state_requested {
-            if let Some((level, muted)) = read_pulse_state(api, active) {
+            let unsolicited = !adjusted && request_serial == 0 && level.is_none() && !toggle_mute;
+            if unsolicited && has_ringtone_stream(api, active) {
+                // calls-manager temporarily boosts the default output while a
+                // ringtone plays; ignore that transient sink jump for Media.
+            } else if let Some((level, muted)) = read_pulse_state(api, active) {
                 events.try_send(SystemControlEvent::AudioLevel {
                     level,
                     muted,

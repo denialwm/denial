@@ -147,6 +147,10 @@ pub(super) struct RuntimeState {
     pub(super) input_devices: InputDevices,
     pub(super) input_device_capabilities_changed: bool,
     pub(super) settings_external_change_pending: bool,
+    /// Pending `(previous_percent, applied_percent)` ring-volume HUD updates.
+    pub(super) pending_ring_volume_events: VecDeque<(u8, u8)>,
+    /// Native updated `sound.ringVolume`; push the new settings document to Flutter.
+    pub(super) ring_settings_sync_pending: bool,
     /// The PIN unlocked the encrypted home that was locked when Denial
     /// started: its files are read at the next Flutter event batch.
     pub(super) home_unlock_pending: bool,
@@ -357,6 +361,19 @@ impl RuntimeState {
             .values()
             .any(|app| app == clock_app)
             .then(|| clock_app.to_owned())
+    }
+
+    /// Whether a call of the calls app is currently ringing (`call.incoming`).
+    pub(super) fn phone_call_ringing(&self) -> bool {
+        if self.call_notifications.is_empty() {
+            return false;
+        }
+        self.wayland.as_ref().is_some_and(|frontend| {
+            let calls_app = frontend.settings.calls_app();
+            self.call_notifications
+                .values()
+                .any(|call| call.ringing && call.app == calls_app)
+        })
     }
 
     /// Whether a call of the calls app goes on, past its ringing, on a phone.

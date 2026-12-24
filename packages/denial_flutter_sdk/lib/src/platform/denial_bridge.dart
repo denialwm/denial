@@ -107,6 +107,7 @@ class DenialBridge {
       'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
       'denial/call_volume_state': _audio.handleCallVolume,
+      'denial/ring_volume_state': _audio.handleRingVolume,
       'denial/audio_state': _audio.handleState,
       'denial/audio_streams_state': _audio.handleStreams,
       'denial/audio_devices_state': _audio.handleDevices,
@@ -272,6 +273,7 @@ class DenialBridge {
   Stream<DenialDragIcon?> get dragIcons => _events.dragIcons;
 
   Stream<DenialCallVolume> get callVolumes => _audio.callVolumes;
+  Stream<DenialRingVolume> get ringVolumes => _audio.ringVolumes;
   Stream<DenialAudioState> get audioStates => _audio.audioStates;
 
   Stream<List<DenialAudioStream>> get audioStreamStates =>
@@ -948,6 +950,8 @@ class DenialBridge {
   Future<double?> readAudioLevel() => _audio.readAudioLevel();
 
   void setCallVolume(int step) => _audio.setCallVolume(step);
+
+  void setRingVolume(int percent) => _audio.setRingVolume(percent);
 
   void setAudioLevel(int percent, {required int requestSerial}) =>
       _audio.setAudioLevel(percent, requestSerial: requestSerial);

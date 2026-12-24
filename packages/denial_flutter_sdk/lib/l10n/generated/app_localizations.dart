@@ -6566,6 +6566,30 @@ abstract class AppLocalizations {
   /// **'In-call volume'**
   String get callVolumeTitle;
 
+  /// Incoming-call ringtone volume, shown when the volume buttons adjust it.
+  ///
+  /// In en, this message translates to:
+  /// **'Ring volume'**
+  String get ringVolumeTitle;
+
+  /// Title of the quick-settings sound detail dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Sound'**
+  String get quickSettingsSound;
+
+  /// Label of the media volume bar in the quick-settings sound dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Media'**
+  String get quickSettingsMedia;
+
+  /// Label of the ring volume bar in the quick-settings sound dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Ring'**
+  String get quickSettingsRing;
+
   /// English UI text for volumeTitle.
   ///
   /// In en, this message translates to:

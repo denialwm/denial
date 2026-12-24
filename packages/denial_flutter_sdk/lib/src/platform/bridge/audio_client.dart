@@ -14,6 +14,8 @@ final class BridgeAudioClient {
   static const String _audioChannel = 'denial/audio';
   final _callVolumes = StreamController<DenialCallVolume>.broadcast(sync: true);
   Stream<DenialCallVolume> get callVolumes => _callVolumes.stream;
+  final _ringVolumes = StreamController<DenialRingVolume>.broadcast(sync: true);
+  Stream<DenialRingVolume> get ringVolumes => _ringVolumes.stream;
 
   Set<Completer<double?>> _pendingAudioReads = {};
   final StreamController<DenialAudioState> _audioStates =
@@ -330,6 +332,15 @@ final class BridgeAudioClient {
         ?.catchError((Object _) => null);
   }
 
+  Future<ByteData?> handleRingVolume(ByteData? data) async {
+    final volume = SystemControlProtocol.decodeRingVolume(data);
+    if (volume != null && !_ringVolumes.isClosed) _ringVolumes.add(volume);
+    return null;
+  }
+
+  void setRingVolume(int percent) =>
+      _send(SystemControlProtocol.setRingVolume(percent));
+
   Future<ByteData?> handleState(ByteData? data) async {
     final update = SystemControlProtocol.decodeAudioState(data);
     if (update == null) return null;
@@ -387,6 +398,7 @@ final class BridgeAudioClient {
     _pendingAudioReads.clear();
     unawaited(_inputs.close());
     unawaited(_callVolumes.close());
+    unawaited(_ringVolumes.close());
     unawaited(_audioStates.close());
     unawaited(_audioStreamStates.close());
     unawaited(_audioDeviceStates.close());

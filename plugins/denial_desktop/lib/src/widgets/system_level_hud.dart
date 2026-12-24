@@ -51,7 +51,8 @@ class SystemLevelHudLayer extends ConsumerWidget {
     }
     final isBrightness = hud.kind == SystemLevelHudKind.brightness;
     final l10n = context.l10n;
-    final call = hud.callVolumeMax != null;
+    final call = hud.audioTarget == SystemLevelAudioTarget.call;
+    final ring = hud.audioTarget == SystemLevelAudioTarget.ring;
 
     return Positioned.fromRect(
       rect: rect,
@@ -70,17 +71,25 @@ class SystemLevelHudLayer extends ConsumerWidget {
                 ? Icons.brightness_6_rounded
                 : call
                 ? Icons.call_rounded
+                : ring
+                ? (hud.muted || hud.level <= 0.01
+                      ? Icons.notifications_off_rounded
+                      : Icons.notifications_active_rounded)
                 : _volumeIcon(hud.level, hud.muted),
             title: isBrightness
                 ? l10n.brightnessTitle
                 : call
                 ? l10n.callVolumeTitle
+                : ring
+                ? l10n.ringVolumeTitle
                 : l10n.volumeTitle,
             detail: isBrightness ? output.name : null,
             semanticLabel: isBrightness
                 ? l10n.outputBrightnessSemantics(output.name)
                 : call
                 ? l10n.callVolumeTitle
+                : ring
+                ? l10n.ringVolumeTitle
                 : l10n.outputVolumeSemantics,
             inactiveColor: isBrightness
                 ? context.shellColors.brightnessTrack

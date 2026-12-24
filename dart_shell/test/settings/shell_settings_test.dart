@@ -269,6 +269,7 @@ void main() {
         'swipeVibration': true,
         'vibration': false,
         'vibrationStrength': 9,
+        'ringVolume': 0.65,
       },
     });
 
@@ -284,6 +285,7 @@ void main() {
     expect(settings.sound.swipeVibration, isTrue);
     expect(settings.sound.vibration, isFalse);
     expect(settings.sound.vibrationStrength, vibrationStrengthMaximum);
+    expect(settings.sound.ringVolume, 0.65);
     expect(ShellSettings.fromJson(settings.toJson()), settings);
   });
 

@@ -41,8 +41,10 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
   Timer? _hideTimer;
   int _revision = 0;
   bool _muted = false;
+  SystemLevelAudioTarget _audioTarget = SystemLevelAudioTarget.media;
   int? _callVolumeMax;
   int? _lastCallStep;
+  int? _lastRingPercent;
 
   int? _pointer;
   double _dragStartLevel = 0;
@@ -73,18 +75,23 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     if (hud.kind != SystemLevelHudKind.audio || !hud.visible) return;
     if (hud.revision == _revision) return;
     _revision = hud.revision;
-    final targetChanged = _callVolumeMax != hud.callVolumeMax;
+    final targetChanged =
+        _audioTarget != hud.audioTarget || _callVolumeMax != hud.callVolumeMax;
     if (targetChanged && _pointer != null) {
-      if (_callVolumeMax == null) {
+      if (_audioTarget == SystemLevelAudioTarget.media) {
         ref.read(quickSettingsProvider.notifier).endVolumeInteraction();
       }
       _pointer = null;
       _motion.release();
     }
+    _audioTarget = hud.audioTarget;
     _callVolumeMax = hud.callVolumeMax;
     _lastCallStep = hud.callVolumeMax == null
         ? null
         : (hud.level * hud.callVolumeMax!).round();
+    _lastRingPercent = hud.audioTarget == SystemLevelAudioTarget.ring
+        ? (hud.level * 100).round().clamp(0, 100)
+        : null;
     _muted = hud.muted;
     _motion.reduced = liquidMotionReducedOf(context);
     _motion.muted = hud.muted;
@@ -129,7 +136,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     _dragTravel = 0;
     _pointerDownAt = _clock.elapsed;
     _atLimit = false;
-    if (_callVolumeMax == null) {
+    if (_audioTarget == SystemLevelAudioTarget.media) {
       ref.read(quickSettingsProvider.notifier).beginVolumeInteraction();
     }
     _motion.grab(true);
@@ -173,12 +180,22 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
   }
 
   void _setLevel(double level, {required bool commit}) {
-    final maximum = _callVolumeMax;
-    if (maximum != null) {
-      final step = (level * maximum).round();
-      if (_lastCallStep != step || commit) {
-        _lastCallStep = step;
-        ref.read(denialBridgeProvider).setCallVolume(step);
+    if (_audioTarget == SystemLevelAudioTarget.call) {
+      final maximum = _callVolumeMax;
+      if (maximum != null) {
+        final step = (level * maximum).round();
+        if (_lastCallStep != step || commit) {
+          _lastCallStep = step;
+          ref.read(denialBridgeProvider).setCallVolume(step);
+        }
+      }
+    } else if (_audioTarget == SystemLevelAudioTarget.ring) {
+      final percent = (level * 100).round().clamp(0, 100);
+      _muted = percent == 0;
+      _motion.muted = _muted;
+      if (_lastRingPercent != percent || commit) {
+        _lastRingPercent = percent;
+        ref.read(denialBridgeProvider).setRingVolume(percent);
       }
     } else if (commit) {
       ref.read(quickSettingsProvider.notifier).commitDashboardVolume(level);
@@ -252,6 +269,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
               painter: _VolumeCapsulePainter(
                 motion: _motion,
                 colors: colors,
+                audioTarget: _audioTarget,
                 textDirection: Directionality.of(context),
               ),
             ),
@@ -265,9 +283,12 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
             child: Semantics(
               container: true,
               slider: true,
-              label: _callVolumeMax == null
-                  ? context.l10n.outputVolumeSemantics
-                  : context.l10n.callVolumeTitle,
+              label: switch (_audioTarget) {
+                SystemLevelAudioTarget.media =>
+                  context.l10n.outputVolumeSemantics,
+                SystemLevelAudioTarget.call => context.l10n.callVolumeTitle,
+                SystemLevelAudioTarget.ring => context.l10n.ringVolumeTitle,
+              },
               value: context.l10n.percentCompact(_muted ? 0 : percent),
               increasedValue: context.l10n.percentCompact(
                 ((_motion.levelTarget + increment) * 100).round().clamp(0, 100),
@@ -803,11 +824,13 @@ class _VolumeCapsulePainter extends CustomPainter {
   _VolumeCapsulePainter({
     required this.motion,
     required this.colors,
+    required this.audioTarget,
     required this.textDirection,
   }) : super(repaint: motion);
 
   final _VolumeMotion motion;
   final _VolumeColors colors;
+  final SystemLevelAudioTarget audioTarget;
   final TextDirection textDirection;
 
   /// Laid-out numbers by value and quantized ink color.
@@ -888,7 +911,11 @@ class _VolumeCapsulePainter extends CustomPainter {
       final ink = contents >= 1
           ? baseInk
           : baseInk.withValues(alpha: baseInk.a * contents);
-      _paintSpeaker(canvas, iconCentre, size.width * 0.42, ink, level, mute);
+      if (audioTarget == SystemLevelAudioTarget.ring) {
+        _paintBell(canvas, iconCentre, size.width * 0.42, ink, mute);
+      } else {
+        _paintSpeaker(canvas, iconCentre, size.width * 0.42, ink, level, mute);
+      }
       final labelInk = quantizedContents >= 1
           ? baseInk
           : baseInk.withValues(alpha: baseInk.a * quantizedContents);
@@ -985,9 +1012,57 @@ class _VolumeCapsulePainter extends CustomPainter {
     canvas.restore();
   }
 
+  /// A bell glyph for incoming-call ring volume, struck through when silent.
+  void _paintBell(
+    Canvas canvas,
+    Offset centre,
+    double size,
+    Color ink,
+    double mute,
+  ) {
+    final unit = size / 24;
+    canvas.save();
+    canvas.translate(centre.dx - 12 * unit, centre.dy - 12 * unit);
+    canvas.scale(unit);
+    final fillPaint = Paint()
+      ..color = ink
+      ..style = PaintingStyle.fill;
+    final body = Path()
+      ..moveTo(12, 3.2)
+      ..cubicTo(11.1, 3.2, 10.4, 3.9, 10.4, 4.8)
+      ..lineTo(10.4, 5.4)
+      ..cubicTo(7.4, 6.2, 5.8, 8.8, 5.8, 12.2)
+      ..lineTo(5.8, 15.2)
+      ..lineTo(4.0, 17.0)
+      ..lineTo(4.0, 18.0)
+      ..lineTo(20.0, 18.0)
+      ..lineTo(20.0, 17.0)
+      ..lineTo(18.2, 15.2)
+      ..lineTo(18.2, 12.2)
+      ..cubicTo(18.2, 8.8, 16.6, 6.2, 13.6, 5.4)
+      ..lineTo(13.6, 4.8)
+      ..cubicTo(13.6, 3.9, 12.9, 3.2, 12, 3.2)
+      ..close();
+    canvas.drawPath(body, fillPaint);
+    canvas.drawOval(
+      Rect.fromCenter(center: const Offset(12, 19.6), width: 4.0, height: 3.0),
+      fillPaint,
+    );
+    if (mute > 0.01) {
+      const from = Offset(4, 4);
+      const to = Offset(20, 20);
+      canvas.drawPath(
+        _filledRoundedSegmentPath(from, Offset.lerp(from, to, mute)!, 2),
+        fillPaint,
+      );
+    }
+    canvas.restore();
+  }
+
   @override
   bool shouldRepaint(_VolumeCapsulePainter oldDelegate) =>
       oldDelegate.motion != motion ||
       oldDelegate.colors != colors ||
+      oldDelegate.audioTarget != audioTarget ||
       oldDelegate.textDirection != textDirection;
 }

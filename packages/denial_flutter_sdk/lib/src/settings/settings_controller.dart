@@ -648,6 +648,13 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  void setRingVolume(double value) {
+    final clamped =
+        (value.clamp(ringVolumeMinimum, ringVolumeMaximum) * 100).round() /
+        100.0;
+    _update(state.copyWith(sound: state.sound.copyWith(ringVolume: clamped)));
+  }
+
   void setIdleLockTimeoutSeconds(int value) {
     _update(
       state.copyWith(

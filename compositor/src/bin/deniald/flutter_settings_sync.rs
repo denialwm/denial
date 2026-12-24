@@ -545,6 +545,20 @@ pub(super) fn synchronize_settings(
         }
         events.scene_sync.mark_dirty();
     }
+    if std::mem::take(&mut events.ring_settings_sync_pending) {
+        let (revision, document) = {
+            let settings = &events.frontend().settings;
+            (settings.revision(), settings.document_json())
+        };
+        match document {
+            Ok(document) => {
+                runtime.send_settings_document_response(0, revision, Some(&document), None)?;
+            }
+            Err(error) => {
+                warn!(%error, "could not serialize Denial settings after ring volume update");
+            }
+        }
+    }
     publish_settings_document(events)?;
     synchronize_committed_theme(runtime, events)?;
     Ok(())

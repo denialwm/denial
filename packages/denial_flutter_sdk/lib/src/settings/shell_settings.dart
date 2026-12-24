@@ -1475,6 +1475,10 @@ const double vibrationStrengthMinimum = 0.25;
 const double vibrationStrengthMaximum = 2;
 const double vibrationStrengthDefault = 1;
 
+const double ringVolumeMinimum = 0;
+const double ringVolumeMaximum = 1;
+const double ringVolumeDefault = 0.8;
+
 @immutable
 class ShellSoundSettings {
   const ShellSoundSettings({
@@ -1482,6 +1486,7 @@ class ShellSoundSettings {
     this.swipeVibration = false,
     this.vibration = true,
     this.vibrationStrength = vibrationStrengthDefault,
+    this.ringVolume = ringVolumeDefault,
   });
 
   /// The on-screen keyboard's keys pulse the vibration motor.
@@ -1498,17 +1503,22 @@ class ShellSoundSettings {
   /// How strongly, as a share of the phone's calibrated feel.
   final double vibrationStrength;
 
+  /// Incoming-call ring volume, 0 (silent) to 1 (full).
+  final double ringVolume;
+
   ShellSoundSettings copyWith({
     bool? keyboardVibration,
     bool? swipeVibration,
     bool? vibration,
     double? vibrationStrength,
+    double? ringVolume,
   }) {
     return ShellSoundSettings(
       keyboardVibration: keyboardVibration ?? this.keyboardVibration,
       swipeVibration: swipeVibration ?? this.swipeVibration,
       vibration: vibration ?? this.vibration,
       vibrationStrength: vibrationStrength ?? this.vibrationStrength,
+      ringVolume: ringVolume ?? this.ringVolume,
     );
   }
 
@@ -1517,6 +1527,7 @@ class ShellSoundSettings {
     'swipeVibration': swipeVibration,
     'vibration': vibration,
     'vibrationStrength': vibrationStrength,
+    'ringVolume': ringVolume,
   };
 
   factory ShellSoundSettings.fromJson(Object? value) {
@@ -1538,6 +1549,12 @@ class ShellSoundSettings {
         vibrationStrengthMinimum,
         vibrationStrengthMaximum,
       ),
+      ringVolume: _number(
+        json['ringVolume'],
+        defaults.ringVolume,
+        ringVolumeMinimum,
+        ringVolumeMaximum,
+      ),
     );
   }
 
@@ -1547,7 +1564,8 @@ class ShellSoundSettings {
         other.keyboardVibration == keyboardVibration &&
         other.swipeVibration == swipeVibration &&
         other.vibration == vibration &&
-        other.vibrationStrength == vibrationStrength;
+        other.vibrationStrength == vibrationStrength &&
+        other.ringVolume == ringVolume;
   }
 
   @override
@@ -1556,6 +1574,7 @@ class ShellSoundSettings {
     swipeVibration,
     vibration,
     vibrationStrength,
+    ringVolume,
   );
 }
 

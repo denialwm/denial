@@ -52,6 +52,7 @@ import 'flashlight_detail_surface.dart';
 import 'liquid_range_bar.dart';
 import 'quick_settings_media_tile.dart';
 import 'quick_settings_tiles.dart';
+import 'volume_detail_surface.dart';
 
 import 'mobile_notification_history.dart';
 import 'shade_backdrop_scene.dart';
@@ -1801,6 +1802,17 @@ class _VolumeRangeBar extends LiveGatedConsumerWidget {
     );
     final controller = ref.read(quickSettingsProvider.notifier);
     return LiquidRangeBar(
+      onLongPress: () {
+        ref.read(hapticsServiceProvider).heavyClick();
+        ref
+            .read(shellPopupControllerProvider.notifier)
+            .show(
+              keyName: 'volume-details',
+              debugLabel: 'Sound details',
+              builder: (_, handle) =>
+                  VolumeDetailSurface(onClose: handle.close),
+            );
+      },
       iconScale: ShadeReferenceGeometry.tileIconScaleOf(context),
       icon: Icons.volume_up_rounded,
       value: volume,

@@ -1916,3 +1916,32 @@ fn an_old_spelling_in_the_user_file_wins_over_a_default() {
     assert_eq!(document["power"]["idleLockTimeoutSeconds"], 300);
     assert!(document["power"].get("idleLockTimeoutMinutes").is_none());
 }
+
+#[test]
+fn ring_volume_defaults_clamps_and_publishes_runtime_immediately() {
+    let temporary = TemporaryDirectory::new("settings-ring-volume");
+    let (mut manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);
+    manager.enable_background_persist(Duration::from_secs(10));
+    assert!((manager.ring_volume() - 0.8).abs() < 1e-6);
+
+    let (prev, next) = manager.set_ring_volume(0.354).unwrap();
+    assert!((prev - 0.8).abs() < 1e-6);
+    assert!((next - 0.35).abs() < 1e-6);
+    assert!((manager.ring_volume() - 0.35).abs() < 1e-6);
+
+    // The runtime copy must reflect the new ring volume before the 10 s disk
+    // debounce elapses so live ringtone adjustments react immediately.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if runtime_copy(&temporary)["sound"]["ringVolume"] == serde_json::json!(0.35) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "runtime settings did not update");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let (_, clamped_low) = manager.set_ring_volume(-0.2).unwrap();
+    assert_eq!(clamped_low, 0.0);
+    let (_, clamped_high) = manager.set_ring_volume(1.5).unwrap();
+    assert_eq!(clamped_high, 1.0);
+}

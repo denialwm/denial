@@ -3517,6 +3517,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get callVolumeTitle => '通话音量';
 
   @override
+  String get ringVolumeTitle => '铃声音量';
+
+  @override
+  String get quickSettingsSound => '声音';
+
+  @override
+  String get quickSettingsMedia => '媒体';
+
+  @override
+  String get quickSettingsRing => '铃声';
+
+  @override
   String get volumeTitle => '音量';
 
   @override

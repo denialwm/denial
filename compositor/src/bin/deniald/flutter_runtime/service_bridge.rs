@@ -683,6 +683,12 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(c"denial/call_volume_state", &packet)?;
             }
+            crate::system_controls::SystemControlEvent::RingVolume { previous, percent } => {
+                let packet = [(*previous).min(100), (*percent).min(100)];
+                self.host()
+                    .engine()
+                    .send_platform_message(c"denial/ring_volume_state", &packet)?;
+            }
             crate::system_controls::SystemControlEvent::AudioStreams(streams) => {
                 let mut packet = Vec::new();
                 push_audio_streams(&mut packet, streams)?;

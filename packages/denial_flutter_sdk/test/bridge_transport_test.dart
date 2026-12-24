@@ -58,6 +58,33 @@ void main() {
     ]);
   });
 
+  test('ring volume packets carry previous and applied percents', () {
+    final packet = ByteData(2)
+      ..setUint8(0, 80)
+      ..setUint8(1, 65);
+    expect(SystemControlProtocol.decodeRingVolume(packet), (
+      previous: 0.8,
+      level: 0.65,
+    ));
+    expect(SystemControlProtocol.decodeRingVolume(ByteData(1)), isNull);
+    expect(
+      SystemControlProtocol.decodeRingVolume(
+        ByteData(2)
+          ..setUint8(0, 80)
+          ..setUint8(1, 101),
+      ),
+      isNull,
+    );
+    expect(SystemControlProtocol.setRingVolume(75).buffer.asUint8List(), [
+      12,
+      75,
+    ]);
+    expect(SystemControlProtocol.setRingVolume(150).buffer.asUint8List(), [
+      12,
+      100,
+    ]);
+  });
+
   test('native replies are available without a window subscription', () async {
     final handlers = <String, BridgeMessageHandler?>{};
     final reply = Completer<int>();
