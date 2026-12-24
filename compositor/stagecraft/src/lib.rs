@@ -1438,9 +1438,34 @@ struct State {
     retained_reject: Option<&'static str>,
     /// The shell's backdrop sample requests (`backdrop_sample.rs`).
     backdrop: backdrop_sample::Sampler,
+    /// Shared lock-free mirror of `backdrop` and per-frame pending backdrop
+    /// sample work for main-thread fast-path checks.
+    backdrop_fast: Arc<backdrop_sample::BackdropFastState>,
 }
 
 impl State {
+    fn sync_backdrop_fast(&self) {
+        let frames_have_samples = self
+            .frames
+            .iter()
+            .any(|frame| frame.has_pending_samples() || !frame.sampled.is_empty());
+        self.backdrop_fast.sync(&self.backdrop, frames_have_samples);
+    }
+
+    /// Picks a frame ready to record: prefers an already-idle frame (no fence
+    /// ioctl), otherwise polls only the oldest in-flight frame by `serial`
+    /// (submissions on Stagecraft's single graphics queue complete in FIFO
+    /// serial order).
+    fn find_idle_frame(&mut self) -> Option<usize> {
+        let idx = find_idle_frame_index(
+            &mut self.frames,
+            |frame| frame.in_flight,
+            |frame| frame.serial,
+            Frame::idle,
+        )?;
+        self.completed = self.completed.max(self.frames[idx].serial);
+        Some(idx)
+    }
     fn next_underlay_epoch(&mut self) -> u64 {
         self.next_underlay_epoch = self.next_underlay_epoch.wrapping_add(1).max(1);
         self.next_underlay_epoch
@@ -2188,6 +2213,9 @@ pub struct SceneComposer {
     /// Retired slice images for later versions; taken before `state`'s
     /// allocator work, never while holding it the other way round.
     slice_pool: SlicePool,
+    /// Lock-free mirror of `state.backdrop` and per-frame backdrop readbacks
+    /// (`backdrop_sample.rs`).
+    backdrop_fast: Arc<backdrop_sample::BackdropFastState>,
     state: Mutex<State>,
     /// Outputs that turn (rotation.rs). Taken after `state` when both are
     /// held.
@@ -2228,6 +2256,7 @@ impl SceneComposer {
             float = ?float_modifiers,
             "Stagecraft slice storage"
         );
+        let backdrop_fast = Arc::new(backdrop_sample::BackdropFastState::new());
         Ok(Self {
             gpu,
             placeholder,
@@ -2241,8 +2270,10 @@ impl SceneComposer {
             next_allocation: AtomicU64::new(1),
             dropped: Mutex::new(Vec::new()),
             slice_pool: SlicePool::new(),
+            backdrop_fast: Arc::clone(&backdrop_fast),
             state: Mutex::new(State {
                 redraw_catch_up: redraw_catch_up(),
+                backdrop_fast,
                 ..State::default()
             }),
             rotations: Mutex::default(),
@@ -2358,7 +2389,7 @@ impl SceneComposer {
         // `vkGetFenceStatus` (`DRM_IOCTL_SYNCOBJ_WAIT`) ioctls on newer frames
         // that cannot have completed yet.
         let mut completed = state.completed;
-        let mut in_flight: [(u64, usize); 8] = [(0, 0); 8];
+        let mut in_flight: [(u64, usize); MAX_FRAMES] = [(0, 0); MAX_FRAMES];
         let mut in_flight_count = 0usize;
         for (idx, frame) in state.frames.iter_mut().enumerate() {
             if frame.in_flight {
@@ -2383,6 +2414,7 @@ impl SceneComposer {
         }
         state.completed = completed;
         Self::collect_samples(state);
+        state.sync_backdrop_fast();
         let mut scratch = std::mem::take(&mut state.reap_retired);
         let staged_slices = state
             .staged
@@ -2421,35 +2453,54 @@ impl SceneComposer {
     /// Replaces the shell's backdrop sample requests
     /// (`backdrop_sample.rs`). An empty list stops sampling.
     pub fn set_backdrop_samples(&self, requests: &[backdrop_sample::BackdropSampleRequest]) {
-        lock(&self.state)
-            .backdrop
-            .set(requests, std::time::Instant::now());
+        let mut state = lock(&self.state);
+        state.backdrop.set(requests, std::time::Instant::now());
+        state.sync_backdrop_fast();
     }
 
     /// When a frame is wanted for a backdrop sample on a still screen: the
     /// last frames of a motion went past a request before it was due.
     pub fn backdrop_sample_catch_up_at(&self) -> Option<std::time::Instant> {
-        lock(&self.state).backdrop.catch_up_at()
+        match self.backdrop_fast.catch_up_at() {
+            backdrop_sample::FastCatchUp::Exact(at) => at,
+            backdrop_sample::FastCatchUp::SlowPath => lock(&self.state).backdrop.catch_up_at(),
+        }
     }
 
     /// Whether a frame is wanted now for a backdrop sample on a still
     /// screen (`backdrop_sample_catch_up_at`). True once per such sample.
     pub fn take_backdrop_sample_catch_up(&self, now: std::time::Instant) -> bool {
-        lock(&self.state).backdrop.catch_up(now)
+        if !self.backdrop_fast.catch_up_due_or_slow(now) {
+            return false;
+        }
+        let mut state = lock(&self.state);
+        let wanted = state.backdrop.catch_up(now);
+        state.sync_backdrop_fast();
+        wanted
     }
 
     /// Samples taken since the last call, the newest per request. Looks at
     /// completed submissions without waiting for any.
     pub fn take_backdrop_samples(&self) -> Vec<backdrop_sample::BackdropSample> {
-        let mut state = lock(&self.state);
-        if state.backdrop.is_empty() {
+        if !self.backdrop_fast.samples_pending() {
             return Vec::new();
         }
-        for frame in &mut state.frames {
-            frame.idle();
+        let mut state = lock(&self.state);
+        if state.backdrop.is_empty() {
+            state.sync_backdrop_fast();
+            return Vec::new();
         }
+        let completed = poll_frames_fifo_where(
+            &mut state.frames,
+            Frame::has_pending_samples,
+            |frame| frame.serial,
+            Frame::idle,
+        );
+        state.completed = state.completed.max(completed);
         Self::collect_samples(&mut state);
-        state.backdrop.take()
+        let samples = state.backdrop.take();
+        state.sync_backdrop_fast();
+        samples
     }
 
     fn pool_retired_slices(&self, retired: Vec<Arc<Image>>) {
@@ -2933,6 +2984,7 @@ impl SceneComposer {
             completed = completed.max(frame.serial);
         }
         state.completed = completed;
+        state.sync_backdrop_fast();
     }
 
     pub fn take_staged(&self, view_id: i64) -> Option<Staged> {
@@ -4352,7 +4404,7 @@ impl SceneComposer {
         let deadline = std::time::Instant::now() + FRAME_WAIT;
         loop {
             let mut state = lock(&self.state);
-            if state.frames.len() < MAX_FRAMES || state.frames.iter_mut().any(Frame::idle) {
+            if state.frames.len() < MAX_FRAMES || state.find_idle_frame().is_some() {
                 return Ok(state);
             }
             if device::device_lost() {
@@ -4367,6 +4419,7 @@ impl SceneComposer {
             let oldest = state
                 .frames
                 .iter()
+                .filter(|frame| frame.in_flight)
                 .min_by_key(|frame| frame.serial)
                 .map(|frame| (frame.pending_completion(), frame.fence_handle()));
             drop(state);
@@ -4415,6 +4468,7 @@ impl SceneComposer {
         );
         scratch.clear_handles();
         state.submit_scratch = scratch;
+        state.sync_backdrop_fast();
         result
     }
 
@@ -4449,7 +4503,7 @@ impl SceneComposer {
         }
         .cloned()
         .ok_or("staged frame for an output buffer Stagecraft did not import")?;
-        let index = match state.frames.iter_mut().position(Frame::idle) {
+        let index = match state.find_idle_frame() {
             Some(index) => index,
             None if state.frames.len() < MAX_FRAMES => {
                 state.frames.push(Frame::new(gpu)?);
@@ -5713,6 +5767,7 @@ impl SceneComposer {
         state.overlay_band_held.clear();
         state.looks.clear();
         state.last_gles_fence = None;
+        state.sync_backdrop_fast();
     }
 
     /// Destroys every Vulkan and GL object. Render-thread shutdown, context current.
@@ -5851,6 +5906,299 @@ fn hash_below_region<T>(
 ///   buckets and standalone outliers fall back to `FrostKey::Record(record)`
 ///   so they never overwrite the primary group frost cache.
 #[allow(clippy::too_many_arguments)]
+fn find_idle_frame_index<F>(
+    frames: &mut [F],
+    mut is_in_flight: impl FnMut(&F) -> bool,
+    mut serial: impl FnMut(&F) -> u64,
+    mut poll_idle: impl FnMut(&mut F) -> bool,
+) -> Option<usize> {
+    // Check already-idle frames first so we issue zero fence ioctls when a
+    // slot is already free.
+    for (idx, frame) in frames.iter_mut().enumerate() {
+        if !is_in_flight(frame) && poll_idle(frame) {
+            return Some(idx);
+        }
+    }
+    // Every frame is in flight: submissions on Stagecraft's single graphics
+    // queue complete in FIFO serial order, so only the oldest in-flight frame
+    // can become idle first.
+    let oldest_idx = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| is_in_flight(frame))
+        .min_by_key(|(_, frame)| serial(frame))
+        .map(|(idx, _)| idx)?;
+    if poll_idle(&mut frames[oldest_idx]) {
+        Some(oldest_idx)
+    } else {
+        None
+    }
+}
+
+/// Polls frames matching `predicate` in ascending `serial` order (FIFO
+/// completion on the single graphics queue), stopping at the first busy frame.
+/// Returns the highest completed `serial` observed.
+fn poll_frames_fifo_where<F>(
+    frames: &mut [F],
+    mut predicate: impl FnMut(&F) -> bool,
+    mut serial: impl FnMut(&F) -> u64,
+    mut poll_idle: impl FnMut(&mut F) -> bool,
+) -> u64 {
+    let mut pending: [(u64, usize); MAX_FRAMES] = [(0, 0); MAX_FRAMES];
+    let mut count = 0usize;
+    let mut completed = 0u64;
+    for (idx, frame) in frames.iter_mut().enumerate() {
+        if predicate(frame) {
+            if count < pending.len() {
+                pending[count] = (serial(frame), idx);
+                count += 1;
+            } else if poll_idle(frame) {
+                completed = completed.max(serial(frame));
+            }
+        }
+    }
+    pending[..count].sort_unstable_by_key(|&(serial, _)| serial);
+    for &(_, idx) in &pending[..count] {
+        let frame = &mut frames[idx];
+        if poll_idle(frame) {
+            completed = completed.max(serial(frame));
+        } else {
+            break;
+        }
+    }
+    completed
+}
+
+#[cfg(test)]
+mod frame_polling_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug)]
+    struct MockFrame {
+        serial: u64,
+        in_flight: bool,
+        fence_signaled: bool,
+        has_samples: bool,
+    }
+
+    impl MockFrame {
+        fn poll(&mut self, polled_serials: &mut Vec<u64>) -> bool {
+            if !self.in_flight {
+                return true;
+            }
+            polled_serials.push(self.serial);
+            if self.fence_signaled {
+                self.in_flight = false;
+                self.has_samples = false;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn find_idle_frame_prefers_already_idle_without_polling_in_flight_fences() {
+        let mut frames = [
+            MockFrame {
+                serial: 12,
+                in_flight: true,
+                fence_signaled: false,
+                has_samples: false,
+            },
+            MockFrame {
+                serial: 13,
+                in_flight: true,
+                fence_signaled: true,
+                has_samples: false,
+            },
+            MockFrame {
+                serial: 10,
+                in_flight: false,
+                fence_signaled: true,
+                has_samples: false,
+            },
+        ];
+        let mut polled = Vec::new();
+        let idx = find_idle_frame_index(
+            &mut frames,
+            |f| f.in_flight,
+            |f| f.serial,
+            |f| f.poll(&mut polled),
+        );
+        assert_eq!(idx, Some(2));
+        assert!(
+            polled.is_empty(),
+            "already-idle slot should be selected with zero fence polls"
+        );
+    }
+
+    #[test]
+    fn find_idle_frame_polls_oldest_in_flight_first_and_stops_when_busy() {
+        // Unordered vec: oldest is serial 20 at index 2 (signaled).
+        let mut frames = [
+            MockFrame {
+                serial: 22,
+                in_flight: true,
+                fence_signaled: false,
+                has_samples: false,
+            },
+            MockFrame {
+                serial: 21,
+                in_flight: true,
+                fence_signaled: false,
+                has_samples: false,
+            },
+            MockFrame {
+                serial: 20,
+                in_flight: true,
+                fence_signaled: true,
+                has_samples: false,
+            },
+            MockFrame {
+                serial: 23,
+                in_flight: true,
+                fence_signaled: false,
+                has_samples: false,
+            },
+        ];
+        let mut polled = Vec::new();
+        let idx = find_idle_frame_index(
+            &mut frames,
+            |f| f.in_flight,
+            |f| f.serial,
+            |f| f.poll(&mut polled),
+        );
+        assert_eq!(idx, Some(2));
+        assert_eq!(polled, vec![20]);
+        assert!(!frames[2].in_flight);
+
+        // Now mark index 2 in-flight again with serial 24 (busy), so oldest is serial 21 (busy).
+        frames[2].serial = 24;
+        frames[2].in_flight = true;
+        frames[2].fence_signaled = false;
+        polled.clear();
+        let idx = find_idle_frame_index(
+            &mut frames,
+            |f| f.in_flight,
+            |f| f.serial,
+            |f| f.poll(&mut polled),
+        );
+        assert_eq!(idx, None);
+        assert_eq!(
+            polled,
+            vec![21],
+            "must poll only the oldest in-flight frame when it is still busy"
+        );
+    }
+
+    #[test]
+    fn poll_frames_fifo_where_only_polls_sampling_frames_oldest_first() {
+        let mut frames = [
+            MockFrame {
+                serial: 35,
+                in_flight: true,
+                fence_signaled: false,
+                has_samples: false,
+            },
+            MockFrame {
+                serial: 33,
+                in_flight: true,
+                fence_signaled: false,
+                has_samples: true,
+            },
+            MockFrame {
+                serial: 31,
+                in_flight: true,
+                fence_signaled: true,
+                has_samples: true,
+            },
+            MockFrame {
+                serial: 30,
+                in_flight: true,
+                fence_signaled: true,
+                has_samples: false,
+            },
+            MockFrame {
+                serial: 34,
+                in_flight: true,
+                fence_signaled: false,
+                has_samples: true,
+            },
+        ];
+        let mut polled = Vec::new();
+        let completed = poll_frames_fifo_where(
+            &mut frames,
+            |f| f.in_flight && f.has_samples,
+            |f| f.serial,
+            |f| f.poll(&mut polled),
+        );
+        assert_eq!(completed, 31);
+        // Serials 30 and 35 have no samples (never polled); 31 completes, 33 is busy, so 34 is skipped.
+        assert_eq!(polled, vec![31, 33]);
+        assert!(!frames[2].in_flight);
+        assert!(frames[1].in_flight);
+        assert!(frames[4].in_flight);
+    }
+
+    #[test]
+    fn state_sync_backdrop_fast_mirrors_sampler_and_catch_up_transitions() {
+        let mut state = State::default();
+        let fast = Arc::clone(&state.backdrop_fast);
+        let now = Instant::now();
+        let req = backdrop_sample::BackdropSampleRequest {
+            id: 7,
+            view_id: -1,
+            rect: [0.0, 0.0, 100.0, 40.0],
+            columns: 2,
+            rows: 1,
+            interval: Duration::from_millis(200),
+        };
+
+        state.sync_backdrop_fast();
+        assert!(!fast.samples_pending());
+        assert_eq!(fast.catch_up_at(), backdrop_sample::FastCatchUp::Exact(None));
+
+        // Request set, unreadable target produces an immediate sample.
+        state.backdrop.set(&[req], now);
+        state.sync_backdrop_fast();
+        assert!(!fast.samples_pending());
+
+        let jobs = state
+            .backdrop
+            .jobs(now, &Matrix3::IDENTITY, (1000, 1000), false, Vec::new);
+        assert!(jobs.is_empty());
+        state.sync_backdrop_fast();
+        assert!(fast.samples_pending());
+        assert_eq!(state.backdrop.take().len(), 1);
+        state.sync_backdrop_fast();
+        assert!(!fast.samples_pending());
+
+        // Drawing past schedules a catch-up deadline at now + 200ms.
+        let _ = state.backdrop.jobs(
+            now + Duration::from_millis(20),
+            &Matrix3::IDENTITY,
+            (1000, 1000),
+            true,
+            Vec::new,
+        );
+        state.sync_backdrop_fast();
+        let due = now + Duration::from_millis(200);
+        assert_eq!(
+            fast.catch_up_at(),
+            backdrop_sample::FastCatchUp::Exact(Some(due))
+        );
+        assert!(!fast.catch_up_due_or_slow(due - Duration::from_millis(1)));
+        assert!(fast.catch_up_due_or_slow(due));
+
+        assert!(state.backdrop.catch_up(due));
+        state.sync_backdrop_fast();
+        assert_eq!(fast.catch_up_at(), backdrop_sample::FastCatchUp::Exact(None));
+        assert!(!fast.catch_up_due_or_slow(due));
+    }
+}
+
 fn plan_backdrop_groups(
     steps: &[Step],
     glasses: &[Glass],

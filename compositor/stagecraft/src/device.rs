@@ -5541,6 +5541,7 @@ impl Frame {
                     vk_error("frame fence", vk::Result::ERROR_DEVICE_LOST);
                     self.in_flight = false;
                     self.pending = None;
+                    self.sampling.clear();
                     return;
                 }
                 // Out of memory for the wait itself: the fence may still say
@@ -5556,6 +5557,7 @@ impl Frame {
                             vk_error("frame fence", vk::Result::ERROR_DEVICE_LOST);
                             self.in_flight = false;
                             self.pending = None;
+                            self.sampling.clear();
                             return;
                         }
                         _ => std::thread::sleep(std::time::Duration::from_millis(1)),
@@ -5620,6 +5622,11 @@ impl Frame {
     /// Request ids whose samples the pending submission writes.
     pub(super) fn sampling_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.sampling.iter().map(|&(id, ..)| id)
+    }
+
+    /// Whether this frame has an in-flight submission writing backdrop samples.
+    pub(super) fn has_pending_samples(&self) -> bool {
+        self.in_flight && !self.sampling.is_empty()
     }
 
     /// Makes room for a frame's backdrop samples.
