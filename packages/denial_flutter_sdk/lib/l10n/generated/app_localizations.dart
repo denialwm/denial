@@ -6806,6 +6806,30 @@ abstract class AppLocalizations {
   /// **'Horizontal'**
   String get wallpaperMobileHorizontalPosition;
 
+  /// Accessibility label of the choice between home, the lock screen and both for a picked mobile wallpaper.
+  ///
+  /// In en, this message translates to:
+  /// **'Set on'**
+  String get wallpaperMobilePlace;
+
+  /// Sets a picked mobile wallpaper on the home screen and the lock screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Both'**
+  String get wallpaperMobilePlaceBoth;
+
+  /// Sets a picked mobile wallpaper on the home screen alone.
+  ///
+  /// In en, this message translates to:
+  /// **'Home'**
+  String get wallpaperMobilePlaceHome;
+
+  /// Sets a picked mobile wallpaper on the lock screen alone.
+  ///
+  /// In en, this message translates to:
+  /// **'Lock screen'**
+  String get wallpaperMobilePlaceLock;
+
   /// Action and title for precise mobile wallpaper positioning.
   ///
   /// In en, this message translates to:

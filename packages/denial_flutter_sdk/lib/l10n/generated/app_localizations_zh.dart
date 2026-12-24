@@ -3649,6 +3649,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get wallpaperMobileHorizontalPosition => '水平';
 
   @override
+  String get wallpaperMobilePlace => '设置到';
+
+  @override
+  String get wallpaperMobilePlaceBoth => '两者';
+
+  @override
+  String get wallpaperMobilePlaceHome => '主屏幕';
+
+  @override
+  String get wallpaperMobilePlaceLock => '锁屏';
+
+  @override
   String get wallpaperMobilePosition => '位置';
 
   @override

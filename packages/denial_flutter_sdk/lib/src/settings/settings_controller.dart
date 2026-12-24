@@ -488,6 +488,8 @@ class ShellSettingsController extends Notifier<ShellSettings> {
 
   void setLockScreen({
     bool? useSystemWallpaper,
+    String? wallpaper,
+    LockWallpaperPlacement? wallpaperPlacement,
     double? dimAmount,
     double? blurRadius,
     LockClockStyle? clockStyle,
@@ -498,6 +500,8 @@ class ShellSettingsController extends Notifier<ShellSettings> {
       state.copyWith(
         lockScreen: state.lockScreen.copyWith(
           useSystemWallpaper: useSystemWallpaper,
+          wallpaper: wallpaper,
+          wallpaperPlacement: wallpaperPlacement,
           dimAmount: dimAmount?.clamp(0, 0.85).toDouble(),
           blurRadius: blurRadius?.clamp(0, 32).toDouble(),
           clockStyle: clockStyle,

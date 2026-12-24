@@ -3824,6 +3824,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get wallpaperMobileHorizontalPosition => 'Horizontal';
 
   @override
+  String get wallpaperMobilePlace => 'Set on';
+
+  @override
+  String get wallpaperMobilePlaceBoth => 'Both';
+
+  @override
+  String get wallpaperMobilePlaceHome => 'Home';
+
+  @override
+  String get wallpaperMobilePlaceLock => 'Lock screen';
+
+  @override
   String get wallpaperMobilePosition => 'Position';
 
   @override

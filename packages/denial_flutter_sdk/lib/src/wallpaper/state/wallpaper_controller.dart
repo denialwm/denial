@@ -4,13 +4,18 @@ import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show Alignment;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../launcher/launcher_providers.dart';
 import '../../launcher/runtime_paths.dart';
+import '../../settings/settings_controller.dart';
+import '../../settings/shell_settings.dart';
+import '../../state/display_layout.dart';
 import '../../state/notifier_lifecycle.dart';
 import '../providers/local_wallpaper_provider.dart';
 import '../providers/wallhaven_wallpaper_provider.dart';
+import '../lock_wallpaper.dart';
 import '../wallpaper.dart';
 import '../wallpaper_provider.dart';
 import '../wallpaper_pagination.dart';
@@ -56,6 +61,45 @@ final wallpaperControllerProvider =
       WallpaperController.new,
     );
 
+/// The picture a phone's picker shows and moves, and its darkness: what the
+/// lock screen shows with [WallpaperPlace.lock], else the wallpaper of the
+/// picker's target.
+final wallpaperPickerPictureProvider =
+    Provider<({LockWallpaper picture, double darkness})>((ref) {
+      final (assignment, target, place) = ref.watch(
+        wallpaperControllerProvider.select(
+          (state) => (state.assignment, state.target, state.place),
+        ),
+      );
+      if (place == WallpaperPlace.lock) {
+        final settings = ref.watch(
+          shellSettingsProvider.select((settings) => settings.lockScreen),
+        );
+        return (
+          picture: lockWallpaper(
+            settings,
+            assignment,
+            ref.watch(
+              displayLayoutProvider.select(
+                (layout) => layout?.mainOutput?.name,
+              ),
+            ),
+          ),
+          darkness: settings.dimAmount,
+        );
+      }
+      final alignment = assignment.alignmentForTarget(target);
+      return (
+        picture: (
+          resource: assignment.forTarget(target),
+          own: false,
+          alignment: Alignment(alignment.x, alignment.y),
+          zoom: assignment.zoomForTarget(target),
+        ),
+        darkness: assignment.darknessForTarget(target),
+      );
+    });
+
 enum WallpaperImageServerAvailability {
   unknown,
   checking,
@@ -84,6 +128,7 @@ class WallpaperExperienceState {
     this.page = 1,
     this.lastPage,
     this.hasMore = false,
+    this.place,
   });
 
   factory WallpaperExperienceState.initial({WallpaperAssignment? assignment}) {
@@ -125,6 +170,11 @@ class WallpaperExperienceState {
   final String? error;
   final WallpaperImageServerAvailability imageServerAvailability;
 
+  /// Where a phone's picker sets the picture it is given. Null in a picker
+  /// that offers no places: it sets the wallpaper, and the lock screen stays
+  /// as it is.
+  final WallpaperPlace? place;
+
   WallpaperResource get current => assignment.forTarget(target);
 
   WallpaperResource? get outgoing {
@@ -154,6 +204,8 @@ class WallpaperExperienceState {
     String? error,
     bool clearError = false,
     WallpaperImageServerAvailability? imageServerAvailability,
+    WallpaperPlace? place,
+    bool clearPlace = false,
   }) {
     return WallpaperExperienceState(
       assignment: assignment ?? this.assignment,
@@ -179,6 +231,7 @@ class WallpaperExperienceState {
       error: clearError ? null : error ?? this.error,
       imageServerAvailability:
           imageServerAvailability ?? this.imageServerAvailability,
+      place: clearPlace ? null : place ?? this.place,
     );
   }
 }
@@ -241,10 +294,18 @@ class WallpaperController extends Notifier<WallpaperExperienceState>
   int _imageServerCheckGeneration = 0;
   int _assignmentGeneration = 0;
 
-  void openSelector({required Size targetPixelSize}) {
+  /// [offerPlaces] is a phone's picker: it sets home, the lock screen or
+  /// both, starting with both while the lock screen follows home.
+  void openSelector({required Size targetPixelSize, bool offerPlaces = false}) {
     _searchTimer?.cancel();
     state = state.copyWith(
       selectorVisible: true,
+      place: !offerPlaces
+          ? null
+          : _lockPicture.own
+          ? WallpaperPlace.home
+          : WallpaperPlace.both,
+      clearPlace: !offerPlaces,
       target: const WallpaperTarget.all(),
       targetPixelSize: targetPixelSize,
       query: '',
@@ -253,6 +314,60 @@ class WallpaperController extends Notifier<WallpaperExperienceState>
     _resetPagination();
     unawaited(_search(''));
     unawaited(_checkImageServers());
+  }
+
+  void selectPlace(WallpaperPlace place) {
+    if (place != state.place) {
+      state = state.copyWith(place: place, clearError: true);
+    }
+  }
+
+  LockWallpaper get _lockPicture => lockWallpaper(
+    ref.read(shellSettingsProvider).lockScreen,
+    state.assignment,
+    ref.read(displayLayoutProvider)?.mainOutput?.name,
+  );
+
+  void _setLockPicture(
+    String wallpaper, [
+    LockWallpaperPlacement placement = const LockWallpaperPlacement(),
+  ]) {
+    ref
+        .read(shellSettingsProvider.notifier)
+        .setLockScreen(wallpaper: wallpaper, wallpaperPlacement: placement);
+  }
+
+  /// Before home changes to [next]: gives a lock screen that follows it the
+  /// picture it shows now as its own, in the same place, so that a change to
+  /// home leaves it alone.
+  void _keepLockPicture(WallpaperAssignment next) {
+    final picture = _lockPicture;
+    if (!picture.own &&
+        lockWallpaper(
+              ref.read(shellSettingsProvider).lockScreen,
+              next,
+              ref.read(displayLayoutProvider)?.mainOutput?.name,
+            ) !=
+            picture) {
+      _setLockPicture(
+        picture.resource.persistenceValue,
+        LockWallpaperPlacement(
+          x: picture.alignment.x,
+          y: picture.alignment.y,
+          zoom: picture.zoom,
+        ),
+      );
+    }
+  }
+
+  void _homeChanges(WallpaperPlace? place, WallpaperAssignment next) {
+    switch (place) {
+      case WallpaperPlace.home:
+        _keepLockPicture(next);
+      case WallpaperPlace.both:
+        _setLockPicture('');
+      case WallpaperPlace.lock || null:
+    }
   }
 
   void selectTarget({
@@ -280,21 +395,51 @@ class WallpaperController extends Notifier<WallpaperExperienceState>
     unawaited(_store.write(state.assignment));
   }
 
+  /// Moves the picture of the picker's [WallpaperExperienceState.place]:
+  /// home's, and the lock screen's with it while that follows home, or the
+  /// lock screen's own.
   void previewSpanAlignment(WallpaperSpanAlignment alignment) {
+    if (state.place == WallpaperPlace.lock) {
+      final picture = _lockPicture;
+      if (picture.alignment == Alignment(alignment.x, alignment.y)) {
+        return;
+      }
+      _setLockPicture(
+        picture.resource.persistenceValue,
+        LockWallpaperPlacement(
+          x: alignment.x,
+          y: alignment.y,
+          zoom: picture.zoom,
+        ),
+      );
+      return;
+    }
     final assignment = state.assignment.withAlignment(state.target, alignment);
     if (assignment == state.assignment) {
       return;
     }
+    _homeChanges(state.place, assignment);
     _assignmentGeneration += 1;
     state = state.copyWith(assignment: assignment, clearOutgoing: true);
   }
 
   void commitSpanAlignment(WallpaperSpanAlignment alignment) {
     previewSpanAlignment(alignment);
+    if (state.place == WallpaperPlace.lock) {
+      return;
+    }
     unawaited(_store.write(state.assignment));
   }
 
+  /// The picker's darkness: the wallpaper's, or on the lock screen its own
+  /// (`lockScreen.dimAmount`).
   void setDarkness(double darkness) {
+    if (state.place == WallpaperPlace.lock) {
+      ref
+          .read(shellSettingsProvider.notifier)
+          .setLockScreen(dimAmount: darkness);
+      return;
+    }
     final assignment = state.assignment.withDarkness(state.target, darkness);
     if (assignment == state.assignment) {
       return;
@@ -305,6 +450,9 @@ class WallpaperController extends Notifier<WallpaperExperienceState>
 
   void commitDarkness(double darkness) {
     setDarkness(darkness);
+    if (state.place == WallpaperPlace.lock) {
+      return;
+    }
     unawaited(_store.write(state.assignment));
   }
 
@@ -441,14 +589,25 @@ class WallpaperController extends Notifier<WallpaperExperienceState>
     }
   }
 
+  /// Sets [resource] in [place]; without one, as the wallpaper alone.
   void commitCandidate(
     WallpaperCandidate candidate,
     WallpaperResource resource, {
     required Offset revealOriginFraction,
     WallpaperTarget? target,
+    WallpaperPlace? place,
   }) {
+    if (place == WallpaperPlace.lock) {
+      _rememberMaterialized(candidate, resource);
+      final picture = _lockPicture;
+      if (!picture.own || picture.resource != resource) {
+        _setLockPicture(resource.persistenceValue);
+      }
+      return;
+    }
     final committedTarget = target ?? state.target;
     final assignment = state.assignment.apply(committedTarget, resource);
+    _homeChanges(place, assignment);
     if (assignment == state.assignment) {
       return;
     }

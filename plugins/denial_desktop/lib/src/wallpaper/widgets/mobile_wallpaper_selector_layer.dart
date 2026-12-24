@@ -9,6 +9,7 @@ import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/platform.dart';
 import 'package:denial_flutter_sdk/motion.dart';
+import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../../widgets/edge_panel_layer.dart';
 
@@ -55,7 +56,10 @@ class _MobileWallpaperSelectorLayerState
         MediaQuery.sizeOf(context) * MediaQuery.devicePixelRatioOf(context);
     ref
         .read(wallpaperControllerProvider.notifier)
-        .openSelector(targetPixelSize: layout?.pixelSize ?? fallback);
+        .openSelector(
+          targetPixelSize: layout?.pixelSize ?? fallback,
+          offerPlaces: true,
+        );
   }
 
   @override
@@ -68,6 +72,11 @@ class _MobileWallpaperSelectorLayerState
   Widget build(BuildContext context) {
     final visible = ref.watch(
       wallpaperControllerProvider.select((state) => state.selectorVisible),
+    );
+    final onLock = ref.watch(
+      wallpaperControllerProvider.select(
+        (state) => state.selectorVisible && state.place == WallpaperPlace.lock,
+      ),
     );
     final displayLayout = ref.watch(
       sceneDisplayLayoutProvider(ShellPart.of(context)),
@@ -118,6 +127,30 @@ class _MobileWallpaperSelectorLayerState
                               ),
                       ),
                     ),
+                    // The lock screen's picture lies over home's, which
+                    // stays opaque: the phone never shows between the two.
+                    Positioned.fromRect(
+                      rect: displayRect,
+                      child: IgnorePointer(
+                        child: AnimatedSwitcher(
+                          duration: duration,
+                          switchInCurve: Motion.md3EmphasizedDecelerate,
+                          switchOutCurve: Motion.md3EmphasizedAccelerate,
+                          child: onLock
+                              ? _LockPictureBackdrop(
+                                  key: const ValueKey<String>(
+                                    'mobile-wallpaper-selector-lock-backdrop',
+                                  ),
+                                  duration: duration,
+                                )
+                              : const SizedBox.expand(
+                                  key: ValueKey<String>(
+                                    'mobile-wallpaper-selector-lock-hidden',
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ),
                     IgnorePointer(
                       ignoring: !visible,
                       child: AnimatedSwitcher(
@@ -158,6 +191,50 @@ class _MobileWallpaperSelectorLayerState
             },
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The lock screen's picture where it shows it, under its darkness. While it
+/// follows home only the darkness: home's picture is right beneath.
+class _LockPictureBackdrop extends ConsumerWidget {
+  const _LockPictureBackdrop({super.key, required this.duration});
+
+  final Duration duration;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final (:picture, :darkness) = ref.watch(wallpaperPickerPictureProvider);
+    return SizedBox.expand(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          AnimatedSwitcher(
+            duration: duration,
+            switchInCurve: Motion.md3EmphasizedDecelerate,
+            // The picture before stays opaque until the new one covers it.
+            switchOutCurve: const Threshold(0.0),
+            child: SizedBox.expand(
+              key: ValueKey<Object?>(picture.own ? picture.resource : null),
+              child: picture.own
+                  ? LayoutBuilder(
+                      builder: (context, constraints) => PlacedWallpaperImage(
+                        resource: picture.resource,
+                        targetPixelSize:
+                            constraints.biggest *
+                            MediaQuery.devicePixelRatioOf(context),
+                        alignment: picture.alignment,
+                        zoom: picture.zoom,
+                      ),
+                    )
+                  : null,
+            ),
+          ),
+          ColoredBox(
+            color: ShellMediaColors.darkness.withValues(alpha: darkness),
+          ),
+        ],
       ),
     );
   }

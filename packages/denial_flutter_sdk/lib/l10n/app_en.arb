@@ -5117,6 +5117,22 @@
   "@wallpaperMobileHorizontalPosition": {
     "description": "Label for precise horizontal wallpaper positioning."
   },
+  "wallpaperMobilePlace": "Set on",
+  "@wallpaperMobilePlace": {
+    "description": "Accessibility label of the choice between home, the lock screen and both for a picked mobile wallpaper."
+  },
+  "wallpaperMobilePlaceBoth": "Both",
+  "@wallpaperMobilePlaceBoth": {
+    "description": "Sets a picked mobile wallpaper on the home screen and the lock screen."
+  },
+  "wallpaperMobilePlaceHome": "Home",
+  "@wallpaperMobilePlaceHome": {
+    "description": "Sets a picked mobile wallpaper on the home screen alone."
+  },
+  "wallpaperMobilePlaceLock": "Lock screen",
+  "@wallpaperMobilePlaceLock": {
+    "description": "Sets a picked mobile wallpaper on the lock screen alone."
+  },
   "wallpaperMobilePosition": "Position",
   "@wallpaperMobilePosition": {
     "description": "Action and title for precise mobile wallpaper positioning."

@@ -26,6 +26,7 @@ export 'src/wallpaper/state/wallpaper_controller.dart'
         localWallpaperSourceProvider,
         wallhavenWallpaperSourceProvider,
         wallpaperControllerProvider,
+        wallpaperPickerPictureProvider,
         wallpaperSourcesProvider,
         wallpaperStoreProvider;
 export 'src/wallpaper/state/wallpaper_depth.dart'
@@ -36,6 +37,7 @@ export 'src/wallpaper/wallpaper.dart'
         WallpaperCandidate,
         WallpaperHorizontalAlignment,
         WallpaperPage,
+        WallpaperPlace,
         WallpaperQuery,
         WallpaperResource,
         WallpaperResourceKind,
