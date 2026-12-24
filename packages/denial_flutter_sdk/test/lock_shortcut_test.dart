@@ -38,11 +38,11 @@ void main() {
   });
 
   test('the camera over the lock follows Denial\'s packets', () async {
-    final sent = <(String, List<int>)>[];
+    final sent = <List<Object>>[];
     final client = BridgeLockCameraClient(
       BridgeContext(
         BridgePlatformTransport((channel, message) {
-          sent.add((channel, message!.buffer.asUint8List()));
+          sent.add([channel, ...message!.buffer.asUint8List()]);
           return null;
         }, (_, _) {}),
         useControlSocket: false,
@@ -72,8 +72,8 @@ void main() {
       ..open()
       ..leave();
     expect(sent, [
-      ('denial/lock_camera', [1]),
-      ('denial/lock_camera', [2]),
+      ['denial/lock_camera', 1],
+      ['denial/lock_camera', 2],
     ]);
   });
 }
