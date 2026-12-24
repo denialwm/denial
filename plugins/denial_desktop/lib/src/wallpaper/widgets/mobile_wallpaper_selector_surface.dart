@@ -21,6 +21,7 @@ import 'wallpaper_darkness_control.dart';
 import 'wallpaper_search_controls.dart';
 import 'wallpaper_span_controls.dart';
 import 'wallpaper_target_selector.dart';
+import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../state/phone_desk.dart';
 
 enum _MobileWallpaperMode { browse, position, preview }
@@ -122,6 +123,9 @@ class _MobileWallpaperSelectorSurfaceState
       target: target,
       place: place,
     );
+    if (place != null) {
+      uncoverPickedWallpaper(ref, place);
+    }
   }
 
   void _selectTarget(

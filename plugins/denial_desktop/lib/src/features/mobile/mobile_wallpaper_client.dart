@@ -1,8 +1,12 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
 
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/settings.dart';
+import 'package:denial_flutter_sdk/wallpaper.dart' show WallpaperPlace;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -63,6 +67,49 @@ final lockWallpaperClientProvider = Provider<DenialWindow?>(
       ? ref.watch(mobileWallpaperClientProvider)
       : null,
 );
+
+/// Where a client that shows on [shown] stays once a picture is picked for
+/// [place]; null when that leaves it nowhere.
+LiveWallpaperPlaces? liveWallpaperBeside(
+  WallpaperPlace place,
+  LiveWallpaperPlaces shown,
+) => switch ((place, shown)) {
+  (WallpaperPlace.both, _) ||
+  (WallpaperPlace.home, LiveWallpaperPlaces.home) ||
+  (WallpaperPlace.lock, LiveWallpaperPlaces.lock) => null,
+  (WallpaperPlace.home, _) => LiveWallpaperPlaces.lock,
+  (WallpaperPlace.lock, _) => LiveWallpaperPlaces.home,
+};
+
+/// A picture was picked for [place]: a client that covers it there makes
+/// room, and a video left nowhere stops, as a pick in Settings has it.
+void uncoverPickedWallpaper(WidgetRef ref, WallpaperPlace place) {
+  if (ref.read(mobileWallpaperClientProvider) == null) return;
+  final settings = ref.read(shellSettingsProvider.notifier);
+  final shown = ref.read(shellSettingsProvider).appearance.liveWallpaperOn;
+  final left = liveWallpaperBeside(place, shown);
+  if (left == null) {
+    unawaited(_stopVideo(settings));
+  } else if (left != shown) {
+    settings.setLiveWallpaperOn(left);
+  }
+}
+
+/// Phonewave's player forgets its video and stops. Where it showed is put
+/// back to its start only then, or it would show for a moment elsewhere.
+Future<void> _stopVideo(ShellSettingsController settings) async {
+  try {
+    final result = await Process.run('video-wallpaper', const ['stop']);
+    if (result.exitCode == 0) {
+      settings.setLiveWallpaperOn(LiveWallpaperPlaces.both);
+    } else {
+      debugPrint('video-wallpaper stop: ${result.stderr}');
+    }
+  } on ProcessException catch (error) {
+    // Another program's wallpaper; it is not ours to stop.
+    debugPrint('video-wallpaper: $error');
+  }
+}
 
 /// Draws the wallpaper client's surface over the whole box, on the home
 /// screen or, with [onLock], on the lock screen, where it shows there.

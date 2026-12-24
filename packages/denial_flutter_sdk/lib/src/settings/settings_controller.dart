@@ -478,6 +478,15 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  /// Where a wallpaper client, such as a video, shows on a phone.
+  void setLiveWallpaperOn(LiveWallpaperPlaces value) {
+    _update(
+      state.copyWith(
+        appearance: state.appearance.copyWith(liveWallpaperOn: value),
+      ),
+    );
+  }
+
   void setLockScreenAnimationEnabled(bool value) {
     _update(
       state.copyWith(
