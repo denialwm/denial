@@ -2181,28 +2181,38 @@ impl XdgShellHandler for RuntimeState {
             .expect("seat has no keyboard");
         // Denial's own dialogs open pinned and without the keyboard.
         let own_dialog = super::own_dialogs::from_dialog(&focus);
+        let window = Window::new_wayland_window(surface.clone());
+        // The camera over the lock screen runs from the start, and comes to
+        // the front of the apps only if the phone unlocks under it: an unlock
+        // from the lock screen shows the app that was there before.
+        let lock_camera = self.lock_camera.granted()
+            && self
+                .frontend()
+                .window_of_lock_camera(&window, &self.lock_camera);
+        let takes_focus = !own_dialog && !lock_camera;
         let initial_activation = {
             let frontend = self.frontend_mut();
             frontend.register_window(&focus);
             frontend.defer_initial_auxiliary_toplevel_placement(&focus);
-            if frontend.windows_covered() {
+            if frontend.windows_covered() && !lock_camera {
                 // Opened behind the lock screen: suspended from the start.
                 surface.with_pending_state(|pending| {
                     pending.states.set(xdg_toplevel::State::Suspended);
                 });
             }
-            let window = Window::new_wayland_window(surface);
             let offset = frontend.next_window_offset;
             frontend.next_window_offset = (frontend.next_window_offset + 48).min(384);
             let output_geometry = frontend.new_window_output_geometry();
             let location = initial_toplevel_location(output_geometry, offset);
-            frontend.space.map_element(window.clone(), location, true);
+            frontend
+                .space
+                .map_element(window.clone(), location, !lock_camera);
             frontend.update_window_output_membership(&window);
             frontend.remember_layout_insertion_anchor(&window);
             if own_dialog && let Some(window_id) = frontend.surface_id(&focus) {
                 frontend.set_window_pinned(window_id, None, true, false);
             }
-            if !own_dialog {
+            if takes_focus {
                 for candidate in frontend.space.elements() {
                     let changed = candidate.set_activated(candidate == &window);
                     if changed && let Some(toplevel) = candidate.toplevel() {
@@ -2210,10 +2220,10 @@ impl XdgShellHandler for RuntimeState {
                     }
                 }
             }
-            let initial_activation = frontend.surface_id(&focus).filter(|_| !own_dialog);
+            let initial_activation = frontend.surface_id(&focus).filter(|_| takes_focus);
             initial_activation
         };
-        if !own_dialog {
+        if takes_focus {
             request_keyboard_focus(
                 self,
                 &keyboard,

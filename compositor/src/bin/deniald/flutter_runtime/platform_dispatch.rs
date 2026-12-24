@@ -92,6 +92,14 @@ impl FlutterRuntime {
             self.host().respond(&mut message, &[])?;
             return Ok(());
         }
+        if message.channel == crate::lock_camera::REQUEST_CHANNEL {
+            match crate::lock_camera::Request::decode(&message.data) {
+                Some(request) => self.lock_camera_request = Some(request),
+                None => warn!("rejected a malformed lock screen camera request"),
+            }
+            self.host().respond(&mut message, &[])?;
+            return Ok(());
+        }
         if message.channel == "denial/animation" {
             crate::cpu_scheduling::note_shell_motion(
                 crate::cpu_scheduling::ShellMotion::from_wire(&message.data),

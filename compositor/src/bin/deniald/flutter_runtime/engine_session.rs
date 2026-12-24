@@ -317,6 +317,8 @@ impl FlutterRuntime {
             published_weather_revision: 0,
             published_rotation_offer: 0,
             accepted_rotation_offer: None,
+            lock_camera_request: None,
+            published_lock_camera: crate::lock_camera::CLOSED_PACKET,
             system_commands: system_command::SystemCommandHandler::new(
                 wayland_display,
                 x11_display,

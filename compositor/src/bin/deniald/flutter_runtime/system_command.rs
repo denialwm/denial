@@ -407,6 +407,36 @@ impl SystemCommandHandler {
         self.dispatch_launch(launch, !shell, activation_token, "shortcut")
     }
 
+    /// Starts the camera that shows over the lock screen, from the system's
+    /// own desktop entry for `app` and no other. A refusal is reported too.
+    pub(super) fn start_lock_camera(
+        &self,
+        app: String,
+        report: crate::lock_camera::StartReport,
+    ) -> Result<(), DispatchError> {
+        let launcher = self.clone_launch_context();
+        dispatch_application_launch(move || {
+            let started = crate::lock_camera::command(&app).and_then(|arguments| {
+                let launch = PendingApplicationLaunch {
+                    arguments,
+                    desktop_file_id: Some(format!("{app}.desktop")),
+                    launch_request_id: None,
+                };
+                launcher
+                    .run_launch(launch, false, None, "lock screen camera")
+                    .map_err(|error| error.to_string())
+            });
+            match started {
+                Ok(pid) => report.started(pid),
+                Err(error) => {
+                    warn!(app, error, "the camera cannot show over the lock screen");
+                    report.failed();
+                }
+            }
+            crate::loop_wake::wake();
+        })
+    }
+
     fn dispatch_launch(
         &self,
         launch: PendingApplicationLaunch,
@@ -434,7 +464,7 @@ impl SystemCommandHandler {
         expand_home: bool,
         activation_token: Option<&str>,
         source: &'static str,
-    ) -> Result<(), DispatchError> {
+    ) -> Result<u32, DispatchError> {
         let session = self.session_environment()?;
         if expand_home {
             expand_shortcut_program_home(&mut launch.arguments[0]);
@@ -455,7 +485,7 @@ impl SystemCommandHandler {
             source,
             "launched application"
         );
-        Ok(())
+        Ok(pid)
     }
 
     fn clone_launch_context(&self) -> Self {

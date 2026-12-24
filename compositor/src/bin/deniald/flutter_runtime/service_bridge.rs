@@ -215,6 +215,15 @@ impl FlutterRuntime {
             .start_application(launch, activation_token)
     }
 
+    /// Starts the camera for the lock screen; `report` hears how it went.
+    pub(crate) fn start_lock_camera(
+        &self,
+        app: String,
+        report: crate::lock_camera::StartReport,
+    ) -> Result<(), system_command::DispatchError> {
+        self.system_commands.start_lock_camera(app, report)
+    }
+
     pub fn start_startup_application(
         &self,
         arguments: Vec<String>,
@@ -902,6 +911,22 @@ impl FlutterRuntime {
 
     pub(crate) fn take_accepted_rotation_offer(&mut self) -> Option<u8> {
         self.accepted_rotation_offer.take()
+    }
+
+    pub(crate) fn take_lock_camera_request(&mut self) -> Option<crate::lock_camera::Request> {
+        self.lock_camera_request.take()
+    }
+
+    /// Tells the shell what became of the lock screen's camera, when it
+    /// changed. The shell counts from closed.
+    pub(crate) fn publish_lock_camera(&mut self, packet: [u8; 10]) -> Result<(), Box<dyn Error>> {
+        if packet != self.published_lock_camera {
+            self.host()
+                .engine()
+                .send_platform_message(crate::lock_camera::STATE_CHANNEL, &packet)?;
+            self.published_lock_camera = packet;
+        }
+        Ok(())
     }
 
     pub(crate) fn publish_weather(

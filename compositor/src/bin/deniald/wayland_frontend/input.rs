@@ -1932,8 +1932,8 @@ impl WaylandFrontend {
             .map_or(InputTarget::Flutter, InputTarget::Client)
     }
 
-    /// While the phone is locked, only the calls app's window shown over the
-    /// lock screen takes input; everything else goes to the lock screen.
+    /// While the phone is locked, only the window shown over the lock screen
+    /// takes input; everything else goes to the lock screen.
     fn locked_input_target(&mut self, position: Point<f64, Logical>) -> InputTarget {
         match self.input_target(position) {
             InputTarget::Client(route)
@@ -2045,6 +2045,20 @@ pub(super) fn phone_panel_dark(state: &RuntimeState) -> bool {
                 .copied()
                 .unwrap_or(output.powered)
         })
+}
+
+/// Whether the mobile shell's phone panel is lit for its user: neither dark,
+/// nor on its way there, nor showing the always-on picture.
+pub(in super::super) fn phone_screen_on(state: &RuntimeState) -> bool {
+    !phone_panel_dark(state)
+        && state
+            .wayland
+            .as_ref()
+            .and_then(|frontend| frontend.phone_output())
+            .is_none_or(|output| {
+                !state.ambient_display.covers(output.id)
+                    && !state.ambient_display.turning_off(output.id)
+            })
 }
 
 fn process_keyboard_transition(

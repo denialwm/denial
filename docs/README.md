@@ -22,6 +22,7 @@ Project-level release documents live at the repository root:
 - [Rendering on one GPU, presenting on another](GPU_TRANSFER.md)
 - [Cross-building for ARM64 by hand](../CROSS_BUILDING.md)
 - [Session startup and locking](SESSION_STARTUP.md)
+- [The camera over the lock screen](LOCK_SCREEN_CAMERA.md)
 - [denialctl](DENIALCTL.md)
 - [Keyboard window resizing](keyboard-shortcuts.md)
 - [Touch display keyboard and touchpad](INPUT_DECK.md)

@@ -39,6 +39,7 @@ pub(super) const MAX_WORKSPACE_COUNT: u8 = 9;
 pub(super) const DEFAULT_WORKSPACE_COUNT: u8 = 4;
 pub(super) const DEFAULT_CALLS_APP: &str = "org.denialwm.Calls";
 pub(super) const DEFAULT_CLOCK_APP: &str = "org.denialwm.Clock";
+pub(super) const DEFAULT_CAMERA_APP: &str = "org.denialwm.Camera";
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 const MAX_APPLICATION_ENVIRONMENT_ENTRIES: usize = 256;
 const MAX_APPLICATION_ENVIRONMENT_APPLICATIONS: usize = 256;
@@ -1516,6 +1517,19 @@ impl SettingsManager {
             .and_then(Value::as_str)
             .filter(|app| !app.is_empty())
             .unwrap_or(DEFAULT_CLOCK_APP)
+    }
+
+    /// The desktop entry of the app the lock screen's camera button opens. It
+    /// shows over the lock screen on the terms of [`super::lock_camera`].
+    pub(super) fn camera_app(&self) -> &str {
+        self.document
+            .get("lockScreen")
+            .and_then(Value::as_object)
+            .and_then(|lock| lock.get("cameraApp"))
+            .and_then(Value::as_str)
+            .map(|app| app.strip_suffix(".desktop").unwrap_or(app))
+            .filter(|app| !app.is_empty())
+            .unwrap_or(DEFAULT_CAMERA_APP)
     }
 
     /// Incoming-call ring volume (`sound.ringVolume`, 0 to 1, default 0.8).

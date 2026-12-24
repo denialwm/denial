@@ -1434,15 +1434,34 @@ fn restore_minimized_window_for_move(state: &mut RuntimeState, window_id: u64) {
         .push(PendingWindowEvent::Action(window_id, WindowAction::Restore));
 }
 
-/// Shows the calls app's window over the phone's lock screen while one of
-/// its calls stands: restored, running, and the screen woken when it first
-/// shows there.
+/// Shows one window over the phone's lock screen, restored and running: the
+/// calls app's while one of its calls stands, the clock app's while its
+/// alarm rings, or the camera's while `lock_camera` lets it. The screen wakes
+/// when a window first shows there.
 pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
     let app_id = state.over_lock_app();
+    let camera = state.lock_camera_turn(app_id.is_some());
     let Some(frontend) = state.wayland.as_mut() else {
         return;
     };
-    let Some(window) = frontend.set_over_lock_app(app_id.as_deref()) else {
+    let window = match app_id {
+        Some(app_id) => frontend.window_of_app(&app_id),
+        None => camera.over_lock.and_then(|id| frontend.window_for_id(id)),
+    };
+    let shown = frontend.set_over_lock_window(window);
+    if let Some(window) = camera.put_away {
+        put_lock_camera_away(state, window);
+    }
+    if let Some(window) = camera
+        .bring_forward
+        .and_then(|id| state.frontend().window_for_id(id))
+    {
+        activate_window(state, &window, SERIAL_COUNTER.next_serial());
+    }
+    let Some(window) = shown else {
+        return;
+    };
+    let Some(frontend) = state.wayland.as_mut() else {
         return;
     };
     if let Some(window_id) = frontend
@@ -1452,6 +1471,25 @@ pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
         restore_minimized_window_for_move(state, window_id);
     }
     state.note_user_activity();
+    state.scene_sync.mark_dirty();
+}
+
+/// The person left the camera over the lock screen: the lock screen covers
+/// it again.
+pub(crate) fn leave_lock_camera(state: &mut RuntimeState) {
+    if let Some(window) = state.lock_camera.leave() {
+        state.frontend_mut().set_over_lock_window(None);
+        put_lock_camera_away(state, window);
+    }
+}
+
+fn put_lock_camera_away(state: &mut RuntimeState, window_id: u64) {
+    let window = state.frontend().window_for_id(window_id);
+    if let Some(window) = window
+        && !state.frontend().window_is_minimized(window_id)
+    {
+        apply_managed_minimize(state, &window, true);
+    }
     state.scene_sync.mark_dirty();
 }
 

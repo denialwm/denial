@@ -71,6 +71,8 @@ mod lid_switch;
 mod lifecycle;
 #[path = "deniald/local_windows.rs"]
 mod local_windows;
+#[path = "deniald/lock_camera.rs"]
+mod lock_camera;
 use denial_platform::loop_wake;
 #[path = "deniald/native_shortcut.rs"]
 mod native_shortcut;

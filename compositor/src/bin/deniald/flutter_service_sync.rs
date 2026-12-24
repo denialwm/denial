@@ -175,8 +175,10 @@ pub(super) fn synchronize_system_control_events(
                     controls.handle_brightness_request(request);
                 }
             }
+            // The phone's lock screen has a button for the flashlight.
+            let phone = events.frontend().mobile_shell();
             for request in runtime.drain_flashlight_requests() {
-                if matches!(request, system_controls::FlashlightRequest::Read) {
+                if phone || matches!(request, system_controls::FlashlightRequest::Read) {
                     controls.handle_flashlight_request(request);
                 }
             }

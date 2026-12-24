@@ -574,6 +574,8 @@ pub struct FlutterRuntime {
     published_weather_revision: u64,
     published_rotation_offer: u8,
     accepted_rotation_offer: Option<u8>,
+    lock_camera_request: Option<super::lock_camera::Request>,
+    published_lock_camera: [u8; 10],
     system_commands: system_command::SystemCommandHandler,
     authentication: Arc<super::authentication::AuthenticationController>,
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,

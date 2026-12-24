@@ -296,7 +296,9 @@ Denial handles logind and elogind session `Lock` requests, including
 `loginctl lock-session` and `loginctl lock-sessions`, through the same native
 security gate as an explicit shell lock. It resolves its own session by PID,
 accepts signals only from logind's unique bus owner for that session, and
-publishes `LockedHint` after lock and unlock transitions. Logind `Unlock`
+publishes `LockedHint` after lock and unlock transitions. The camera opens
+over the lock screen only once logind has taken the hint
+(`LOCK_SCREEN_CAMERA.md`). Logind `Unlock`
 signals do not unlock Denial; password or fingerprint authentication is still
 required.
 

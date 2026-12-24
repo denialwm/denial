@@ -25,6 +25,8 @@ Flutter channels are outside this inventory.
 | `denial/authentication_state` | Native → Dart | bounded `DAUT` packet | Authoritative lock state, PAM prompts, results, retry cooldown, and advisory fingerprint feedback |
 | `denial/user_verification` | Bidirectional | bounded little-endian records | Show, reject or close a client's PIN or password sheet; return what the user typed or that they cancelled (`user-verify-v1.md`) |
 | `denial/lock_frame` | Bidirectional | UTF-8 decimal token (`StringCodec`); `sync` query | Prepare a settled lock layout while KMS remains off, then acknowledge the current wake token after layout |
+| `denial/lock_camera` | Dart → native | 1 byte | From the phone's lock screen: `1` asks for the camera over it, `2` says that the person went home or back from it. Denial decides (`../LOCK_SCREEN_CAMERA.md`) |
+| `denial/lock_camera_state` | Native → Dart | 10 bytes | Phase (0 closed, 1 starting, 2 showing, 3 refused: ask for the PIN, 4 unlocked with the window in front), the request's serial, and the window ID (little-endian `uint64`, 0 without one) |
 | `denial/clipboard` | Dart → native → reply | bounded `DCLP` request / `DCLS` response | Search/read clipboard history and activate, pin, delete, clear, or pause it |
 | `denial/clipboard_state` | Native → Dart | bounded `DCLS` snapshot | Authoritative, lock-redacted clipboard-history metadata |
 | `denial/brightness` | Dart → native | little-endian `float64` | Absolute level for the output under the cursor |

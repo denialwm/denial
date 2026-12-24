@@ -70,15 +70,24 @@ async fn monitor(connection: &zbus::Connection, shared: &SharedAuthentication) -
     let mut locks = session.receive_signal("Lock").await?;
     let mut owners = session.receive_owner_changed().await?;
     let mut published_hint = None;
+    shared.locked_hint_published.store(false, Ordering::Release);
     let mut hint_retry = Instant::now();
     while !stopping(shared) {
         // PAM can finish before the compositor has balanced client input. Keep
         // the hint locked until that native routing boundary acknowledges it.
         let locked = shared.locked.load(Ordering::Acquire)
             || shared.security_gate_locked.load(Ordering::Acquire);
+        if !locked {
+            shared.locked_hint_published.store(false, Ordering::Release);
+        }
         if published_hint != Some(locked) && Instant::now() >= hint_retry {
             match session.call::<_, _, ()>("SetLockedHint", &(locked,)).await {
-                Ok(()) => published_hint = Some(locked),
+                Ok(()) => {
+                    published_hint = Some(locked);
+                    shared
+                        .locked_hint_published
+                        .store(locked, Ordering::Release);
+                }
                 Err(error) => {
                     warn!(%error, "could not publish logind session lock state; retrying");
                     hint_retry = Instant::now() + RETRY_INTERVAL;
@@ -187,6 +196,7 @@ mod tests {
             })
         });
         assert!(!received.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert!(!controller.locked_hint_published());
         let forged = Builder::session().unwrap().build().unwrap();
         forged
             .emit_signal(None::<&str>, PATH, SESSION_INTERFACE, "Lock", &())
@@ -212,6 +222,12 @@ mod tests {
         assert!(received.recv_timeout(Duration::from_secs(3)).unwrap());
         assert!(controller.locked());
         assert!(controller.security_gate_locked());
+        // The worker hears logind's answer after the hint has arrived.
+        let answered = Instant::now() + Duration::from_secs(3);
+        while !controller.locked_hint_published() && Instant::now() < answered {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(controller.locked_hint_published());
         server
             .emit_signal(None::<&str>, PATH, SESSION_INTERFACE, "Unlock", &())
             .unwrap();
@@ -224,6 +240,7 @@ mod tests {
         assert!(received.recv_timeout(Duration::from_millis(600)).is_err());
         controller.acknowledge_unlocked_boundary();
         assert!(!received.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert!(!controller.locked_hint_published());
         lock_unpoisoned(&controller.shared.state).stopping = true;
         controller.shared.notify();
         worker.join().unwrap();

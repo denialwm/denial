@@ -1752,6 +1752,31 @@ fn the_user_file_holds_only_what_differs_from_the_defaults() {
 }
 
 #[test]
+fn the_lock_screens_camera_app_is_the_setting_or_ours() {
+    for (value, app) in [
+        (serde_json::json!({}), "org.denialwm.Camera"),
+        (serde_json::json!({"cameraApp": ""}), "org.denialwm.Camera"),
+        (serde_json::json!({"cameraApp": 3}), "org.denialwm.Camera"),
+        (
+            serde_json::json!({"cameraApp": "org.example.Cam"}),
+            "org.example.Cam",
+        ),
+        (
+            serde_json::json!({"cameraApp": "org.example.Cam.desktop"}),
+            "org.example.Cam",
+        ),
+    ] {
+        let temporary = TemporaryDirectory::new("settings-lock-camera");
+        let (manager, _) = defaults_manager(
+            &temporary,
+            serde_json::json!({"version": SETTINGS_SCHEMA_VERSION}),
+            Some(serde_json::json!({"version": SETTINGS_SCHEMA_VERSION, "lockScreen": value})),
+        );
+        assert_eq!(manager.camera_app(), app);
+    }
+}
+
+#[test]
 fn defaults_and_the_user_file_reload_live() {
     let temporary = TemporaryDirectory::new("settings-defaults-reload");
     let (mut manager, defaults_path) = defaults_manager(

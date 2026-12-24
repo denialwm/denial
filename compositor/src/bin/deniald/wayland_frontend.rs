@@ -183,7 +183,7 @@ mod insets;
 #[path = "wayland_frontend/managed_window.rs"]
 mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
-pub(super) use input::{dispatch_shell_keyboard, reconcile_flutter_pointer_route};
+pub(super) use input::{dispatch_shell_keyboard, phone_screen_on, reconcile_flutter_pointer_route};
 pub(super) use input::eis::command as eis_command;
 #[path = "wayland_frontend/ambient.rs"]
 mod ambient;
@@ -307,7 +307,7 @@ pub(super) use window_management::ShellFrame;
 use window_management::{ShellFrames, shell_content_geometry};
 pub(super) use window_management::{
     apply_window_commands, finalize_topology_window_reconciliation, finish_desk_window_drag,
-    queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
+    leave_lock_camera, queue_local_flutter_window_placement, queue_transient_window_placement, queue_window_placement,
     refuse_window_commands, release_window_for_move_drag, rest_window_below_top_edge,
     shell_frame_geometry,
     synchronize_over_lock_window, window_accepts_deferred_move_grab,

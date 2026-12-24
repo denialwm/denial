@@ -178,6 +178,8 @@ pub(super) struct RuntimeState {
     /// Active ringing alarm notifications (`category == "alarm.ringing"`): the
     /// clock app's window shows over the lock screen while one stands.
     pub(super) alarm_notifications: HashMap<u32, String>,
+    /// The camera over the lock screen, while it is let there.
+    pub(super) lock_camera: lock_camera::LockCamera,
     pub(super) control: ControlRequests,
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
     pub(super) wake_orientation: orientation_sensor::WakeOrientation,
@@ -385,6 +387,47 @@ impl RuntimeState {
             .values()
             .any(|app| app == clock_app)
             .then(|| clock_app.to_owned())
+    }
+
+    /// Whether the lock screen's camera may start now; `lock_camera` has the
+    /// terms. What the app itself has to meet is checked as it starts.
+    pub(super) fn lock_camera_allowed(&self) -> bool {
+        self.secure_session_locked()
+            && wayland_frontend::phone_screen_on(self)
+            && self.over_lock_app().is_none()
+            // What the app goes by to keep older photos to itself.
+            && self
+                .authentication
+                .as_ref()
+                .is_some_and(|authentication| authentication.locked_hint_published())
+            // Its photos and settings are in the encrypted home.
+            && !authentication::home_key::locked()
+            && self
+                .wayland
+                .as_ref()
+                .is_some_and(|frontend| frontend.mobile_shell())
+    }
+
+    /// Brings the camera's grant up to date; `outranked` while a call or a
+    /// ringing alarm has the lock screen.
+    pub(super) fn lock_camera_turn(&mut self, outranked: bool) -> lock_camera::Turn {
+        if !self.lock_camera.active() {
+            return lock_camera::Turn::default();
+        }
+        let window = if self.lock_camera.granted() {
+            self.wayland
+                .as_ref()
+                .and_then(|frontend| frontend.lock_camera_window(&self.lock_camera))
+        } else {
+            None
+        };
+        let around = lock_camera::Surroundings {
+            locked: self.secure_session_locked(),
+            screen_on: wayland_frontend::phone_screen_on(self),
+            outranked,
+            window,
+        };
+        self.lock_camera.turn(Instant::now(), around)
     }
 
     /// Whether a call of the calls app is currently ringing (`call.incoming`).
