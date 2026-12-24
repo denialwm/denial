@@ -1,10 +1,7 @@
 import 'dart:async' show unawaited;
-import 'dart:typed_data' show ByteData;
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart' show GestureBinding;
-import 'package:flutter/scheduler.dart' show SchedulerBinding;
-import 'package:flutter/services.dart' show ServicesBinding;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -14,6 +11,7 @@ import '../launcher/runtime_paths.dart';
 import '../local_apps/local_flutter_application.dart';
 import '../state/lock_frame.dart';
 import 'encrypted_home.dart';
+import 'shell_motion_activity.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
 
@@ -172,39 +170,6 @@ class AdaptiveTouchSamplingOffset {
   }
 }
 
-/// Tells deniald while the shell animates, so a platform that lets Denial
-/// raise its GPU clock holds it for motion that no input drives, such as an
-/// arriving banner. An animation is a ticker that has scheduled the next
-/// frame; a one-off frame callback is not, so two consecutive frames are
-/// required. Only changes are sent, never one message per frame.
-abstract final class _AnimationActivity {
-  static const String _channel = 'denial/animation';
-  static final ByteData _started = ByteData(1)..setUint8(0, 1);
-  static final ByteData _stopped = ByteData(1);
-  static int _frames = 0;
-  static bool _reported = false;
-
-  static void install() =>
-      SchedulerBinding.instance.addPersistentFrameCallback(_frame);
-
-  static void _frame(Duration _) {
-    if (SchedulerBinding.instance.transientCallbackCount == 0) {
-      _frames = 0;
-      if (_reported) _report(false);
-      return;
-    }
-    if (++_frames >= 2 && !_reported) _report(true);
-  }
-
-  static void _report(bool animating) {
-    _reported = animating;
-    ServicesBinding.instance.defaultBinaryMessenger.send(
-      _channel,
-      animating ? _started : _stopped,
-    );
-  }
-}
-
 typedef DenialLocalApplicationsBuilder = List<LocalFlutterApplication> Function(
   StartupEnvironment environment,
 );
@@ -221,7 +186,7 @@ Future<void> runDenialShell({
   final environment = StartupEnvironment.capture();
   WidgetsFlutterBinding.ensureInitialized();
   AdaptiveTouchSamplingOffset.install();
-  _AnimationActivity.install();
+  ShellMotionActivity.install();
   MotionTelemetry.install(enabled: environment.flag('DENIAL_DART_FRAME_TRACE'));
   DesktopWindowRenderTelemetry.install(
     enabled: environment.flag('DENIAL_RENDER_AUDIT'),

@@ -362,9 +362,29 @@ pub fn outputs_visible(visible: bool) {
     changed.notify_all();
 }
 
-/// The shell started or stopped animating.
-pub fn note_animation(active: bool) {
-    hints::note_animation(active);
+/// What moves the shell's own surfaces, as it reports on `denial/animation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShellMotion {
+    Still = 0,
+    Animated = 1,
+    /// A pointer that is down drags them.
+    Dragged = 2,
+}
+
+impl ShellMotion {
+    pub fn from_wire(message: &[u8]) -> Self {
+        match message.first() {
+            Some(1) => Self::Animated,
+            Some(2) => Self::Dragged,
+            _ => Self::Still,
+        }
+    }
+}
+
+/// The shell started moving, stopped, or moves for another reason.
+pub fn note_shell_motion(motion: ShellMotion) {
+    hints::note_shell_motion(motion);
 }
 
 /// Requests DENIAL_UI_CPU_MIN for the realtime frame threads only while the

@@ -93,7 +93,9 @@ impl FlutterRuntime {
             return Ok(());
         }
         if message.channel == "denial/animation" {
-            crate::cpu_scheduling::note_animation(message.data.first() == Some(&1));
+            crate::cpu_scheduling::note_shell_motion(
+                crate::cpu_scheduling::ShellMotion::from_wire(&message.data),
+            );
             self.host().respond(&mut message, &[])?;
             return Ok(());
         }

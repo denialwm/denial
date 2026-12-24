@@ -20,10 +20,11 @@
 //!   a job that left the tree, such as a build a terminal detached, comes
 //!   back with its application, or when that application exits.
 //! - For the same interaction hold, a GPU that its platform lets Denial raise
-//!   runs at its highest frequency, unless something caps it lower. See
-//!   `gpu_floor`. The shell also reports
-//!   its own animations, such as an arriving banner, which no input drives;
-//!   those raise only the GPU, for the animation and a short hold after it.
+//!   runs at no less than half its highest frequency, unless something caps
+//!   it. See `gpu_floor`. The shell also reports its own motion: a finger
+//!   dragging it, and its animations, such as an arriving banner, which no
+//!   input drives. Those hold the GPU's highest frequency, for the motion and
+//!   a short hold after it.
 //!
 //! Configuration is read once:
 //! - DENIAL_CPU_HINTS=0 disables the CPU hints, DENIAL_GPU_HINTS=0 the GPU
@@ -34,9 +35,10 @@
 //! - _PIN=0 keeps the caps but never changes affinity.
 //! - _THREADS adds comma-separated frame thread names.
 use super::GameReport;
+use super::ShellMotion;
 use super::capacity::SchedAttr;
 use super::game::{Game, Source};
-use super::gpu_floor::GpuFloor;
+use super::gpu_floor::{GpuFloor, Level};
 use denial_core::cpu_affinity::{self, CpuSet, Groups, Pid, sched_getaffinity, sched_setaffinity};
 use denial_frame_demand::Clamp;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -44,7 +46,7 @@ use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -60,11 +62,13 @@ const MAX_TREE_PROCESSES: usize = 512;
 /// thread of a browser each time costs more than the hint itself.
 const FRAME_THREAD_REFRESH: Duration = Duration::from_secs(1);
 const UTIL_MAX: u32 = 1024;
-/// How long the GPU floor outlasts a shell animation, so back-to-back
-/// animations and the frame that completes one keep the clock.
+/// How long the GPU's shell floor outlasts the shell's motion, so
+/// back-to-back animations, the frame that completes one, and the start of the
+/// animation after a drag keep the clock.
 const ANIMATION_HOLD: Duration = Duration::from_millis(100);
 /// A shell animation that runs this long without input is a looping
-/// indicator rather than a transition, and no longer holds the GPU floor.
+/// indicator rather than a transition, and no longer holds the GPU floor. A
+/// drag has no such limit: it holds the floor for as long as input arrives.
 const ANIMATION_LIMIT: Duration = Duration::from_secs(3);
 
 static SENDER: OnceLock<Sender<Event>> = OnceLock::new();
@@ -76,7 +80,7 @@ static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 static INTERACTING: AtomicBool = AtomicBool::new(false);
 /// Set once a GPU floor exists, so animation reports cost nothing elsewhere.
 static GPU_FLOOR: AtomicBool = AtomicBool::new(false);
-static ANIMATING: AtomicBool = AtomicBool::new(false);
+static SHELL_MOTION: AtomicU8 = AtomicU8::new(ShellMotion::Still as u8);
 /// Whether the CPU hints run, and the floor the focused application's frame
 /// threads have while the user interacts, for clients that pass it on to the
 /// threads that make their content (`focused_floor`). Between interactions it
@@ -100,7 +104,7 @@ static REMOTE_PENDING: AtomicBool = AtomicBool::new(false);
 enum Event {
     Focus(Option<libc::pid_t>),
     Interaction,
-    Animation(bool),
+    ShellMotion(ShellMotion),
     GameStart {
         key: u64,
         pid: Option<libc::pid_t>,
@@ -249,17 +253,17 @@ pub(super) fn note_interaction() {
     }
 }
 
-/// Called when the shell starts or stops animating. Only a GPU floor uses it;
-/// CPU placement follows input alone.
-pub(super) fn note_animation(active: bool) {
+/// Called when the shell's own motion changes. Only a GPU floor uses it; CPU
+/// placement follows input alone.
+pub(super) fn note_shell_motion(motion: ShellMotion) {
     if !GPU_FLOOR.load(Ordering::Relaxed) {
         return;
     }
     let Some(sender) = SENDER.get() else {
         return;
     };
-    if ANIMATING.swap(active, Ordering::Relaxed) != active {
-        let _ = sender.send(Event::Animation(active));
+    if SHELL_MOTION.swap(motion as u8, Ordering::Relaxed) != motion as u8 {
+        let _ = sender.send(Event::ShellMotion(motion));
     }
 }
 
@@ -534,7 +538,9 @@ struct Worker {
     gpu: Option<GpuFloor>,
     /// When the current shell animation started, while one runs.
     animation: Option<Instant>,
-    /// Until when the GPU floor outlasts the last shell animation.
+    /// Whether a finger drags the shell.
+    dragging: bool,
+    /// Until when the GPU's shell floor outlasts the shell's last motion.
     animation_hold: Option<Instant>,
     uid: u32,
     own_pid: libc::pid_t,
@@ -555,6 +561,7 @@ impl Worker {
             boosting: false,
             gpu: None,
             animation: None,
+            dragging: false,
             animation_hold: None,
             // SAFETY: getuid has no arguments and cannot fail.
             uid: unsafe { libc::getuid() },
@@ -602,8 +609,8 @@ impl Worker {
                 self.interaction_started();
                 false
             }
-            Event::Animation(active) => {
-                self.animation(active);
+            Event::ShellMotion(motion) => {
+                self.shell_motion(motion);
                 false
             }
             Event::GameStart { key, pid } => {
@@ -812,29 +819,33 @@ impl Worker {
         }
     }
 
-    fn animation(&mut self, active: bool) {
-        if active {
-            self.animation.get_or_insert_with(Instant::now);
-            self.animation_hold = None;
-        } else if self.animation.take().is_some() {
-            self.animation_hold = Some(Instant::now() + ANIMATION_HOLD);
-        }
+    fn shell_motion(&mut self, motion: ShellMotion) {
+        let moved = self.animation.is_some() || self.dragging;
+        self.dragging = motion == ShellMotion::Dragged;
+        self.animation = (motion == ShellMotion::Animated).then(Instant::now);
+        self.animation_hold =
+            (moved && motion == ShellMotion::Still).then(|| Instant::now() + ANIMATION_HOLD);
     }
 
-    /// Holds the GPU floor during input and its hold, and during a shell
-    /// animation, bounded by [`ANIMATION_LIMIT`], plus [`ANIMATION_HOLD`].
+    /// Holds the GPU's shell floor while the shell moves: a drag for as long
+    /// as input arrives, an animation up to [`ANIMATION_LIMIT`], and
+    /// [`ANIMATION_HOLD`] after either. Other input and its hold get the
+    /// input floor.
     fn update_gpu(&mut self) {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
         let now = Instant::now();
         self.animation_hold = self.animation_hold.filter(|until| *until > now);
-        let animating = self
+        let shell = self
             .animation
             .is_some_and(|start| now < start + ANIMATION_LIMIT)
+            || (self.dragging && self.boosting)
             || self.animation_hold.is_some();
-        if (self.boosting && !PACED.load(Ordering::Relaxed)) || animating {
-            gpu.raise();
+        if shell {
+            gpu.raise(Level::Shell);
+        } else if self.boosting && !PACED.load(Ordering::Relaxed) {
+            gpu.raise(Level::Input);
         } else {
             gpu.lower();
         }
@@ -1400,11 +1411,11 @@ mod tests {
     #[test]
     fn a_looping_animation_past_its_limit_schedules_no_wakeup() {
         let mut worker = Worker::new(Config::from_lookup(|_| None));
-        worker.animation(true);
+        worker.shell_motion(ShellMotion::Animated);
         assert!(worker.next_deadline().is_some());
         worker.animation = Some(Instant::now() - ANIMATION_LIMIT);
         assert_eq!(worker.next_deadline(), None);
-        worker.animation(false);
+        worker.shell_motion(ShellMotion::Still);
         assert!(
             worker
                 .next_deadline()
