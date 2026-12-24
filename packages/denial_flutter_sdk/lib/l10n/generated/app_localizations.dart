@@ -6578,16 +6578,22 @@ abstract class AppLocalizations {
   /// **'Sound'**
   String get quickSettingsSound;
 
+  /// Label of the call volume bar in the quick-settings sound dialog.
+  ///
+  /// In en, this message translates to:
+  /// **'Call'**
+  String get quickSettingsCall;
+
   /// Label of the media volume bar in the quick-settings sound dialog.
   ///
   /// In en, this message translates to:
   /// **'Media'**
   String get quickSettingsMedia;
 
-  /// Label of the ring volume bar in the quick-settings sound dialog.
+  /// Label of the ringtone volume bar in the quick-settings sound dialog.
   ///
   /// In en, this message translates to:
-  /// **'Ring'**
+  /// **'Ringtone'**
   String get quickSettingsRing;
 
   /// English UI text for volumeTitle.

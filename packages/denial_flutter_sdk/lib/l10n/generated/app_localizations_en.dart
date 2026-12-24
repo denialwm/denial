@@ -3695,10 +3695,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get quickSettingsSound => 'Sound';
 
   @override
+  String get quickSettingsCall => 'Call';
+
+  @override
   String get quickSettingsMedia => 'Media';
 
   @override
-  String get quickSettingsRing => 'Ring';
+  String get quickSettingsRing => 'Ringtone';
 
   @override
   String get volumeTitle => 'Volume';

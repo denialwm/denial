@@ -155,7 +155,8 @@ pub(super) fn synchronize_system_control_events(
         let ringing = events.phone_call_ringing();
         for request in runtime.drain_audio_requests() {
             match request {
-                system_controls::AudioRequest::SetCallVolume(_) => {
+                system_controls::AudioRequest::ReadCallVolume
+                | system_controls::AudioRequest::SetCallVolume(_) => {
                     if let Some(controls) = events.system_controls.as_ref() {
                         controls.handle_audio_request(request);
                     }
@@ -225,6 +226,8 @@ pub(super) fn synchronize_system_control_events(
                             | system_controls::AudioRequest::Change(_)
                             | system_controls::AudioRequest::SetLevel { .. }
                             | system_controls::AudioRequest::SetCallVolume(_)
+                            | system_controls::AudioRequest::ReadCallVolume
+                            | system_controls::AudioRequest::SetAnyCallVolume(_)
                             | system_controls::AudioRequest::SetRingVolume(_)
                             | system_controls::AudioRequest::SetStreamLevel { .. }
                             | system_controls::AudioRequest::SetDevice { .. } => None,
@@ -372,6 +375,7 @@ fn resolve_system_control_waits(
 ) {
     let (kind, result) = match update {
         system_controls::SystemControlEvent::CallVolume { .. }
+        | system_controls::SystemControlEvent::CallVolumeSnapshot { .. }
         | system_controls::SystemControlEvent::RingVolume { .. }
         | system_controls::SystemControlEvent::AudioInputs(_)
         | system_controls::SystemControlEvent::AudioActivity(_) => return,

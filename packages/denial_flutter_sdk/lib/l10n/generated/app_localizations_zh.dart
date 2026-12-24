@@ -3523,6 +3523,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsSound => '声音';
 
   @override
+  String get quickSettingsCall => '通话';
+
+  @override
   String get quickSettingsMedia => '媒体';
 
   @override

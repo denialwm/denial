@@ -107,6 +107,11 @@ pub enum SystemControlEvent {
         step: u32,
         maximum: u32,
     },
+    CallVolumeSnapshot {
+        available: bool,
+        step: u32,
+        maximum: u32,
+    },
     RingVolume {
         previous: u8,
         percent: u8,
@@ -134,6 +139,8 @@ pub enum AudioRequest {
     ReadLevel,
     SetLevel { level: f64, request_serial: u32 },
     SetCallVolume(u32),
+    ReadCallVolume,
+    SetAnyCallVolume(u32),
     SetRingVolume(u8),
     RequestStreams,
     SetStreamLevel { stream_id: u32, level: f64 },
@@ -261,7 +268,11 @@ pub fn decode_audio_request(packet: &[u8]) -> Result<AudioRequest, AudioRequestD
             percent: (*percent).min(100),
         })),
         [12, percent] => Ok(AudioRequest::SetRingVolume((*percent).min(100))),
-        [command, ..] if matches!(*command, 0..=12) || packet.is_empty() => {
+        [13] => Ok(AudioRequest::ReadCallVolume),
+        [14, a, b, c, d] => Ok(AudioRequest::SetAnyCallVolume(u32::from_le_bytes([
+            *a, *b, *c, *d,
+        ]))),
+        [command, ..] if matches!(*command, 0..=14) || packet.is_empty() => {
             Err(AudioRequestDecodeError::InvalidSize(packet.len()))
         }
         [command, ..] => Err(AudioRequestDecodeError::UnsupportedCommand(*command)),
@@ -417,6 +428,8 @@ enum AudioCommand {
     AdjustCallOnly(bool),
     ToggleMute,
     SetCallVolume(u32),
+    ReadCallVolume,
+    SetAnyCallVolume(u32),
     RequestStreams,
     SetStreamLevel {
         stream_id: u32,
@@ -798,6 +811,8 @@ impl SystemControls {
                 request_serial,
             },
             AudioRequest::SetCallVolume(step) => AudioCommand::SetCallVolume(step),
+            AudioRequest::ReadCallVolume => AudioCommand::ReadCallVolume,
+            AudioRequest::SetAnyCallVolume(step) => AudioCommand::SetAnyCallVolume(step),
             AudioRequest::SetRingVolume(_) => return true,
             AudioRequest::RequestStreams => AudioCommand::RequestStreams,
             AudioRequest::SetStreamLevel { stream_id, level } => {
@@ -1072,6 +1087,14 @@ mod audio_request_tests {
             decode_audio_request(&[12, 120]),
             Ok(AudioRequest::SetRingVolume(100))
         );
+        assert_eq!(
+            decode_audio_request(&[13]),
+            Ok(AudioRequest::ReadCallVolume)
+        );
+        assert_eq!(
+            decode_audio_request(&[14, 5, 0, 0, 0]),
+            Ok(AudioRequest::SetAnyCallVolume(5))
+        );
         for packet in [
             &[7, 3, 1, 4, 0, 0, 0][..],
             &[7, 1, 1],
@@ -1079,6 +1102,8 @@ mod audio_request_tests {
             &[10],
             &[11],
             &[12],
+            &[13, 0],
+            &[14, 1, 2, 3],
         ] {
             assert_eq!(
                 decode_audio_request(packet),

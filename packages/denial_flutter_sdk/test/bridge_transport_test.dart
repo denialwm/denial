@@ -56,6 +56,31 @@ void main() {
       0,
       0,
     ]);
+    final snapshot = ByteData(9)
+      ..setUint8(0, 1)
+      ..setUint32(1, 5, Endian.little)
+      ..setUint32(5, 9, Endian.little);
+    expect(SystemControlProtocol.decodeCallVolumeSnapshot(snapshot), (
+      available: true,
+      step: 5,
+      maximum: 9,
+    ));
+    expect(SystemControlProtocol.decodeCallVolumeSnapshot(ByteData(9)), (
+      available: false,
+      step: 0,
+      maximum: 0,
+    ));
+    expect(SystemControlProtocol.decodeCallVolumeSnapshot(ByteData(8)), isNull);
+    snapshot.setUint32(1, 10, Endian.little);
+    expect(SystemControlProtocol.decodeCallVolumeSnapshot(snapshot), isNull);
+    expect(SystemControlProtocol.readCallVolume().buffer.asUint8List(), [13]);
+    expect(SystemControlProtocol.setAnyCallVolume(257).buffer.asUint8List(), [
+      14,
+      1,
+      1,
+      0,
+      0,
+    ]);
   });
 
   test('ring volume packets carry previous and applied percents', () {

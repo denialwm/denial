@@ -1071,6 +1071,7 @@
   "callVolumeTitle": "通话音量",
   "ringVolumeTitle": "铃声音量",
   "quickSettingsSound": "声音",
+  "quickSettingsCall": "通话",
   "quickSettingsMedia": "媒体",
   "quickSettingsRing": "铃声",
   "volumeTitle": "音量",

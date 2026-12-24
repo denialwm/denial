@@ -20,6 +20,9 @@ class AudioService {
   /// Reads the current default-sink volume as a normalized value.
   Future<double?> readLevel() => _bridge.readAudioLevel();
 
+  /// Reads the hardware call volume snapshot without raising the HUD.
+  void readCallVolume() => _bridge.readCallVolume();
+
   Stream<AudioLevelState> get states => _bridge.audioStates;
 
   Stream<List<AppAudioStream>> get appStreamStates => _bridge.audioStreamStates;

@@ -45,6 +45,7 @@ class DenialShellActionEvent {
 
 // The bridge and services share these immutable snapshots without remapping.
 typedef DenialCallVolume = ({int previous, int step, int maximum});
+typedef DenialCallVolumeSnapshot = ({bool available, int step, int maximum});
 typedef DenialRingVolume = ({double previous, double level});
 typedef DenialAudioState = AudioLevelState;
 typedef DenialAudioStream = AppAudioStream;

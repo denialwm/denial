@@ -4935,10 +4935,12 @@
   "@ringVolumeTitle": {"description": "Incoming-call ringtone volume, shown when the volume buttons adjust it."},
   "quickSettingsSound": "Sound",
   "@quickSettingsSound": {"description": "Title of the quick-settings sound detail dialog."},
+  "quickSettingsCall": "Call",
+  "@quickSettingsCall": {"description": "Label of the call volume bar in the quick-settings sound dialog."},
   "quickSettingsMedia": "Media",
   "@quickSettingsMedia": {"description": "Label of the media volume bar in the quick-settings sound dialog."},
-  "quickSettingsRing": "Ring",
-  "@quickSettingsRing": {"description": "Label of the ring volume bar in the quick-settings sound dialog."},
+  "quickSettingsRing": "Ringtone",
+  "@quickSettingsRing": {"description": "Label of the ringtone volume bar in the quick-settings sound dialog."},
   "volumeTitle": "Volume",
   "@volumeTitle": {
     "description": "English UI text for volumeTitle."

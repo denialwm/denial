@@ -683,6 +683,19 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(c"denial/call_volume_state", &packet)?;
             }
+            crate::system_controls::SystemControlEvent::CallVolumeSnapshot {
+                available,
+                step,
+                maximum,
+            } => {
+                let mut packet = [0u8; 9];
+                packet[0] = u8::from(*available);
+                packet[1..5].copy_from_slice(&step.to_le_bytes());
+                packet[5..9].copy_from_slice(&maximum.to_le_bytes());
+                self.host()
+                    .engine()
+                    .send_platform_message(c"denial/call_volume_snapshot", &packet)?;
+            }
             crate::system_controls::SystemControlEvent::RingVolume { previous, percent } => {
                 let packet = [(*previous).min(100), (*percent).min(100)];
                 self.host()

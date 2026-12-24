@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';
+import 'package:denial_flutter_sdk/platform.dart';
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
+import 'package:denial_flutter_sdk/state.dart' show denialBridgeProvider;
 import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../../desktop/settings_application.dart';
@@ -16,8 +20,8 @@ import 'quick_settings_tiles.dart';
 import 'shade_reference_geometry.dart';
 
 /// The sound dialog, opened by a long press on the shade's volume bar:
-/// Media volume and incoming-call Ring volume side by side, plus a shortcut
-/// to the Sound settings page.
+/// Call (on devices with call audio), Ringtone, and Media volume side by side,
+/// plus a shortcut to the Sound settings page.
 class VolumeDetailSurface extends ConsumerWidget {
   const VolumeDetailSurface({required this.onClose, super.key});
 
@@ -46,15 +50,91 @@ class VolumeDetailSurface extends ConsumerWidget {
   );
 }
 
-class _VolumeControls extends ConsumerWidget {
+class _VolumeControls extends ConsumerStatefulWidget {
   const _VolumeControls({required this.grid, required this.onMoreSettings});
 
   final QuickTileGridGeometry grid;
   final VoidCallback onMoreSettings;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_VolumeControls> createState() => _VolumeControlsState();
+}
+
+class _VolumeControlsState extends ConsumerState<_VolumeControls> {
+  StreamSubscription<DenialCallVolumeSnapshot>? _callSubscription;
+  DenialCallVolumeSnapshot? _callVolume;
+  bool _draggingCall = false;
+  int? _lastSentCallStep;
+  int? _pendingCallStep;
+  Timer? _callSettleTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    final bridge = ref.read(denialBridgeProvider);
+    _callVolume = bridge.currentCallVolume;
+    _callSubscription = bridge.callVolumeSnapshots.listen((snapshot) {
+      if (!mounted) return;
+      if (!snapshot.available) {
+        _pendingCallStep = null;
+        _callSettleTimer?.cancel();
+        setState(() => _callVolume = snapshot);
+        return;
+      }
+      if (_draggingCall) return;
+      if (_pendingCallStep != null) {
+        if (snapshot.step != _pendingCallStep) return;
+        _pendingCallStep = null;
+        _callSettleTimer?.cancel();
+      }
+      setState(() => _callVolume = snapshot);
+    });
+    bridge.readCallVolume();
+  }
+
+  @override
+  void dispose() {
+    _callSettleTimer?.cancel();
+    unawaited(_callSubscription?.cancel());
+    super.dispose();
+  }
+
+  void _beginCallDrag(DenialCallVolumeSnapshot call) {
+    _draggingCall = true;
+    _lastSentCallStep = call.step;
+    _pendingCallStep = null;
+    _callSettleTimer?.cancel();
+  }
+
+  void _updateCallVolume(DenialCallVolumeSnapshot call, double value) {
+    final step = (value * call.maximum).round().clamp(0, call.maximum);
+    if (_lastSentCallStep != step) {
+      _lastSentCallStep = step;
+      ref.read(denialBridgeProvider).setAnyCallVolume(step);
+    }
+  }
+
+  void _commitCallVolume(DenialCallVolumeSnapshot call, double value) {
+    final step = (value * call.maximum).round().clamp(0, call.maximum);
+    _draggingCall = false;
+    _lastSentCallStep = step;
+    _pendingCallStep = step;
+    _callSettleTimer?.cancel();
+    _callSettleTimer = Timer(const Duration(milliseconds: 400), () {
+      if (!mounted || _pendingCallStep == null) return;
+      _pendingCallStep = null;
+      ref.read(denialBridgeProvider).readCallVolume();
+    });
+    ref.read(denialBridgeProvider).setAnyCallVolume(step);
+    setState(() {
+      _callVolume = (available: true, step: step, maximum: call.maximum);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final grid = widget.grid;
     final media = ref.watch(
       quickSettingsProvider.select(
         (state) => (volume: state.volume, muted: state.muted),
@@ -67,8 +147,35 @@ class _VolumeControls extends ConsumerWidget {
     final settingsController = ref.read(shellSettingsProvider.notifier);
     final iconScale = ShadeReferenceGeometry.tileIconScaleOf(context);
     final track = context.shellColors.volumeTrack;
+    final call = _callVolume;
 
     final bars = <Widget>[
+      if (call != null && call.available && call.maximum > 0)
+        _LabeledVolumeBar(
+          label: l10n.quickSettingsCall,
+          bar: LiquidRangeBar(
+            iconScale: iconScale,
+            icon: Icons.call_rounded,
+            value: call.step / call.maximum,
+            trackColor: track,
+            onChangeStart: () => _beginCallDrag(call),
+            onChanged: (value) => _updateCallVolume(call, value),
+            onChangeEnd: (value) => _commitCallVolume(call, value),
+          ),
+        ),
+      _LabeledVolumeBar(
+        label: l10n.quickSettingsRing,
+        bar: LiquidRangeBar(
+          iconScale: iconScale,
+          icon: ringVolume <= 0.005
+              ? Icons.notifications_off_rounded
+              : Icons.notifications_active_rounded,
+          value: ringVolume,
+          trackColor: track,
+          onChanged: settingsController.setRingVolume,
+          onChangeEnd: settingsController.setRingVolume,
+        ),
+      ),
       _LabeledVolumeBar(
         label: l10n.quickSettingsMedia,
         bar: LiquidRangeBar(
@@ -81,19 +188,6 @@ class _VolumeControls extends ConsumerWidget {
           onChangeStart: quickController.beginVolumeInteraction,
           onChanged: quickController.setDashboardVolume,
           onChangeEnd: quickController.commitDashboardVolume,
-        ),
-      ),
-      _LabeledVolumeBar(
-        label: l10n.quickSettingsRing,
-        bar: LiquidRangeBar(
-          iconScale: iconScale,
-          icon: ringVolume <= 0.005
-              ? Icons.notifications_off_rounded
-              : Icons.notifications_active_rounded,
-          value: ringVolume,
-          trackColor: track,
-          onChanged: settingsController.setRingVolume,
-          onChangeEnd: settingsController.setRingVolume,
         ),
       ),
     ];
@@ -128,7 +222,7 @@ class _VolumeControls extends ConsumerWidget {
             ],
           ),
         ),
-        ShadeDialogMoreSettings(onPressed: onMoreSettings),
+        ShadeDialogMoreSettings(onPressed: widget.onMoreSettings),
       ],
     );
   }

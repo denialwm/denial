@@ -1918,6 +1918,8 @@ pub(super) fn run_audio_worker(
         let mut selected_device = None;
         let mut inputs_requested = false;
         let mut activity_requested = false;
+        let mut call_volume_read = false;
+        let mut call_volume_set = None;
         let mut changes = Vec::new();
 
         let mut absorb = |command: AudioCommand| -> bool {
@@ -1935,6 +1937,13 @@ pub(super) fn run_audio_worker(
                 }
                 AudioCommand::SetCallVolume(step) => {
                     calls.handle(call_volume::Change::Set(step), &events);
+                }
+                AudioCommand::ReadCallVolume => {
+                    call_volume_read = true;
+                }
+                AudioCommand::SetAnyCallVolume(step) => {
+                    call_volume_set = Some(step);
+                    call_volume_read = false;
                 }
                 AudioCommand::AdjustCallOnly(up) => {
                     calls.handle(call_volume::Change::Step(up), &events);
@@ -2019,6 +2028,11 @@ pub(super) fn run_audio_worker(
             if !absorb(command) {
                 break 'worker;
             }
+        }
+        if let Some(step) = call_volume_set {
+            calls.set_any(step, &events);
+        } else if call_volume_read {
+            calls.read(&events);
         }
         if !(state_requested
             || streams_requested
