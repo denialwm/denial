@@ -742,6 +742,11 @@ impl WaylandFrontend {
             || self.window_is_pinned(window)
             || self.window_rule(window).is_some()
             || !self.window_is_picture_in_picture(window)
+            // Let `open_picture_in_picture` handle windows whose PiP metadata
+            // already arrived before the initial commit so saved positions restore.
+            || !window
+                .toplevel()
+                .is_some_and(|toplevel| toplevel.is_initial_configure_sent())
         {
             return;
         }
