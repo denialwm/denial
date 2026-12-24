@@ -9784,3 +9784,334 @@ fn direct_source_frost_peels_dim_scrim_within_one_lsb() {
         "direct-source frost peeling dim scrim differed from target backdrop by {max_diff} LSB"
     );
 }
+
+/// `Program::ShapeLinear` and `Program::ShapeLinearClipped` render 2-stop
+/// clamped linear-gradient RRects bit-identically (within 1 LSB) to the general
+/// `Program::Shape` shader across normal, inset-stop, and step-stop gradients.
+#[test]
+#[ignore = "needs a GPU"]
+fn shape_linear_fast_paths_match_general_shape_within_one_lsb() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let target_buf = allocate(&gbm);
+    let target_img = gpu
+        .import(&target_buf.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let read_pixels = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map target")
+    };
+    let mut frame = Frame::new(&gpu).expect("frame");
+    let render_case = |frame: &mut Frame,
+                       serial: u64,
+                       stops: &[(f32, [f32; 4])],
+                       clipped: bool,
+                       aa: bool| {
+        let mut grad_stops = Vec::new();
+        let (first, count) = record::push_grad_stops(stops.iter().copied(), &mut grad_stops);
+        let rect = [8.0, 6.0, (W - 8) as f32, (H - 6) as f32];
+        let radii = [[14.0, 14.0]; 4];
+        let mut sh = record::Shape::rrect(rect, radii, [1.0, 1.0, 1.0, 0.85], 0.0, aa)
+            .with_linear_gradient([rect[0], rect[1]], [rect[0], rect[3]], 0, 0.85, first, count);
+        let mut clips = Vec::new();
+        if clipped {
+            let cspan = record::intern_clip_records(
+                &[record::ClipRecord::rrect(rect, [14.0; 4], [14.0; 4])],
+                ClipSpan::default(),
+                &mut clips,
+            );
+            sh = sh.with_clips(cspan);
+        }
+        let steps = [Step::Shapes { first: 0, count: 1 }];
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &target_img,
+                &[],
+                &[],
+                &[],
+                None,
+                &clips,
+                &[],
+                &[sh],
+                &grad_stops,
+                &[],
+                &[],
+                direct_ndc,
+                &[],
+                &steps,
+                &[],
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        read_pixels(&target_buf)
+    };
+
+    let c0 = [0.08, 0.10, 0.14, 0.42];
+    let c1 = [0.22, 0.30, 0.46, 0.68];
+    let mid = [
+        0.5 * (c0[0] + c1[0]),
+        0.5 * (c0[1] + c1[1]),
+        0.5 * (c0[2] + c1[2]),
+        0.5 * (c0[3] + c1[3]),
+    ];
+    let cases: [(&str, &[(f32, [f32; 4])], &[(f32, [f32; 4])], bool, bool); 4] = [
+        (
+            "unclipped_aa",
+            &[(0.0, c0), (1.0, c1)],
+            &[(0.0, c0), (0.5, mid), (1.0, c1)],
+            false,
+            true,
+        ),
+        (
+            "clipped_non_aa_card",
+            &[(0.0, c0), (1.0, c1)],
+            &[(0.0, c0), (0.5, mid), (1.0, c1)],
+            true,
+            false,
+        ),
+        (
+            "inset_stops",
+            &[(0.2, c0), (0.8, c1)],
+            &[(0.2, c0), (0.5, mid), (0.8, c1)],
+            true,
+            true,
+        ),
+        (
+            "step_stops",
+            &[(0.5, c0), (0.5, c1)],
+            &[(0.5, c0), (0.5, c1), (0.5, c1)],
+            false,
+            true,
+        ),
+    ];
+    let mut serial = 1u64;
+    for (name, fast_stops, ref_stops, clipped, aa) in cases {
+        let fast = render_case(&mut frame, serial, fast_stops, clipped, aa);
+        serial += 1;
+        let reference = render_case(&mut frame, serial, ref_stops, clipped, aa);
+        serial += 1;
+        let mut max_diff = 0u8;
+        for (a, b) in fast.iter().zip(reference.iter()) {
+            for c in 0..4 {
+                max_diff = max_diff.max(a[c].abs_diff(b[c]));
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "ShapeLinear case {name} differed from general Program::Shape by {max_diff} LSB"
+        );
+    }
+}
+
+/// Specialized `Program::Glass` bevel (`FEATURE_WIDE_BEVEL`,
+/// `FEATURE_SQUARE_BEVEL`), `FEATURE_FROST_AFFINE`, and color/rim fast paths
+/// must match the general color-enabled `Program::Glass` shader within 1 LSB.
+#[test]
+#[ignore = "needs a GPU"]
+fn specialized_glass_bevel_and_rim_paths_match_general_within_one_lsb() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    let mut bg_buf = allocate(&gbm);
+    fill_with(&mut bg_buf, |x, y| {
+        [
+            ((x * 5 + 17) % 256) as u8,
+            ((y * 7 + 43) % 256) as u8,
+            (((x + y) * 3 + 91) % 256) as u8,
+            255,
+        ]
+    });
+    let bg_img = gpu
+        .import(&bg_buf.export().unwrap(), Usage::Target, None)
+        .expect("bg import");
+    let target_buf = allocate(&gbm);
+    let target_img = gpu
+        .import(&target_buf.export().unwrap(), Usage::Target, None)
+        .expect("target import");
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let read_pixels = |buf: &GbmBuffer| -> Vec<[u8; 4]> {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = y as usize * stride + x as usize * 4;
+                    out.push(bytes[at..at + 4].try_into().unwrap());
+                }
+            }
+            out
+        })
+        .expect("map target")
+    };
+    let mut frame = Frame::new(&gpu).expect("frame");
+    let render_glass = |frame: &mut Frame,
+                        serial: u64,
+                        radii: [[f32; 2]; 4],
+                        thickness: f32,
+                        force_general_color: bool,
+                        frost_scale: f32| {
+        let mut mat = record::tests::glass_material(
+            [6.0, 6.0, (W - 6) as f32, (H - 6) as f32],
+            radii,
+        );
+        mat.sigma = [8.0, 8.0];
+        if let Some(g) = mat.glass.as_mut() {
+            g.thickness = thickness;
+            g.refraction = 1.5;
+            g.light_angle = 0.7;
+            g.light_intensity = 0.85;
+            g.edge_strength = 0.9;
+            g.rim_width = 12.0;
+            g.rim_falloff = 1.0;
+            g.opposite_light_strength = 0.4;
+            g.tint = 0x0000_0000;
+            g.tint_strength = 0.0;
+            if force_general_color {
+                // Non-zero tint_strength below the shader's 0.0001 threshold
+                // enables FEATURE_COLOR so the general branch executes while
+                // keeping the exact same math.
+                g.tint_strength = 0.00005;
+                g.tint = 0xffff_ffff;
+            }
+        }
+        let mut draw = record::material(
+            &mat,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            (W, H),
+        )
+        .expect("glass")
+        .expect("visible");
+        if (frost_scale - 1.0).abs() > 1e-6 {
+            draw.glass.set_frost_affine(frost_scale, [0.02, 0.01, 0.03]);
+        }
+        let frost = Arc::new(Frost::new(&gpu, draw.plan).expect("frost"));
+        let tq = record::TexQuad {
+            quad: [0.0, 0.0, W as f32, H as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            uv_limits: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, 0.0, 0.0, 0.0],
+            flags: [record::TEX_MODE_IMAGE, 0, 0, 0],
+        };
+        let steps = [
+            Step::TexQuads {
+                image: Arc::clone(&bg_img),
+                nearest: false,
+                first: 0,
+                count: 1,
+                content: 1,
+            },
+            Step::Material(MaterialStep {
+                record: 0,
+                plan: draw.plan,
+                frost: Some(frost),
+                fresh: true,
+                below: 0,
+                made: serial,
+                window: None,
+                frozen: None,
+                shared_with_leader: None,
+                chain_from: None,
+                direct_source: None,
+                visible: Vec::new(),
+            }),
+        ];
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &target_img,
+                &[],
+                &[draw.glass],
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[tq],
+                &[],
+                direct_ndc,
+                &[],
+                &steps,
+                &[],
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        read_pixels(&target_buf)
+    };
+
+    let cases: [(&str, [[f32; 2]; 4], f32, f32); 4] = [
+        ("pill_simple_bevel", [[24.0, 24.0]; 4], 12.0, 1.0),
+        ("card_wide_bevel", [[14.0, 14.0]; 4], 22.0, 1.0),
+        (
+            "sheet_square_bevel",
+            [[0.0, 0.0], [0.0, 0.0], [16.0, 16.0], [16.0, 16.0]],
+            22.0,
+            1.0,
+        ),
+        ("card_wide_bevel_affine", [[14.0, 14.0]; 4], 22.0, 0.8),
+    ];
+    let mut serial = 1u64;
+    for (name, radii, thickness, frost_scale) in cases {
+        let specialized = render_glass(&mut frame, serial, radii, thickness, false, frost_scale);
+        serial += 1;
+        let general = render_glass(&mut frame, serial, radii, thickness, true, frost_scale);
+        serial += 1;
+        let mut max_diff = 0u8;
+        for (a, b) in specialized.iter().zip(general.iter()) {
+            for c in 0..4 {
+                max_diff = max_diff.max(a[c].abs_diff(b[c]));
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "specialized Glass case {name} differed from general path by {max_diff} LSB"
+        );
+    }
+}

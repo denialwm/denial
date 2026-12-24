@@ -22,6 +22,9 @@ mediump vec4 sampleFrost(vec2 target) {
   // One level: no derivatives, so it may run in non-uniform control flow.
   const mediump vec4 s = textureLod(
       frost_texture, clamp(uv, GLASS_PUSHED.frost_limits.xy, GLASS_PUSHED.frost_limits.zw), 0.0);
+  if (!HAS(FEATURE_FROST_AFFINE)) {
+    return s;
+  }
   const mediump vec3 bias =
       vec3(GLASS.frost_bias_r, GLASS.frost_bias_g, GLASS.frost_bias_b);
   return vec4(clamp(s.rgb * GLASS.frost_scale + bias * s.a, vec3(0.0), vec3(s.a)), s.a);
@@ -86,7 +89,7 @@ void roundedBoxField(vec2 position, vec2 half_size, float bevel,
   // When the bevel fits within the corner arc (bevel <= radius), every level
   // set of the exact rounded-box SDF is a smooth concentric rounded rectangle
   // with unit gradient and no medial-axis crease or corner-center singularity.
-  if (bevel <= radius) {
+  if (UNLESS_FEATURE(FEATURE_WIDE_BEVEL, bevel <= radius)) {
     bevel_u = clamp((bevel + signed_distance) * inv_bevel, 0.0, 1.0);
     if (outside.x > 0.0 && outside.y > 0.0) {
       outward_grad = vec2(normalize(outside)) * side;
@@ -118,7 +121,7 @@ void roundedBoxField(vec2 position, vec2 half_size, float bevel,
     outward_grad = vec2(0.0, side.y);
     return;
   }
-  if (radius <= 0.001) {
+  if (WHEN_FEATURE(FEATURE_SQUARE_BEVEL, radius <= 0.001)) {
     // Smooth square-corner bevel (u^2 = px^2 + py^2 - px^2 * py^2): C-infinity
     // across the diagonal and zero perpendicular gradient on straight-edge
     // joins and narrow-bar centre lines.
@@ -155,7 +158,7 @@ void roundedBoxField(vec2 position, vec2 half_size, float bevel,
     u_rad = min(raw_u, 1.0);
     g_rad = (2.0 * p - raw_u * d_denom) * inv_denom;
   }
-  if (rn < 0.25) {
+  if (WHEN_FEATURE(FEATURE_SQUARE_BEVEL, rn < 0.25)) {
     const mediump vec2 uab = min(p, vec2(1.0));
     const mediump vec2 uab2 = uab * uab;
     const mediump float u_sq = sqrt(max(0.0, uab2.x + uab2.y - uab2.x * uab2.y));
@@ -308,6 +311,29 @@ mediump vec4 glass(vec2 target) {
                                             max(0.001, abs(float(ray_z)))) *
                             GLASS.refraction_depth_scale;
   const mediump vec4 green = sampleFrost(target + displacement);
+  if (!HAS(FEATURE_DISPERSION) && !HAS(FEATURE_COLOR)) {
+    const mediump float rim_shape = u * u;
+    const mediump float rim_thick = clamp((thickness - 5.0) * 0.5, 0.0, 1.0);
+    const float rim_position =
+        min(signed_distance, 0.0) / max(GLASS.rim_width, 0.0001);
+    const float rim_extra = GLASS.rim_falloff * rim_position * rim_position;
+    if (rim_shape < 0.01 || rim_thick < 0.01 ||
+        GLASS.light_intensity < 0.01 || GLASS.edge_strength < 0.01 ||
+        rim_extra > 99.0) {
+      return vec4(clamp(green.rgb, vec3(0.0), vec3(green.a)), green.a) * out_coverage;
+    }
+    const mediump vec3 bg = straightRgb(green);
+    const mediump float rim = 1.0 / (1.0 + rim_extra);
+    const mediump vec2 light = GLASS_PUSHED.half_size_light.zw;
+    const mediump float influence =
+        max(0.0, dot(outward_dir, light)) +
+        max(0.0, dot(outward_dir, -light)) * GLASS.opposite_light_strength;
+    const mediump float directional = mix(0.12, 1.0, influence * influence);
+    const mediump float scale = 0.42 * directional * GLASS.light_intensity *
+                                rim * rim_thick * rim_shape * GLASS.edge_strength;
+    const mediump vec3 rgb = clamp(bg + highlightColor(bg) * scale, 0.0, 1.0);
+    return vec4(rgb * green.a, green.a) * out_coverage;
+  }
   mediump vec3 rgb = straightRgb(green);
   if (WHEN_FEATURE(FEATURE_DISPERSION, GLASS.dispersion > 0.0001) &&
       any(notEqual(displacement, vec2(0.0)))) {
@@ -319,17 +345,19 @@ mediump vec4 glass(vec2 target) {
     rgb.b = blue_s.b * (1.0 / max(blue_s.a, min_alpha));
   }
   const mediump vec3 background = rgb;
-  if (GLASS.tint_strength > 0.0001) {
+  if (WHEN_FEATURE(FEATURE_COLOR, GLASS.tint_strength > 0.0001)) {
     rgb = tinted(rgb);
   }
   rgb += rimLight(outward_dir, signed_distance, thickness, u, background);
-  const mediump float sat = GLASS.saturation;
-  const mediump float bright = GLASS.brightness;
-  if (abs(sat - 1.0) > 0.0001) {
-    rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, sat);
-  }
-  if (abs(bright) > 0.0001) {
-    rgb += bright >= 0.0 ? bright * (1.0 - rgb) : bright * rgb;
+  if (HAS(FEATURE_COLOR)) {
+    const mediump float sat = GLASS.saturation;
+    const mediump float bright = GLASS.brightness;
+    if (abs(sat - 1.0) > 0.0001) {
+      rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, sat);
+    }
+    if (abs(bright) > 0.0001) {
+      rgb += bright >= 0.0 ? bright * (1.0 - rgb) : bright * rgb;
+    }
   }
   rgb = clamp(rgb, 0.0, 1.0);
   return vec4(rgb * green.a, green.a) * out_coverage;

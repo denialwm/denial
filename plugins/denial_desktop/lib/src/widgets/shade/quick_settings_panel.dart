@@ -116,6 +116,12 @@ class QuickSettingsShade extends ConsumerStatefulWidget {
 
 class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
   Widget? _frozen;
+  bool _notificationsScrolled = false;
+
+  void _handleNotificationsScrolledChanged(bool scrolled) {
+    if (_notificationsScrolled == scrolled || !mounted) return;
+    setState(() => _notificationsScrolled = scrolled);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -171,12 +177,16 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
                   _FullScreenShade(
                     progress: contents,
                     slide: sheet == null ? null : progress,
-                    // Notifications scroll over the status row, so it stays
-                    // beneath them on the notifications page; on quick
-                    // settings nothing overlaps the header, so painting it
-                    // above keeps its sliding glyphs out of the tiles'
-                    // BackdropGroup frost hash during shade motion.
-                    headerAboveChild: page == ShadePage.quickSettings,
+                    // Notifications scroll over the status row once scrolled
+                    // past the top, so keep the header beneath them then (and
+                    // on the non-sheet fade shade where rows exit over it).
+                    // On quick settings and an unscrolled sheet notifications
+                    // page, nothing overlaps the header, so painting it above
+                    // keeps its glyphs out of the tiles' and cards' shared
+                    // BackdropGroup frost chain during shade motion.
+                    headerAboveChild:
+                        page == ShadePage.quickSettings ||
+                        (sheet != null && !_notificationsScrolled),
                     // These siblings swap paint order when a swipe settles.
                     // Keep the pager, its entrance animations and covers.
                     header: ShadeHeaderStatusLayer(
@@ -218,6 +228,8 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
                                 editing: editing,
                                 page: page,
                                 onPageChanged: onPageChanged,
+                                onNotificationsScrolledChanged:
+                                    _handleNotificationsScrolledChanged,
                               ),
                             ),
                           ),
@@ -520,6 +532,7 @@ class _ShadeChrome extends StatelessWidget {
     required this.editing,
     required this.page,
     required this.onPageChanged,
+    this.onNotificationsScrolledChanged,
   });
 
   final Animation<double> progress;
@@ -528,6 +541,7 @@ class _ShadeChrome extends StatelessWidget {
   final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
+  final ValueChanged<bool>? onNotificationsScrolledChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -547,6 +561,7 @@ class _ShadeChrome extends StatelessWidget {
             editing: editing,
             page: page,
             onPageChanged: onPageChanged,
+            onNotificationsScrolledChanged: onNotificationsScrolledChanged,
           ),
         ),
       ],
@@ -562,6 +577,7 @@ class _ShadePager extends StatefulWidget {
     required this.editing,
     required this.page,
     required this.onPageChanged,
+    this.onNotificationsScrolledChanged,
   });
 
   final Animation<double> progress;
@@ -570,6 +586,7 @@ class _ShadePager extends StatefulWidget {
   final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
+  final ValueChanged<bool>? onNotificationsScrolledChanged;
 
   @override
   State<_ShadePager> createState() => _ShadePagerState();
@@ -740,6 +757,7 @@ class _ShadePagerState extends State<_ShadePager>
               closed: widget.closed,
               active: widget.active,
               live: true,
+              onScrolledChanged: widget.onNotificationsScrolledChanged,
             ),
           ),
           PositionedDirectional(
@@ -798,6 +816,8 @@ class _ShadePagerState extends State<_ShadePager>
                               closed: widget.closed,
                               active: widget.active && isCurrent,
                               live: pageLive,
+                              onScrolledChanged:
+                                  widget.onNotificationsScrolledChanged,
                             ),
                     ),
                   ),
@@ -973,12 +993,14 @@ class _NotificationCenterPage extends LiveGatedConsumerWidget {
     required this.closed,
     required this.active,
     this.live = true,
+    this.onScrolledChanged,
   });
 
   final Animation<double> progress;
   final bool closed;
   final bool active;
   final bool live;
+  final ValueChanged<bool>? onScrolledChanged;
 
   @override
   bool get isLive => live;
@@ -1016,6 +1038,7 @@ class _NotificationCenterPage extends LiveGatedConsumerWidget {
                     closed: closed,
                     active: active,
                     live: live,
+                    onScrolledChanged: onScrolledChanged,
                   ),
                   if (empty) const _EmptyNotifications(),
                 ],

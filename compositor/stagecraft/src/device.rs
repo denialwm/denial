@@ -186,6 +186,11 @@ define_programs! {
     /// Zero-SSBO fast path for solid rect/rrect/circle/oval shapes with one
     /// axis-aligned ClipRect/ClipRRect passed in flat varyings.
     ShapeSimpleClipped => ("shape_simple_clipped.vert", "shape_simple_clipped.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO, zero-clip fast path for unclipped 2-stop clamped linear-gradient shapes.
+    ShapeLinear => ("shape_linear.vert", "shape_linear.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO fast path for 2-stop clamped linear-gradient shapes with one
+    /// axis-aligned ClipRect/ClipRRect passed in flat varyings.
+    ShapeLinearClipped => ("shape_linear_clipped.vert", "shape_linear_clipped.frag", TRIANGLE_STRIP, true),
     /// Zero-SSBO, zero-clip fast path for unclipped filled polygon paths.
     ShapePath => ("shape_path.vert", "shape_path.frag", TRIANGLE_STRIP, true),
     /// Zero-SSBO fast path for clipped filled polygon paths.
@@ -236,7 +241,12 @@ impl Program {
     pub(super) fn feature_mask(self) -> u32 {
         use super::record::*;
         const CLIPS: u32 = FEATURE_CLIP | FEATURE_CLIPS | FEATURE_PATH | FEATURE_RRECT;
-        const GLASS: u32 = FEATURE_GLASS | FEATURE_DISPERSION | FEATURE_COLOR;
+        const GLASS: u32 = FEATURE_GLASS
+            | FEATURE_DISPERSION
+            | FEATURE_COLOR
+            | FEATURE_FROST_AFFINE
+            | FEATURE_WIDE_BEVEL
+            | FEATURE_SQUARE_BEVEL;
         match self {
             Self::Compose | Self::ComposeSingle => {
                 FEATURE_SLICE
@@ -8222,6 +8232,22 @@ impl<'a> PassRecorder<'a> {
                     .is_some_and(super::record::ClipRecord::is_axis_aligned_rrect) =>
             {
                 Program::ShapeSimpleClipped
+            }
+            (super::record::SHAPE_KIND_RRECT, 0, true)
+                if s.flags[2] == 2 && s.params0[2] < 0.5 =>
+            {
+                Program::ShapeLinear
+            }
+            (super::record::SHAPE_KIND_RRECT, 1, true)
+                if s.flags[2] == 2
+                    && s.params0[2] < 0.5
+                    && self
+                        .scene
+                        .clips
+                        .get(s.aux[0] as usize)
+                        .is_some_and(super::record::ClipRecord::is_axis_aligned_rrect) =>
+            {
+                Program::ShapeLinearClipped
             }
             (super::record::SHAPE_KIND_PATH, 0, _) => Program::ShapePath,
             (super::record::SHAPE_KIND_PATH, _, _) => Program::ShapePathClipped,

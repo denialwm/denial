@@ -32,6 +32,7 @@ class MobileNotificationHistory extends ConsumerStatefulWidget {
     required this.closed,
     this.active = true,
     this.live,
+    this.onScrolledChanged,
     super.key,
   });
 
@@ -46,6 +47,10 @@ class MobileNotificationHistory extends ConsumerStatefulWidget {
   /// the widget avoids watching live notification and media providers.
   /// Defaults to `active || !closed`.
   final bool? live;
+
+  /// Fires only when the list crosses between resting at the top (`<= 0.5`)
+  /// and scrolled past the top (`> 0.5`).
+  final ValueChanged<bool>? onScrolledChanged;
 
   @override
   ConsumerState<MobileNotificationHistory> createState() =>
@@ -64,6 +69,7 @@ class _MobileNotificationHistoryState
   bool _reducedMotion = false;
   bool _acknowledgeScheduled = false;
   bool _scopeLive = true;
+  bool _scrolled = false;
   Widget? _frozen;
 
   @override
@@ -76,7 +82,18 @@ class _MobileNotificationHistoryState
           Motion.notificationHistoryStagger *
               Motion.notificationHistoryMaxStagger,
     );
+    _scroll.addListener(_observeScroll);
     widget.progress.addListener(_observeProgress);
+  }
+
+  void _observeScroll() {
+    final scrolled =
+        _scroll.hasClients &&
+        _scroll.position.hasPixels &&
+        _scroll.offset > 0.5;
+    if (scrolled == _scrolled) return;
+    _scrolled = scrolled;
+    widget.onScrolledChanged?.call(scrolled);
   }
 
   @override
@@ -195,132 +212,146 @@ class _MobileNotificationHistoryState
           _scroll.position.maxScrollExtent <= _scroll.position.minScrollExtent,
       child: WindowBackdropMotion(
         motion: _motionFor(widget.progress),
-        child: CustomScrollView(
-          key: const PageStorageKey('mobile-notification-history'),
-          controller: _scroll,
-          physics: const _HistoryScrollPhysics(),
-          primary: false,
-          clipBehavior: Clip.none,
-          slivers: [
-            NotificationShadeList(
-              progress: widget.progress,
-              entrance: _entrance,
-              opaqueRows: cachedGlass,
-              onRowsMoved: _rowMotion.moved,
-              delegate: SliverChildBuilderDelegate(
-                (context, index) {
-                  if (media && index == 0) {
-                    return _ColorOsNotificationReveal(
-                      reveal: _revealOf(0),
-                      index: 0,
-                      cachedGlass: cachedGlass,
-                      child: _HistoryMedia(
-                        key: const ValueKey<Object>(mediaPlayerOpenKey),
-                        showDetails: preview == NotificationPreviewMode.full,
-                        onOpen: locked
-                            ? null
-                            : (from) {
-                                openMediaPlayer(ref, from: from);
-                                ref
-                                    .read(referenceShellProvider.notifier)
-                                    .closeQuickSettings();
-                              },
-                      ),
-                    );
-                  }
-                  final rowIndex = index - first;
-                  if (rowIndex == rows.length) {
-                    final padding = MediaQuery.viewPaddingOf(context);
-                    final metrics = MobileUiMetrics.of(context);
+        child: NotificationListener<ScrollMetricsNotification>(
+          onNotification: (_) {
+            _observeScroll();
+            return false;
+          },
+          child: CustomScrollView(
+            key: const PageStorageKey('mobile-notification-history'),
+            controller: _scroll,
+            physics: const _HistoryScrollPhysics(),
+            primary: false,
+            clipBehavior: Clip.none,
+            slivers: [
+              NotificationShadeList(
+                progress: widget.progress,
+                entrance: _entrance,
+                opaqueRows: cachedGlass,
+                onRowsMoved: _rowMotion.moved,
+                delegate: SliverChildBuilderDelegate(
+                  (context, index) {
+                    if (media && index == 0) {
+                      return _ColorOsNotificationReveal(
+                        reveal: _revealOf(0),
+                        index: 0,
+                        cachedGlass: cachedGlass,
+                        child: _HistoryMedia(
+                          key: const ValueKey<Object>(mediaPlayerOpenKey),
+                          showDetails: preview == NotificationPreviewMode.full,
+                          onOpen: locked
+                              ? null
+                              : (from) {
+                                  openMediaPlayer(ref, from: from);
+                                  ref
+                                      .read(referenceShellProvider.notifier)
+                                      .closeQuickSettings();
+                                },
+                        ),
+                      );
+                    }
+                    final rowIndex = index - first;
+                    if (rowIndex == rows.length) {
+                      final padding = MediaQuery.viewPaddingOf(context);
+                      final metrics = MobileUiMetrics.of(context);
+                      return _ColorOsNotificationReveal(
+                        reveal: _revealOf(index),
+                        index: index,
+                        cachedGlass: cachedGlass,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            padding.left +
+                                metrics.visual(
+                                  MobileNotificationCard.horizontalMargin,
+                                ),
+                            0,
+                            padding.right +
+                                metrics.visual(
+                                  MobileNotificationCard.horizontalMargin,
+                                ),
+                            metrics.visual(
+                              MobileNotificationMetrics.rowSpacing,
+                            ),
+                          ),
+                          child: Builder(
+                            builder: (context) => NotificationReveal.revealed(
+                              context,
+                              const Align(
+                                alignment: Alignment.centerRight,
+                                child: ClearNotificationHistoryButton(),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    final row = rows[rowIndex];
+                    final key = ValueKey<Object>(row.key);
                     return _ColorOsNotificationReveal(
                       reveal: _revealOf(index),
                       index: index,
                       cachedGlass: cachedGlass,
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          padding.left +
-                              metrics.visual(
-                                MobileNotificationCard.horizontalMargin,
-                              ),
-                          0,
-                          padding.right +
-                              metrics.visual(
-                                MobileNotificationCard.horizontalMargin,
-                              ),
-                          metrics.visual(MobileNotificationMetrics.rowSpacing),
-                        ),
-                        child: Builder(
-                          builder: (context) => NotificationReveal.revealed(
-                            context,
-                            const Align(
-                              alignment: Alignment.centerRight,
-                              child: ClearNotificationHistoryButton(),
-                            ),
+                      child: switch (row) {
+                        NotificationGroupHeaderRow(:final group) =>
+                          _HistoryGroupHeader(
+                            key: key,
+                            group: group,
+                            onCollapse: () => ref
+                                .read(
+                                  expandedNotificationGroupsProvider.notifier,
+                                )
+                                .collapse(group.key),
                           ),
-                        ),
-                      ),
-                    );
-                  }
-                  final row = rows[rowIndex];
-                  final key = ValueKey<Object>(row.key);
-                  return _ColorOsNotificationReveal(
-                    reveal: _revealOf(index),
-                    index: index,
-                    cachedGlass: cachedGlass,
-                    child: switch (row) {
-                      NotificationGroupHeaderRow(:final group) =>
-                        _HistoryGroupHeader(
+                        NotificationGroupRow(:final group) =>
+                          _HistoryNotification(
+                            key: key,
+                            record: group.newest,
+                            group: group,
+                            preview: preview,
+                            interactive: !locked,
+                            onDismiss: () =>
+                                controller.dismissGroupFromHistory(group.key),
+                            onExpand: () => ref
+                                .read(
+                                  expandedNotificationGroupsProvider.notifier,
+                                )
+                                .expand(group.key),
+                          ),
+                        NotificationRow(:final record) => _HistoryNotification(
                           key: key,
-                          group: group,
-                          onCollapse: () => ref
-                              .read(expandedNotificationGroupsProvider.notifier)
-                              .collapse(group.key),
-                        ),
-                      NotificationGroupRow(:final group) =>
-                        _HistoryNotification(
-                          key: key,
-                          record: group.newest,
-                          group: group,
+                          record: record,
                           preview: preview,
                           interactive: !locked,
-                          onDismiss: () =>
-                              controller.dismissGroupFromHistory(group.key),
-                          onExpand: () => ref
-                              .read(expandedNotificationGroupsProvider.notifier)
-                              .expand(group.key),
+                          onDismiss: () => controller.dismissFromHistory(
+                            record.notification.id,
+                          ),
+                          onOpen: () {
+                            if (openNotification(ref, record.notification.id)) {
+                              ref
+                                  .read(referenceShellProvider.notifier)
+                                  .closeQuickSettings();
+                            }
+                          },
+                          onAction: (key) => controller.invokeAction(
+                            record.notification.id,
+                            key,
+                          ),
                         ),
-                      NotificationRow(:final record) => _HistoryNotification(
-                        key: key,
-                        record: record,
-                        preview: preview,
-                        interactive: !locked,
-                        onDismiss: () => controller.dismissFromHistory(
-                          record.notification.id,
-                        ),
-                        onOpen: () {
-                          if (openNotification(ref, record.notification.id)) {
-                            ref
-                                .read(referenceShellProvider.notifier)
-                                .closeQuickSettings();
-                          }
-                        },
-                        onAction: (key) => controller.invokeAction(
-                          record.notification.id,
-                          key,
-                        ),
-                      ),
-                    },
-                  );
-                },
-                childCount:
-                    first + rows.length + (rows.isNotEmpty && !locked ? 1 : 0),
-                findChildIndexCallback: (key) =>
-                    key is ValueKey && indices.containsKey(key.value)
-                    ? indices[key.value]
-                    : null,
+                      },
+                    );
+                  },
+                  childCount:
+                      first +
+                      rows.length +
+                      (rows.isNotEmpty && !locked ? 1 : 0),
+                  findChildIndexCallback: (key) =>
+                      key is ValueKey && indices.containsKey(key.value)
+                      ? indices[key.value]
+                      : null,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -341,6 +372,7 @@ class _MobileNotificationHistoryState
   @override
   void dispose() {
     widget.progress.removeListener(_observeProgress);
+    _scroll.removeListener(_observeScroll);
     _entrance.dispose();
     _scroll.dispose();
     _rowMotion.dispose();

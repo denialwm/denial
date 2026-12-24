@@ -48,6 +48,12 @@ pub(super) const FEATURE_BOUNDS: u32 = 0x4000;
 /// A colour grade of a layered window's own layer.
 pub(super) const FEATURE_LAYER_GRADE: u32 = 0x8000;
 pub(super) const FEATURE_LAYER_PLANES: u32 = 0x1_0000;
+/// A non-identity scrim affine (`frost_scale != 1` or `frost_bias != 0`) on `sampleFrost`.
+pub(super) const FEATURE_FROST_AFFINE: u32 = 0x2_0000;
+/// Glass bevel wider than at least one corner radius (`bevel > radius`).
+pub(super) const FEATURE_WIDE_BEVEL: u32 = 0x4_0000;
+/// Glass wide bevel with sharp or small corners (`radius < 0.25 * bevel`).
+pub(super) const FEATURE_SQUARE_BEVEL: u32 = 0x8_0000;
 /// Every case: the program as built, without specialization.
 pub(super) const FEATURES_ALL: u32 = u32::MAX;
 
@@ -3372,12 +3378,31 @@ impl Glass {
         let mut features = 0;
         if self.mode == MODE_GLASS {
             features |= FEATURE_GLASS;
+            let half_min = self.half_size_light[0].min(self.half_size_light[1]);
+            let bevel = (self.thickness.max(0.0001) * self.bevel_width_scale).max(0.0001);
+            let min_radius = self
+                .radii
+                .into_iter()
+                .fold(f32::INFINITY, |acc, r| acc.min(r.clamp(0.0, half_min)));
+            if bevel > min_radius - 1e-4 {
+                features |= FEATURE_WIDE_BEVEL;
+                if min_radius <= 0.26 * bevel || min_radius <= 0.002 {
+                    features |= FEATURE_SQUARE_BEVEL;
+                }
+            }
         }
         if self.dispersion > 0.0 {
             features |= FEATURE_DISPERSION;
         }
         if self.color_identity == 0 {
             features |= FEATURE_COLOR;
+        }
+        if (self.frost_scale - 1.0).abs() > 1e-6
+            || self.frost_bias_r.abs() > 1e-6
+            || self.frost_bias_g.abs() > 1e-6
+            || self.frost_bias_b.abs() > 1e-6
+        {
+            features |= FEATURE_FROST_AFFINE;
         }
         if self.shaped_blur != 0 {
             features |= FEATURE_SHAPED;
@@ -7889,5 +7914,49 @@ pub(super) mod tests {
         // reaches 0.5 px past the hard edge.
         let hard_flush = ClipRecord::rect(rect);
         assert!(!hard_flush.encloses_scene_rrect(rect, r24));
+    }
+
+    #[test]
+    fn glass_shading_features_specialize_bevel_and_frost_affine() {
+        let make = |rect: [f32; 4], radii: [[f32; 2]; 4], thickness: f32| {
+            let mut m = glass_material(rect, radii);
+            m.glass.as_mut().unwrap().thickness = thickness;
+            material(
+                &m,
+                &plain_local(),
+                ClipSpan::default(),
+                &Matrix3::IDENTITY,
+                (1220, 2712),
+            )
+            .expect("valid")
+            .expect("visible")
+            .glass
+        };
+        // Pill/capsule where bevel <= min_radius: neither wide nor square bevel.
+        let pill = make([40.0, 40.0, 440.0, 240.0], [[100.0, 100.0]; 4], 30.0);
+        let f_pill = pill.shading_features();
+        assert_ne!(f_pill & FEATURE_GLASS, 0);
+        assert_eq!(f_pill & (FEATURE_WIDE_BEVEL | FEATURE_SQUARE_BEVEL | FEATURE_FROST_AFFINE), 0);
+
+        // Rounded notification card where bevel > min_radius and rn >= 0.26.
+        let card = make([40.0, 40.0, 1180.0, 320.0], [[60.0, 60.0]; 4], 90.0);
+        let f_card = card.shading_features();
+        assert_ne!(f_card & FEATURE_WIDE_BEVEL, 0);
+        assert_eq!(f_card & FEATURE_SQUARE_BEVEL, 0);
+
+        // Partially rounded sheet with square top corners needs square bevel too.
+        let sheet = make(
+            [0.0, 0.0, 1220.0, 1200.0],
+            [[0.0, 0.0], [0.0, 0.0], [60.0, 60.0], [60.0, 60.0]],
+            90.0,
+        );
+        let f_sheet = sheet.shading_features();
+        assert_ne!(f_sheet & FEATURE_WIDE_BEVEL, 0);
+        assert_ne!(f_sheet & FEATURE_SQUARE_BEVEL, 0);
+
+        // Non-identity frost affine turns on FEATURE_FROST_AFFINE.
+        let mut dimmed = pill;
+        dimmed.set_frost_affine(0.8, [0.0, 0.0, 0.0]);
+        assert_ne!(dimmed.shading_features() & FEATURE_FROST_AFFINE, 0);
     }
 }
