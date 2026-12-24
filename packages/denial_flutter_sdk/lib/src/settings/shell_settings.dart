@@ -628,6 +628,7 @@ class ShellAnimationSettings {
     this.panelTravel = 32,
     this.animateLockScreen = true,
     this.shadeStyle = MobileShadeStyle.sheet,
+    this.homeWallpaperZoom = true,
   });
 
   final DesktopWindowCloseEffect windowCloseEffect;
@@ -638,12 +639,17 @@ class ShellAnimationSettings {
   /// The phone shade's motion (`animations.shadeStyle`).
   final MobileShadeStyle shadeStyle;
 
+  /// Whether the phone's home wallpaper is a little enlarged under an app and
+  /// settles as the app goes home (`animations.homeWallpaperZoom`).
+  final bool homeWallpaperZoom;
+
   ShellAnimationSettings copyWith({
     DesktopWindowCloseEffect? windowCloseEffect,
     double? durationScale,
     double? panelTravel,
     bool? animateLockScreen,
     MobileShadeStyle? shadeStyle,
+    bool? homeWallpaperZoom,
   }) {
     return ShellAnimationSettings(
       windowCloseEffect: windowCloseEffect ?? this.windowCloseEffect,
@@ -651,6 +657,7 @@ class ShellAnimationSettings {
       panelTravel: panelTravel ?? this.panelTravel,
       animateLockScreen: animateLockScreen ?? this.animateLockScreen,
       shadeStyle: shadeStyle ?? this.shadeStyle,
+      homeWallpaperZoom: homeWallpaperZoom ?? this.homeWallpaperZoom,
     );
   }
 
@@ -661,6 +668,7 @@ class ShellAnimationSettings {
       'panelTravel': panelTravel,
       'animateLockScreen': animateLockScreen,
       'shadeStyle': shadeStyle.name,
+      'homeWallpaperZoom': homeWallpaperZoom,
     };
   }
 
@@ -671,7 +679,8 @@ class ShellAnimationSettings {
         other.durationScale == durationScale &&
         other.panelTravel == panelTravel &&
         other.animateLockScreen == animateLockScreen &&
-        other.shadeStyle == shadeStyle;
+        other.shadeStyle == shadeStyle &&
+        other.homeWallpaperZoom == homeWallpaperZoom;
   }
 
   @override
@@ -681,6 +690,7 @@ class ShellAnimationSettings {
     panelTravel,
     animateLockScreen,
     shadeStyle,
+    homeWallpaperZoom,
   );
 }
 
@@ -2643,6 +2653,9 @@ class ShellSettings {
           animationsJson['shadeStyle'],
           defaults.animations.shadeStyle,
         ),
+        homeWallpaperZoom: animationsJson['homeWallpaperZoom'] is bool
+            ? animationsJson['homeWallpaperZoom'] as bool
+            : defaults.animations.homeWallpaperZoom,
       ),
       lockScreen: ShellLockScreenSettings(
         useSystemWallpaper: lockJson['useSystemWallpaper'] is bool
