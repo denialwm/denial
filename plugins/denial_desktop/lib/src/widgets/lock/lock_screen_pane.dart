@@ -340,7 +340,14 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     );
     if (widget.authenticationEnabled) {
       // Beside a docked pad the finger works until a PIN attempt starts.
-      _syncFingerprintOffer(docked ? !authentication.busy : !credentialShown);
+      // Under the camera shown over the lock screen a reader in the panel
+      // rests too: its mark would cover the shutter, and take its touches.
+      final cameraOver =
+          authentication.fingerprintSensor != null &&
+          ref.watch(lockCameraWindowProvider.select((it) => it != null));
+      _syncFingerprintOffer(
+        !cameraOver && (docked ? !authentication.busy : !credentialShown),
+      );
     }
     final lockSettings = ref.watch(
       shellSettingsProvider.select((settings) => settings.lockScreen),
@@ -546,6 +553,13 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                         fade: _ambientHidden,
                         onOpen: _openAfterUnlock,
                       ),
+                      // Their glass fades by itself, as the cards' does.
+                      _LockShortcuts(
+                        area: face.area,
+                        fade: _ambientHidden,
+                        onOpenApp: (entry) =>
+                            _openAfterUnlock(lockOpenAppKey(entry)),
+                      ),
                       // The docked pad shows its own lock.
                       if (!docked)
                         _AmbientHidden(
@@ -734,11 +748,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     }
   }
 
-  /// A tapped notification opens once the session unlocks; the face leaves
-  /// for the PIN as on a swipe.
-  void _openAfterUnlock(String groupKey) {
-    if (widget.unlockProgress.value > 0.0 || _authenticationVisible) return;
-    ref.read(lockNotificationOpenProvider.notifier).request(groupKey);
+  /// A tapped notification, or the app of a button, opens once the session
+  /// unlocks; the face leaves for the PIN as on a swipe.
+  void _openAfterUnlock(String key) {
+    if (widget.unlockProgress.value > 0.0) return;
+    ref.read(lockNotificationOpenProvider.notifier).request(key);
     _showAuthentication();
   }
 

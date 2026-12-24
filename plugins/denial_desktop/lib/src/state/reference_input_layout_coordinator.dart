@@ -42,6 +42,7 @@ class ReferenceInputLayoutCoordinator {
     bool resizeApps = false,
     required OskShape keyboardShape,
     DenialWindow? overLockWindow,
+    DenialWindow? lockCameraWindow,
     HomeWidgetRegionsSnapshot homeWidgetRegions =
         HomeWidgetRegionsSnapshot.empty,
     Offset sceneOrigin = Offset.zero,
@@ -82,12 +83,18 @@ class ReferenceInputLayoutCoordinator {
                 .isEmpty)
               region.shift(-_sceneOrigin).intersect(Offset.zero & viewSize),
         ];
-    // The calls app's window over the lock screen takes its touches; the
-    // keyboard stays with the lock screen.
+    // The window over the lock screen takes its touches; the keyboard stays
+    // with the lock screen. The camera keeps the gestures that leave it.
     if (state.lockLayerVisible && overLockWindow != null) {
+      final leaves = overLockWindow == lockCameraWindow;
       _publishInputLayout(
         viewSize: viewSize,
-        shellRegions: const <Rect>[],
+        shellRegions: <Rect>[
+          if (leaves) ReferenceShellMetrics.gestureRect(viewSize),
+        ],
+        edgeSwipeRegions: leaves
+            ? _backGestureRegions(viewSize, viewSize.height)
+            : const <InputEdgeSwipeRegion>[],
         windows: _inputRegionsForWindow(
           window: overLockWindow,
           viewSize: viewSize,

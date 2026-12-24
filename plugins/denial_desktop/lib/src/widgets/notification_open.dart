@@ -34,7 +34,7 @@ bool openNotification(WidgetRef ref, int notificationId) {
   return true;
 }
 
-/// Opens what a lock-screen tap asked for, once the session is unlocked: a
+/// Opens what the lock screen asked for, once the session is unlocked: a
 /// stacked group opens the shade with the group expanded, anything else its
 /// app.
 void openLockNotification(WidgetRef ref) {
@@ -43,6 +43,10 @@ void openLockNotification(WidgetRef ref) {
   ref.read(lockNotificationOpenProvider.notifier).clear();
   if (key == mediaPlayerOpenKey) {
     openMediaPlayer(ref);
+    return;
+  }
+  if (lockOpenApp(key) case final app?) {
+    openApplication(ref, app, transition: true);
     return;
   }
   final group = ref

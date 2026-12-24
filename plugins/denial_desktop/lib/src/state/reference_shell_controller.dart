@@ -2543,6 +2543,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       resizeApps: ref.read(shellSettingsProvider).osk.resizeApps,
       keyboardShape: ref.read(oskShapeProvider),
       overLockWindow: ref.read(overLockWindowProvider),
+      lockCameraWindow: ref.read(lockCameraWindowProvider),
       homeWidgetRegions: ref.read(homeWidgetRegionsProvider),
       sceneOrigin: split?.phoneRect.topLeft ?? Offset.zero,
       composer: split == null ? null : ref.read(phoneDeskInputComposerProvider),

@@ -10,6 +10,8 @@ import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
 
 import '../state/over_lock_window.dart';
+import '../state/phone_desk.dart';
+import '../widgets/lock/lock_camera_layer.dart';
 import '../widgets/lock/sim_pin_lock.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -67,6 +69,14 @@ class ShellSecureStage extends ConsumerWidget {
       chrome: chrome,
       overLock: overLockWindow == null
           ? null
+          : overLockWindow == ref.watch(lockCameraWindowProvider)
+          // The phone's alone: a desk beside it keeps its lock screen.
+          ? ShellPart.of(context) == ShellPart.desk
+                ? null
+                : LockCameraLayer(
+                    key: ValueKey<int>(overLockWindow.objectId),
+                    window: overLockWindow,
+                  )
           : WindowContentRect(
               key: ValueKey<int>(overLockWindow.objectId),
               window: overLockWindow,
@@ -123,7 +133,7 @@ class UnlockTransitionHost extends StatefulWidget {
   final int lockFrameToken;
   final ValueChanged<int>? onLockFrameLaidOut;
 
-  /// The calls app's window during a call, drawn above the lock screen.
+  /// The window shown over the lock screen, drawn above it.
   final Widget? overLock;
 
   @override

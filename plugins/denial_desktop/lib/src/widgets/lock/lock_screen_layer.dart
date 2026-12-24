@@ -12,7 +12,12 @@ import 'dart:ui' show ImageFilter, TileMode;
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart'
-    show GestureDisposition, PointerEvent, PointerUpEvent, TapGestureRecognizer;
+    show
+        GestureDisposition,
+        LongPressGestureRecognizer,
+        PointerEvent,
+        PointerUpEvent,
+        TapGestureRecognizer;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -42,6 +47,7 @@ import 'package:denial_flutter_sdk/system_services.dart'
         mobileNetworkServiceProvider;
 import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
+import 'package:denial_flutter_sdk/theme.dart' show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/wallpaper.dart'
     show
@@ -53,6 +59,7 @@ import 'package:denial_flutter_sdk/wallpaper.dart'
         wallpaperSourceRect;
 
 import '../../state/notification_groups.dart';
+import '../../state/over_lock_window.dart';
 import '../edge_panel_layer.dart';
 import '../fingerprint_mark.dart';
 import '../mobile_ui_metrics.dart';
@@ -75,6 +82,7 @@ part 'lock_pin_stage.dart';
 part 'lock_screen_editor.dart';
 part 'lock_screen_background.dart';
 part 'lock_screen_pane.dart';
+part 'lock_shortcuts.dart';
 part 'user_verification_sheet.dart';
 
 /// The lock screen's always-on picture on the phone while the session stays

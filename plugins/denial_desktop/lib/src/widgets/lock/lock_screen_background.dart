@@ -509,7 +509,9 @@ class _MobileFace {
   }) {
     final sideMargin = tablet ? area.width * _tabletSideMargin : 0.0;
     var top = clockBottom + gap;
-    var bottom = size.height * (tablet ? 0.92 : 0.7);
+    var bottom = tablet
+        ? math.min(size.height * 0.92, size.height - _LockShortcuts.reach)
+        : size.height * 0.7;
     var above = false;
     if (tablet) {
       final aboveTop = size.height / 16 + 30.0;
