@@ -5192,6 +5192,15 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get lockShortcutFlashlight => 'Flashlight';
+
+  @override
+  String get lockShortcutCamera => 'Camera';
+
+  @override
+  String get lockCameraLeave => 'Back to the lock screen';
+
+  @override
   String lockPinProgress(int entered, int length) {
     return 'PIN, $entered of $length digits entered';
   }

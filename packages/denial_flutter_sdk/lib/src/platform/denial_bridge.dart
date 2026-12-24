@@ -31,6 +31,7 @@ import 'bridge/displays_client.dart';
 import 'bridge/events_client.dart';
 import 'bridge/activation_client.dart';
 import 'bridge/flashlight_client.dart';
+import 'bridge/lock_camera_client.dart';
 import 'bridge/input_client.dart';
 import 'bridge/input_deck_client.dart';
 import 'bridge/shell_drop_client.dart';
@@ -82,6 +83,7 @@ class DenialBridge {
     _inputDeck = BridgeInputDeckClient(_context);
     _weather = BridgeWeatherClient();
     _rotation = BridgeRotationClient(_context);
+    _lockCamera = BridgeLockCameraClient(_context);
     _inputMethodPanel = BridgeInputMethodPanelClient(_context);
     shellDrops = BridgeShellDropClient(_context);
     _brightness = BridgeBrightnessClient(_context);
@@ -103,6 +105,7 @@ class DenialBridge {
       'denial/input_deck_state': _inputDeck.handleState,
       'denial/weather_state': _weather.handleState,
       BridgeRotationClient.offerChannel: _rotation.handleOffer,
+      BridgeLockCameraClient.stateChannel: _lockCamera.handleState,
       BridgeInputMethodPanelClient.stateChannel: _inputMethodPanel.handleState,
       'denial/shell_drop_events': shellDrops.handleEvent,
       wire.denialWireToFlutterChannel: _events.handleMessage,
@@ -135,6 +138,7 @@ class DenialBridge {
   late final BridgeInputDeckClient _inputDeck;
   late final BridgeWeatherClient _weather;
   late final BridgeRotationClient _rotation;
+  late final BridgeLockCameraClient _lockCamera;
   late final BridgeInputMethodPanelClient _inputMethodPanel;
   late final BridgeShellDropClient shellDrops;
   late final BridgeBrightnessClient _brightness;
@@ -240,6 +244,16 @@ class DenialBridge {
 
   /// Turns the screen by [turns] of [rotationOffers] and keeps it locked.
   void acceptRotationOffer(int turns) => _rotation.accept(turns);
+
+  /// What Denial let the lock screen's camera do, and the last of it.
+  Stream<DenialLockCamera> get lockCameraChanges => _lockCamera.changes;
+  DenialLockCamera get lockCamera => _lockCamera.current;
+
+  /// Asks Denial for the camera over the lock screen.
+  void openLockCamera() => _lockCamera.open();
+
+  /// The person went home or back from the camera over the lock screen.
+  void leaveLockCamera() => _lockCamera.leave();
 
   /// fcitx5's candidates while it composes in the focused editor.
   DenialInputMethodPanel get currentInputMethodPanel =>
@@ -993,6 +1007,7 @@ class DenialBridge {
     _inputDeck.dispose();
     _weather.dispose();
     _rotation.dispose();
+    _lockCamera.dispose();
     _inputMethodPanel.dispose();
     shellDrops.dispose();
     _context.platform.dispose();

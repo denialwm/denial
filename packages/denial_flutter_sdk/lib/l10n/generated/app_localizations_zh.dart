@@ -4939,6 +4939,15 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String get lockShortcutFlashlight => '手电筒';
+
+  @override
+  String get lockShortcutCamera => '相机';
+
+  @override
+  String get lockCameraLeave => '返回锁屏';
+
+  @override
   String lockPinProgress(int entered, int length) {
     return 'PIN 码，已输入 $entered/$length 位';
   }

@@ -1053,6 +1053,46 @@ enum LockPadSide { left, right }
 /// Visual layout for the lock screen clock.
 enum LockClockStyle { classic, editorial, stacked, compact, mono }
 
+/// What a button at the bottom of the phone's lock screen starts:
+/// `none`, `flashlight`, `camera` or `app:<desktop entry id>`.
+@immutable
+class LockShortcut {
+  const LockShortcut._(this.value);
+
+  const LockShortcut.app(String desktopEntry)
+    : value = '$_appPrefix$desktopEntry';
+
+  static const none = LockShortcut._('none');
+  static const flashlight = LockShortcut._('flashlight');
+  static const camera = LockShortcut._('camera');
+  static const _appPrefix = 'app:';
+
+  /// As the settings keep it.
+  final String value;
+
+  /// Null for a value no shortcut has.
+  static LockShortcut? parse(Object? value) => switch (value) {
+    'none' => none,
+    'flashlight' => flashlight,
+    'camera' => camera,
+    final String app
+        when app.startsWith(_appPrefix) && app.length > _appPrefix.length =>
+      LockShortcut._(app),
+    _ => null,
+  };
+
+  /// The desktop entry of the app it opens, for `app:<id>` alone.
+  String? get app =>
+      value.startsWith(_appPrefix) ? value.substring(_appPrefix.length) : null;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LockShortcut && other.value == value;
+
+  @override
+  int get hashCode => value.hashCode;
+}
+
 @immutable
 class ShellLockScreenSettings {
   const ShellLockScreenSettings({
@@ -1069,6 +1109,9 @@ class ShellLockScreenSettings {
     this.fingerprintUnlock = true,
     this.callsApp = defaultCallsApp,
     this.clockApp = defaultClockApp,
+    this.shortcutLeft = LockShortcut.flashlight,
+    this.shortcutRight = LockShortcut.camera,
+    this.cameraApp = defaultCameraApp,
     this.tabletPadSide = LockPadSide.right,
     this.tabletClockX = 0.5,
     this.tabletClockY = defaultTabletClockY,
@@ -1077,6 +1120,7 @@ class ShellLockScreenSettings {
 
   static const defaultCallsApp = 'org.denialwm.Calls';
   static const defaultClockApp = 'org.denialwm.Clock';
+  static const defaultCameraApp = 'org.denialwm.Camera';
 
   /// Where a tablet's clock sits by default: a little above a third of the
   /// screen, as on a phone.
@@ -1120,6 +1164,15 @@ class ShellLockScreenSettings {
   /// stands, this app's window shows over the lock screen and takes touch there.
   final String clockApp;
 
+  /// What the lock screen's bottom left and bottom right buttons start.
+  final LockShortcut shortcutLeft;
+  final LockShortcut shortcutRight;
+
+  /// The desktop entry of the app [LockShortcut.camera] opens. Denial shows
+  /// it over the lock screen when the entry says `X-Denial-LockScreen=camera`;
+  /// any other app opens once the phone is unlocked.
+  final String cameraApp;
+
   /// A tablet in landscape keeps a third of its lock screen for the PIN pad,
   /// on this side; the clock and notifications use the other two thirds.
   final LockPadSide tabletPadSide;
@@ -1146,6 +1199,9 @@ class ShellLockScreenSettings {
     bool? fingerprintUnlock,
     String? callsApp,
     String? clockApp,
+    LockShortcut? shortcutLeft,
+    LockShortcut? shortcutRight,
+    String? cameraApp,
     LockPadSide? tabletPadSide,
     double? tabletClockX,
     double? tabletClockY,
@@ -1165,6 +1221,9 @@ class ShellLockScreenSettings {
       fingerprintUnlock: fingerprintUnlock ?? this.fingerprintUnlock,
       callsApp: callsApp ?? this.callsApp,
       clockApp: clockApp ?? this.clockApp,
+      shortcutLeft: shortcutLeft ?? this.shortcutLeft,
+      shortcutRight: shortcutRight ?? this.shortcutRight,
+      cameraApp: cameraApp ?? this.cameraApp,
       tabletPadSide: tabletPadSide ?? this.tabletPadSide,
       tabletClockX: tabletClockX ?? this.tabletClockX,
       tabletClockY: tabletClockY ?? this.tabletClockY,
@@ -1187,6 +1246,9 @@ class ShellLockScreenSettings {
       'fingerprintUnlock': fingerprintUnlock,
       'callsApp': callsApp,
       'clockApp': clockApp,
+      'shortcutLeft': shortcutLeft.value,
+      'shortcutRight': shortcutRight.value,
+      'cameraApp': cameraApp,
       'tabletPadSide': tabletPadSide.name,
       'tabletClockX': tabletClockX,
       'tabletClockY': tabletClockY,
@@ -1210,6 +1272,9 @@ class ShellLockScreenSettings {
         other.fingerprintUnlock == fingerprintUnlock &&
         other.callsApp == callsApp &&
         other.clockApp == clockApp &&
+        other.shortcutLeft == shortcutLeft &&
+        other.shortcutRight == shortcutRight &&
+        other.cameraApp == cameraApp &&
         other.tabletPadSide == tabletPadSide &&
         other.tabletClockX == tabletClockX &&
         other.tabletClockY == tabletClockY &&
@@ -1231,6 +1296,9 @@ class ShellLockScreenSettings {
     fingerprintUnlock,
     callsApp,
     clockApp,
+    shortcutLeft,
+    shortcutRight,
+    cameraApp,
     tabletPadSide,
     tabletClockX,
     tabletClockY,
@@ -2713,6 +2781,17 @@ class ShellSettings {
                 (lockJson['clockApp'] as String).isNotEmpty
             ? lockJson['clockApp'] as String
             : defaults.lockScreen.clockApp,
+        shortcutLeft:
+            LockShortcut.parse(lockJson['shortcutLeft']) ??
+            defaults.lockScreen.shortcutLeft,
+        shortcutRight:
+            LockShortcut.parse(lockJson['shortcutRight']) ??
+            defaults.lockScreen.shortcutRight,
+        cameraApp:
+            lockJson['cameraApp'] is String &&
+                (lockJson['cameraApp'] as String).isNotEmpty
+            ? lockJson['cameraApp'] as String
+            : defaults.lockScreen.cameraApp,
         tabletPadSide: _enumValue(
           LockPadSide.values,
           lockJson['tabletPadSide'],

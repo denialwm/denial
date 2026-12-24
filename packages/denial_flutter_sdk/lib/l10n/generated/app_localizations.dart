@@ -9247,6 +9247,24 @@ abstract class AppLocalizations {
   /// **'Enter PIN to open {applicationName}'**
   String lockEnterPinToOpen(String applicationName);
 
+  /// Screen reader label for the flashlight button on the lock screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Flashlight'**
+  String get lockShortcutFlashlight;
+
+  /// Screen reader label for the camera button on the lock screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Camera'**
+  String get lockShortcutCamera;
+
+  /// Screen reader label for the pill that closes the camera shown over the lock screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to the lock screen'**
+  String get lockCameraLeave;
+
   /// Screen reader label for the lock screen PIN dots.
   ///
   /// In en, this message translates to:

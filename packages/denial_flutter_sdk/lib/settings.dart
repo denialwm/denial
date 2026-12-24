@@ -70,6 +70,7 @@ export 'src/settings/shell_settings.dart'
         LiveWallpaperPlaces,
         LockPadSide,
         LockWallpaperPlacement,
+        LockShortcut,
         MinimizedWindowPlacement,
         MobileShadeStyle,
         ScrollingLayoutWheelUpDirection,
