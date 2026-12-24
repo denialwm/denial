@@ -1542,6 +1542,7 @@ impl CompositorHandler for RuntimeState {
                 // configure so the client can reveal its own dimensions.
                 if root_committed {
                     opened_away = frontend.open_by_rule(window);
+                    frontend.open_picture_in_picture(window);
                 }
                 frontend.reconcile_window_layout(window);
                 if root_committed {
@@ -2250,6 +2251,7 @@ impl XdgShellHandler for RuntimeState {
             let frontend = self.frontend_mut();
             let root = surface.wl_surface();
             if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.adopt_picture_in_picture_before_first_buffer(&window);
                 frontend.update_foreign_toplevel(&window);
                 (true, frontend.surface_id(root))
             } else {
@@ -2268,6 +2270,7 @@ impl XdgShellHandler for RuntimeState {
             let frontend = self.frontend_mut();
             let root = surface.wl_surface();
             if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.adopt_picture_in_picture_before_first_buffer(&window);
                 frontend.update_foreign_toplevel(&window);
                 (true, frontend.surface_id(root))
             } else {
