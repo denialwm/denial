@@ -3959,6 +3959,14 @@
   "@themeIslandDownDescription": {
     "description": "Description of the island position setting. A ring shows on the island while the user changes it. It does not apply while the phone is held on its side."
   },
+  "themeIslandGlass": "Glass when small too",
+  "@themeIslandGlass": {
+    "description": "Setting: whether the island is also glass while it is a small pill, instead of black. For phones whose camera is hidden under the screen."
+  },
+  "themeIslandGlassDescription": "For a camera hidden under the screen. Only when the transparent material is glass.",
+  "@themeIslandGlassDescription": {
+    "description": "Description of the setting that makes the small island glass. Glass is one of the shell's transparent materials."
+  },
   "themeIslandMusic": "Music",
   "@themeIslandMusic": {
     "description": "Setting: whether the island shows the playing media."

@@ -5270,6 +5270,18 @@ abstract class AppLocalizations {
   /// **'Move it until the ring sits around the camera. Upright only.'**
   String get themeIslandDownDescription;
 
+  /// Setting: whether the island is also glass while it is a small pill, instead of black. For phones whose camera is hidden under the screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Glass when small too'**
+  String get themeIslandGlass;
+
+  /// Description of the setting that makes the small island glass. Glass is one of the shell's transparent materials.
+  ///
+  /// In en, this message translates to:
+  /// **'For a camera hidden under the screen. Only when the transparent material is glass.'**
+  String get themeIslandGlassDescription;
+
   /// Setting: whether the island shows the playing media.
   ///
   /// In en, this message translates to:

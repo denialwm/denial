@@ -35,8 +35,9 @@ The island is a black shape around the camera of a phone or tablet. It is there
 only while there is something to show: a notification, a call, a screen
 recording, music, the flashlight, a charger, an unlock. A tap makes it a card with
 controls, a swipe up sends it away, and a pull down still opens the shade. While
-two things go on, the second is a small circle beside it. The pill is always black;
-an opened card is glass when the shell is.
+two things go on, the second is a small circle beside it. The pill is black, and an
+opened card is glass when the shell is. **Glass when small too** makes all of it
+glass, for a camera hidden under the screen.
 
 It has a page of its own in Mix's settings, with a switch for the island first and
 one for each kind of thing. Without its notifications, Denial's banner shows them

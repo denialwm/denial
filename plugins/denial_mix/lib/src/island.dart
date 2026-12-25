@@ -59,6 +59,10 @@ abstract final class Island {
     unit: '%',
   );
 
+  /// Black hides a camera. One under the screen leaves nothing to hide, and
+  /// nothing on the phone says that it is there.
+  static const glass = SwitchOption('denial_mix.island.glass');
+
   static ShellChange get change => ShellPieces.topOverlay.draw(_build);
 
   static Widget _build(
@@ -84,6 +88,11 @@ abstract final class Island {
           description: l10n.themeIslandDownDescription,
         ),
         SettingsRow(size, label: l10n.themeIslandSize),
+        SettingsRow(
+          glass,
+          label: l10n.themeIslandGlass,
+          description: l10n.themeIslandGlassDescription,
+        ),
       ],
     );
   }
@@ -132,6 +141,9 @@ class _IslandState extends ConsumerState<_Island> {
 
   ShellThemeData? _theme;
   ShellThemeData? _dark;
+
+  /// The pill is glass too, and drawn in the shell's own theme.
+  bool _clear = false;
 
   @override
   void initState() {
@@ -259,6 +271,13 @@ class _IslandState extends ConsumerState<_Island> {
     // is glass in a glass theme.
     final glass = islandIsGlass(theme);
     final cardTheme = glass ? theme : _dark!;
+    _clear = glass && Island.glass.watch(ref);
+    Widget? pane(double corner) => glass
+        ? ShellTheme(
+            data: theme,
+            child: IslandGlass(corner: corner),
+          )
+        : null;
     final facts = widget.facts;
     final inside = Island.notifications.watch(ref);
     final banner = inside ? facts.banner : null;
@@ -353,6 +372,8 @@ class _IslandState extends ConsumerState<_Island> {
                 corner: metrics.height / 2,
                 still: still,
                 lean: -metrics.height - _gap,
+                glass: _clear ? pane(metrics.height / 2) : null,
+                glazed: _clear,
                 face: circle == null
                     ? null
                     : SizedBox.square(
@@ -384,13 +405,8 @@ class _IslandState extends ConsumerState<_Island> {
                   rest: metrics.height,
                   corner: _corner,
                   still: still,
-                  glass: glass
-                      ? ShellTheme(
-                          data: theme,
-                          child: const IslandGlass(corner: _corner),
-                        )
-                      : null,
-                  glazed: glass && open,
+                  glass: pane(_corner),
+                  glazed: _clear || glass && open,
                   face: face,
                 ),
               ),
@@ -404,7 +420,7 @@ class _IslandState extends ConsumerState<_Island> {
       children: [
         if (!inside) widget.banner,
         ShellTheme(
-          data: _dark!,
+          data: _clear ? theme : _dark!,
           child: ShellDefaultTextStyle(child: island),
         ),
       ],
@@ -501,37 +517,41 @@ class _IslandState extends ConsumerState<_Island> {
     };
   }
 
+  /// A color for what is in the pill. The signal colors are made for black, and
+  /// light glass needs them darker.
+  Color _ink(Color color) {
+    if (!_clear || _theme!.brightness == Brightness.dark) return color;
+    final hsl = HSLColor.fromColor(color);
+    return hsl.withLightness(math.min(hsl.lightness, 0.3)).toColor();
+  }
+
+  Color get _green => _ink(ShellTelemetryColors.chargingVooc);
+  Color get _red => _ink(ShellTelemetryColors.danger);
+  Color get _yellow => _ink(ShellTelemetryColors.warning);
+  Color get _plain =>
+      _clear ? _theme!.colors.textPrimary : const Color(0xffffffff);
+  Color get _accent => (_clear ? _theme! : _dark!).accent;
+
   Widget _symbol(_Kind kind, IslandMetrics metrics) {
     Widget icon(IconData icon, Color color) =>
         Icon(icon, size: metrics.symbol, color: color);
     return switch (kind) {
-      _Kind.call => icon(Icons.call_rounded, ShellTelemetryColors.chargingVooc),
+      _Kind.call => icon(Icons.call_rounded, _green),
       _Kind.recording => Container(
         width: metrics.height * 0.36,
         height: metrics.height * 0.36,
-        decoration: const BoxDecoration(
-          color: ShellTelemetryColors.danger,
-          shape: BoxShape.circle,
-        ),
+        decoration: BoxDecoration(color: _red, shape: BoxShape.circle),
       ),
       _Kind.music => ClipRRect(
         borderRadius: BorderRadius.circular(metrics.cover * 0.28),
         child: widget.facts.player?.cover(metrics.cover),
       ),
-      _Kind.flashlight => icon(
-        Icons.flashlight_on_rounded,
-        ShellTelemetryColors.warning,
-      ),
-      _Kind.charging => icon(
-        Icons.bolt_rounded,
-        ShellTelemetryColors.chargingVooc,
-      ),
-      _Kind.unlocked => icon(Icons.lock_open_rounded, _white),
+      _Kind.flashlight => icon(Icons.flashlight_on_rounded, _yellow),
+      _Kind.charging => icon(Icons.bolt_rounded, _green),
+      _Kind.unlocked => icon(Icons.lock_open_rounded, _plain),
       _Kind.aligning => const SizedBox.shrink(),
     };
   }
-
-  static const Color _white = Color(0xffffffff);
 
   Widget _pillOf(_Kind kind, IslandMetrics metrics, double side) {
     if (kind == _Kind.aligning) {
@@ -544,7 +564,7 @@ class _IslandState extends ConsumerState<_Island> {
             height: metrics.camera,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              border: Border.all(color: _dark!.accent, width: 2),
+              border: Border.all(color: _accent, width: 2),
             ),
           ),
         ),
@@ -553,23 +573,16 @@ class _IslandState extends ConsumerState<_Island> {
     final trailing = switch (kind) {
       _Kind.call => IslandElapsed(
         since: DateTime.fromMillisecondsSinceEpoch(_call()?.timeMs ?? 0),
-        style: metrics.text(ShellTelemetryColors.chargingVooc),
+        style: metrics.text(_green),
       ),
       _Kind.recording => switch (_recordingSince) {
-        final since? => IslandElapsed(
-          since: since,
-          style: metrics.text(ShellTelemetryColors.danger),
-        ),
-        null => Icon(
-          Icons.videocam_rounded,
-          size: metrics.symbol,
-          color: ShellTelemetryColors.danger,
-        ),
+        final since? => IslandElapsed(since: since, style: metrics.text(_red)),
+        null => Icon(Icons.videocam_rounded, size: metrics.symbol, color: _red),
       },
       _Kind.music => IslandBars(
         moving: widget.facts.player?.playback.playing ?? false,
         size: metrics.height * 0.46,
-        color: _dark!.accent,
+        color: _accent,
       ),
       _Kind.flashlight => Consumer(
         builder: (context, ref, _) {
@@ -578,7 +591,7 @@ class _IslandState extends ConsumerState<_Island> {
           );
           return Text(
             context.l10n.percentCompact((level * 100).round()),
-            style: metrics.text(_white),
+            style: metrics.text(_plain),
           );
         },
       ),
@@ -589,14 +602,14 @@ class _IslandState extends ConsumerState<_Island> {
           );
           return Text(
             capacity == null ? '' : context.l10n.percentCompact(capacity),
-            style: metrics.text(ShellTelemetryColors.chargingVooc),
+            style: metrics.text(_green),
           );
         },
       ),
       _Kind.unlocked => Icon(
         Icons.check_rounded,
         size: metrics.symbol,
-        color: ShellTelemetryColors.chargingVooc,
+        color: _green,
       ),
       _Kind.aligning => const SizedBox.shrink(),
     };
@@ -646,6 +659,7 @@ class _IslandState extends ConsumerState<_Island> {
           },
           child: IslandCard(
             symbol: _symbol(kind, metrics),
+            onGlass: _clear,
             title: call.summary,
             detail: Text(call.body),
             buttons: [
@@ -665,6 +679,7 @@ class _IslandState extends ConsumerState<_Island> {
         return Consumer(
           builder: (context, ref, _) => IslandCard(
             symbol: _symbol(kind, metrics),
+            onGlass: _clear,
             title: l10n.quickSettingsRecording,
             detail: switch (_recordingSince) {
               final since? => IslandElapsed(since: since),
@@ -685,6 +700,7 @@ class _IslandState extends ConsumerState<_Island> {
         final light = ref.read(flashlightProvider.notifier);
         return IslandCard(
           symbol: _symbol(kind, metrics),
+          onGlass: _clear,
           title: l10n.lockShortcutFlashlight,
           buttons: [
             IslandButton(

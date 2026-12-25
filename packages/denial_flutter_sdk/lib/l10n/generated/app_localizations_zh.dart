@@ -2811,6 +2811,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get themeIslandDownDescription => '移动它，直到圆环套住摄像头。仅竖屏时有效。';
 
   @override
+  String get themeIslandGlass => '缩小时也用玻璃';
+
+  @override
+  String get themeIslandGlassDescription => '适合摄像头藏在屏幕下的手机。仅当透明材质为玻璃时有效。';
+
+  @override
   String get themeIslandMusic => '音乐';
 
   @override

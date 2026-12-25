@@ -108,6 +108,7 @@ class IslandCard extends StatelessWidget {
   const IslandCard({
     super.key,
     required this.symbol,
+    this.onGlass = false,
     required this.title,
     this.detail,
     this.below,
@@ -115,6 +116,9 @@ class IslandCard extends StatelessWidget {
   });
 
   final Widget symbol;
+
+  /// Whether [symbol] is drawn for the glass, and not for the black of the pill.
+  final bool onGlass;
   final String title;
   final Widget? detail;
   final Widget? below;
@@ -130,13 +134,12 @@ class IslandCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              // Black as the pill it was on, so it shows on any glass.
               Container(
                 width: 48,
                 height: 48,
                 alignment: Alignment.center,
-                decoration: const BoxDecoration(
-                  color: Color(0xff000000),
+                decoration: BoxDecoration(
+                  color: onGlass ? _control(context) : const Color(0xff000000),
                   shape: BoxShape.circle,
                 ),
                 child: symbol,

@@ -2940,6 +2940,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Move it until the ring sits around the camera. Upright only.';
 
   @override
+  String get themeIslandGlass => 'Glass when small too';
+
+  @override
+  String get themeIslandGlassDescription =>
+      'For a camera hidden under the screen. Only when the transparent material is glass.';
+
+  @override
   String get themeIslandMusic => 'Music';
 
   @override
