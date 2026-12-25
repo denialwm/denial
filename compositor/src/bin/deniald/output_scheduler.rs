@@ -451,12 +451,12 @@ impl OutputPipelineFrames {
         self.ready.is_none()
     }
 
-    fn ready_is_non_strip_direct(&self) -> bool {
+    fn ready_blocks_retained_replay(&self) -> bool {
         self.ready.as_ref().is_some_and(|frame| {
             frame
                 .direct
                 .as_ref()
-                .is_some_and(|hold| hold.direct.strip.is_none())
+                .is_some_and(|hold| !direct_uses_retained_replay(&hold.direct))
         })
     }
 
@@ -1988,6 +1988,13 @@ pub(super) struct OutputScheduler {
     presented_luts: Vec<(OutputId, u64)>,
 }
 
+/// Whether a `Direct` frame uses Stagecraft's retained scene replay path
+/// (inset backing strip or static hardware underlay with an active overlay)
+/// rather than zero-Stagecraft client direct-scanout bypass.
+fn direct_uses_retained_replay(direct: &plane_candidates::Direct) -> bool {
+    direct.overlay.is_some() && (direct.strip.is_some() || direct.underlay.is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pipeline_retained_replay_eligible(
     powering_off: bool,
@@ -2584,6 +2591,7 @@ impl OutputScheduler {
                     !direct.kept
                         && direct.overlay.is_some()
                         && pipeline.overlay_takes_in_fence
+                        && (!direct.underlay_baked || pipeline.request.takes_in_fence())
                         && (pipeline.request.takes_in_fence()
                             || direct
                                 .buffer
@@ -2735,9 +2743,10 @@ impl OutputScheduler {
     }
 
     /// Returns true when `output`'s pipeline is currently scanning out a
-    /// composed frame with a render slot available (immediately or via
-    /// fixed-refresh `DENIAL_RENDER_AHEAD` lookahead), unchanged cursor
-    /// placement mode, and no pending wake modeset or refresh switch.
+    /// composed, inset-strip direct, or static hardware underlay frame with a
+    /// render slot available (immediately or via fixed-refresh
+    /// `DENIAL_RENDER_AHEAD` lookahead), unchanged cursor placement mode, and
+    /// no pending wake modeset or refresh switch.
     pub(super) fn retained_replay_eligible(&self, output: OutputId, cursor: FrameCursor) -> bool {
         if self
             .pipelines
@@ -2765,14 +2774,14 @@ impl OutputScheduler {
                     pipeline
                         .scanning_direct
                         .as_ref()
-                        .is_some_and(|hold| hold.direct.strip.is_none()),
+                        .is_some_and(|hold| !direct_uses_retained_replay(&hold.direct)),
                     pipeline.frames.in_flight_since().is_some_and(|(frame, _)| {
                         frame
                             .direct
                             .as_ref()
-                            .is_some_and(|hold| hold.direct.strip.is_none())
+                            .is_some_and(|hold| !direct_uses_retained_replay(&hold.direct))
                     }),
-                    pipeline.frames.ready_is_non_strip_direct(),
+                    pipeline.frames.ready_blocks_retained_replay(),
                     pipeline.scanning_cursor == cursor,
                 )
             })
@@ -5548,6 +5557,300 @@ mod direct_bypass_tests {
         ));
         assert!(!pipeline_retained_replay_eligible(
             true, true, true, false, false, false, false, true
+        ));
+    }
+
+    fn test_direct(
+        overlay: Option<[i32; 4]>,
+        strip: Option<[i32; 4]>,
+        underlay: Option<(usize, u64)>,
+    ) -> plane_candidates::Direct {
+        use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+        use smithay::backend::allocator::{Fourcc, Modifier};
+        let mut builder = Dmabuf::builder(
+            (256, 256),
+            Fourcc::Xrgb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(builder.add_plane(fd, 0, 256 * 4));
+        let cover = plane_candidates::Cover::Buffer {
+            buffer: plane_candidates::PlaneBuffer {
+                dmabuf: builder.build().unwrap(),
+                guard: None,
+                source: [0.0, 0.0, 256.0, 256.0],
+                target: [0, 0, 256, 256],
+                ycbcr: None,
+            },
+            above: 1,
+            overlay: Some([0, 0, 256, 256]),
+            overlay_extra: None,
+            strip: None,
+            cover_layer: None,
+            cover_over_material: false,
+            underlay: Some((1, 0x1)),
+            glass: 0,
+            reads: [0; 4],
+            cursor: false,
+            held: false,
+        };
+        let mut direct = cover
+            .direct((256, 256), true, true)
+            .expect("base direct template");
+        direct.overlay = overlay;
+        direct.strip = strip;
+        direct.underlay = underlay;
+        direct.transparent = overlay.is_some();
+        direct
+    }
+
+    fn test_direct_hold(
+        overlay: Option<[i32; 4]>,
+        strip: Option<[i32; 4]>,
+        underlay: Option<(usize, u64)>,
+    ) -> DirectHold {
+        DirectHold {
+            direct: test_direct(overlay, strip, underlay),
+            framebuffer: None,
+            colour: Vec::new(),
+            acquire_watched: false,
+        }
+    }
+
+    fn test_output_frame_with_direct(direct: Option<DirectHold>) -> OutputFrame {
+        let now = Instant::now();
+        let interval = Duration::from_millis(8);
+        OutputFrame {
+            delivery: None,
+            index: 0,
+            owns_output_slot: true,
+            capture_revision: 1,
+            request: OutputFrameRequest {
+                tick: FrameTick {
+                    output: OutputId(1),
+                    sequence: 1,
+                    nominal_interval: interval,
+                    effective_interval: interval,
+                    interval,
+                    render_deadline: now,
+                    presentation_target: now + interval,
+                },
+                dirty_serial: 1,
+                lock_frame_token: 0,
+                fingerprint_epoch: 0,
+                cursor: FrameCursor::Absent,
+                must_present: false,
+            },
+            published_at: now,
+            fence_signaled_at: Some(now),
+            submitted_at: now,
+            in_fences_ready: false,
+            used_submit_lead: Duration::ZERO,
+            switched_mode: false,
+            feedback: Vec::new(),
+            direct,
+            render_fence: None,
+        }
+    }
+
+    #[test]
+    fn direct_uses_retained_replay_distinguishes_bypass_strip_and_underlay() {
+        let whole = [0, 0, 256, 256];
+        let strip_rect = [0, 224, 256, 256];
+
+        // Bare client direct and client+overlay direct belong to Track 3A bypass.
+        assert!(!direct_uses_retained_replay(&test_direct(None, None, None)));
+        assert!(!direct_uses_retained_replay(&test_direct(
+            Some(strip_rect),
+            None,
+            None
+        )));
+
+        // Strip+overlay and underlay+overlay use Stagecraft retained replay.
+        assert!(direct_uses_retained_replay(&test_direct(
+            Some(strip_rect),
+            Some(strip_rect),
+            None
+        )));
+        assert!(direct_uses_retained_replay(&test_direct(
+            Some(whole),
+            None,
+            Some((1, 0xCAFE))
+        )));
+
+        // Malformed underlay or strip without an overlay plane blocks replay.
+        assert!(!direct_uses_retained_replay(&test_direct(
+            None,
+            None,
+            Some((1, 0xCAFE))
+        )));
+        assert!(!direct_uses_retained_replay(&test_direct(
+            None,
+            Some(strip_rect),
+            None
+        )));
+    }
+
+    #[test]
+    fn retained_replay_eligibility_supports_underlay_direct_holds() {
+        let whole = [0, 0, 256, 256];
+        let strip_rect = [0, 224, 256, 256];
+
+        // Ready slot inspection distinguishes underlay/strip direct holds from client bypass holds.
+        let mut frames = OutputPipelineFrames::default();
+        assert!(!frames.ready_blocks_retained_replay());
+
+        frames
+            .install_ready(test_output_frame_with_direct(Some(test_direct_hold(
+                Some(whole),
+                None,
+                Some((1, 0xABCD)),
+            ))))
+            .expect("install underlay ready");
+        assert!(!frames.ready_blocks_retained_replay());
+        let _ = frames.take_ready();
+
+        frames
+            .install_ready(test_output_frame_with_direct(Some(test_direct_hold(
+                Some(strip_rect),
+                Some(strip_rect),
+                None,
+            ))))
+            .expect("install strip ready");
+        assert!(!frames.ready_blocks_retained_replay());
+        let _ = frames.take_ready();
+
+        frames
+            .install_ready(test_output_frame_with_direct(Some(test_direct_hold(
+                None, None, None,
+            ))))
+            .expect("install client direct ready");
+        assert!(frames.ready_blocks_retained_replay());
+        let _ = frames.take_ready();
+
+        frames
+            .install_ready(test_output_frame_with_direct(Some(test_direct_hold(
+                Some(strip_rect),
+                None,
+                None,
+            ))))
+            .expect("install client+overlay ready");
+        assert!(frames.ready_blocks_retained_replay());
+        let _ = frames.take_ready();
+
+        // Pipeline eligibility with underlay direct holds across scanning, in-flight, and ready.
+        let underlay_hold = test_direct_hold(Some(whole), None, Some((1, 0xABCD)));
+        let client_hold = test_direct_hold(Some(strip_rect), None, None);
+        let blocks = |hold: Option<&DirectHold>| {
+            hold.is_some_and(|h| !direct_uses_retained_replay(&h.direct))
+        };
+
+        // Underlay scanning + empty Ready -> eligible.
+        assert!(pipeline_retained_replay_eligible(
+            false,
+            true,
+            false,
+            false,
+            blocks(Some(&underlay_hold)),
+            false,
+            false,
+            true,
+        ));
+        // Underlay scanning + underlay in-flight + empty Ready -> eligible.
+        assert!(pipeline_retained_replay_eligible(
+            false,
+            true,
+            false,
+            false,
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            false,
+            true,
+        ));
+        // Underlay scanning + underlay in-flight + underlay Ready under fixed-refresh render_ahead -> eligible.
+        assert!(pipeline_retained_replay_eligible(
+            false,
+            false,
+            true,
+            false,
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            true,
+        ));
+        // Occupied underlay Ready still blocks when render_ahead is off or on VRR.
+        assert!(!pipeline_retained_replay_eligible(
+            false,
+            false,
+            false,
+            false,
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            true,
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            false,
+            false,
+            true,
+            true,
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            true,
+        ));
+        // Client direct hold on scanning, in-flight, or ready blocks retained replay.
+        assert!(!pipeline_retained_replay_eligible(
+            false,
+            true,
+            true,
+            false,
+            blocks(Some(&client_hold)),
+            blocks(Some(&underlay_hold)),
+            false,
+            true,
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            false,
+            true,
+            true,
+            false,
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&client_hold)),
+            false,
+            true,
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            false,
+            false,
+            true,
+            false,
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&underlay_hold)),
+            blocks(Some(&client_hold)),
+            true,
+        ));
+        // Cursor mode change or power-off blocks underlay retained replay.
+        assert!(!pipeline_retained_replay_eligible(
+            false,
+            true,
+            false,
+            false,
+            blocks(Some(&underlay_hold)),
+            false,
+            false,
+            false,
+        ));
+        assert!(!pipeline_retained_replay_eligible(
+            true,
+            true,
+            false,
+            false,
+            blocks(Some(&underlay_hold)),
+            false,
+            false,
+            true,
         ));
     }
 }

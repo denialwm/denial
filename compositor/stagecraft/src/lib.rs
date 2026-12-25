@@ -501,6 +501,32 @@ enum RetainedStepBinding {
     Window { step_idx: usize, client_idx: usize },
 }
 
+impl RetainedStepBinding {
+    fn step_idx(self) -> usize {
+        match self {
+            Self::Batch { step_idx, .. } | Self::Window { step_idx, .. } => step_idx,
+        }
+    }
+}
+
+/// How a retained direct-scanout + overlay scene sources its primary KMS plane.
+#[derive(Clone)]
+enum RetainedDirectKind {
+    /// Inset client body on the primary plane (`cover_client_idx`), backing
+    /// strip and shell chrome on the overlay plane.
+    Strip {
+        cover_client_idx: usize,
+        cover_layer_idx: Option<usize>,
+    },
+    /// Dedicated static hardware underlay (`steps[0..split_step]`) baked on
+    /// the primary plane, desktop and apps (`steps[split_step..]`) on the
+    /// transparent overlay plane.
+    Underlay {
+        split_step: usize,
+        underlay_key: u64,
+    },
+}
+
 /// Snapshot of a pure-Vulkan composed `Staged` scene taken before per-submit
 /// frost resolution and post-frost culling mutate it.
 ///
@@ -510,14 +536,47 @@ enum RetainedStepBinding {
 /// immediately when replaced, invalidated, or shut down), with zero client
 /// buffers, zero client `Arc<Image>`s, and zero app LUT `Arc<Image>`s.
 /// Direct-scanout + overlay metadata retained beside a `RetainedScene` for
-/// inset mobile apps with a backing strip, enabling zero-Flutter replay while
-/// scanning out the client directly on the primary KMS plane.
+/// inset mobile apps with a backing strip or static hardware underlays,
+/// enabling zero-Flutter replay while the primary KMS plane holds either the
+/// client body or the baked underlay buffer.
 #[derive(Clone)]
 struct RetainedDirect {
-    cover_client_idx: usize,
-    cover_layer_idx: Option<usize>,
+    kind: RetainedDirectKind,
     serial: u64,
     template: plane_candidates::Direct,
+}
+
+/// Pure invariant check for `State::underlay_replay_valid`: the imported
+/// underlay image must exist at `size`, `underlay_baked` must hold
+/// `underlay_key`, and the active underlay epoch must match `(split_step,
+/// underlay_key)`.
+fn underlay_state_matches(
+    underlay_size: Option<(u32, u32)>,
+    baked: Option<(u64, u64)>,
+    active_epoch: Option<(usize, u64, u64)>,
+    size: (u32, u32),
+    split_step: usize,
+    underlay_key: u64,
+) -> bool {
+    underlay_size == Some(size)
+        && baked.is_some_and(|(baked_key, _)| baked_key == underlay_key)
+        && active_epoch.is_some_and(|(active_split, active_key, _)| {
+            active_split == split_step && active_key == underlay_key
+        })
+}
+
+/// Whether `direct` uses Stagecraft's retained scene replay path (inset backing
+/// strip or static hardware underlay with an active overlay) rather than
+/// zero-Stagecraft client direct-scanout bypass.
+fn direct_eligible_for_retained(direct: &plane_candidates::Direct) -> bool {
+    if direct.overlay.is_none() {
+        return false;
+    }
+    match (direct.strip.is_some(), direct.underlay.is_some()) {
+        (true, false) => true,
+        (false, true) => direct.transparent && direct.overlay_extra.is_none(),
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -621,7 +680,7 @@ impl RetainedScene {
         staged
             .direct
             .as_ref()
-            .is_none_or(|direct| direct.strip.is_some() && direct.overlay.is_some())
+            .is_none_or(direct_eligible_for_retained)
             && staged.scene_revision & ENGINE_COMPOSED == 0
             && staged.converted == 0
             && staged.merges.is_empty()
@@ -1459,6 +1518,26 @@ impl State {
         self.partly_drawn(view_id);
     }
 
+    /// Returns true when `view_id`'s imported hardware underlay image, baked
+    /// key, and active underlay session epoch all still match `(size,
+    /// split_step, underlay_key)`.
+    fn underlay_replay_valid(
+        &self,
+        view_id: i64,
+        size: (u32, u32),
+        split_step: usize,
+        underlay_key: u64,
+    ) -> bool {
+        underlay_state_matches(
+            self.underlays.get(&view_id).map(|img| img.size),
+            self.underlay_baked.get(&view_id).copied(),
+            self.underlay_active_epoch.get(&view_id).copied(),
+            size,
+            split_step,
+            underlay_key,
+        )
+    }
+
     /// `view_id`'s last buffer holds only part of its frame (a direct
     /// frame's overlay region): the next composed frame redraws everything.
     /// What it showed and hid is still known. Its frosts are made again,
@@ -1468,11 +1547,15 @@ impl State {
         self.underlay_active_epoch.remove(&view_id);
         self.underlay_overlay_epoch
             .retain(|_, (view, _)| *view != view_id);
-        if self
-            .retained
-            .get(&view_id)
-            .is_some_and(|retained| retained.direct.is_none())
-        {
+        if self.retained.get(&view_id).is_some_and(|retained| {
+            !matches!(
+                retained.direct,
+                Some(RetainedDirect {
+                    kind: RetainedDirectKind::Strip { .. },
+                    ..
+                })
+            )
+        }) {
             self.remove_retained(view_id);
         }
         for (_, cached) in self
@@ -1494,11 +1577,15 @@ impl State {
     /// the underlay below them is static and `resolve_frosts` tracks every
     /// step change.
     fn partly_drawn_underlay(&mut self, view_id: i64) {
-        if self
-            .retained
-            .get(&view_id)
-            .is_some_and(|retained| retained.direct.is_none())
-        {
+        if self.retained.get(&view_id).is_some_and(|retained| {
+            !matches!(
+                retained.direct,
+                Some(RetainedDirect {
+                    kind: RetainedDirectKind::Underlay { .. },
+                    ..
+                })
+            )
+        }) {
             self.remove_retained(view_id);
         }
         self.shown.remove(&view_id);
@@ -2199,13 +2286,19 @@ impl SceneComposer {
     pub fn add_underlay(&self, view_id: i64, dmabuf: &Dmabuf) -> bool {
         match self.gpu.import(dmabuf, Usage::Target, None) {
             Ok(image) => {
-                let mut state = lock(&self.state);
-                state.underlays.insert(view_id, image);
-                state.underlay_baked.remove(&view_id);
-                state.underlay_active_epoch.remove(&view_id);
-                state
-                    .underlay_overlay_epoch
-                    .retain(|_, (view, _)| *view != view_id);
+                let removed = {
+                    let mut state = lock(&self.state);
+                    state.underlays.insert(view_id, image);
+                    state.underlay_baked.remove(&view_id);
+                    state.underlay_active_epoch.remove(&view_id);
+                    state
+                        .underlay_overlay_epoch
+                        .retain(|_, (view, _)| *view != view_id);
+                    state.remove_retained(view_id)
+                };
+                if removed {
+                    self.reap_vulkan();
+                }
                 true
             }
             Err(error) => {
@@ -2218,13 +2311,19 @@ impl SceneComposer {
     /// Drops any imported hardware underlay buffer and baked state for `view_id`
     /// (called on output rebuild/teardown).
     pub fn clear_underlay(&self, view_id: i64) {
-        let mut state = lock(&self.state);
-        state.underlays.remove(&view_id);
-        state.underlay_baked.remove(&view_id);
-        state.underlay_active_epoch.remove(&view_id);
-        state
-            .underlay_overlay_epoch
-            .retain(|_, (view, _)| *view != view_id);
+        let removed = {
+            let mut state = lock(&self.state);
+            state.underlays.remove(&view_id);
+            state.underlay_baked.remove(&view_id);
+            state.underlay_active_epoch.remove(&view_id);
+            state
+                .underlay_overlay_epoch
+                .retain(|_, (view, _)| *view != view_id);
+            state.remove_retained(view_id)
+        };
+        if removed {
+            self.reap_vulkan();
+        }
     }
 
     /// True when `view_id`'s dedicated underlay buffer already holds `key` and
@@ -2432,6 +2531,14 @@ impl SceneComposer {
             return false;
         }
         if let Some(direct) = &retained.direct {
+            if let RetainedDirectKind::Underlay {
+                split_step,
+                underlay_key,
+            } = direct.kind
+                && !state.underlay_replay_valid(view_id, retained.size, split_step, underlay_key)
+            {
+                return false;
+            }
             plane_candidates::can_replay_direct(view_id, direct.serial, &direct.template)
         } else {
             !state.unaccounted.contains(&view_id)
@@ -2463,7 +2570,15 @@ impl SceneComposer {
             return "sc_untracked_tex";
         }
         if let Some(direct) = &retained.direct {
-            if plane_candidates::can_replay_direct(view_id, direct.serial, &direct.template) {
+            if let RetainedDirectKind::Underlay {
+                split_step,
+                underlay_key,
+            } = direct.kind
+                && !state.underlay_replay_valid(view_id, retained.size, split_step, underlay_key)
+            {
+                "sc_underlay_stale"
+            } else if plane_candidates::can_replay_direct(view_id, direct.serial, &direct.template)
+            {
                 "sc_ok"
             } else {
                 "sc_direct_stale"
@@ -2887,9 +3002,14 @@ impl SceneComposer {
                 .iter()
                 .map(|spec| spec.unseen_textures.len())
                 .sum();
-            state.retained_reject = Some(if staged.direct.is_some() {
-                "cap_direct"
-            } else if staged.scene_revision & ENGINE_COMPOSED != 0 {
+            state.retained_reject = Some(
+                if staged
+                    .direct
+                    .as_ref()
+                    .is_some_and(|d| !direct_eligible_for_retained(d))
+                {
+                    "cap_direct"
+                } else if staged.scene_revision & ENGINE_COMPOSED != 0 {
                 "cap_engine_composed"
             } else if staged.converted != 0 {
                 "cap_converted"
@@ -2994,37 +3114,62 @@ impl SceneComposer {
                 return None;
             }
             if let Some(direct) = &staged.direct {
-                let Some(cover_client_idx) = staged
-                    .tracked_clients
-                    .iter()
-                    .position(|spec| spec.draw_index == direct.cover)
-                else {
-                    step_reject = Some("cap_direct_untracked");
-                    return None;
-                };
-                let cover_layer_idx = match (direct.cover_layer, &retained.clients[cover_client_idx].kind) {
-                    (None, RetainedClientKind::Single { .. }) => None,
-                    (Some(raw_idx), RetainedClientKind::Layered { kept, .. })
-                        if kept.get(raw_idx) == Some(&true) =>
-                    {
-                        Some(kept[..raw_idx].iter().filter(|&&k| k).count())
-                    }
-                    _ => {
-                        step_reject = Some("cap_direct_untracked");
-                        return None;
-                    }
-                };
                 let serial = plane_candidates::serial(staged.view_id);
                 if serial == 0 {
                     step_reject = Some("cap_direct_untracked");
                     return None;
                 }
+                let kind = if let Some((split_step, underlay_key)) = direct.underlay {
+                    if !direct_eligible_for_retained(direct)
+                        || split_step == 0
+                        || split_step >= staged.steps.len()
+                        || direct.buffer.dmabuf.y_inverted()
+                        || (direct.buffer.dmabuf.width(), direct.buffer.dmabuf.height()) != size
+                        || state
+                            .underlays
+                            .get(&staged.view_id)
+                            .is_none_or(|img| img.size != size)
+                    {
+                        step_reject = Some("cap_underlay_missing");
+                        return None;
+                    }
+                    RetainedDirectKind::Underlay {
+                        split_step,
+                        underlay_key,
+                    }
+                } else {
+                    let Some(cover_client_idx) = staged
+                        .tracked_clients
+                        .iter()
+                        .position(|spec| spec.draw_index == direct.cover)
+                    else {
+                        step_reject = Some("cap_direct_untracked");
+                        return None;
+                    };
+                    let cover_layer_idx =
+                        match (direct.cover_layer, &retained.clients[cover_client_idx].kind) {
+                            (None, RetainedClientKind::Single { .. }) => None,
+                            (Some(raw_idx), RetainedClientKind::Layered { kept, .. })
+                                if kept.get(raw_idx) == Some(&true) =>
+                            {
+                                Some(kept[..raw_idx].iter().filter(|&&k| k).count())
+                            }
+                            _ => {
+                                step_reject = Some("cap_direct_untracked");
+                                return None;
+                            }
+                        };
+                    RetainedDirectKind::Strip {
+                        cover_client_idx,
+                        cover_layer_idx,
+                    }
+                };
                 let mut template = direct.clone();
                 template.buffer.guard = None;
                 template.kept = false;
+                template.underlay_baked = false;
                 retained.direct = Some(RetainedDirect {
-                    cover_client_idx,
-                    cover_layer_idx,
+                    kind,
                     serial,
                     template,
                 });
@@ -3152,6 +3297,18 @@ impl SceneComposer {
                     }
                 }
             }
+            if let Some(RetainedDirect {
+                kind: RetainedDirectKind::Underlay { split_step, .. },
+                ..
+            }) = &retained.direct
+                && retained
+                    .step_bindings
+                    .iter()
+                    .any(|binding| binding.step_idx() < *split_step)
+            {
+                step_reject = Some("cap_underlay_client");
+                return None;
+            }
             Some(())
         })();
         if populated.is_none() {
@@ -3226,6 +3383,14 @@ impl SceneComposer {
             }
             let is_direct = if let Some(direct) = &retained.direct {
                 if !plane_candidates::can_replay_direct(view_id, direct.serial, &direct.template) {
+                    return Ok(ReplayOutcome::Fallback);
+                }
+                if let RetainedDirectKind::Underlay {
+                    split_step,
+                    underlay_key,
+                } = direct.kind
+                    && !state.underlay_replay_valid(view_id, target.size, split_step, underlay_key)
+                {
                     return Ok(ReplayOutcome::Fallback);
                 }
                 if direct.template.transparent
@@ -3471,46 +3636,85 @@ impl SceneComposer {
                 {
                     fallback = true;
                     None
-                } else if let Some(cover_sampled) =
-                    resolved.get(ret_direct.cover_client_idx).and_then(|cover_entry| {
-                        match (&cover_entry.kind, ret_direct.cover_layer_idx) {
-                            (ResolvedReplayKind::Single { sampled, .. }, None) => Some(sampled),
-                            (ResolvedReplayKind::Layered { layers }, Some(layer_idx)) => {
-                                layers.get(layer_idx).map(|layer| &layer.sampled)
-                            }
-                            _ => None,
-                        }
-                    })
-                    && let crate::ExternalTextureSource::Dmabuf {
-                        dmabuf,
-                        buffer_guard: Some(guard),
-                        ..
-                    } = &cover_sampled.source
-                    && !dmabuf.y_inverted()
-                    && dmabuf.format() == ret_direct.template.buffer.dmabuf.format()
-                    && (dmabuf.width(), dmabuf.height())
-                        == (
-                            ret_direct.template.buffer.dmabuf.width(),
-                            ret_direct.template.buffer.dmabuf.height(),
-                        )
-                {
-                    let matrix = cover_sampled.source.color().and_then(|c| c.ycbcr);
-                    let ycbcr = ret_direct.template.buffer.ycbcr.map(|_| {
-                        plane_candidates::Ycbcr::of((dmabuf.width(), dmabuf.height()), matrix)
-                    });
-                    if ycbcr == ret_direct.template.buffer.ycbcr {
-                        let mut direct = ret_direct.template.clone();
-                        direct.buffer.dmabuf = dmabuf.clone();
-                        direct.buffer.guard = Some(guard.clone());
-                        direct.kept = false;
-                        Some(direct)
-                    } else {
-                        fallback = true;
-                        None
-                    }
                 } else {
-                    fallback = true;
-                    None
+                    match ret_direct.kind {
+                        RetainedDirectKind::Strip {
+                            cover_client_idx,
+                            cover_layer_idx,
+                        } => {
+                            if let Some(cover_sampled) =
+                                resolved.get(cover_client_idx).and_then(|cover_entry| {
+                                    match (&cover_entry.kind, cover_layer_idx) {
+                                        (ResolvedReplayKind::Single { sampled, .. }, None) => {
+                                            Some(sampled)
+                                        }
+                                        (ResolvedReplayKind::Layered { layers }, Some(layer_idx)) => {
+                                            layers.get(layer_idx).map(|layer| &layer.sampled)
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                                && let crate::ExternalTextureSource::Dmabuf {
+                                    dmabuf,
+                                    buffer_guard: Some(guard),
+                                    ..
+                                } = &cover_sampled.source
+                                && !dmabuf.y_inverted()
+                                && dmabuf.format() == ret_direct.template.buffer.dmabuf.format()
+                                && (dmabuf.width(), dmabuf.height())
+                                    == (
+                                        ret_direct.template.buffer.dmabuf.width(),
+                                        ret_direct.template.buffer.dmabuf.height(),
+                                    )
+                            {
+                                let matrix = cover_sampled.source.color().and_then(|c| c.ycbcr);
+                                let ycbcr = ret_direct.template.buffer.ycbcr.map(|_| {
+                                    plane_candidates::Ycbcr::of(
+                                        (dmabuf.width(), dmabuf.height()),
+                                        matrix,
+                                    )
+                                });
+                                if ycbcr == ret_direct.template.buffer.ycbcr {
+                                    let mut direct = ret_direct.template.clone();
+                                    direct.buffer.dmabuf = dmabuf.clone();
+                                    direct.buffer.guard = Some(guard.clone());
+                                    direct.kept = false;
+                                    Some(direct)
+                                } else {
+                                    fallback = true;
+                                    None
+                                }
+                            } else {
+                                fallback = true;
+                                None
+                            }
+                        }
+                        RetainedDirectKind::Underlay {
+                            split_step,
+                            underlay_key,
+                        } => {
+                            if state_ref.underlay_replay_valid(
+                                view_id,
+                                target_size,
+                                split_step,
+                                underlay_key,
+                            ) && let Some(dmabuf) = plane_candidates::underlay_dmabuf(view_id)
+                                && dmabuf == ret_direct.template.buffer.dmabuf
+                                && !dmabuf.y_inverted()
+                                && (dmabuf.width(), dmabuf.height()) == target_size
+                            {
+                                let mut direct = ret_direct.template.clone();
+                                direct.buffer.dmabuf = dmabuf;
+                                direct.buffer.guard = None;
+                                direct.kept = false;
+                                direct.underlay_baked = false;
+                                Some(direct)
+                            } else {
+                                fallback = true;
+                                None
+                            }
+                        }
+                    }
                 }
             } else {
                 None
@@ -3788,15 +3992,28 @@ impl SceneComposer {
                     }
                 }
                 if let Some(mut direct) = live_direct {
-                    direct.band_keys = plane_candidates::compute_direct_band_keys(
-                        &staged,
-                        direct.cover,
-                        direct.strip,
-                        direct.cover_over_material,
-                        direct.overlay_rects(),
-                        direct.transparent,
-                        target_size,
-                    );
+                    direct.band_keys = match direct.underlay {
+                        Some((split_step, _)) => [
+                            direct.overlay.and_then(|overlay| {
+                                plane_candidates::overlay_key_from_step(
+                                    &staged,
+                                    split_step,
+                                    overlay,
+                                    target_size,
+                                )
+                            }),
+                            None,
+                        ],
+                        None => plane_candidates::compute_direct_band_keys(
+                            &staged,
+                            direct.cover,
+                            direct.strip,
+                            direct.cover_over_material,
+                            direct.overlay_rects(),
+                            direct.transparent,
+                            target_size,
+                        ),
+                    };
                     direct.key =
                         plane_candidates::combine_band_keys(direct.overlay_rects(), direct.band_keys);
                     direct.kept = direct.overlay.is_some()
@@ -3885,13 +4102,28 @@ impl SceneComposer {
 
         if let Some(undrawn) = staged.direct.as_ref()
             && (undrawn.overlay.is_none() || undrawn.kept)
-            && undrawn.underlay.is_none()
+            && undrawn.underlay.is_none_or(|(_, key)| {
+                state
+                    .underlay_baked
+                    .get(&view_id)
+                    .is_some_and(|&(baked_key, baked_serial)| {
+                        baked_key == key && baked_serial <= state.completed
+                    })
+            })
         {
             let kept = undrawn.kept;
+            let is_underlay = undrawn.underlay.is_some();
             if let Some(retained) = state.retained.get_mut(&view_id) {
                 apply_replay_updates(&mut retained.clients, replay_scratch.updates.drain(..));
             }
-            state.partly_drawn(view_id);
+            if is_underlay {
+                state
+                    .underlay_overlay_epoch
+                    .retain(|_, (view, _)| *view != view_id);
+                state.partly_drawn_underlay(view_id);
+            } else {
+                state.partly_drawn(view_id);
+            }
             if !kept {
                 plane_candidates::overlay_lost(view_id);
             }
@@ -4248,6 +4480,7 @@ impl SceneComposer {
                         .is_some_and(|&(_, baked_serial)| baked_serial > state.completed);
                 if let Some(direct) = staged.direct.as_mut() {
                     direct.underlay_baked = fence_pending;
+                    direct.kept = false;
                 }
                 let epoch = match state.underlay_active_epoch.get(&view_id).copied() {
                     Some((prev_split, prev_key, epoch))
@@ -11302,6 +11535,274 @@ mod retained_scene_tests {
             .push(record::Shape::rect([0.0, 0.0, 100.0, 50.0], [1.0; 4], false));
         with_shapes.steps.push(Step::Shapes { first: 0, count: 1 });
         assert!(RetainedScene::is_eligible(&with_shapes));
+    }
+
+    fn dummy_direct_dmabuf(width: u32, height: u32) -> Dmabuf {
+        use smithay::backend::allocator::dmabuf::DmabufFlags;
+        let mut builder = Dmabuf::builder(
+            (width as i32, height as i32),
+            Fourcc::Xrgb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(builder.add_plane(fd, 0, width * 4));
+        builder.build().expect("dummy dmabuf")
+    }
+
+    fn dummy_direct(
+        size: (u32, u32),
+        overlay: Option<[i32; 4]>,
+        strip: Option<[i32; 4]>,
+        underlay: Option<(usize, u64)>,
+        transparent: bool,
+    ) -> plane_candidates::Direct {
+        plane_candidates::Direct {
+            buffer: plane_candidates::PlaneBuffer {
+                dmabuf: dummy_direct_dmabuf(size.0, size.1),
+                guard: None,
+                source: [0.0, 0.0, size.0 as f32, size.1 as f32],
+                target: [0, 0, size.0 as i32, size.1 as i32],
+                ycbcr: None,
+            },
+            overlay,
+            overlay_extra: None,
+            strip,
+            output_height: size.1,
+            transparent,
+            cover: 0,
+            cover_layer: None,
+            cover_over_material: false,
+            key: None,
+            band_keys: [None; plane_candidates::MAX_OVERLAY_BANDS],
+            kept: false,
+            underlay,
+            underlay_baked: false,
+            held: None,
+        }
+    }
+
+    #[test]
+    fn eligibility_distinguishes_direct_bypass_strip_and_underlay() {
+        let size = (400, 300);
+        let whole = [0, 0, 400, 300];
+        let strip_rect = [0, 260, 400, 300];
+
+        // Bare client direct scanout belongs to Track 3A direct bypass, not retained replay.
+        let mut bare = eligible_staged_scene();
+        bare.direct = Some(dummy_direct(size, None, None, None, false));
+        assert!(!RetainedScene::is_eligible(&bare));
+
+        // Client + static overlay direct scanout also belongs to direct bypass.
+        let mut client_overlay = eligible_staged_scene();
+        client_overlay.direct = Some(dummy_direct(size, Some(strip_rect), None, None, true));
+        assert!(!RetainedScene::is_eligible(&client_overlay));
+
+        // Inset backing strip + overlay is eligible for retained replay.
+        let mut strip = eligible_staged_scene();
+        strip.direct = Some(dummy_direct(
+            size,
+            Some(strip_rect),
+            Some(strip_rect),
+            None,
+            true,
+        ));
+        assert!(RetainedScene::is_eligible(&strip));
+
+        // Hardware static underlay + transparent single overlay is eligible for retained replay.
+        let mut underlay = eligible_staged_scene();
+        underlay.direct = Some(dummy_direct(
+            size,
+            Some(whole),
+            None,
+            Some((1, 0xCAFE_BABEu64)),
+            true,
+        ));
+        assert!(RetainedScene::is_eligible(&underlay));
+
+        // Malformed underlays (no overlay, opaque overlay, extra band, or strip hybrid) reject.
+        let mut ul_no_overlay = eligible_staged_scene();
+        ul_no_overlay.direct = Some(dummy_direct(size, None, None, Some((1, 0xCAFE)), true));
+        assert!(!RetainedScene::is_eligible(&ul_no_overlay));
+
+        let mut ul_opaque = eligible_staged_scene();
+        ul_opaque.direct = Some(dummy_direct(
+            size,
+            Some(whole),
+            None,
+            Some((1, 0xCAFE)),
+            false,
+        ));
+        assert!(!RetainedScene::is_eligible(&ul_opaque));
+
+        let mut ul_extra = eligible_staged_scene();
+        let mut extra_direct = dummy_direct(size, Some(whole), None, Some((1, 0xCAFE)), true);
+        extra_direct.overlay_extra = Some([0, 0, 64, 32]);
+        ul_extra.direct = Some(extra_direct);
+        assert!(!RetainedScene::is_eligible(&ul_extra));
+
+        let mut ul_strip_hybrid = eligible_staged_scene();
+        ul_strip_hybrid.direct = Some(dummy_direct(
+            size,
+            Some(whole),
+            Some(strip_rect),
+            Some((1, 0xCAFE)),
+            true,
+        ));
+        assert!(!RetainedScene::is_eligible(&ul_strip_hybrid));
+    }
+
+    #[test]
+    fn underlay_state_matches_enforces_size_baked_key_and_active_epoch() {
+        let size = (1920, 1080);
+        let split = 2;
+        let key = 0xDEAD_BEEF_1234_5678u64;
+
+        // Exact match passes.
+        assert!(underlay_state_matches(
+            Some(size),
+            Some((key, 10)),
+            Some((split, key, 1)),
+            size,
+            split,
+            key
+        ));
+
+        // Missing or resized underlay image fails.
+        assert!(!underlay_state_matches(
+            None,
+            Some((key, 10)),
+            Some((split, key, 1)),
+            size,
+            split,
+            key
+        ));
+        assert!(!underlay_state_matches(
+            Some((1280, 720)),
+            Some((key, 10)),
+            Some((split, key, 1)),
+            size,
+            split,
+            key
+        ));
+
+        // Missing or stale baked key fails.
+        assert!(!underlay_state_matches(
+            Some(size),
+            None,
+            Some((split, key, 1)),
+            size,
+            split,
+            key
+        ));
+        assert!(!underlay_state_matches(
+            Some(size),
+            Some((key ^ 1, 10)),
+            Some((split, key, 1)),
+            size,
+            split,
+            key
+        ));
+
+        // Missing active epoch, mismatched split_step, or mismatched epoch key fails.
+        assert!(!underlay_state_matches(
+            Some(size),
+            Some((key, 10)),
+            None,
+            size,
+            split,
+            key
+        ));
+        assert!(!underlay_state_matches(
+            Some(size),
+            Some((key, 10)),
+            Some((split + 1, key, 1)),
+            size,
+            split,
+            key
+        ));
+        assert!(!underlay_state_matches(
+            Some(size),
+            Some((key, 10)),
+            Some((split, key ^ 2, 1)),
+            size,
+            split,
+            key
+        ));
+    }
+
+    #[test]
+    fn partly_drawn_underlay_keeps_underlay_retained_while_partly_drawn_and_unaccount_drop_it() {
+        let lut = test_lut();
+        let size = (400, 300);
+        let whole = [0, 0, 400, 300];
+        let strip_rect = [0, 260, 400, 300];
+        let key = 0x55AA_55AAu64;
+
+        let make_underlay_retained = |view_id: i64| {
+            let mut r = populated_retained_scene(view_id, 55, &lut);
+            r.size = size;
+            r.direct = Some(RetainedDirect {
+                kind: RetainedDirectKind::Underlay {
+                    split_step: 1,
+                    underlay_key: key,
+                },
+                serial: 3,
+                template: dummy_direct(size, Some(whole), None, Some((1, key)), true),
+            });
+            r
+        };
+        let make_strip_retained = |view_id: i64| {
+            let mut r = populated_retained_scene(view_id, 56, &lut);
+            r.size = size;
+            r.direct = Some(RetainedDirect {
+                kind: RetainedDirectKind::Strip {
+                    cover_client_idx: 0,
+                    cover_layer_idx: None,
+                },
+                serial: 4,
+                template: dummy_direct(size, Some(strip_rect), Some(strip_rect), None, true),
+            });
+            r
+        };
+
+        let mut state = State::default();
+        state.underlay_active_epoch.insert(-1, (1, key, 7));
+        state.underlay_overlay_epoch.insert(10, (-1, 7));
+        state.set_retained(-1, Some(make_underlay_retained(-1)));
+
+        // `partly_drawn_underlay` retains the underlay scene and active epoch.
+        state.partly_drawn_underlay(-1);
+        assert!(state.retained.contains_key(&-1));
+        assert_eq!(state.underlay_active_epoch.get(&-1), Some(&(1, key, 7)));
+
+        // Non-underlay `partly_drawn` drops an underlay retained scene and clears its epoch.
+        state.partly_drawn(-1);
+        assert!(!state.retained.contains_key(&-1));
+        assert!(!state.underlay_active_epoch.contains_key(&-1));
+        assert!(state.underlay_overlay_epoch.is_empty());
+
+        // Conversely, `partly_drawn` keeps a Strip retained scene, whereas
+        // `partly_drawn_underlay` drops a Strip retained scene.
+        state.set_retained(-2, Some(make_strip_retained(-2)));
+        state.partly_drawn(-2);
+        assert!(state.retained.contains_key(&-2));
+        state.partly_drawn_underlay(-2);
+        assert!(!state.retained.contains_key(&-2));
+
+        // `unaccount` always drops an underlay retained scene and clears underlay epochs.
+        state.underlay_active_epoch.insert(-3, (1, key, 9));
+        state.underlay_overlay_epoch.insert(11, (-3, 9));
+        state.set_retained(-3, Some(make_underlay_retained(-3)));
+        state.unaccount(-3);
+        assert!(!state.retained.contains_key(&-3));
+        assert!(!state.underlay_active_epoch.contains_key(&-3));
+        assert!(state.underlay_overlay_epoch.is_empty());
+
+        // Without an imported underlay image in `state.underlays`, `underlay_replay_valid` is false.
+        state.underlay_baked.insert(-4, (key, 1));
+        state.underlay_active_epoch.insert(-4, (1, key, 1));
+        assert!(!state.underlay_replay_valid(-4, size, 1, key));
     }
 
     #[test]

@@ -9,6 +9,13 @@ use super::*;
 use denial_flutter_engine::scene::{Rect, SceneSource, SliceKey};
 use denial_stagecraft::plane_candidates::Direct;
 
+/// Whether a submitted frame retains `RetainedColorState` for Stagecraft
+/// zero-Flutter scene replay: composed frames, inset-strip direct frames, and
+/// static hardware underlay frames with an active overlay.
+fn direct_retains_color_state(direct: Option<&Direct>) -> bool {
+    direct.is_none_or(|d| d.overlay.is_some() && (d.strip.is_some() || d.underlay.is_some()))
+}
+
 /// Snapshot of global color-management state captured when a Stagecraft scene
 /// is retained. Any change invalidates the retained scene so Flutter re-stages
 /// with updated transforms or LUTs.
@@ -584,7 +591,7 @@ impl FlutterGlHandler {
         );
         let result = match outcome {
             Ok(SubmitOutcome::Unchanged) => {
-                if direct.as_ref().is_none_or(|d| d.strip.is_some()) {
+                if direct_retains_color_state(direct.as_ref()) {
                     lock(&self.retained_color_states).insert(view_id, color_state);
                 } else {
                     lock(&self.retained_color_states).remove(&view_id);
@@ -592,7 +599,7 @@ impl FlutterGlHandler {
                 Ok(ComposerSubmit::Unchanged)
             }
             Ok(SubmitOutcome::Submitted(submitted)) => {
-                if direct.as_ref().is_none_or(|d| d.strip.is_some()) {
+                if direct_retains_color_state(direct.as_ref()) {
                     lock(&self.retained_color_states).insert(view_id, color_state);
                 } else {
                     lock(&self.retained_color_states).remove(&view_id);
@@ -1356,4 +1363,87 @@ fn deep_source(source: &ExternalTextureSource) -> bool {
             | Fourcc::Gr88
             | Fourcc::Rg88
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use denial_stagecraft::plane_candidates::{Cover, PlaneBuffer};
+    use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
+    use smithay::backend::allocator::{Fourcc, Modifier};
+
+    fn make_direct(
+        overlay: Option<[i32; 4]>,
+        strip: Option<[i32; 4]>,
+        underlay: Option<(usize, u64)>,
+    ) -> Direct {
+        let mut builder = Dmabuf::builder(
+            (256, 256),
+            Fourcc::Xrgb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(builder.add_plane(fd, 0, 256 * 4));
+        let cover = Cover::Buffer {
+            buffer: PlaneBuffer {
+                dmabuf: builder.build().unwrap(),
+                guard: None,
+                source: [0.0, 0.0, 256.0, 256.0],
+                target: [0, 0, 256, 256],
+                ycbcr: None,
+            },
+            above: 1,
+            overlay: Some([0, 0, 256, 256]),
+            overlay_extra: None,
+            strip: None,
+            cover_layer: None,
+            cover_over_material: false,
+            underlay: Some((1, 0x1)),
+            glass: 0,
+            reads: [0; 4],
+            cursor: false,
+            held: false,
+        };
+        let mut direct = cover
+            .direct((256, 256), true, true)
+            .expect("base direct template");
+        direct.overlay = overlay;
+        direct.strip = strip;
+        direct.underlay = underlay;
+        direct.transparent = overlay.is_some();
+        direct
+    }
+
+    #[test]
+    fn direct_retains_color_state_for_composed_strip_and_underlay_only() {
+        let whole = [0, 0, 256, 256];
+        let strip = [0, 224, 256, 256];
+
+        assert!(direct_retains_color_state(None));
+        assert!(direct_retains_color_state(Some(&make_direct(
+            Some(strip),
+            Some(strip),
+            None
+        ))));
+        assert!(direct_retains_color_state(Some(&make_direct(
+            Some(whole),
+            None,
+            Some((1, 0x1234))
+        ))));
+
+        assert!(!direct_retains_color_state(Some(&make_direct(
+            None, None, None
+        ))));
+        assert!(!direct_retains_color_state(Some(&make_direct(
+            Some(strip),
+            None,
+            None
+        ))));
+        assert!(!direct_retains_color_state(Some(&make_direct(
+            None,
+            None,
+            Some((1, 0x1234))
+        ))));
+    }
 }

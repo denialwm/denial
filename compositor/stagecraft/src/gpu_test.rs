@@ -10115,3 +10115,433 @@ fn specialized_glass_bevel_and_rim_paths_match_general_within_one_lsb() {
         );
     }
 }
+
+/// End-to-end Vulkan test of hardware underlay retained scene capture, replay,
+/// partial-damage overlay swapchain rotation, zero-Vulkan `kept` fast path,
+/// and fallback invalidation when underlay state or plane eligibility changes.
+#[test]
+#[ignore = "needs a GPU"]
+fn hardware_underlay_retained_replay_bakes_replays_and_invalidates() {
+    use crate::plane_candidates::{self, Cover, Observed, PlaneBuffer};
+    use crate::{
+        Backing, Client, Decline, ExternalTextureSource, FrameDamage, Placement, ReplayOutcome,
+        Resolve, SampledClient, SceneComposer, ShmTextureFrame, Staged, SubmitOutcome,
+        TrackedClientKind, TrackedClientSpec,
+    };
+
+    let view_id = 0x554E_4447_5055_i64;
+    let client_tex_id = 777_i64;
+    let whole = [0, 0, W as i32, H as i32];
+    let size = (W, H);
+    let device = DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()));
+    let composer =
+        SceneComposer::new(device, &[Modifier::Linear], &[]).expect("Stagecraft composer");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(node()))).unwrap();
+
+    let target1 = allocate(&gbm);
+    let target2 = allocate(&gbm);
+    let overlay1 = allocate(&gbm);
+    let overlay2 = allocate(&gbm);
+    let underlay_buf = allocate(&gbm);
+
+    composer.add_target(1, &target1.export().unwrap());
+    composer.add_target(2, &target2.export().unwrap());
+    assert!(composer.add_overlay(1, &overlay1.export().unwrap()));
+    assert!(composer.add_overlay(2, &overlay2.export().unwrap()));
+    let underlay_dmabuf = underlay_buf.export().unwrap();
+    assert!(composer.add_underlay(view_id, &underlay_dmabuf));
+
+    plane_candidates::transparent(view_id, true);
+    plane_candidates::allow_overlay(view_id, true);
+    plane_candidates::set_max_overlay_planes(view_id, 1);
+    plane_candidates::set_underlay(view_id, Some(underlay_dmabuf.clone()));
+
+    let read_px = |buf: &GbmBuffer, x: u32, y_top_down: u32| -> [u8; 4] {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let at = y_top_down as usize * stride + x as usize * 4;
+            mapping.buffer()[at..at + 4].try_into().unwrap()
+        })
+        .expect("map buffer")
+    };
+
+    let make_shm_frame = |rgba: [u8; 4], generation: u64| -> ShmTextureFrame {
+        let mut pixels = Vec::with_capacity((64 * 64 * 4) as usize);
+        for _ in 0..(64 * 64) {
+            pixels.extend_from_slice(&rgba);
+        }
+        ShmTextureFrame::new_owned(64, 64, generation, pixels).expect("shm frame")
+    };
+
+    let make_sampled = |frame: &ShmTextureFrame, generation: u64| -> SampledClient {
+        SampledClient {
+            texture_id: client_tex_id,
+            generation,
+            source: ExternalTextureSource::Shm(frame.clone()),
+        }
+    };
+
+    // Coordinate setup matching Stagecraft's bottom-up target convention:
+    // scene y=0 at top maps to target y=H; client sits at [32..96, 24..88].
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let ndc_from_target = record::ndc_from_target(W, H);
+    let ndc_from_scene = ndc_from_target.then(&output_from_scene);
+    let [direct_ndc0, direct_ndc1, _] = record::rows(&ndc_from_scene);
+    let direct_ndc = [direct_ndc0, direct_ndc1];
+
+    let client_bounds = Rect {
+        left: 32.0,
+        top: 24.0,
+        right: 96.0,
+        bottom: 88.0,
+    };
+    let client_placement = Placement::new(client_bounds, (64, 64), None).expect("placement");
+    let client_local = EntryLocal {
+        scene_from_local: Matrix3::IDENTITY,
+        opacity: 1.0,
+        clips: 0..0,
+        sampling: Sampling::Nearest,
+        freeze: false,
+    };
+    let client_draw = record::texture(
+        &client_local,
+        ClipSpan::default(),
+        &ndc_from_scene,
+        &client_placement,
+        (64, 64),
+    )
+    .expect("client draw");
+    let client_target_bounds = client_draw.bounds(size);
+
+    let wallpaper_color = [0.2f32, 0.4, 0.8, 1.0];
+    let wallpaper_shape = record::Shape::rect([0.0, 0.0, W as f32, H as f32], wallpaper_color, false);
+
+    // Frame 1: red client over blue wallpaper.
+    let frame1 = make_shm_frame([240, 20, 30, 255], 1);
+    let img1 = {
+        let mut state = crate::lock(&composer.state);
+        let mut uploads = Vec::new();
+        composer
+            .shm_image(&mut state.uploads, 1, &mut uploads, client_tex_id, &frame1)
+            .expect("shm image")
+    };
+    let mut staged = Staged::default();
+    staged.view_id = view_id;
+    staged.scene_revision = 1;
+    staged.output_from_scene = output_from_scene;
+    staged.direct_ndc = direct_ndc;
+    staged.shapes.push(wallpaper_shape);
+    staged.draws.push(client_draw);
+    let client1 = Client::Image {
+        look: None,
+        placement: client_placement,
+        sampled: make_sampled(&frame1, 1),
+        unseen: Vec::new(),
+    };
+    let content1 = client1.content();
+    staged.steps.push(Step::Shapes { first: 0, count: 1 });
+    staged.steps.push(Step::Draws(Batch {
+        image: Arc::clone(&img1),
+        look: Arc::clone(&composer.no_look),
+        nearest: true,
+        first: 0,
+        count: 1,
+        content: content1,
+        damage_tracked: true,
+        layers: None,
+    }));
+    staged.uploads.push(Upload {
+        image: Arc::clone(&img1),
+        frame: frame1.clone(),
+        fresh: true,
+    });
+    staged.shown_textures.push(client_tex_id);
+    let sampled1 = make_sampled(&frame1, 1);
+    let backing1 = Backing::of(&sampled1.source);
+    staged.clients.push(sampled1);
+    staged.tracked_clients.push(TrackedClientSpec {
+        scene_texture_id: client_tex_id,
+        bounds: client_bounds,
+        target_bounds: client_target_bounds,
+        draw_index: 0,
+        size: (64, 64),
+        placement: client_placement,
+        grade: record::ClientGrade::None,
+        look: None,
+        unseen_textures: Vec::new(),
+        kind: TrackedClientKind::Single {
+            sampled_texture_id: client_tex_id,
+            image_ptr: Arc::as_ptr(&img1) as usize,
+            opaque: false,
+            ycbcr: false,
+            generation: 1,
+            backing: backing1,
+        },
+    });
+
+    // Establish an accepted, settled underlay arrangement in `plane_candidates`.
+    let underlay_key = 0x0047_5055_0001u64;
+    let underlay_plane = PlaneBuffer {
+        dmabuf: underlay_dmabuf.clone(),
+        guard: None,
+        source: [0.0, 0.0, W as f32, H as f32],
+        target: whole,
+        ycbcr: None,
+    };
+    let observed = Observed {
+        cover: Cover::Buffer {
+            buffer: underlay_plane,
+            above: 1,
+            overlay: Some(whole),
+            overlay_extra: None,
+            strip: None,
+            cover_layer: None,
+            cover_over_material: false,
+            underlay: Some((1, underlay_key)),
+            glass: 0,
+            reads: [0; 4],
+            cursor: false,
+            held: false,
+        },
+        videos: Vec::new(),
+    };
+    let ov_key1 = plane_candidates::overlay_key_from_step(&staged, 1, whole, size);
+    let direct1 =
+        plane_candidates::publish_settled_underlay_for_test(view_id, observed, ov_key1, size)
+            .expect("settled accepted underlay returns Direct");
+    assert_eq!(direct1.underlay, Some((1, underlay_key)));
+    staged.direct = Some(direct1);
+
+    let whole_scene = [denial_flutter_engine::sys::FlutterRect {
+        left: 0.0,
+        top: 0.0,
+        right: f64::from(W),
+        bottom: f64::from(H),
+    }];
+    let SubmitOutcome::Submitted(sub1) = composer
+        .submit_or_skip(
+            &mut staged,
+            1,
+            FrameDamage {
+                frame: &whole_scene,
+                buffer: &whole_scene,
+            },
+            true,
+            |_| Ok(None),
+        )
+        .expect("frame 1 underlay submit")
+    else {
+        panic!("must_present submit must return Submitted");
+    };
+    assert!(
+        staged.direct.as_ref().is_some_and(|d| d.underlay_baked),
+        "first underlay frame must report underlay_baked=true"
+    );
+    if let Some(done) = sub1.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "frame 1 did not complete");
+    }
+    composer.reap_vulkan();
+
+    // Verify Frame 1 baked the wallpaper into `underlay_buf` and drew red client into `overlay1`.
+    let wp_px = read_px(&underlay_buf, 8, 8);
+    assert!(wp_px[0].abs_diff(51) <= 2 && wp_px[1].abs_diff(102) <= 2 && wp_px[2].abs_diff(204) <= 2);
+    assert_eq!(read_px(&overlay1, 8, 8), [0, 0, 0, 0]);
+    assert_eq!(read_px(&overlay1, 64, 56), [240, 20, 30, 255]);
+
+    // Retained underlay scene must now be active and replayable.
+    assert_eq!(
+        composer.retained_debug_status(view_id, &[client_tex_id]),
+        "sc_ok"
+    );
+    assert!(composer.has_retained_for_textures(view_id, &[client_tex_id]));
+
+    struct TestResolver {
+        client_tex_id: i64,
+        placement: Placement,
+        frame: ShmTextureFrame,
+        generation: u64,
+    }
+    impl Resolve for TestResolver {
+        fn client(&mut self, texture_id: i64, _bounds: Rect) -> Result<Client, Decline> {
+            assert_eq!(texture_id, self.client_tex_id);
+            Ok(Client::Image {
+                look: None,
+                placement: self.placement,
+                sampled: SampledClient {
+                    texture_id: self.client_tex_id,
+                    generation: self.generation,
+                    source: ExternalTextureSource::Shm(self.frame.clone()),
+                },
+                unseen: Vec::new(),
+            })
+        }
+        fn copy(&mut self, _sampled: &SampledClient) -> Result<Option<Arc<Image>>, Decline> {
+            Err("no GLES copy in replay")
+        }
+    }
+
+    // Frame 2: zero-Flutter replay on `fb 2` with a green client.
+    let mut resolver = TestResolver {
+        client_tex_id,
+        placement: client_placement,
+        frame: make_shm_frame([20, 230, 40, 255], 2),
+        generation: 2,
+    };
+    let ReplayOutcome::Submitted {
+        submitted: sub2,
+        direct: direct2,
+        frame_damage: fd2,
+        ..
+    } = composer
+        .replay_retained(view_id, 2, &whole_scene, true, &mut resolver, |w, _| w)
+        .expect("frame 2 replay")
+    else {
+        panic!("expected Submitted on frame 2 replay");
+    };
+    let direct2 = direct2.expect("replayed underlay returns Direct");
+    assert_eq!(direct2.underlay, Some((1, underlay_key)));
+    assert!(!direct2.kept);
+    assert!(!direct2.underlay_baked);
+    assert!(!fd2.is_empty());
+    if let Some(done) = sub2.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "frame 2 did not complete");
+    }
+    composer.reap_vulkan();
+    assert_eq!(read_px(&underlay_buf, 8, 8), wp_px);
+    assert_eq!(read_px(&overlay2, 8, 8), [0, 0, 0, 0]);
+    assert_eq!(read_px(&overlay2, 64, 56), [20, 230, 40, 255]);
+
+    // Frame 3: partial-damage replay back onto `fb 1` (already initialized for this epoch) with blue client.
+    resolver.frame = make_shm_frame([30, 50, 245, 255], 3);
+    resolver.generation = 3;
+    let ReplayOutcome::Submitted {
+        submitted: sub3,
+        direct: direct3,
+        ..
+    } = composer
+        .replay_retained(view_id, 1, &fd2, true, &mut resolver, |w, _| w)
+        .expect("frame 3 partial-damage replay")
+    else {
+        panic!("expected Submitted on frame 3 replay");
+    };
+    let direct3 = direct3.expect("frame 3 direct");
+    assert_eq!(direct3.underlay, Some((1, underlay_key)));
+    assert!(!direct3.kept);
+    assert!(!direct3.underlay_baked);
+    if let Some(done) = sub3.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "frame 3 did not complete");
+    }
+    composer.reap_vulkan();
+    assert_eq!(read_px(&overlay1, 8, 8), [0, 0, 0, 0]);
+    assert_eq!(read_px(&overlay1, 64, 56), [30, 50, 245, 255]);
+
+    // Frame 4: identical client content hits the zero-Vulkan `kept` underlay fast path.
+    let ReplayOutcome::Submitted {
+        submitted: sub4,
+        direct: direct4,
+        ..
+    } = composer
+        .replay_retained(view_id, 2, &[], true, &mut resolver, |w, _| w)
+        .expect("frame 4 kept replay")
+    else {
+        panic!("expected Submitted on frame 4 kept replay");
+    };
+    assert!(
+        sub4.completion.is_none(),
+        "kept underlay replay must skip Vulkan submission"
+    );
+    let direct4 = direct4.expect("frame 4 direct");
+    assert_eq!(direct4.underlay, Some((1, underlay_key)));
+    assert!(direct4.kept);
+
+    // Frame 5: updating client after `kept` cleanly redraws `overlay1` (yellow).
+    resolver.frame = make_shm_frame([240, 220, 20, 255], 4);
+    resolver.generation = 4;
+    let ReplayOutcome::Submitted {
+        submitted: sub5,
+        direct: direct5,
+        ..
+    } = composer
+        .replay_retained(view_id, 1, &[], true, &mut resolver, |w, _| w)
+        .expect("frame 5 post-kept replay")
+    else {
+        panic!("expected Submitted on frame 5 replay");
+    };
+    assert!(!direct5.expect("frame 5 direct").kept);
+    if let Some(done) = sub5.completion {
+        assert!(wait_fd(done.as_fd(), 5000), "frame 5 did not complete");
+    }
+    composer.reap_vulkan();
+    assert_eq!(read_px(&overlay1, 8, 8), [0, 0, 0, 0]);
+    assert_eq!(read_px(&overlay1, 64, 56), [240, 220, 20, 255]);
+
+    // Invalidation 1: mismatched `underlay_baked` key forces fallback.
+    let saved_baked = {
+        let mut state = crate::lock(&composer.state);
+        state.underlay_baked.insert(view_id, (underlay_key ^ 1, 99))
+    };
+    assert!(!composer.has_retained_for_textures(view_id, &[client_tex_id]));
+    assert_eq!(
+        composer.retained_debug_status(view_id, &[client_tex_id]),
+        "sc_underlay_stale"
+    );
+    assert!(matches!(
+        composer.replay_retained(view_id, 2, &[], true, &mut resolver, |w, _| w),
+        Ok(ReplayOutcome::Fallback)
+    ));
+    if let Some(baked) = saved_baked {
+        crate::lock(&composer.state)
+            .underlay_baked
+            .insert(view_id, baked);
+    }
+    assert!(composer.has_retained_for_textures(view_id, &[client_tex_id]));
+
+    // Invalidation 2: mismatched `underlay_active_epoch` split_step forces fallback.
+    let saved_epoch = {
+        let mut state = crate::lock(&composer.state);
+        state.underlay_active_epoch.insert(view_id, (2, underlay_key, 1))
+    };
+    assert!(!composer.has_retained_for_textures(view_id, &[client_tex_id]));
+    assert_eq!(
+        composer.retained_debug_status(view_id, &[client_tex_id]),
+        "sc_underlay_stale"
+    );
+    if let Some(epoch) = saved_epoch {
+        crate::lock(&composer.state)
+            .underlay_active_epoch
+            .insert(view_id, epoch);
+    }
+    assert!(composer.has_retained_for_textures(view_id, &[client_tex_id]));
+
+    // Invalidation 3: disabling overlay planes forces fallback (`sc_direct_stale`).
+    plane_candidates::allow_overlay(view_id, false);
+    assert!(!composer.has_retained_for_textures(view_id, &[client_tex_id]));
+    assert_eq!(
+        composer.retained_debug_status(view_id, &[client_tex_id]),
+        "sc_direct_stale"
+    );
+    assert!(matches!(
+        composer.replay_retained(view_id, 2, &[], true, &mut resolver, |w, _| w),
+        Ok(ReplayOutcome::Fallback)
+    ));
+    plane_candidates::allow_overlay(view_id, true);
+    assert!(composer.has_retained_for_textures(view_id, &[client_tex_id]));
+
+    // Invalidation 4: clearing underlay in `plane_candidates` forces fallback.
+    plane_candidates::clear_underlay(view_id);
+    assert!(!composer.has_retained_for_textures(view_id, &[client_tex_id]));
+    assert!(matches!(
+        composer.replay_retained(view_id, 2, &[], true, &mut resolver, |w, _| w),
+        Ok(ReplayOutcome::Fallback)
+    ));
+    plane_candidates::set_underlay(view_id, Some(underlay_dmabuf));
+    assert!(composer.has_retained_for_textures(view_id, &[client_tex_id]));
+
+    // Invalidation 5: `clear_underlay` on composer drops retained scene and underlay state.
+    composer.clear_underlay(view_id);
+    assert!(!composer.has_retained_for_textures(view_id, &[client_tex_id]));
+    assert!(matches!(
+        composer.replay_retained(view_id, 2, &[], true, &mut resolver, |w, _| w),
+        Ok(ReplayOutcome::Fallback)
+    ));
+}
