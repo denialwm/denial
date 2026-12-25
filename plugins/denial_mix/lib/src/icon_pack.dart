@@ -214,9 +214,9 @@ List<String> _names(DesktopApp app) {
     windowClass,
     name.replaceAll(' ', '-'),
     name.replaceAll(' ', ''),
-    ?_standard[name],
+    ...?_usual[name],
     last,
-    ?_standard[last],
+    ...?_usual[last],
   };
   return [
     for (final name in names)
@@ -224,28 +224,31 @@ List<String> _names(DesktopApp app) {
   ];
 }
 
-/// The standard icon names of what most systems have an application for.
-const _standard = {
-  'browser': 'web-browser',
-  'calculator': 'accessories-calculator',
-  'calendar': 'office-calendar',
-  'calls': 'phone',
-  'camera': 'camera-photo',
-  'clock': 'preferences-system-time',
-  'contacts': 'x-office-address-book',
-  'email': 'internet-mail',
-  'files': 'system-file-manager',
-  'gallery': 'multimedia-photo-viewer',
-  'mail': 'internet-mail',
-  'messages': 'internet-chat',
-  'music': 'multimedia-audio-player',
-  'notes': 'accessories-text-editor',
-  'packages': 'system-software-install',
-  'phone': 'call-start',
-  'photos': 'multimedia-photo-viewer',
-  'sensors': 'utilities-system-monitor',
-  'settings': 'preferences-system',
-  'store': 'system-software-install',
-  'terminal': 'utilities-terminal',
-  'vector5': 'web-browser',
+/// The names icon themes usually have for what most systems have an application
+/// for, in lower case.
+const _usual = {
+  'browser': ['web-browser'],
+  'calculator': ['accessories-calculator'],
+  'calendar': ['office-calendar'],
+  'calls': _phone,
+  'camera': ['accessories-camera', 'org.gnome.snapshot'],
+  'clock': ['preferences-system-time'],
+  'contacts': ['x-office-address-book'],
+  'email': ['internet-mail'],
+  'files': ['system-file-manager'],
+  'gallery': ['multimedia-photo-viewer'],
+  'mail': ['internet-mail'],
+  'messages': ['internet-chat'],
+  'music': ['multimedia-audio-player'],
+  'notes': ['accessories-text-editor'],
+  'packages': ['system-software-install'],
+  'phone': _phone,
+  'photos': ['multimedia-photo-viewer'],
+  'sensors': ['utilities-system-monitor'],
+  'settings': ['preferences-system'],
+  'store': ['system-software-install'],
+  'terminal': ['utilities-terminal'],
+  'vector5': ['web-browser'],
 };
+
+const _phone = ['org.gnome.calls', 'plasma-mobile-phone'];
