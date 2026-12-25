@@ -108,7 +108,10 @@ class _DesktopWindowCloseAnimationState
             ),
             builder: (context, child) {
               final progress = _controller.value;
-              final transform = _windowTransform(widget.effect, progress);
+              final transform = desktopWindowCloseTransform(
+                widget.effect,
+                progress,
+              );
               return CustomPaint(
                 key: ValueKey<String>(
                   'desktop-window-close-${widget.effect.name}',
@@ -131,18 +134,13 @@ class _DesktopWindowCloseAnimationState
                         cornerRadiusScale: theme.cornerRadiusScale,
                       )
                     : null,
-                // The shadow and surface fade individually. An opacity group
-                // here would allocate a new offscreen layer for every frame of
-                // the shrinking, rotating window.
+                // The shadow and surface fade individually without an offscreen
+                // opacity group, and scaling stays strictly axis-aligned (no
+                // rotation) so the closing window's clipped shadow bands stay
+                // on Stagecraft's direct-draw fast path.
                 child: DesktopPresentationOpacity(
                   opacity: transform.opacity,
-                  child: Transform.rotate(
-                    angle: transform.rotation,
-                    child: Transform.scale(
-                      scale: transform.scale,
-                      child: child,
-                    ),
-                  ),
+                  child: Transform.scale(scale: transform.scale, child: child),
                 ),
               );
             },
@@ -162,7 +160,10 @@ Duration _durationFor(DesktopWindowCloseEffect effect) {
   };
 }
 
-({double opacity, double rotation, double scale}) _windowTransform(
+/// Resolves the axis-aligned opacity and scale for a closing window at
+/// [progress] in `[0.0, 1.0]`.
+@visibleForTesting
+({double opacity, double scale}) desktopWindowCloseTransform(
   DesktopWindowCloseEffect effect,
   double progress,
 ) {
@@ -171,23 +172,18 @@ Duration _durationFor(DesktopWindowCloseEffect effect) {
       final vanish = interval(progress, 0.10, 0.38);
       final eased = Motion.md3EmphasizedAccelerate.transform(vanish);
       final punch = math.sin(interval(progress, 0.0, 0.13) * math.pi) * 0.025;
-      return (
-        opacity: 1.0 - eased,
-        rotation: -0.012 * eased,
-        scale: 1.0 + punch - 0.18 * eased,
-      );
+      return (opacity: 1.0 - eased, scale: 1.0 + punch - 0.18 * eased);
     case DesktopWindowCloseEffect.implode:
       final eased = Curves.easeInBack.transform(progress);
       return (
         opacity: 1.0 - interval(progress, 0.56, 1.0),
-        rotation: 0.035 * eased,
         scale: math.max(0.02, 1.0 - 0.98 * eased),
       );
     case DesktopWindowCloseEffect.fade:
       final eased = Motion.md3EmphasizedAccelerate.transform(progress);
-      return (opacity: 1.0 - eased, rotation: 0.0, scale: 1.0 - 0.045 * eased);
+      return (opacity: 1.0 - eased, scale: 1.0 - 0.045 * eased);
     case DesktopWindowCloseEffect.none:
-      return (opacity: 0.0, rotation: 0.0, scale: 1.0);
+      return (opacity: 0.0, scale: 1.0);
   }
 }
 
