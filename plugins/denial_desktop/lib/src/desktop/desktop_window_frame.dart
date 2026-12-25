@@ -243,13 +243,14 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
         clipBehavior: Clip.none,
         children: [
           if (drawsServerFrame)
-            DesktopVisibilityFade(
-              child: IgnorePointer(
+            Builder(
+              builder: (context) => IgnorePointer(
                 child: CustomPaint(
                   painter: DesktopWindowShadowPainter(
                     windowId: closing.window.objectId,
                     radius: radius,
                     shadowColor: context.shellColors.shadow,
+                    opacity: DesktopPresentationOpacity.of(context),
                   ),
                 ),
               ),
@@ -269,15 +270,18 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
               child: content,
             ),
           if (!border.plane && border.width > 0.0)
-            IgnorePointer(
-              child: CustomPaint(
-                painter: DesktopWindowBorderPainter(
-                  windowId: closing.window.objectId,
-                  devicePixelRatio: devicePixelRatio,
-                  radius: radius,
-                  width: border.width,
-                  frameColor: context.shellColors.windowFrameSurface,
-                  borderColor: border.color,
+            Builder(
+              builder: (context) => IgnorePointer(
+                child: CustomPaint(
+                  painter: DesktopWindowBorderPainter(
+                    windowId: closing.window.objectId,
+                    devicePixelRatio: devicePixelRatio,
+                    radius: radius,
+                    width: border.width,
+                    frameColor: context.shellColors.windowFrameSurface,
+                    borderColor: border.color,
+                    opacity: DesktopPresentationOpacity.of(context),
+                  ),
                 ),
               ),
             ),

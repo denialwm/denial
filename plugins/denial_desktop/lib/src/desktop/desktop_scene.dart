@@ -1310,6 +1310,7 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                   key: ValueKey<String>('desktop-closing-window-${closing.id}'),
                   rect: closing.frame,
                   child: DesktopVisibilityTransition(
+                    separateSurfaceOpacity: true,
                     child: DesktopClosingWindowFrame(
                       closing: closing,
                       onCompleted: () => _completeCloseAnimation(closing.id),

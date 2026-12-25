@@ -108,41 +108,101 @@ class DesktopWindowFrameLayers extends StatelessWidget {
       fit: StackFit.expand,
       clipBehavior: Clip.none,
       children: [
-        DesktopVisibilityFade(
-          child: DesktopWindowRepaintBoundary(
-            outset: DesktopWindowShadowPainter.shadowOutset,
-            child: IgnorePointer(
-              child: CustomPaint(
-                painter: DesktopWindowShadowPainter(
-                  windowId: windowId,
-                  radius: radius,
-                  shadowColor: context.shellColors.shadow,
-                  frameMargins: frameMargins,
-                  devicePixelRatio: devicePixelRatio,
-                ),
-                isComplex: true,
-                willChange: false,
-              ),
-            ),
+        DesktopWindowRepaintBoundary(
+          outset: DesktopWindowShadowPainter.shadowOutset,
+          child: _DesktopWindowShadowLayer(
+            windowId: windowId,
+            radius: radius,
+            frameMargins: frameMargins,
+            devicePixelRatio: devicePixelRatio,
           ),
         ),
         child,
         if (borderWidth > 0.0)
-          DesktopVisibilityFade(
-            child: IgnorePointer(
-              child: CustomPaint(
-                painter: DesktopWindowBorderPainter(
-                  windowId: windowId,
-                  devicePixelRatio: devicePixelRatio,
-                  radius: radius,
-                  width: borderWidth,
-                  frameColor: frameColor,
-                  borderColor: borderColor,
-                ),
-              ),
-            ),
+          _DesktopWindowBorderLayer(
+            windowId: windowId,
+            devicePixelRatio: devicePixelRatio,
+            radius: radius,
+            width: borderWidth,
+            frameColor: frameColor,
+            borderColor: borderColor,
           ),
       ],
+    );
+  }
+}
+
+/// Applies [DesktopPresentationOpacity] directly to [DesktopWindowShadowPainter]
+/// color alpha so fading a multi-band shadow never pushes an overlapping
+/// `saveLayer`.
+class _DesktopWindowShadowLayer extends StatelessWidget {
+  const _DesktopWindowShadowLayer({
+    required this.windowId,
+    required this.radius,
+    required this.frameMargins,
+    required this.devicePixelRatio,
+  });
+
+  final int windowId;
+  final double radius;
+  final EdgeInsets frameMargins;
+  final double devicePixelRatio;
+
+  @override
+  Widget build(BuildContext context) {
+    final opacity = DesktopPresentationOpacity.of(context);
+    return IgnorePointer(
+      child: CustomPaint(
+        painter: DesktopWindowShadowPainter(
+          windowId: windowId,
+          radius: radius,
+          shadowColor: context.shellColors.shadow,
+          opacity: opacity,
+          frameMargins: frameMargins,
+          devicePixelRatio: devicePixelRatio,
+        ),
+        isComplex: true,
+        willChange: false,
+      ),
+    );
+  }
+}
+
+/// Applies [DesktopPresentationOpacity] directly to [DesktopWindowBorderPainter]
+/// color alpha instead of wrapping its edge and corner strips in an [Opacity]
+/// layer.
+class _DesktopWindowBorderLayer extends StatelessWidget {
+  const _DesktopWindowBorderLayer({
+    required this.windowId,
+    required this.devicePixelRatio,
+    required this.radius,
+    required this.width,
+    required this.frameColor,
+    required this.borderColor,
+  });
+
+  final int windowId;
+  final double devicePixelRatio;
+  final double radius;
+  final double width;
+  final Color frameColor;
+  final Color borderColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final opacity = DesktopPresentationOpacity.of(context);
+    return IgnorePointer(
+      child: CustomPaint(
+        painter: DesktopWindowBorderPainter(
+          windowId: windowId,
+          devicePixelRatio: devicePixelRatio,
+          radius: radius,
+          width: width,
+          frameColor: frameColor,
+          borderColor: borderColor,
+          opacity: opacity,
+        ),
+      ),
     );
   }
 }
@@ -240,6 +300,7 @@ class DesktopWindowShadowPainter extends CustomPainter {
     this.windowId = 0,
     required this.radius,
     required this.shadowColor,
+    this.opacity = 1.0,
     this.frameMargins = EdgeInsets.zero,
     this.devicePixelRatio,
   });
@@ -247,6 +308,7 @@ class DesktopWindowShadowPainter extends CustomPainter {
   final int windowId;
   final double radius;
   final Color shadowColor;
+  final double opacity;
   final EdgeInsets frameMargins;
   final double? devicePixelRatio;
 
@@ -254,10 +316,11 @@ class DesktopWindowShadowPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    DesktopWindowRenderTelemetry.recordShadowPaint(windowId, size);
-    if (size.isEmpty) {
+    final effectiveOpacity = opacity.clamp(0.0, 1.0);
+    if (size.isEmpty || effectiveOpacity <= 0.0) {
       return;
     }
+    DesktopWindowRenderTelemetry.recordShadowPaint(windowId, size);
 
     final frame = Offset.zero & size;
     final outer = frame.inflate(shadowOutset);
@@ -290,7 +353,9 @@ class DesktopWindowShadowPainter extends CustomPainter {
       Radius.circular(radius * 1.25),
     );
     final shadowPaint = Paint()
-      ..color = shadowColor
+      ..color = effectiveOpacity >= 1.0
+          ? shadowColor
+          : shadowColor.withValues(alpha: shadowColor.a * effectiveOpacity)
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 16.5);
 
     // The shadow is visible only around the frame. Painting it in four
@@ -339,6 +404,7 @@ class DesktopWindowShadowPainter extends CustomPainter {
     return windowId != oldDelegate.windowId ||
         radius != oldDelegate.radius ||
         shadowColor != oldDelegate.shadowColor ||
+        opacity != oldDelegate.opacity ||
         frameMargins != oldDelegate.frameMargins ||
         devicePixelRatio != oldDelegate.devicePixelRatio;
   }
@@ -411,6 +477,7 @@ class DesktopWindowBorderPainter extends CustomPainter {
     required this.width,
     required this.frameColor,
     this.borderColor,
+    this.opacity = 1.0,
   });
 
   final int windowId;
@@ -421,13 +488,15 @@ class DesktopWindowBorderPainter extends CustomPainter {
   final double width;
   final Color frameColor;
   final Color? borderColor;
+  final double opacity;
 
   @override
   void paint(Canvas canvas, Size size) {
-    DesktopWindowRenderTelemetry.recordBorderPaint(windowId, size);
-    if (size.isEmpty || width <= 0.0) {
+    final effectiveOpacity = opacity.clamp(0.0, 1.0);
+    if (size.isEmpty || width <= 0.0 || effectiveOpacity <= 0.0) {
       return;
     }
+    DesktopWindowRenderTelemetry.recordBorderPaint(windowId, size);
 
     _paintRoundedFrame(
       canvas,
@@ -438,6 +507,7 @@ class DesktopWindowBorderPainter extends CustomPainter {
       devicePixelRatio: _resolvedDevicePixelRatio,
       frameColor: frameColor,
       borderColor: borderColor,
+      opacity: effectiveOpacity,
     );
   }
 
@@ -453,7 +523,8 @@ class DesktopWindowBorderPainter extends CustomPainter {
         radius != oldDelegate.radius ||
         width != oldDelegate.width ||
         frameColor != oldDelegate.frameColor ||
-        borderColor != oldDelegate.borderColor;
+        borderColor != oldDelegate.borderColor ||
+        opacity != oldDelegate.opacity;
   }
 }
 
@@ -466,6 +537,7 @@ void _paintRoundedFrame(
   required double devicePixelRatio,
   required Color frameColor,
   required Color? borderColor,
+  double opacity = 1.0,
 }) {
   final geometry = desktopRoundedFrameGeometry(
     size: frame.size,
@@ -478,9 +550,12 @@ void _paintRoundedFrame(
     return;
   }
 
-  final compositeBorderColor = borderColor == null
+  final blendedBorderColor = borderColor == null
       ? frameColor
       : Color.alphaBlend(borderColor, frameColor);
+  final compositeBorderColor = opacity >= 1.0
+      ? blendedBorderColor
+      : blendedBorderColor.withValues(alpha: blendedBorderColor.a * opacity);
   if (geometry.outerRadius <= 0.0) {
     _paintSquareFrame(
       canvas,
