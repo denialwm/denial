@@ -47,10 +47,9 @@ class DisplayDetailSurface extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) => ShadeDialogFrame(
     height: 518,
     builder: (context, constraints) {
-      final view = MediaQuery.sizeOf(context);
       final grid = QuickSettingsGridMetrics.forWidth(
         constraints.maxWidth,
-        view.width > view.height ? ShadeReferenceGeometry.landscapeGrowth : 1,
+        ShadeReferenceGeometry.growthOf(context),
       );
       return QuickTileDialogGrid(
         geometry: grid,

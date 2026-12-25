@@ -45,10 +45,9 @@ class MobileConnectionDialog extends StatelessWidget {
   );
 
   Widget _buildContent(BuildContext context, BoxConstraints constraints) {
-    final view = MediaQuery.sizeOf(context);
     final grid = QuickSettingsGridMetrics.forWidth(
       constraints.maxWidth,
-      view.width > view.height ? ShadeReferenceGeometry.landscapeGrowth : 1,
+      ShadeReferenceGeometry.growthOf(context),
     );
     return QuickTileDialogGrid(
       geometry: grid,
@@ -161,12 +160,11 @@ class ShadeDialogFrame extends StatelessWidget {
   Widget _buildDialog(BuildContext context) {
     final theme = context.shellTheme;
     final view = MediaQuery.sizeOf(context);
-    final landscape = view.width > view.height;
     const inset = QuickSettingsGridMetrics.gutter;
-    final width = landscape
+    final width = ShadeReferenceGeometry.columnsOf(context)
         ? (view.width / 2).clamp(
             colorOsReferenceShortSide,
-            colorOsReferenceShortSide * ShadeReferenceGeometry.landscapeGrowth,
+            colorOsReferenceShortSide * ShadeReferenceGeometry.columnGrowth,
           )
         : colorOsReferenceShortSide - 68;
     final radius =

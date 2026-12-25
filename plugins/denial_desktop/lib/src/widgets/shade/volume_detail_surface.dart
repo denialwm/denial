@@ -32,10 +32,9 @@ class VolumeDetailSurface extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) => ShadeDialogFrame(
     height: 420,
     builder: (context, constraints) {
-      final view = MediaQuery.sizeOf(context);
       final grid = QuickSettingsGridMetrics.forWidth(
         constraints.maxWidth,
-        view.width > view.height ? ShadeReferenceGeometry.landscapeGrowth : 1,
+        ShadeReferenceGeometry.growthOf(context),
       );
       return QuickTileDialogGrid(
         geometry: grid,

@@ -734,11 +734,11 @@ class _ShadePagerState extends State<_ShadePager>
       });
   }
 
-  /// A landscape shade shows both pages at once, notifications at the start
-  /// and the controls at the end, each one and a half phones wide.
+  /// A landscape or tablet shade shows both pages at once, notifications at
+  /// the start and the controls at the end, each one and a half phones wide.
   Widget _buildSideBySide(double width) {
     final column = math.min(
-      colorOsReferenceShortSide * ShadeReferenceGeometry.landscapeGrowth,
+      colorOsReferenceShortSide * ShadeReferenceGeometry.columnGrowth,
       width / 2,
     );
     return ShadeDismissGesture(
@@ -775,11 +775,11 @@ class _ShadePagerState extends State<_ShadePager>
   @override
   Widget build(BuildContext context) {
     final direction = Directionality.of(context);
-    final view = MediaQuery.sizeOf(context);
+    final columns = ShadeReferenceGeometry.columnsOf(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
-        if (view.width > view.height) return _buildSideBySide(width);
+        if (columns) return _buildSideBySide(width);
         final currentIndex = _index(widget.page, direction);
         _width = width;
         _currentIndex = currentIndex;
@@ -1288,13 +1288,10 @@ class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
     final visibleItems = [for (final id in resolved.visible) ?itemsById[id]];
     final hiddenItems = [for (final id in resolved.hidden) ?itemsById[id]];
 
-    final view = MediaQuery.sizeOf(context);
     return QuickSettingsTiles(
       expansionProgress: progress,
-      // The wider landscape columns get tiles taller in proportion.
-      heightFactor: view.width > view.height
-          ? ShadeReferenceGeometry.landscapeGrowth
-          : 1,
+      // The wider columns get tiles taller in proportion.
+      heightFactor: ShadeReferenceGeometry.growthOf(context),
       visibleTiles: visibleItems,
       hiddenTiles: hiddenItems,
       editing: editing,

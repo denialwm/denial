@@ -4,17 +4,27 @@ import 'package:flutter/widgets.dart';
 // 480 dpi density, which is exactly 406 2/3 dp.
 const double colorOsReferenceShortSide = 1220 / 3;
 
-/// The largest scale of a landscape shade: its columns stay phone-sized
-/// beside Denial's native text however large the screen is.
+/// The largest scale of a shade in columns: they stay phone-sized beside
+/// Denial's native text however large the screen is.
 const double colorOsLandscapeMaxScale = 1.25;
 
-/// Maps a viewport to the shared shade reference geometry. A portrait shade
-/// spans the width; a landscape one is two phone-wide columns.
+/// An upright screen at least this wide, in logical pixels, has room for the
+/// shade's two columns: a tablet, never a phone.
+const double shadeColumnsMinWidth = 1000;
+
+/// Whether the shade of a viewport of [size] logical pixels shows its two
+/// pages side by side. Inside the shade, where sizes are in reference units,
+/// ask [ShadeReferenceGeometry.columnsOf].
+bool shadeHasColumns(Size size) =>
+    size.width > size.height || size.width >= shadeColumnsMinWidth;
+
+/// Maps a viewport to the shared shade reference geometry. A phone's upright
+/// shade spans the width; a landscape or tablet one is two phone-wide columns.
 double colorOsShadeScaleForViewport(Size size) {
   final shortSide = size.shortestSide;
   if (!shortSide.isFinite || shortSide <= 0) return 1;
   final scale = shortSide / colorOsReferenceShortSide;
-  return size.width > size.height
+  return shadeHasColumns(size)
       ? (scale < colorOsLandscapeMaxScale ? scale : colorOsLandscapeMaxScale)
       : scale;
 }
@@ -27,13 +37,17 @@ class ShadeReferenceGeometry extends InheritedWidget {
   const ShadeReferenceGeometry({
     super.key,
     required this.scale,
+    required this.columns,
     required super.child,
   });
 
   final double scale;
 
-  /// A landscape shade's columns and tiles against a phone's.
-  static const double landscapeGrowth = 1.5;
+  /// Whether the shade shows its two pages side by side.
+  final bool columns;
+
+  /// The columns and tiles of a shade in columns against a phone's.
+  static const double columnGrowth = 1.5;
 
   /// Both pages use the same corners in reference units, before the
   /// viewport scales the grid and notification cards together.
@@ -45,6 +59,16 @@ class ShadeReferenceGeometry extends InheritedWidget {
           ?.scale ??
       1;
 
+  static bool columnsOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<ShadeReferenceGeometry>()
+          ?.columns ??
+      false;
+
+  /// [columnGrowth] in columns, else 1.
+  static double growthOf(BuildContext context) =>
+      columnsOf(context) ? columnGrowth : 1;
+
   static double inverseScaleOf(BuildContext context) => 1 / scaleOf(context);
 
   static double tileIconScaleOf(BuildContext context) =>
@@ -52,7 +76,7 @@ class ShadeReferenceGeometry extends InheritedWidget {
 
   @override
   bool updateShouldNotify(ShadeReferenceGeometry oldWidget) =>
-      scale != oldWidget.scale;
+      scale != oldWidget.scale || columns != oldWidget.columns;
 }
 
 /// The status-bar clock grows into the open shade's header and carries the
@@ -121,7 +145,11 @@ class ShadeReferenceViewport extends StatelessWidget {
                 size: referenceSize,
                 child: MediaQuery(
                   data: referenceMedia,
-                  child: ShadeReferenceGeometry(scale: scale, child: child),
+                  child: ShadeReferenceGeometry(
+                    scale: scale,
+                    columns: shadeHasColumns(viewport),
+                    child: child,
+                  ),
                 ),
               ),
             ),
