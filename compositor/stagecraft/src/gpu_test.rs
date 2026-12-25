@@ -4989,6 +4989,7 @@ fn poison_damaged_snapshot_isolates_and_invalidates_damaged_subregions() {
         fingerprint: 42,
         interior: None,
         dim: None,
+        exterior_corner: 0,
     }]);
     let mut scratch = Vec::new();
     let outside_region = [0, 72, 256, 128];

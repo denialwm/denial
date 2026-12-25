@@ -323,7 +323,16 @@ class DesktopWindowShadowPainter extends CustomPainter {
     DesktopWindowRenderTelemetry.recordShadowPaint(windowId, size);
 
     final frame = Offset.zero & size;
-    final outer = frame.inflate(shadowOutset);
+    // The blurred shadow (sigma 16.5, shifted +12 y, inflated +2) falls below
+    // 0.3/255 beyond 46 logical px from its edges. Tightening the drawn bands
+    // inside [shadowOutset] avoids shading pure-zero overdraw while keeping
+    // the visible drop shadow bit-identical in 8-bit output.
+    final outer = Rect.fromLTRB(
+      frame.left - 48,
+      frame.top - 38,
+      frame.right + 48,
+      frame.bottom + 60,
+    );
     // Every hard clip edge next to the frame lies on a pixel line.
     final hole = desktopWindowShadowHole(
       size: size,
@@ -331,22 +340,17 @@ class DesktopWindowShadowPainter extends CustomPainter {
       devicePixelRatio: devicePixelRatio,
     );
     final scale = devicePixelRatio;
-    double pixelLine(double value, {required bool up}) {
+    double pixelLine(double origin, double value, {required bool up}) {
       if (scale == null || !scale.isFinite || scale <= 0.0) {
         return value;
       }
-      final pixels = (value - hole.top) * scale;
+      final pixels = (value - origin) * scale;
       final line = up
           ? (pixels - 1e-3).ceilToDouble()
           : (pixels + 1e-3).floorToDouble();
-      return hole.top + line / scale;
+      return origin + line / scale;
     }
 
-    final frameShape = RRect.fromRectAndRadius(hole, Radius.circular(radius));
-    final outsideFrame = Path()
-      ..fillType = PathFillType.evenOdd
-      ..addRect(outer)
-      ..addRRect(frameShape);
     final shadowRect = frame.shift(const Offset(0, 12)).inflate(2);
     final shadow = RRect.fromRectAndRadius(
       shadowRect,
@@ -358,20 +362,28 @@ class DesktopWindowShadowPainter extends CustomPainter {
           : shadowColor.withValues(alpha: shadowColor.a * effectiveOpacity)
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 16.5);
 
-    // The shadow is visible only around the frame. Painting it in four
-    // disjoint bands keeps its recorded bounds a ring instead of the whole
-    // window, so a retained layer does not carry and blend the transparent
-    // area under the window. Beside the straight edges the frame boundary is
-    // the band edge itself; only the bands with the rounded corners need the
-    // path clip. Aliased band clips give every pixel to exactly one band.
+    // The shadow is visible only outside the window frame. Emit four pure
+    // unclipped rectangular strips around [hole] so none of the wide outer
+    // shadow pixels evaluate the even-odd path clip, and isolate the path
+    // clip to at most four small corner squares where the rounded corners
+    // curve inward. Aliased band clips give every pixel to exactly one band.
     final corner = math.min(radius, size.shortestSide / 2);
-    final cornersEnd = pixelLine(hole.top + corner, up: true);
-    final cornersStart = pixelLine(hole.bottom - corner, up: false);
+    Path? outsideFrame;
+    if (corner > 0.0) {
+      final frameShape = RRect.fromRectAndRadius(hole, Radius.circular(radius));
+      outsideFrame = Path()
+        ..fillType = PathFillType.evenOdd
+        ..addRect(outer)
+        ..addRRect(frameShape);
+    }
     void band(Rect bounds, {required bool corners}) {
+      if (bounds.isEmpty) {
+        return;
+      }
       canvas
         ..save()
         ..clipRect(bounds, doAntiAlias: false);
-      if (corners) {
+      if (corners && outsideFrame != null) {
         canvas.clipPath(outsideFrame);
       }
       canvas
@@ -380,22 +392,90 @@ class DesktopWindowShadowPainter extends CustomPainter {
     }
 
     band(
-      Rect.fromLTRB(outer.left, outer.top, outer.right, cornersEnd),
-      corners: true,
+      Rect.fromLTRB(outer.left, outer.top, outer.right, hole.top),
+      corners: false,
     );
     band(
-      Rect.fromLTRB(outer.left, cornersStart, outer.right, outer.bottom),
-      corners: true,
+      Rect.fromLTRB(outer.left, hole.bottom, outer.right, outer.bottom),
+      corners: false,
     );
-    if (cornersStart > cornersEnd) {
-      band(
-        Rect.fromLTRB(outer.left, cornersEnd, hole.left, cornersStart),
-        corners: false,
+    band(
+      Rect.fromLTRB(outer.left, hole.top, hole.left, hole.bottom),
+      corners: false,
+    );
+    band(
+      Rect.fromLTRB(hole.right, hole.top, outer.right, hole.bottom),
+      corners: false,
+    );
+
+    if (corner > 0.0) {
+      final topCornersEnd = math.min(
+        hole.bottom,
+        pixelLine(hole.top, hole.top + corner, up: true),
       );
-      band(
-        Rect.fromLTRB(hole.right, cornersEnd, outer.right, cornersStart),
-        corners: false,
+      final bottomCornersStart = math.max(
+        hole.top,
+        pixelLine(hole.top, hole.bottom - corner, up: false),
       );
+      final leftCornersEnd = math.min(
+        hole.right,
+        pixelLine(hole.left, hole.left + corner, up: true),
+      );
+      final rightCornersStart = math.max(
+        hole.left,
+        pixelLine(hole.left, hole.right - corner, up: false),
+      );
+      if (bottomCornersStart >= topCornersEnd) {
+        if (rightCornersStart >= leftCornersEnd) {
+          band(
+            Rect.fromLTRB(hole.left, hole.top, leftCornersEnd, topCornersEnd),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              rightCornersStart,
+              hole.top,
+              hole.right,
+              topCornersEnd,
+            ),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              hole.left,
+              bottomCornersStart,
+              leftCornersEnd,
+              hole.bottom,
+            ),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              rightCornersStart,
+              bottomCornersStart,
+              hole.right,
+              hole.bottom,
+            ),
+            corners: true,
+          );
+        } else {
+          band(
+            Rect.fromLTRB(hole.left, hole.top, hole.right, topCornersEnd),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              hole.left,
+              bottomCornersStart,
+              hole.right,
+              hole.bottom,
+            ),
+            corners: true,
+          );
+        }
+      } else {
+        band(hole, corners: true);
+      }
     }
   }
 

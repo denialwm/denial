@@ -4437,6 +4437,10 @@ pub(super) struct DirectFrostSource {
     pub(super) strip: Option<([f32; 4], [f32; 2])>,
     /// Force output alpha to 1.0 (opaque client surface in an alpha format).
     pub(super) force_opaque: bool,
+    /// True when `resolve_frosts` pre-planned this direct source (for example
+    /// a whole-output wallpaper frost reused across moving desktop windows),
+    /// so `plan_direct_source_frosts_with` must keep it intact.
+    pub(super) preplanned: bool,
 }
 
 /// A material: its frost (made first when `fresh`), then its glass record.
@@ -5078,7 +5082,6 @@ struct RecordScratch {
     bindless_table: BindlessTable,
     bindless_infos: Vec<vk::DescriptorImageInfo>,
     frost_done: Vec<bool>,
-    written: Vec<[i32; 4]>,
     batch_materials: Vec<usize>,
     chained_materials: Vec<usize>,
     material_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -8254,47 +8257,73 @@ impl<'a> PassRecorder<'a> {
         folded_any.then_some((folded_end, rgba))
     }
 
-    fn push_step_bounds(&self, step: &Step, written: &mut Vec<[i32; 4]>) {
+    /// Returns whether `step` writes any pixel inside `other`'s frost read
+    /// region, skipping exterior rounded-corner shadow spandrels that lie
+    /// strictly outside `other`'s rounded window frame.
+    fn step_writes_into_material_region(
+        &self,
+        step: &Step,
+        other: &MaterialStep,
+        other_corners: Option<[[i32; 4]; 4]>,
+    ) -> bool {
+        let region = other.plan.region;
         let scene = self.scene;
         match step {
             Step::Draws(batch) => {
                 let first = batch.first.max(self.from);
-                for index in first..batch.first + batch.count {
+                (first..batch.first + batch.count).any(|index| {
                     let draw = &scene.draws[index as usize];
-                    if !draw.hidden() {
-                        written.push(draw.bounds(self.size));
-                    }
-                }
+                    !draw.hidden() && super::record::pixels_overlap(draw.bounds(self.size), region)
+                })
             }
             Step::Shapes { first, count } => {
-                for index in *first..*first + *count {
+                let target = [0, 0, self.size.0 as i32, self.size.1 as i32];
+                let sft = scene.glasses[other.record as usize].scene_from_target();
+                (*first..*first + *count).any(|index| {
                     if self.shape_skipped(index) {
-                        continue;
+                        return false;
                     }
-                    let quad = scene.shapes[index as usize].quad;
-                    if quad != [0.0; 4] {
-                        written.push(self.direct_target_bounds(quad));
+                    let sh = &scene.shapes[index as usize];
+                    if sh.quad == [0.0; 4] {
+                        return false;
                     }
-                }
+                    let b = super::record::pixels_intersect(
+                        self.direct_target_bounds(sh.quad),
+                        target,
+                    );
+                    if !super::record::pixels_overlap(b, region) {
+                        return false;
+                    }
+                    if let Some(boxes) = other_corners {
+                        let c = sh.exterior_corner_spandrel(b, sft, scene.clips, scene.edges)
+                            as usize;
+                        if (1..=4).contains(&c) && super::record::pixels_contain(boxes[c - 1], b) {
+                            return false;
+                        }
+                    }
+                    true
+                })
             }
-            Step::TexQuads { first, count, .. } => {
-                for index in *first..*first + *count {
-                    let quad = scene.tex_quads[index as usize].quad;
-                    if quad != [0.0; 4] {
-                        written.push(self.direct_target_bounds(quad));
-                    }
-                }
-            }
+            Step::TexQuads { first, count, .. } => (*first..*first + *count).any(|index| {
+                let quad = scene.tex_quads[index as usize].quad;
+                quad != [0.0; 4]
+                    && super::record::pixels_overlap(self.direct_target_bounds(quad), region)
+            }),
             Step::Material(m) => {
                 if scene.glasses[m.record as usize].is_anchor() {
-                    return;
+                    return false;
                 }
                 if !m.visible.is_empty() {
-                    written.extend(m.visible.iter().copied());
+                    m.visible
+                        .iter()
+                        .any(|&v| super::record::pixels_overlap(v, region))
                 } else if let Some(w) = &m.window {
-                    written.push(scene.draws[w.draw as usize].bounds(self.size));
+                    super::record::pixels_overlap(scene.draws[w.draw as usize].bounds(self.size), region)
                 } else {
-                    written.push(scene.glasses[m.record as usize].output_bounds(self.size));
+                    super::record::pixels_overlap(
+                        scene.glasses[m.record as usize].output_bounds(self.size),
+                        region,
+                    )
                 }
             }
         }
@@ -9966,8 +9995,6 @@ impl<'a> PassRecorder<'a> {
                             // or materials, sharing one target transition and
                             // merged barriers.
                             if last_target_frost != Some(step_index) {
-                                scratch.written.clear();
-                                self.push_step_bounds(step, &mut scratch.written);
                                 for (later_index, later) in
                                     steps.iter().enumerate().skip(step_index + 1)
                                 {
@@ -9977,17 +10004,27 @@ impl<'a> PassRecorder<'a> {
                                         && other.chain_from.is_none()
                                         && other.direct_source.is_none()
                                         && !scratch.frost_done[later_index]
-                                        && !scratch.written.iter().any(|&w| {
-                                            super::record::pixels_overlap(w, other.plan.region)
-                                        })
                                     {
-                                        scratch.batch_materials.push(later_index);
-                                        scratch.frost_done[later_index] = true;
+                                        let other_corners = other.window.as_ref().and_then(|w| {
+                                            self.scene.draws[w.draw as usize]
+                                                .rounded_corner_boxes(self.size)
+                                        });
+                                        let conflict =
+                                            steps[step_index..later_index].iter().any(|prev| {
+                                                self.step_writes_into_material_region(
+                                                    prev,
+                                                    other,
+                                                    other_corners,
+                                                )
+                                            });
+                                        if !conflict {
+                                            scratch.batch_materials.push(later_index);
+                                            scratch.frost_done[later_index] = true;
+                                        }
                                     }
                                     if last_target_frost == Some(later_index) {
                                         break;
                                     }
-                                    self.push_step_bounds(later, &mut scratch.written);
                                 }
                             }
                             let has_later_target_frost = steps

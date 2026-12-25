@@ -1754,6 +1754,42 @@ impl Draw {
         self.covered_rounded(rect, size)
     }
 
+    /// Target-pixel bounding boxes for the four rounded corners
+    /// (`[TL, TR, BL, BR]`) of a rounded `KIND_WINDOW` draw, with a 2-pixel
+    /// slack for pixel-line rounding. Returns `None` for square or projected
+    /// windows.
+    pub(super) fn rounded_corner_boxes(&self, target: (u32, u32)) -> Option<[[i32; 4]; 4]> {
+        if self.flags[0] != KIND_WINDOW || self.params[0] <= 0.0 {
+            return None;
+        }
+        let [wl, wt, wr, wb] = self.target_rect(self.window, target)?;
+        let r = self.params[0];
+        let [rl, rt, rr, rb] = self.target_rect(
+            [
+                self.window[0],
+                self.window[1],
+                self.window[0] + r,
+                self.window[1] + r,
+            ],
+            target,
+        )?;
+        let rx = (rr - rl).ceil() as i32 + 2;
+        let ry = (rb - rt).ceil() as i32 + 2;
+        let li = wl.floor() as i32;
+        let ti = wt.floor() as i32;
+        let ri = wr.ceil() as i32;
+        let bi = wb.ceil() as i32;
+        if rx <= 2 || ry <= 2 || rx * 2 >= ri - li || ry * 2 >= bi - ti {
+            return None;
+        }
+        Some([
+            [li - 2, ti - 2, li + rx, ti + ry],
+            [ri - rx, ti - 2, ri + 2, ti + ry],
+            [li - 2, bi - ry, li + rx, bi + 2],
+            [ri - rx, bi - ry, ri + 2, bi + 2],
+        ])
+    }
+
     /// Whether `hide` left it out.
     pub(super) fn hidden(&self) -> bool {
         self.quad == [0.0; 4]
@@ -3420,6 +3456,11 @@ impl Glass {
         self.mode == MODE_ANCHOR
     }
 
+    /// Target-pixels-to-scene matrix recorded for this material.
+    pub(super) fn scene_from_target(&self) -> &[[f32; 4]; 3] {
+        &self.scene
+    }
+
     pub(super) fn set_anchor(&mut self) {
         self.mode = MODE_ANCHOR;
     }
@@ -4387,6 +4428,28 @@ impl FrostPlan {
         a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
     }
 
+    /// Whether a downscaled cell-aligned frost (`halvings >= 2`) covers every
+    /// pixel of an exact-grid moving window frost (`needed`) with the same blur
+    /// strength, without requiring `needed.region` to align to `1 << halvings`.
+    /// At `halvings >= 2` (sigma >= 8 target px), sampling a fixed screen-grid
+    /// superset stays within < 1 LSB while eliminating grid shimmer as the
+    /// window moves.
+    pub(super) fn covers_unaligned(&self, needed: &Self) -> bool {
+        if self.covers(needed) {
+            return true;
+        }
+        if self.halvings < 2
+            || !self.same_blur(needed)
+            || self.levels() != needed.levels()
+            || !pixels_contain(self.region, needed.region)
+        {
+            return false;
+        }
+        let a = self.covered();
+        let b = needed.region.map(|v| v as f32);
+        a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
+    }
+
     /// A plan covering `region` (clamped to `target`) with `self`'s blur
     /// strength, when `region` keeps the same halving level count and scale.
     pub(super) fn with_region(&self, region: [i32; 4], target: (u32, u32)) -> Option<Self> {
@@ -5117,6 +5180,84 @@ impl Shape {
                 .max(self.radii_bottom[1])
                 .max(self.radii_bottom[3]),
         )
+    }
+
+    /// Identifies a small even-odd-path-clipped `SHAPE_KIND_RRECT_BLUR` shadow
+    /// corner square whose clip keeps strictly one outer corner spandrel and
+    /// excludes the other three corners (e.g. `DesktopWindowShadowPainter`'s
+    /// rounded-corner exterior shadow bands). Returns `1..=4` for
+    /// `TL`/`TR`/`BL`/`BR`, or `0` otherwise.
+    pub(super) fn exterior_corner_spandrel(
+        &self,
+        target_bounds: [i32; 4],
+        scene_from_target: &[[f32; 4]; 3],
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+    ) -> u8 {
+        if self.flags[0] != SHAPE_KIND_RRECT_BLUR || self.flags[1] == 0 {
+            return 0;
+        }
+        let [x0, y0, x1, y1] = target_bounds;
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if !(2..=256).contains(&w) || !(2..=256).contains(&h) {
+            return 0;
+        }
+        let first_clip = self.aux[0] as usize;
+        let Some(run) = clips.get(first_clip..first_clip + self.flags[1] as usize) else {
+            return 0;
+        };
+        let Some(clip) = run.iter().find(|c| c.path[3] != 0 && c.path[2] != 0) else {
+            return 0;
+        };
+        let e_first = clip.path[0] as usize;
+        let e_count = clip.path[1] as usize;
+        let Some(clip_edges) = edges.get(e_first..e_first.checked_add(e_count).unwrap_or(usize::MAX))
+        else {
+            return 0;
+        };
+        let in_clip = |tx: f32, ty: f32| -> bool {
+            let sw = scene_from_target[2][0] * tx
+                + scene_from_target[2][1] * ty
+                + scene_from_target[2][2];
+            if sw == 0.0 {
+                return false;
+            }
+            let sx = (scene_from_target[0][0] * tx
+                + scene_from_target[0][1] * ty
+                + scene_from_target[0][2])
+                / sw;
+            let sy = (scene_from_target[1][0] * tx
+                + scene_from_target[1][1] * ty
+                + scene_from_target[1][2])
+                / sw;
+            let cw = clip.m2[0] * sx + clip.m2[1] * sy + clip.m2[2];
+            if cw == 0.0 {
+                return false;
+            }
+            let qx = (clip.m0[0] * sx + clip.m0[1] * sy + clip.m0[2]) / cw;
+            let qy = (clip.m1[0] * sx + clip.m1[1] * sy + clip.m1[2]) / cw;
+            qx >= clip.rect[0]
+                && qx < clip.rect[2]
+                && qy >= clip.rect[1]
+                && qy < clip.rect[3]
+                && crate::path_simd::point_in_path_scalar(clip_edges, true, qx, qy)
+        };
+        let xf0 = x0 as f32 + w as f32 * 0.15;
+        let xf1 = x0 as f32 + w as f32 * 0.85;
+        let yf0 = y0 as f32 + h as f32 * 0.15;
+        let yf1 = y0 as f32 + h as f32 * 0.85;
+        let tl = in_clip(xf0, yf0);
+        let tr = in_clip(xf1, yf0);
+        let bl = in_clip(xf0, yf1);
+        let br = in_clip(xf1, yf1);
+        match (tl, tr, bl, br) {
+            (true, false, false, false) => 1,
+            (false, true, false, false) => 2,
+            (false, false, true, false) => 3,
+            (false, false, false, true) => 4,
+            _ => 0,
+        }
     }
 
     /// Premultiplied color alpha scaled by this shape's layer opacity.
@@ -8049,5 +8190,87 @@ pub(super) mod tests {
         let mut dimmed = pill;
         dimmed.set_frost_affine(0.8, [0.0, 0.0, 0.0]);
         assert_ne!(dimmed.shading_features() & FEATURE_FROST_AFFINE, 0);
+    }
+
+    #[test]
+    fn covers_unaligned_and_exterior_corner_spandrel_match_rounded_windows() {
+        let sigma = scale_sigma(18.0);
+        // Unaligned exact-grid window frost plan (h3, cell=8).
+        let win_plan = FrostPlan::new(
+            [10.0, 62.0, 1463.0, 1837.0],
+            [sigma; 2],
+            [0.0; 2],
+            true,
+            false,
+            (2944, 1840),
+        )
+        .unwrap();
+        assert_eq!(win_plan.halvings, 3);
+        let whole_plan = win_plan.with_region([0, 0, 2944, 1840], (2944, 1840)).unwrap();
+        assert!(!whole_plan.covers(&win_plan));
+        assert!(whole_plan.covers_unaligned(&win_plan));
+
+        // Light 1/2-scale blur (halvings == 1, cell=2) with odd offset must
+        // stay phase-exact because covers_unaligned requires halvings >= 2.
+        let h1 = FrostPlan::new(
+            [11.0, 11.0, 111.0, 111.0],
+            [scale_sigma(5.0); 2],
+            [0.0; 2],
+            true,
+            false,
+            (256, 256),
+        )
+        .unwrap();
+        assert_eq!(h1.halvings, 1);
+        let h1_whole = h1.with_region([0, 0, 256, 256], (256, 256)).unwrap();
+        assert!(!h1_whole.covers(&h1));
+        assert!(!h1_whole.covers_unaligned(&h1));
+
+        // Even-odd outside-frame path around a 200x200 window at (100, 100)
+        // with a 20px corner chamfer: TL corner square keeps only TL outer corner.
+        let mut edges = Vec::new();
+        let add_poly = |edges: &mut Vec<[f32; 4]>, pts: &[(f32, f32)]| {
+            for i in 0..pts.len() {
+                let (x0, y0) = pts[i];
+                let (x1, y1) = pts[(i + 1) % pts.len()];
+                edges.push([x0, y0, x1, y1]);
+            }
+        };
+        // Outer rect [50, 50, 350, 350]
+        add_poly(
+            &mut edges,
+            &[(50.0, 50.0), (350.0, 50.0), (350.0, 350.0), (50.0, 350.0)],
+        );
+        // Inner rounded frame [100, 100, 300, 300] with 20px circular corners
+        // (4 segments per quadrant, matching Flutter's flattened RRect path).
+        let mut rrect_pts = Vec::new();
+        let corners = [
+            (280.0f32, 120.0f32, -std::f32::consts::FRAC_PI_2, 0.0f32),
+            (280.0, 280.0, 0.0, std::f32::consts::FRAC_PI_2),
+            (120.0, 280.0, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+            (120.0, 120.0, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        ];
+        for (cx, cy, a0, a1) in corners {
+            for s in 0..=4 {
+                let a = a0 + (a1 - a0) * (s as f32 / 4.0);
+                rrect_pts.push((cx + 20.0 * a.cos(), cy + 20.0 * a.sin()));
+            }
+        }
+        add_poly(&mut edges, &rrect_pts);
+        let clip = ClipRecord::path_clip_fill([50.0, 50.0, 350.0, 350.0], 0, edges.len() as u32, true);
+        let clips = [clip];
+        let sft = rows(&Matrix3::IDENTITY);
+        let mut sh = Shape::default();
+        sh.flags = [SHAPE_KIND_RRECT_BLUR, 1, 0, 0];
+        sh.aux[0] = 0;
+
+        assert_eq!(sh.exterior_corner_spandrel([100, 100, 120, 120], &sft, &clips, &edges), 1);
+        assert_eq!(sh.exterior_corner_spandrel([280, 100, 300, 120], &sft, &clips, &edges), 2);
+        assert_eq!(sh.exterior_corner_spandrel([100, 280, 120, 300], &sft, &clips, &edges), 3);
+        assert_eq!(sh.exterior_corner_spandrel([280, 280, 300, 300], &sft, &clips, &edges), 4);
+        // Full-width top band has 2 outer corners inside -> rejected (0).
+        assert_eq!(sh.exterior_corner_spandrel([50, 50, 350, 120], &sft, &clips, &edges), 0);
+        // Pure outer strip has all 4 corners inside -> rejected (0).
+        assert_eq!(sh.exterior_corner_spandrel([50, 50, 350, 100], &sft, &clips, &edges), 0);
     }
 }
