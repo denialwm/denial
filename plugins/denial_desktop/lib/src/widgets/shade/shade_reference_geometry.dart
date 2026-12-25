@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 // The reference device renders its 1220 px-wide panel at Android's configured
@@ -99,6 +101,30 @@ abstract final class ShadeHeaderClock {
 
   /// Reference-unit gap between the status row and the header block.
   static const double statusGap = 12;
+
+  /// The room the grown clock and the date have in a shade [width] logical
+  /// pixels wide: up to the buttons at the end of the block, or in columns to
+  /// the end of their own column, as the buttons are in the other one.
+  static double roomFor(
+    double width, {
+    required double scale,
+    required bool columns,
+  }) {
+    final end = columns
+        ? math.min(
+                colorOsReferenceShortSide * ShadeReferenceGeometry.columnGrowth,
+                width / scale / 2,
+              ) -
+              inset
+        : width / scale - inset - actionsWidth - actionsGap;
+    return math.max(0, (end - inset) * scale);
+  }
+
+  /// The header's three buttons and the gap before them, in reference units.
+  static const double actionSize = 36;
+  static const double actionGap = 12;
+  static const double actionsWidth = actionSize * 3 + actionGap * 2;
+  static const double actionsGap = 12;
 }
 
 EdgeInsets _divideInsets(EdgeInsets insets, double divisor) => EdgeInsets.only(

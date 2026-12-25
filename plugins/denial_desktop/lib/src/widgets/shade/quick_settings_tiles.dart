@@ -1355,7 +1355,7 @@ class _ShadeActionsState extends State<ShadeActions>
     required VoidCallback? onPressed,
   }) {
     if (raw <= 0.0) {
-      return const SizedBox.square(dimension: 36);
+      return const SizedBox.square(dimension: ShadeHeaderClock.actionSize);
     }
     final (opacity, scale) = _shape(raw, entering: entering);
     Widget built = _RoundButton(
@@ -1395,8 +1395,8 @@ class _ShadeActionsState extends State<ShadeActions>
         final saveInteractive = widget.editing && t > 0.95;
 
         return SizedBox(
-          width: 36 * 3 + 12 * 2,
-          height: 36,
+          width: ShadeHeaderClock.actionsWidth,
+          height: ShadeHeaderClock.actionSize,
           child: Stack(
             alignment: AlignmentDirectional.centerEnd,
             clipBehavior: Clip.none,
@@ -1413,7 +1413,7 @@ class _ShadeActionsState extends State<ShadeActions>
                     icon: Icons.settings_rounded,
                     onPressed: widget.onOpenSettings,
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: ShadeHeaderClock.actionGap),
                   _animatedButton(
                     raw: editRaw,
                     entering: !toEdit,
@@ -1422,7 +1422,7 @@ class _ShadeActionsState extends State<ShadeActions>
                     icon: Icons.edit_rounded,
                     onPressed: widget.onEdit,
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: ShadeHeaderClock.actionGap),
                   _animatedButton(
                     raw: powerRaw,
                     entering: !toEdit,
