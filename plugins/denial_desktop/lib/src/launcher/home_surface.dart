@@ -20,6 +20,7 @@ import '../desktop/settings_application.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
 import '../state/reference_shell_metrics.dart';
+import '../widgets/shade/shade_progress.dart' show homeDrawerProgressProvider;
 import 'home_arrival.dart';
 import 'home_drag_controller.dart';
 import 'home_grid_geometry.dart';
@@ -138,11 +139,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   /// Read while mounted: dispose clears the regions, where `ref` throws.
   late final HomeWidgetRegionsNotifier _widgetRegions;
+  late final ProxyAnimation _sharedDrawer;
 
   @override
   void initState() {
     super.initState();
     _widgetRegions = ref.read(homeWidgetRegionsProvider.notifier);
+    _sharedDrawer = ref.read(homeDrawerProgressProvider)..parent = _drawer;
     _locator.attach(_iconFor);
     drag.drag.addListener(_scheduleWidgetSync);
     resize.target.addListener(_scheduleWidgetSync);
@@ -180,6 +183,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     resize.target.removeListener(_scheduleWidgetSync);
     folders.open.removeListener(_scheduleWidgetSync);
     _drawer.removeStatusListener(_drawerStatusChanged);
+    if (identical(_sharedDrawer.parent, _drawer)) {
+      _sharedDrawer.parent = const AlwaysStoppedAnimation(0.0);
+    }
     _backgroundHold?.dispose();
     _drawer.dispose();
     drag.dispose();

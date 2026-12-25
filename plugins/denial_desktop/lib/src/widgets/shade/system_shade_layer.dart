@@ -30,6 +30,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   late final ProxyAnimation _sharedProgress;
+  late final ValueNotifier<String> _sharedPage;
   late final ValueListenable<double> _drag;
 
   /// What a sheet shade's contents see: whole whenever the shade shows.
@@ -51,6 +52,13 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
     _mountedPanel = _controller.value > 0;
     _offstage = !_mountedPanel;
     _sharedProgress = ref.read(shadeProgressProvider)..parent = _controller;
+    _sharedPage = ref.read(shadeActivePageProvider)..value = _page.name;
+  }
+
+  void _setPage(ShadePage page) {
+    if (_page == page) return;
+    _sharedPage.value = page.name;
+    setState(() => _page = page);
   }
 
   void _updateVisibility() {
@@ -88,14 +96,14 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
       final page = requested
           ? ShadePage.notifications
           : ShadePage.quickSettings;
-      if (_page != page) setState(() => _page = page);
+      _setPage(page);
     }
     if (visible &&
         ref
             .read(referenceShellProvider.notifier)
             .takeNotificationPageRequest() &&
         _page != ShadePage.notifications) {
-      setState(() => _page = ShadePage.notifications);
+      _setPage(ShadePage.notifications);
     }
     if (dragActive) {
       // Live drag: follow the finger exactly.
@@ -130,7 +138,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
     final page = downOnRight == quickSettingsOnRight
         ? ShadePage.quickSettings
         : ShadePage.notifications;
-    if (_page != page) setState(() => _page = page);
+    _setPage(page);
   }
 
   @override
@@ -176,9 +184,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
                       closed: closed,
                       page: _page,
                       sheet: sheet ? _shown : null,
-                      onPageChanged: (page) {
-                        if (_page != page) setState(() => _page = page);
-                      },
+                      onPageChanged: _setPage,
                     ),
                   ),
                 ),
