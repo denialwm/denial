@@ -67,6 +67,7 @@ import '../edge_panel_layer.dart';
 import '../fingerprint_mark.dart';
 import '../mobile_ui_metrics.dart';
 import '../notification_banner.dart';
+import '../notification_gaps.dart';
 
 import 'package:denial_flutter_sdk/effects.dart' show ShellBackdropBlur;
 import 'package:denial_flutter_sdk/rendering.dart';

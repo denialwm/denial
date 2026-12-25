@@ -17,6 +17,7 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart' show ShellText;
 
 import '../notification_banner.dart';
+import '../notification_gaps.dart';
 import '../notification_rows.dart';
 import '../mobile_ui_metrics.dart';
 import 'notification_shade_list.dart';
@@ -59,10 +60,14 @@ class MobileNotificationHistory extends ConsumerStatefulWidget {
 
 class _MobileNotificationHistoryState
     extends ConsumerState<MobileNotificationHistory>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   late final AnimationController _entrance;
   final ScrollController _scroll = ScrollController();
   final _rowMotion = _RowMotion();
+  late final _gaps = NotificationGaps(
+    vsync: this,
+    onChanged: () => setState(() {}),
+  );
   Animation<double>? _motionProgress;
   Listenable? _motion;
   bool _armed = true;
@@ -197,9 +202,11 @@ class _MobileNotificationHistoryState
       ),
     );
     final first = media ? 1 : 0;
+    final items = _gaps.among(rows);
     final indices = <Object, int>{
       if (media) mediaPlayerOpenKey: 0,
-      for (var i = 0; i < rows.length; i++) rows[i].key: first + i,
+      for (final (i, item) in items.indexed)
+        if (item is NotificationHistoryRow) item.key: first + i,
     };
     _scheduleAcknowledgement();
     // Clamping physics only installs a scroll drag recognizer when content
@@ -250,8 +257,8 @@ class _MobileNotificationHistoryState
                         ),
                       );
                     }
-                    final rowIndex = index - first;
-                    if (rowIndex == rows.length) {
+                    final itemIndex = index - first;
+                    if (itemIndex == items.length) {
                       final padding = MediaQuery.viewPaddingOf(context);
                       final metrics = MobileUiMetrics.of(context);
                       return _ColorOsNotificationReveal(
@@ -285,7 +292,13 @@ class _MobileNotificationHistoryState
                         ),
                       );
                     }
-                    final row = rows[rowIndex];
+                    final item = items[itemIndex];
+                    if (item is NotificationGap) {
+                      return NotificationGapSpace(item);
+                    }
+                    final row = item as NotificationHistoryRow;
+                    void leave(double height) =>
+                        _gaps.open(rows.indexOf(row), height);
                     final key = ValueKey<Object>(row.key);
                     return _ColorOsNotificationReveal(
                       reveal: _revealOf(index),
@@ -311,6 +324,14 @@ class _MobileNotificationHistoryState
                             interactive: !locked,
                             onDismiss: () =>
                                 controller.dismissGroupFromHistory(group.key),
+                            // One that keeps what can't be cleared stays.
+                            onDismissed: (height) {
+                              if (!ref
+                                  .read(desktopNotificationsProvider)
+                                  .hasGroup(group.key)) {
+                                leave(height);
+                              }
+                            },
                             onExpand: () => ref
                                 .read(
                                   expandedNotificationGroupsProvider.notifier,
@@ -325,6 +346,7 @@ class _MobileNotificationHistoryState
                           onDismiss: () => controller.dismissFromHistory(
                             record.notification.id,
                           ),
+                          onDismissed: leave,
                           onOpen: () {
                             if (openNotification(ref, record.notification.id)) {
                               ref
@@ -342,7 +364,7 @@ class _MobileNotificationHistoryState
                   },
                   childCount:
                       first +
-                      rows.length +
+                      items.length +
                       (rows.isNotEmpty && !locked ? 1 : 0),
                   findChildIndexCallback: (key) =>
                       key is ValueKey && indices.containsKey(key.value)
@@ -376,6 +398,7 @@ class _MobileNotificationHistoryState
     _entrance.dispose();
     _scroll.dispose();
     _rowMotion.dispose();
+    _gaps.dispose();
     super.dispose();
   }
 }
@@ -493,6 +516,7 @@ class _HistoryNotification extends StatelessWidget {
     required this.preview,
     required this.interactive,
     required this.onDismiss,
+    required this.onDismissed,
     this.onOpen,
     this.onAction,
     this.group,
@@ -504,12 +528,20 @@ class _HistoryNotification extends StatelessWidget {
   final NotificationPreviewMode preview;
   final bool interactive;
   final bool Function() onDismiss;
+
+  /// It has gone, and was this tall.
+  final ValueChanged<double> onDismissed;
   final VoidCallback? onOpen;
   final ValueChanged<String>? onAction;
 
   /// A stacked group this row stands for, collapsed; a tap runs [onExpand].
   final DesktopNotificationGroup? group;
   final VoidCallback? onExpand;
+
+  void _dismiss(BuildContext context) {
+    final height = context.size!.height;
+    if (onDismiss()) onDismissed(height);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -534,15 +566,11 @@ class _HistoryNotification extends StatelessWidget {
         confirmDismiss: (_) async {
           // The controller removes the row only if the request succeeds.
           // Do not leave a dismissed widget in the tree on bridge failure.
-          onDismiss();
+          _dismiss(context);
           return false;
         },
         child: Semantics(
-          onDismiss: clearable
-              ? () {
-                  onDismiss();
-                }
-              : null,
+          onDismiss: clearable ? () => _dismiss(context) : null,
           child: MobileNotificationCard(
             notification: notification,
             interactive: interactive,
