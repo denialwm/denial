@@ -75,6 +75,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
 import '../shade/plugin_status_marks.dart';
 import '../shade/status_glyphs.dart';
 
+import 'lock_card_edges.dart';
 import 'sim_pin_lock.dart';
 import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../state/phone_desk.dart';

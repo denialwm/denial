@@ -1162,6 +1162,8 @@ class _LockNotifications extends ConsumerStatefulWidget {
 
 class _LockNotificationsState extends ConsumerState<_LockNotifications>
     with TickerProviderStateMixin {
+  static const double _clockGap = 24;
+
   late final _gaps = NotificationGaps(
     vsync: this,
     onChanged: () => setState(() {}),
@@ -1193,7 +1195,7 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
     final metrics = MobileUiMetrics.of(context);
     final (rect, above) = face.notifications(
       MediaQuery.sizeOf(context),
-      gap: metrics.visual(24),
+      gap: metrics.visual(_clockGap),
       padding: MediaQuery.viewPaddingOf(context),
     );
     final margin = metrics.visual(MobileNotificationCard.horizontalMargin);
@@ -1205,8 +1207,15 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
       for (final (i, item) in items.indexed)
         if (item is DesktopNotificationGroup) item.key: first + i,
     };
+    // The cards leave in the gap to the clock, and in as much at the far end.
+    final room = metrics.visual(_clockGap);
     return Positioned.fromRect(
-      rect: rect,
+      rect: Rect.fromLTRB(
+        rect.left,
+        rect.top - room,
+        rect.right,
+        rect.bottom + room,
+      ),
       child: RawGestureDetector(
         gestures: {
           _LockCardsDragRecognizer:
@@ -1218,32 +1227,35 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
                   ..right = rect.width - margin,
               ),
         },
-        child: ClipRect(
-          // A scrollbar's thumb would take the swipe to the PIN.
-          child: ScrollConfiguration(
-            behavior: ScrollConfiguration.of(context)
-                .copyWith(scrollbars: false),
-            child: BackdropGroup(
-              child: ListView.builder(
-                controller: scroll,
-                // The recognizer drives it.
-                physics: const NeverScrollableScrollPhysics(
-                  parent: ClampingScrollPhysics(),
-                ),
-                padding: EdgeInsets.zero,
-                // Above the clock, the first card sits next to it too.
-                reverse: above,
+        // A scrollbar's thumb would take the swipe to the PIN.
+        child: ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+          child: BackdropGroup(
+            child: LockCardList(
+              controller: scroll,
+              room: room,
+              // The recognizer drives it.
+              physics: const NeverScrollableScrollPhysics(
+                parent: ClampingScrollPhysics(),
+              ),
+              // Above the clock, the first card sits next to it too.
+              reverse: above,
+              delegate: SliverChildBuilderDelegate(
+                addAutomaticKeepAlives: false,
                 addRepaintBoundaries: false,
-                itemCount: first + items.length,
+                addSemanticIndexes: false,
+                childCount: first + items.length,
                 findChildIndexCallback: (key) =>
                     key is ValueKey ? indices[key.value] : null,
-                itemBuilder: (context, index) {
+                (context, index) {
                   if (index < first) {
-                    return _LockMediaCard(
+                    return LockCard(
                       key: const ValueKey<Object>(mediaPlayerOpenKey),
-                      showDetails: !hidden,
-                      fade: fade,
-                      onOpen: () => onOpen(mediaPlayerOpenKey),
+                      builder: (context, shown) => _LockMediaCard(
+                        showDetails: !hidden,
+                        fade: AnimationMin(fade, shown),
+                        onOpen: () => onOpen(mediaPlayerOpenKey),
+                      ),
                     );
                   }
                   final item = items[index - first];
@@ -1251,9 +1263,9 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
                     return NotificationGapSpace(item);
                   }
                   final group = item as DesktopNotificationGroup;
-                  return Builder(
+                  return LockCard(
                     key: ValueKey<Object>(group.key),
-                    builder: (context) => Padding(
+                    builder: (context, shown) => Padding(
                       padding: EdgeInsets.fromLTRB(
                         margin,
                         0,
@@ -1291,7 +1303,7 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
                             interactive: false,
                             previewMode: state.lockPreview,
                             groupedBackdrop: true,
-                            fade: fade,
+                            fade: AnimationMin(fade, shown),
                           ),
                         ),
                       ),
@@ -1363,7 +1375,6 @@ class _LockMediaCard extends ConsumerWidget {
     required this.showDetails,
     required this.fade,
     required this.onOpen,
-    super.key,
   });
 
   final bool showDetails;
