@@ -870,14 +870,22 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   void _beginOverviewDrag(DenialWindow window) {
     _endOverviewDropPreview();
     ref
+        .read(desktopLiveWindowPlacementsProvider)
+        .setOverviewTranslation(window.objectId, Offset.zero);
+    ref
         .read(desktopWorkspaceProvider.notifier)
         .beginOverviewDrag(window.objectId);
   }
 
   void _updateOverviewDrag(DenialWindow window, Offset delta) {
-    ref
+    final offset = ref
         .read(desktopWorkspaceProvider.notifier)
-        .moveOverviewBy(window.objectId, delta);
+        .moveOverviewLiveBy(window.objectId, delta);
+    if (offset != null) {
+      ref
+          .read(desktopLiveWindowPlacementsProvider)
+          .setOverviewTranslation(window.objectId, offset);
+    }
     _previewOverviewDrop(window);
   }
 
@@ -896,9 +904,13 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       _endOverviewDropPreview();
       return;
     }
+    // Quantize live drop-preview queries to a 16 px grid so continuous pointer
+    // motion does not flood the compositor with redundant preview IPCs; the
+    // final drop commits the exact pointer position.
+    const double previewStep = 16.0;
     final point = Offset(
-      plan.point.dx.roundToDouble(),
-      plan.point.dy.roundToDouble(),
+      (plan.point.dx / previewStep).roundToDouble() * previewStep,
+      (plan.point.dy / previewStep).roundToDouble() * previewStep,
     );
     final previous = _overviewDropPreview;
     if (previous != null &&
@@ -940,6 +952,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   }
 
   void _endOverviewDrag(DenialWindow window) {
+    ref
+        .read(desktopLiveWindowPlacementsProvider)
+        .finishOverviewTranslation(window.objectId);
     if (_dropOverviewWindowOnWorkspace(window)) {
       return;
     }
@@ -979,8 +994,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
   /// which use the ordinary cross-output transfer.
   bool _dropOverviewWindowOnWorkspace(DenialWindow window) {
     final workspace = ref.read(desktopWorkspaceProvider);
+    final controller = ref.read(desktopWorkspaceProvider.notifier);
     final overview = workspace.overview;
-    final preview = overview?.frames[window.objectId];
+    final preview = controller.overviewDragFrame(window.objectId);
     if (overview == null ||
         overview.workspaces == null ||
         preview == null ||
@@ -989,7 +1005,6 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       _endOverviewDropPreview();
       return false;
     }
-    final controller = ref.read(desktopWorkspaceProvider.notifier);
     final plan = controller.planOverviewDrop(window.objectId);
     if (plan == null ||
         !controller.dropOverviewWindowOnWorkspace(
@@ -1015,6 +1030,9 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
 
   void _cancelOverviewDrag(DenialWindow window) {
     _endOverviewDropPreview();
+    ref
+        .read(desktopLiveWindowPlacementsProvider)
+        .finishOverviewTranslation(window.objectId);
     ref
         .read(desktopWorkspaceProvider.notifier)
         .cancelOverviewDrag(window.objectId);

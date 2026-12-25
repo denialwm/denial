@@ -184,10 +184,13 @@ class _DesktopPanelTransitionState extends State<DesktopPanelTransition>
                       // Fade the completed material as one composited panel.
                       // BackdropFilterLayer absorbs the inherited opacity into
                       // its own save-layer, so it still samples the real scene.
+                      // Keeping the child inside its own RepaintBoundary lets
+                      // the engine cache one placed slice and fade it in
+                      // hardware instead of re-rendering every fade tick.
                       blur: theme.effectivePanelOpacity < 1.0,
                       borderRadius: panelRadius,
                       blendMode: BlendMode.srcOver,
-                      child: widget.child,
+                      child: RepaintBoundary(child: widget.child),
                     ),
                   ),
                 );

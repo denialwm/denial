@@ -105,6 +105,30 @@ class DesktopLiveWindowPlacements {
     return session.latestEvent;
   }
 
+  /// Publishes a live scene-coordinate offset for a shell-driven overview drag
+  /// without emitting workspace state rebuilds on every pointer event.
+  void setOverviewTranslation(int objectId, Offset translation) {
+    _settleTranslations.remove(objectId);
+    _setTranslation(objectId, translation);
+  }
+
+  /// Ends a live overview drag, retaining its final offset for this frame so
+  /// the window's release tween starts from its exact visual position.
+  void finishOverviewTranslation(int objectId) {
+    final translation = _translations[objectId]?.value ?? Offset.zero;
+    if (translation != Offset.zero) {
+      _settleTranslations[objectId] = translation;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_settleTranslations[objectId] == translation) {
+          _settleTranslations.remove(objectId);
+        }
+      });
+    } else {
+      _settleTranslations.remove(objectId);
+    }
+    _setTranslation(objectId, Offset.zero);
+  }
+
   /// The release origin left by [finish] for this frame, if any. Each widget
   /// following the window reads the same one; it is dropped after the frame.
   Offset? settleTranslation(int objectId) => _settleTranslations[objectId];

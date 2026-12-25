@@ -145,32 +145,34 @@ class _DesktopSystemBarContent extends ConsumerWidget {
     final workspacesEnabled = ref.watch(
       context.workspaceServices.workspacesEnabled,
     );
-    return Padding(
-      padding: horizontal
-          ? const EdgeInsets.symmetric(
-              horizontal: _edgePadding,
-              vertical: _cardMargin,
-            )
-          : const EdgeInsets.symmetric(
-              horizontal: _cardMargin,
-              vertical: _edgePadding,
-            ),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          modules,
-          if (workspacesEnabled)
-            Center(
-              child: DesktopSystemBarIndicatorSlot(
-                horizontal: horizontal,
-                child: _WorkspaceIndicator(
-                  monitorId: monitorId,
+    return BackdropGroup(
+      child: Padding(
+        padding: horizontal
+            ? const EdgeInsets.symmetric(
+                horizontal: _edgePadding,
+                vertical: _cardMargin,
+              )
+            : const EdgeInsets.symmetric(
+                horizontal: _cardMargin,
+                vertical: _edgePadding,
+              ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            modules,
+            if (workspacesEnabled)
+              Center(
+                child: DesktopSystemBarIndicatorSlot(
                   horizontal: horizontal,
-                  accent: accent,
+                  child: _WorkspaceIndicator(
+                    monitorId: monitorId,
+                    horizontal: horizontal,
+                    accent: accent,
+                  ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }

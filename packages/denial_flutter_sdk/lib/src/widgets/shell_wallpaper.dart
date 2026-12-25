@@ -507,9 +507,14 @@ class _PlacedWallpaperImageState extends State<PlacedWallpaperImage> {
       setState(_releaseSource);
       return;
     }
+    final backgroundColor = context.shellColors.launchSurface;
     final ui.Image image;
     try {
-      image = await drawScreenWallpaper(source.image, key);
+      image = await drawScreenWallpaper(
+        source.image,
+        key,
+        backgroundColor: backgroundColor,
+      );
     } on Object {
       // The decoded picture keeps being painted.
       return;

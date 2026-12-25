@@ -1098,7 +1098,7 @@ class _DesktopAnimatedWindowPositionState
       final translation = ref
           .read(desktopLiveWindowPlacementsProvider)
           .settleTranslation(widget.placementObjectId);
-      final scale = oldWidget.pixelAlignmentInsets == null
+      final scale = oldWidget.overview || oldWidget.pixelAlignmentInsets == null
           ? null
           : oldWidget.pixelGridScale ?? MediaQuery.devicePixelRatioOf(context);
       // The window was shown at whole pixels, not at the translation itself.
@@ -1211,12 +1211,14 @@ class _DesktopAnimatedWindowPositionState
             : previewMotionActive && widget.duration != Duration.zero
             ? Motion.layoutTileReflow
             : widget.duration);
+    final useOuterLiveTranslation =
+        dragResizeDuration != null || (widget.overview && widget.dragging);
     return RetainedAnimatedPositioned(
       duration: positionDuration,
       curve: _curve,
       rect: rect,
       originShift: _dragReleaseShift,
-      translation: dragResizeDuration != null ? liveTranslation : null,
+      translation: useOuterLiveTranslation ? liveTranslation : null,
       // SUPER+A and SUPER+Tab retain the real window geometry. Their live
       // texture, frame, shadow, and hit-test region move as one composited
       // layer instead of resizing and repainting on every animation tick.
@@ -1244,7 +1246,7 @@ class _DesktopAnimatedWindowPositionState
             completed: _overviewTransitionCompleted,
             child: RetainedTranslation(
               translation: liveTranslation,
-              enabled: widget.dragging && dragResizeDuration == null,
+              enabled: widget.dragging && !useOuterLiveTranslation,
               devicePixelRatio: pixelAlignmentInsets == null
                   ? null
                   : devicePixelRatio,
