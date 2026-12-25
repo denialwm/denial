@@ -5386,6 +5386,97 @@ impl TexQuad {
         }
     }
 
+    /// Marks a `TEX_MODE_IMAGE` quad whose source texture is guaranteed opaque
+    /// (`alpha == 1.0` for every texel), allowing blend-free rendering,
+    /// `DONT_CARE` render-pass loads, occlusion culling, and direct-source
+    /// compute frost sampling without a mid-frame render-pass split.
+    pub(super) fn with_opaque(mut self, opaque: bool) -> Self {
+        if self.flags[0] == TEX_MODE_IMAGE {
+            self.flags[3] = u32::from(opaque);
+        }
+        self
+    }
+
+    /// True when this quad is an unclipped, full-opacity image guaranteed to
+    /// overwrite every pixel it covers with `alpha == 1.0`.
+    pub(super) fn is_opaque_image(&self) -> bool {
+        self.flags[0] == TEX_MODE_IMAGE
+            && self.flags[1] == 0
+            && self.flags[3] != 0
+            && self.color[3] >= 1.0 - 1e-4
+    }
+
+    /// Maps Stagecraft bottom-up target pixels `(tx, ty)` directly to
+    /// normalized source UVs for a covering opaque `TEX_MODE_IMAGE` quad so
+    /// compute frosts can sample the texture before `begin_rendering`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn direct_frost_source_map(
+        &self,
+        output_from_scene: &Matrix3,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        scene_from_target: Option<&[[f32; 4]; 3]>,
+        region: [i32; 4],
+        target: (u32, u32),
+        image_size: (u32, u32),
+    ) -> Option<([f32; 2], [f32; 2], [f32; 4], bool)> {
+        if self.quad == [0.0; 4]
+            || pixels_empty(region)
+            || self.flags[0] != TEX_MODE_IMAGE
+            || self.flags[3] == 0
+            || self.color[3] < 1.0 - 1e-4
+        {
+            return None;
+        }
+        let sft = scene_from_target?;
+        if sft[0][1].abs() > 1e-6
+            || sft[1][0].abs() > 1e-6
+            || sft[2][0].abs() > 1e-6
+            || sft[2][1].abs() > 1e-6
+            || (sft[2][2] - 1.0).abs() > 1e-6
+        {
+            return None;
+        }
+        let target_rect = [0, 0, target.0 as i32, target.1 as i32];
+        let covered = super::scene_rect_inner_cover(output_from_scene, self.quad, target_rect);
+        if !pixels_contain(covered, region) {
+            return None;
+        }
+        if self.flags[1] > 0 {
+            let clipped = shrink_rect_by_clips(
+                region.map(|v| v as f32),
+                sft,
+                ClipSpan {
+                    first: self.flags[2],
+                    count: self.flags[1],
+                },
+                clips,
+                edges,
+            )?;
+            let px = inscribed_pixels(clipped, 1)?;
+            if !pixels_contain(px, region) {
+                return None;
+            }
+        }
+        let qw = self.quad[2] - self.quad[0];
+        let qh = self.quad[3] - self.quad[1];
+        if !(qw > 0.0 && qh > 0.0) {
+            return None;
+        }
+        let du_dsx = (self.uv_rect[2] - self.uv_rect[0]) / qw;
+        let dv_dsy = (self.uv_rect[3] - self.uv_rect[1]) / qh;
+        let du_dtx = du_dsx * sft[0][0];
+        let u0 = self.uv_rect[0] + (sft[0][2] - self.quad[0]) * du_dsx;
+        let dv_dty = dv_dsy * sft[1][1];
+        let v0 = self.uv_rect[1] + (sft[1][2] - self.quad[1]) * dv_dsy;
+        // Avoid aliasing when a high-res source is significantly downscaled onto
+        // the target (bilinear 2-target-px taps would skip source texels).
+        if du_dtx.abs() * image_size.0 as f32 > 1.1 || dv_dty.abs() * image_size.1 as f32 > 1.1 {
+            return None;
+        }
+        Some(([u0, v0], [du_dtx, dv_dty], self.uv_limits, true))
+    }
+
     /// `drawText` alpha-mask or color glyph from Impeller's glyph atlas.
     /// `rgba` is straight (unpremultiplied) text color.
     pub(super) fn glyph(

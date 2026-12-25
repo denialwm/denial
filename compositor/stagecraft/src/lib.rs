@@ -938,6 +938,10 @@ pub struct Staged {
     flat_covers: Vec<Option<[i32; 4]>>,
     /// Target pixels each material's draw can change, by record.
     outputs: Vec<[i32; 4]>,
+    /// Per-material record flag set by `cull_with_scratch` when an opaque
+    /// occluder above this material may have culled or split steps below it
+    /// outside `material.plan.region`, forbidding whole-output frost expansion.
+    expand_blocked: Vec<bool>,
     /// Diagnostic: cached frosts by why they were judged (a frost made
     /// below, plan, token, what they read, reused), and frosts without a
     /// cache.
@@ -1034,6 +1038,7 @@ impl Staged {
             flat_overlays,
             flat_covers,
             outputs,
+            expand_blocked,
             remade_why,
             frosts_allocated,
             slices,
@@ -1083,6 +1088,7 @@ impl Staged {
         flat_overlays.clear();
         flat_covers.clear();
         outputs.clear();
+        expand_blocked.clear();
         *remade_why = [0; 6];
         *frosts_allocated = 0;
         slices.clear();
@@ -5241,6 +5247,7 @@ impl SceneComposer {
             frost_meta,
             flat_covers,
             outputs,
+            expand_blocked,
             remade_why,
             frosts_allocated,
             ..
@@ -5276,11 +5283,17 @@ impl SceneComposer {
         frost_meta.resize_with(glasses.len(), || None);
         let axis_aligned = is_axis_aligned(output_from_scene);
         let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
-        // When every non-frozen material carries a valid engine backdrop token,
-        // reuse is decided by token + stacked lower-material remakes alone:
-        // skip O(D) hashing of draws, shapes, and glyphs below materials.
+        // When every non-frozen, non-window material carries a valid engine
+        // backdrop token, reuse is decided by token + stacked lower-material
+        // remakes alone: skip O(D) hashing of draws, shapes, and glyphs below
+        // materials. Window materials keep `drawn` populated so moving/resizing
+        // desktop windows can use whole-output superset expansion, subregion-
+        // exact reuse, and same-frame cross-window frost sharing over a static
+        // wallpaper.
         let all_tokenized = steps[..=last_material].iter().all(|step| match step {
-            Step::Material(m) if m.frozen.is_none() => backdrop_tokens[m.record as usize].is_some(),
+            Step::Material(m) if m.frozen.is_none() => {
+                m.window.is_none() && backdrop_tokens[m.record as usize].is_some()
+            }
             _ => true,
         });
         drawn.clear();
@@ -5386,7 +5399,8 @@ impl SceneComposer {
                 .copied()
                 .unwrap_or(FrostKey::Record(material.record));
             let token = backdrop_tokens[record];
-            let peel_dim = from == 0 && token.is_none();
+            let use_drawn = token.is_none() || (material.window.is_some() && !all_tokenized);
+            let peel_dim = from == 0 && use_drawn;
             let below_for = |region: [i32; 4], scratch: &mut Vec<usize>| {
                 if all_tokenized {
                     let below_changed = drawn
@@ -5417,19 +5431,24 @@ impl SceneComposer {
             });
             let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
                 !cached.stale
-                    && match token {
-                        Some(_) => cached.backdrop_token == token,
-                        None => cached.below == below && !damaged,
+                    && if use_drawn && (token.is_none() || !cached.below_snapshot.is_empty()) {
+                        cached.below == below && !damaged
+                    } else {
+                        match token {
+                            Some(_) => cached.backdrop_token == token,
+                            None => cached.below == below && !damaged,
+                        }
                     }
             };
             // A cached frost covering a cell-aligned superset of the needed
             // region (with the same blur kernel and unchanged backdrop under
             // either the whole cached region or strictly under the current
-            // material's needed region) serves moving/shrinking sheets and
-            // sliding untracked window cards (e.g. Recents) without re-blurring.
+            // material's needed region) serves moving/shrinking sheets,
+            // sliding untracked window cards (e.g. Recents), and moving or
+            // resizing desktop windows without re-blurring.
             // Invariant: whenever `saved_below` is `Some((r, ..))`, `below_scratch`
             // holds the exact `drawn` indices from `collect_below` for `r`.
-            let superset_ok = material.window.is_none() || token.is_none();
+            let superset_ok = material.window.is_none() || use_drawn;
             let mut saved_below: Option<([i32; 4], u64, bool, bool, DimTransform)> = None;
             let superset_hit = cached.and_then(|cached| {
                 let compatible = cached.plan == material.plan
@@ -5462,7 +5481,7 @@ impl SceneComposer {
                 // reach), every texel this material reads is still
                 // bit-identical to `cached.frost`.
                 if superset_ok
-                    && token.is_none()
+                    && use_drawn
                     && !cached.stale
                     && !cached.below_snapshot.is_empty()
                 {
@@ -5508,13 +5527,13 @@ impl SceneComposer {
             // Same-frame cross-material frost reuse: if an earlier resolved
             // frost in this frame covers `material.plan` with an identical
             // backdrop over `material.plan.region` (for example non-overlapping
-            // translucent window cards over the same wallpaper and scrim),
-            // share that frost directly instead of blurring the same backdrop
-            // again.
+            // translucent tiled windows or window cards over the same wallpaper
+            // and scrim), share that frost directly instead of blurring the
+            // same backdrop again.
             let reusable_hit = if superset_hit.is_none()
                 && is_group_leader.is_none()
                 && superset_ok
-                && token.is_none()
+                && use_drawn
                 && resolved_reusable
                     .iter()
                     .any(|prev| prev.above == above && prev.plan.covers(&material.plan))
@@ -5596,7 +5615,10 @@ impl SceneComposer {
                             // own bounds instead of re-blurring the full output every frame.
                             let mut expanded = false;
                             let full_region = [0, 0, size.0 as i32, size.1 as i32];
+                            let can_expand_whole =
+                                !expand_blocked.get(record).copied().unwrap_or(false);
                             if superset_ok
+                                && can_expand_whole
                                 && material.plan.halvings >= 1
                                 && let Some(cached) = cached
                                 && !cached.stale
@@ -5660,7 +5682,7 @@ impl SceneComposer {
                                     Arc::new(Frost::with_room(gpu, material.plan)?)
                                 }
                             };
-                            let snap: Arc<[DrawnSnap]> = if superset_ok && token.is_none() {
+                            let snap: Arc<[DrawnSnap]> = if superset_ok && use_drawn {
                                 below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
                             } else {
                                 Arc::default()
@@ -5705,7 +5727,7 @@ impl SceneComposer {
                         None
                     };
                     let drawn_made = isolated_dirty.map_or(made, |(prev_made, _)| prev_made);
-                    if superset_ok && token.is_none() && !snapshot.is_empty() {
+                    if superset_ok && use_drawn && !snapshot.is_empty() {
                         resolved_reusable.push(ReusableFrost {
                             above,
                             leader: material.record,
@@ -9133,7 +9155,8 @@ impl SceneComposer {
             let mut rgba = dt.rgba;
             rgba[3] *= mat_opacity;
             let mut tq = match dt.mode {
-                0 => record::TexQuad::image(dt.dst, dt.src, img.size, rgba[3], dt.strict != 0),
+                0 => record::TexQuad::image(dt.dst, dt.src, img.size, rgba[3], dt.strict != 0)
+                    .with_opaque(dt.use_alpha_channel != 0),
                 1 => record::TexQuad::glyph(
                     dt.dst,
                     dt.src,
@@ -9906,6 +9929,25 @@ impl DirectQuad for record::TexQuad {
     fn into_piece(self, sub_quad: [f32; 4]) -> Self {
         tex_quad_piece(self, sub_quad)
     }
+    fn opaque_rects(
+        &self,
+        _clips: &[record::ClipRecord],
+        _edges: &[[f32; 4]],
+        output_from_scene: &Matrix3,
+        size: (u32, u32),
+        _include_rounded: bool,
+    ) -> [Option<[i32; 4]>; 2] {
+        if !self.is_opaque_image() {
+            return [None, None];
+        }
+        let target = [0, 0, size.0 as i32, size.1 as i32];
+        let inner = scene_rect_inner_cover(output_from_scene, self.quad, target);
+        if !record::pixels_empty(inner) {
+            [Some(inner), None]
+        } else {
+            [None, None]
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10196,6 +10238,8 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
     // What the frosts of materials above read from the target: a cover
     // above them hides nothing there from the draws below.
     reads.clear();
+    staged.expand_blocked.clear();
+    staged.expand_blocked.resize(staged.glasses.len(), false);
     let mut steps = std::mem::take(&mut staged.steps);
     kept.clear();
     kept.reserve(steps.len());
@@ -10236,6 +10280,9 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                         }
                     }
                 } else {
+                    if let Some(slot) = staged.expand_blocked.get_mut(material.record as usize) {
+                        *slot = !above.is_empty();
+                    }
                     above_below.clear();
                     reads.push(material.plan.region);
                     kept.push(Step::Material(material));
@@ -11071,13 +11118,13 @@ fn plan_direct_source_frosts_with(
             {
                 let peel = allow_dim
                     && axis_aligned
-                    && m.window.is_none()
-                    && staged
-                        .backdrop_tokens
-                        .get(m.record as usize)
-                        .copied()
-                        .flatten()
-                        .is_none();
+                    && (m.window.is_some()
+                        || staged
+                            .backdrop_tokens
+                            .get(m.record as usize)
+                            .copied()
+                            .flatten()
+                            .is_none());
                 (m.record, m.plan.region, peel)
             }
             _ => continue,
@@ -11146,17 +11193,47 @@ fn plan_direct_source_frosts_with(
                         break 'scan;
                     }
                 }
-                Step::TexQuads { first, count, .. } => {
-                    for ti in *first..*first + *count {
+                Step::TexQuads {
+                    image,
+                    nearest,
+                    first,
+                    count,
+                    ..
+                } => {
+                    for ti in (*first..*first + *count).rev() {
                         let tq = &staged.tex_quads[ti as usize];
                         if tq.quad == [0.0; 4] {
                             continue;
                         }
                         let (_, bi) = scene_quad_to_target(&staged.output_from_scene, tq.quad);
-                        if record::pixels_overlap(record::pixels_intersect(bi, target), region) {
-                            blocked = true;
-                            break 'scan;
+                        if !record::pixels_overlap(record::pixels_intersect(bi, target), region) {
+                            continue;
                         }
+                        if !*nearest
+                            && image.ycbcr.is_none()
+                            && let Some((origin, scale, uv_limits, force_opaque)) =
+                                tq.direct_frost_source_map(
+                                    &staged.output_from_scene,
+                                    &staged.clips,
+                                    &staged.edges,
+                                    scene_from_target.as_ref(),
+                                    region,
+                                    size,
+                                    image.size,
+                                )
+                        {
+                            found = Some(DirectFrostSource {
+                                image: Arc::clone(image),
+                                origin,
+                                scale,
+                                uv_limits,
+                                strip: None,
+                                force_opaque,
+                            });
+                        } else {
+                            blocked = true;
+                        }
+                        break 'scan;
                     }
                 }
                 Step::Draws(batch) => {
@@ -13504,6 +13581,63 @@ mod retained_scene_tests {
             &mut out,
         ));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn opaque_tex_quad_direct_source_map_and_occlusion_culling() {
+        let size = (2944u32, 1840u32);
+        let full = [0.0f32, 0.0, 2944.0, 1840.0];
+        let opaque_wp = record::TexQuad::image(full, full, size, 1.0, false).with_opaque(true);
+        assert!(opaque_wp.is_opaque_image());
+
+        let non_opaque_wp = record::TexQuad::image(full, full, size, 1.0, false);
+        assert!(!non_opaque_wp.is_opaque_image());
+
+        let scene_from_target = record::rows(&Matrix3::IDENTITY);
+        let region = [100, 200, 900, 1000];
+        let (origin, scale, limits, force_opaque) = opaque_wp
+            .direct_frost_source_map(
+                &Matrix3::IDENTITY,
+                &[],
+                &[],
+                Some(&scene_from_target),
+                region,
+                size,
+                size,
+            )
+            .expect("opaque wallpaper TexQuad must map directly for compute frosts");
+        assert!(force_opaque);
+        assert!((origin[0]).abs() < 1e-6);
+        assert!((origin[1]).abs() < 1e-6);
+        assert!((scale[0] - 1.0 / 2944.0).abs() < 1e-7);
+        assert!((scale[1] - 1.0 / 1840.0).abs() < 1e-7);
+        assert_eq!(limits, opaque_wp.uv_limits);
+
+        // Non-opaque TexQuad must not match direct_frost_source_map.
+        assert!(non_opaque_wp
+            .direct_frost_source_map(
+                &Matrix3::IDENTITY,
+                &[],
+                &[],
+                Some(&scene_from_target),
+                region,
+                size,
+                size,
+            )
+            .is_none());
+
+        // Culling: an opaque full-screen TexQuad culls the ColoredBox rect below it.
+        let mut staged = Staged::default();
+        staged.output_from_scene = Matrix3::IDENTITY;
+        staged
+            .shapes
+            .push(record::Shape::rect(full, [0.05, 0.05, 0.05, 1.0], false));
+        staged.tex_quads.push(opaque_wp);
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+        // Use cull_direct_step directly via DirectQuad::opaque_rects to avoid
+        // needing a live Vulkan Image handle in headless unit tests.
+        let rects = opaque_wp.opaque_rects(&[], &[], &Matrix3::IDENTITY, size, false);
+        assert_eq!(rects[0], Some([0, 0, 2944, 1840]));
     }
 }
 

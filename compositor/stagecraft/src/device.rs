@@ -199,6 +199,8 @@ define_programs! {
     DirectTex => ("direct_tex.vert", "direct_tex.frag", TRIANGLE_STRIP, true),
     /// Zero-SSBO, zero-clip fast path for unclipped integer-aligned RGBA images.
     DirectTexImage => ("direct_tex_image.vert", "slice_simple_batch.frag", TRIANGLE_STRIP, true),
+    /// `DirectTexImage` with blending disabled for guaranteed-opaque images.
+    DirectTexImageOpaque => ("direct_tex_image.vert", "slice_simple_batch.frag", TRIANGLE_STRIP, false),
     /// Zero-SSBO, zero-clip fast path for unclipped crisp alpha/color glyphs.
     DirectTexGlyph => ("direct_tex_glyph.vert", "direct_tex_glyph.frag", TRIANGLE_STRIP, true),
     /// Dedicated 5x5 bilinearly-paired Gaussian shader for unclipped blurred text shadows.
@@ -209,6 +211,8 @@ define_programs! {
     DirectTexBindless => ("direct_tex.vert", "direct_tex_bindless.frag", TRIANGLE_STRIP, true),
     /// Vulkan 1.2 bindless multi-texture variant of `DirectTexImage`.
     DirectTexImageBindless => ("direct_tex_image_bindless.vert", "slice_simple_batch_bindless.frag", TRIANGLE_STRIP, true),
+    /// `DirectTexImageBindless` with blending disabled for guaranteed-opaque images.
+    DirectTexImageBindlessOpaque => ("direct_tex_image_bindless.vert", "slice_simple_batch_bindless.frag", TRIANGLE_STRIP, false),
     /// Vulkan 1.2 bindless multi-texture variant of `DirectTexGlyph`.
     DirectTexGlyphBindless => ("direct_tex_glyph_bindless.vert", "direct_tex_glyph_bindless.frag", TRIANGLE_STRIP, true),
     /// Vulkan 1.2 bindless multi-texture variant of `DirectTexBlur`.
@@ -289,6 +293,7 @@ impl Program {
                 | Self::SliceSimpleBatchBindlessOpaque
                 | Self::DirectTexBindless
                 | Self::DirectTexImageBindless
+                | Self::DirectTexImageBindlessOpaque
                 | Self::DirectTexGlyphBindless
                 | Self::DirectTexBlurBindless
                 | Self::DirectTexBlurClippedBindless
@@ -2772,15 +2777,17 @@ impl GpuInner {
             Program::ShapeLinearClipped,
             Program::ShapePath,
         ];
-        const CORE_BINDLESS: [Program; 4] = [
+        const CORE_BINDLESS: [Program; 5] = [
             Program::SliceSimpleBatchBindless,
             Program::DirectTexBindless,
             Program::DirectTexImageBindless,
+            Program::DirectTexImageBindlessOpaque,
             Program::DirectTexGlyphBindless,
         ];
-        const CORE_FALLBACK_TEX: [Program; 3] = [
+        const CORE_FALLBACK_TEX: [Program; 4] = [
             Program::DirectTex,
             Program::DirectTexImage,
+            Program::DirectTexImageOpaque,
             Program::DirectTexGlyph,
         ];
         let mut keys = Vec::with_capacity(CORE_SHARED.len() + CORE_BINDLESS.len());
@@ -8169,6 +8176,15 @@ impl<'a> PassRecorder<'a> {
                                     && super::record::pixels_contain(interior, area_rect)
                             }))
             }
+            Some(Step::TexQuads { first, count, .. }) if *count >= 1 => {
+                let tq = &scene.tex_quads[*first as usize];
+                tq.is_opaque_image()
+                    && self.is_pixel_aligned_rect(tq.quad)
+                    && super::record::pixels_contain(
+                        self.direct_target_bounds(tq.quad),
+                        area_rect,
+                    )
+            }
             _ => false,
         }
     }
@@ -8486,7 +8502,13 @@ impl<'a> PassRecorder<'a> {
         match (tq.flags[0], tq.flags[1] > 0) {
             (3, false) => Program::DirectTexBlur,
             (3, true) => Program::DirectTexBlurClipped,
-            (0, false) if self.is_pixel_aligned_rect(tq.quad) => Program::DirectTexImage,
+            (0, false) if self.is_pixel_aligned_rect(tq.quad) => {
+                if tq.is_opaque_image() {
+                    Program::DirectTexImageOpaque
+                } else {
+                    Program::DirectTexImage
+                }
+            }
             (1 | 2, false) => Program::DirectTexGlyph,
             _ => Program::DirectTex,
         }
@@ -8496,7 +8518,13 @@ impl<'a> PassRecorder<'a> {
         match (tq.flags[0], tq.flags[1] > 0) {
             (3, false) => Program::DirectTexBlurBindless,
             (3, true) => Program::DirectTexBlurClippedBindless,
-            (0, false) if self.is_pixel_aligned_rect(tq.quad) => Program::DirectTexImageBindless,
+            (0, false) if self.is_pixel_aligned_rect(tq.quad) => {
+                if tq.is_opaque_image() {
+                    Program::DirectTexImageBindlessOpaque
+                } else {
+                    Program::DirectTexImageBindless
+                }
+            }
             (1 | 2, false) => Program::DirectTexGlyphBindless,
             _ => Program::DirectTexBindless,
         }
