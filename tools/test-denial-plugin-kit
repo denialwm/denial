@@ -142,6 +142,23 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'canonical Flutter'):
             self.attest()
 
+    def test_tool_packages_recorded_in_a_gone_build_folder_are_found(self):
+        tool = self.flutter / 'packages/flutter_tools'
+        config = tool / '.dart_tool/package_config.json'
+        core = tool / 'packages/flutter_tools_core'
+        core.mkdir(parents=True)
+        pub = self.root / 'pub/args'
+        pub.mkdir(parents=True)
+        gone = 'file:///build/gone-source/packages/flutter_tools/packages/flutter_tools_core'
+        for uri, wanted in [('../packages/flutter_tools_core', core), (gone, core),
+                            (pub.as_uri(), pub)]:
+            with self.subTest(uri=uri):
+                self.assertEqual(kit.tool_package_source(config, uri).resolve(), wanted.resolve())
+        for uri in ['file:///build/gone-source/packages/flutter_tools/packages/other',
+                    'file:///nix/store/gone/args']:
+            with self.subTest(uri=uri), self.assertRaises(FileNotFoundError):
+                kit.tool_package_source(config, uri)
+
     def test_locked_default_and_packager_attestation_keep_checks(self):
         self.write(self.denial / 'prebuilt/flutter-engine/SOURCE_LOCK.json',
                    json.dumps({'flutter': {'revision': 'locked'}}))
