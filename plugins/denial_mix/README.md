@@ -6,6 +6,7 @@ Settings: Denial's own, or one of the components for that part.
 | Part | What comes with Mix |
 | --- | --- |
 | App icons | Circle, Squircle, Rounded square, Square, Teardrop, Hexagon, Flower, Cookie |
+| Top of the screen | Island |
 | Volume and brightness | Slim |
 | Lock screen clock | Dial |
 | Battery | Ring |
@@ -28,6 +29,17 @@ App icons have two more choices, which also work with Denial's own shape:
 
 Mix draws each icon again once and keeps the result, so showing one costs the
 same as before. No file is written.
+
+The island is a black shape around the camera of a phone or tablet. It is there
+only while there is something to show: a notification, a call, a screen
+recording, music, the flashlight, a charger, an unlock. A tap makes it a card with
+controls, a swipe up sends it away, and a pull down still opens the shade. While
+two things go on, the second is a small circle beside it. Each kind can be turned
+off. Without its notifications, Denial's banner shows them as before.
+
+Where the camera is differs from phone to phone, and nothing on the phone says
+it, so **Island: position** moves the island down or up. A ring shows on it while
+it moves.
 
 The last three work on phones and tablets. The lock screen and home can be
 combined freely. Denial's own lock screen pulls home up behind it, so once home

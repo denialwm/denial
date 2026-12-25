@@ -13,6 +13,7 @@ import 'src/app_icons.dart';
 import 'src/app_motions.dart';
 import 'src/battery.dart';
 import 'src/home_arrivals.dart';
+import 'src/island.dart';
 import 'src/level.dart';
 import 'src/lock_clock.dart';
 import 'src/seek_bar.dart';
@@ -31,6 +32,7 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
 
   static const List<ShellComponent> _own = [
     ...ShapedAppIcon.all,
+    Island(),
     SlimLevel(),
     DialClock(),
     RingBattery(),
@@ -92,6 +94,7 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
         _option(part),
         label: part.title(context),
         description: switch (part) {
+          ShellPieces.topOverlay ||
           ShellMotions.apps ||
           ShellMotions.unlock ||
           ShellMotions.homeArrival => context.l10n.themeOnHandhelds,
@@ -104,6 +107,7 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
         },
       ),
       if (part == ShellPieces.appIcon) ...AppIcons.rows(context),
+      if (part == ShellPieces.topOverlay) ...Island.rows(context),
     ],
   ];
 }
