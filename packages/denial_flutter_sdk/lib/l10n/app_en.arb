@@ -24,6 +24,18 @@
     "description": "Scrolling layout swap setting."
   },
   "@@locale": "en",
+  "shellPieceLevelOverlay": "Volume and brightness",
+  "@shellPieceLevelOverlay": {
+    "description": "Part of the shell a theme can draw: the overlay a volume or brightness key shows."
+  },
+  "shellPieceLockClock": "Lock screen clock",
+  "@shellPieceLockClock": {
+    "description": "Part of the shell a theme can draw: the clock on the lock screen."
+  },
+  "shellPieceMediaSeekBar": "Media seek bar",
+  "@shellPieceMediaSeekBar": {
+    "description": "Part of the shell a theme can draw: the position bar on the media card."
+  },
   "shellPresentationDesktop": "Desktop view",
   "@shellPresentationDesktop": {
     "description": "Desktop presentation toggle in the mobile Quick Settings panel. This changes the widget layout, not native session policy."
@@ -3886,6 +3898,30 @@
   "settingsWorkspaceSwitchingVertical": "Vertical",
   "@settingsWorkspaceSwitchingVertical": {
     "description": "Label for vertical workspace transition motion."
+  },
+  "themeOriginal": "Denial",
+  "@themeOriginal": {
+    "description": "Choice in Settings that keeps the drawing Denial comes with for a part of the shell."
+  },
+  "themeStyleDial": "Dial",
+  "@themeStyleDial": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a lock screen clock with hands."
+  },
+  "themeStyleGlow": "Glow",
+  "@themeStyleGlow": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a media seek bar that glows."
+  },
+  "themeStyleRing": "Ring",
+  "@themeStyleRing": {
+    "description": "Name of a drawing the user can pick for a part of the shell: the battery as a ring."
+  },
+  "themeStyleSlim": "Slim",
+  "@themeStyleSlim": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a thin bar."
+  },
+  "themeStyleWave": "Wave",
+  "@themeStyleWave": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a media seek bar drawn as a wave."
   },
   "workspaceLabel": "Workspace {workspace}",
   "@workspaceLabel": {

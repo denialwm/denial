@@ -12,10 +12,12 @@ import 'package:denial_flutter_sdk/settings.dart' show alarmVolumeMinimum;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/state.dart' show denialBridgeProvider;
 import 'package:denial_flutter_sdk/system_services.dart';
+import 'package:denial_flutter_sdk/theme_engine.dart';
 
 import '../state/quick_settings.dart';
 import '../state/system_level_hud.dart';
 import 'liquid/liquid.dart';
+import 'system_level_hud.dart' show describeLevel;
 import '../state/phone_desk.dart';
 
 /// The phone's volume indicator: a liquid-filled capsule on the right edge,
@@ -42,6 +44,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
   Timer? _hideTimer;
   int _revision = 0;
   bool _muted = false;
+  bool _limitReached = false;
   SystemLevelAudioTarget _audioTarget = SystemLevelAudioTarget.media;
   int? _callVolumeMax;
   int? _lastCallStep;
@@ -96,6 +99,7 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
       _ => null,
     };
     _muted = hud.muted;
+    _limitReached = hud.limitReached;
     _motion.reduced = liquidMotionReducedOf(context);
     _motion.muted = hud.muted;
     // The finger owns the level while it is down.
@@ -224,6 +228,40 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     _armHide();
   }
 
+  /// The level as a theme engine draws it, moving as the capsule's does. The
+  /// finger still sets it where the capsule rests.
+  Widget _themed(Rect rest, Widget original) => IgnorePointer(
+    child: ExcludeSemantics(
+      child: ListenableBuilder(
+        listenable: _motion,
+        builder: (context, _) {
+          final (:kind, :label, :icon) = describeLevel(
+            context.l10n,
+            brightness: false,
+            target: _audioTarget,
+            level: _motion.level,
+            muted: _muted,
+          );
+          return ShellPieceSlot(
+            piece: ShellPieces.levelOverlay,
+            facts: LevelOverlayFacts(
+              kind: kind,
+              level: _motion.level,
+              muted: _muted,
+              limitReached: _limitReached,
+              shown: _motion.slide,
+              place: rest,
+              touch: true,
+              label: label,
+              icon: icon,
+            ),
+            original: original,
+          );
+        },
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     // Beside a desk, the level shows on the screen used last.
@@ -262,32 +300,39 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
       rest.bottom + 10,
     );
 
+    final capsule = [
+      // Shadow and capsule move together; only this layer repaints.
+      IgnorePointer(
+        child: RepaintBoundary(
+          child: CustomPaint(
+            painter: _VolumeShadowPainter(_motion, rest, colors),
+          ),
+        ),
+      ),
+      _VolumeCapsuleOuter(
+        motion: _motion,
+        rest: rest,
+        screenRight: view.width,
+        child: RepaintBoundary(
+          child: CustomPaint(
+            painter: _VolumeCapsulePainter(
+              motion: _motion,
+              colors: colors,
+              audioTarget: _audioTarget,
+              textDirection: Directionality.of(context),
+            ),
+          ),
+        ),
+      ),
+    ];
+
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Shadow and capsule move together; only this layer repaints.
-        IgnorePointer(
-          child: RepaintBoundary(
-            child: CustomPaint(
-              painter: _VolumeShadowPainter(_motion, rest, colors),
-            ),
-          ),
-        ),
-        _VolumeCapsuleOuter(
-          motion: _motion,
-          rest: rest,
-          screenRight: view.width,
-          child: RepaintBoundary(
-            child: CustomPaint(
-              painter: _VolumeCapsulePainter(
-                motion: _motion,
-                colors: colors,
-                audioTarget: _audioTarget,
-                textDirection: Directionality.of(context),
-              ),
-            ),
-          ),
-        ),
+        if (ShellPieceSlot.drawn(ref, ShellPieces.levelOverlay))
+          _themed(rest, Stack(fit: StackFit.expand, children: capsule))
+        else
+          ...capsule,
         Positioned.fromRect(
           rect: touch,
           child: ShellInputRegion(
@@ -489,6 +534,7 @@ class _VolumeMotion extends ChangeNotifier {
   /// Whether anything is on screen or on its way out.
   bool get onScreen => _shown || _slide.value > 0.001 || _ticker.isActive;
 
+  double get slide => _slide.value.clamp(0.0, 1.0).toDouble();
   double get level => _level.value.clamp(0.0, 1.0).toDouble();
   double get levelTarget => _level.target.clamp(0.0, 1.0).toDouble();
   set muted(bool value) => _mute.target = value ? 1 : 0;

@@ -131,6 +131,24 @@ abstract class AppLocalizations {
   /// **'Keep each window’s width when swapping single-window columns on the same workspace and display. On vertical strips, keep height instead. Split columns keep their existing sizes.'**
   String get settingsScrollingLayoutPreserveSwapSizesDescription;
 
+  /// Part of the shell a theme can draw: the overlay a volume or brightness key shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Volume and brightness'**
+  String get shellPieceLevelOverlay;
+
+  /// Part of the shell a theme can draw: the clock on the lock screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Lock screen clock'**
+  String get shellPieceLockClock;
+
+  /// Part of the shell a theme can draw: the position bar on the media card.
+  ///
+  /// In en, this message translates to:
+  /// **'Media seek bar'**
+  String get shellPieceMediaSeekBar;
+
   /// Desktop presentation toggle in the mobile Quick Settings panel. This changes the widget layout, not native session policy.
   ///
   /// In en, this message translates to:
@@ -5161,6 +5179,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Vertical'**
   String get settingsWorkspaceSwitchingVertical;
+
+  /// Choice in Settings that keeps the drawing Denial comes with for a part of the shell.
+  ///
+  /// In en, this message translates to:
+  /// **'Denial'**
+  String get themeOriginal;
+
+  /// Name of a drawing the user can pick for a part of the shell: a lock screen clock with hands.
+  ///
+  /// In en, this message translates to:
+  /// **'Dial'**
+  String get themeStyleDial;
+
+  /// Name of a drawing the user can pick for a part of the shell: a media seek bar that glows.
+  ///
+  /// In en, this message translates to:
+  /// **'Glow'**
+  String get themeStyleGlow;
+
+  /// Name of a drawing the user can pick for a part of the shell: the battery as a ring.
+  ///
+  /// In en, this message translates to:
+  /// **'Ring'**
+  String get themeStyleRing;
+
+  /// Name of a drawing the user can pick for a part of the shell: a thin bar.
+  ///
+  /// In en, this message translates to:
+  /// **'Slim'**
+  String get themeStyleSlim;
+
+  /// Name of a drawing the user can pick for a part of the shell: a media seek bar drawn as a wave.
+  ///
+  /// In en, this message translates to:
+  /// **'Wave'**
+  String get themeStyleWave;
 
   /// Accessible and visible label for a numbered workspace.
   ///

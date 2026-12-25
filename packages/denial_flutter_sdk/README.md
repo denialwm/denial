@@ -23,6 +23,7 @@ remain in the compositor.
 | `settings.dart`, `applications.dart`, `wallpaper.dart` | Configuration, application catalog/launching and wallpaper APIs |
 | `environment.dart`, `localization.dart`, `diagnostics.dart` | Environment, localization and instrumentation |
 | `theme.dart`, `effects.dart`, `materials.dart` | Shared presentation primitives |
+| `theme_engine.dart` | Theme engines, their standard components, and the pieces of the shell they can draw |
 | `controls.dart` | Themed range sliders and connection/signal-strength Wi-Fi glyph |
 | `wire.dart` | Low-level versioned codecs and channel definitions; import with a prefix |
 

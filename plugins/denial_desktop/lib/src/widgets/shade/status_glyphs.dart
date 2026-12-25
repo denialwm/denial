@@ -9,8 +9,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
+import 'package:denial_flutter_sdk/theme_engine.dart';
 
-import 'package:denial_sdk/system.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
@@ -862,6 +862,25 @@ Widget _batteryGlyph(
   foreground: foreground,
 );
 
+/// The battery, which a theme engine may draw.
+Widget _batterySlot(
+  BatteryStatus status,
+  StatusRowMetrics metrics,
+  Color foreground, {
+  required bool showPercent,
+  required Widget original,
+}) => ShellPieceSlot(
+  piece: ShellPieces.battery,
+  facts: BatteryFacts(
+    status: status,
+    low: _batteryLow(status),
+    showPercent: showPercent,
+    height: metrics.iconHeight,
+    color: foreground,
+  ),
+  original: original,
+);
+
 /// Battery percentage label before the battery.
 class BatteryMark extends StatelessWidget {
   const BatteryMark({
@@ -879,7 +898,7 @@ class BatteryMark extends StatelessWidget {
   Widget build(BuildContext context) {
     final metrics = StatusRowMetrics(scale);
     final foreground = color ?? context.shellColors.textPrimary;
-    return Row(
+    final original = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         _StatusLabel(
@@ -892,6 +911,13 @@ class BatteryMark extends StatelessWidget {
         SizedBox(width: metrics.labelGap),
         _batteryGlyph(status, metrics, foreground),
       ],
+    );
+    return _batterySlot(
+      status,
+      metrics,
+      foreground,
+      showPercent: true,
+      original: original,
     );
   }
 }
@@ -912,7 +938,14 @@ class BatteryIconMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final foreground = color ?? context.shellColors.textPrimary;
-    return _batteryGlyph(status, StatusRowMetrics(scale), foreground);
+    final metrics = StatusRowMetrics(scale);
+    return _batterySlot(
+      status,
+      metrics,
+      foreground,
+      showPercent: false,
+      original: _batteryGlyph(status, metrics, foreground),
+    );
   }
 }
 

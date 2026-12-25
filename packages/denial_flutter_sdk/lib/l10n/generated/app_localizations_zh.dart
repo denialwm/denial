@@ -30,6 +30,15 @@ class AppLocalizationsZh extends AppLocalizations {
       '在同一工作区和显示器上交换两个单窗口列时，保留各自的宽度。纵向滚动布局保留高度。拆分列保持原有大小。';
 
   @override
+  String get shellPieceLevelOverlay => '音量和亮度';
+
+  @override
+  String get shellPieceLockClock => '锁屏时钟';
+
+  @override
+  String get shellPieceMediaSeekBar => '媒体进度条';
+
+  @override
   String get shellPresentationDesktop => '桌面视图';
 
   @override
@@ -2755,6 +2764,24 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get settingsWorkspaceSwitchingVertical => '垂直';
+
+  @override
+  String get themeOriginal => 'Denial';
+
+  @override
+  String get themeStyleDial => '表盘';
+
+  @override
+  String get themeStyleGlow => '辉光';
+
+  @override
+  String get themeStyleRing => '圆环';
+
+  @override
+  String get themeStyleSlim => '纤细';
+
+  @override
+  String get themeStyleWave => '波浪';
 
   @override
   String workspaceLabel(int workspace) {

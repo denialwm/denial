@@ -634,19 +634,34 @@ class _LockClockBlock extends StatelessWidget {
           alignment: effectiveAlignment,
           scale: scale,
           child: RepaintBoundary(
-            child: HomeClockWidget(
-              clock: clock,
-              style: style,
-              showStatus: showBattery,
-              timeStretch: desktop ? 1.0 : 2.0,
-              detailsAbove: !desktop,
-              leftAligned: desktop,
-              centeredBlock: tablet,
-              dateColor: desktop
-                  ? ShellMediaColors.lightForegroundSecondary
-                  : ShellMediaColors.lightForeground,
-              caption: caption,
-              parts: parts,
+            child: ShellPieceSlot(
+              piece: ShellPieces.lockClock,
+              facts: LockClockFacts(
+                clock: clock,
+                parts: parts,
+                showStatus: showBattery,
+                place: desktop
+                    ? LockClockPlace.desktop
+                    : tablet
+                    ? LockClockPlace.tablet
+                    : LockClockPlace.phone,
+                style: style,
+                caption: caption,
+              ),
+              original: HomeClockWidget(
+                clock: clock,
+                style: style,
+                showStatus: showBattery,
+                timeStretch: desktop ? 1.0 : 2.0,
+                detailsAbove: !desktop,
+                leftAligned: desktop,
+                centeredBlock: tablet,
+                dateColor: desktop
+                    ? ShellMediaColors.lightForegroundSecondary
+                    : ShellMediaColors.lightForeground,
+                caption: caption,
+                parts: parts,
+              ),
             ),
           ),
         ),

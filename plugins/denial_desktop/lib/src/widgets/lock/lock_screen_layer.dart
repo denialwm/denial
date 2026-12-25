@@ -49,6 +49,7 @@ import 'package:denial_flutter_sdk/system_services.dart'
         mobileNetworkProvider,
         mobileNetworkServiceProvider;
 import 'package:denial_flutter_sdk/motion.dart';
+import 'package:denial_flutter_sdk/theme_engine.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/theme.dart' show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/tokens.dart';

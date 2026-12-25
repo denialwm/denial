@@ -879,6 +879,101 @@ plugin can be selected at a time; without one the desktop draws its own border.
 
 `denial_window_frames` in the plugin collection is a complete example.
 
+## Change how the shell looks
+
+The shell asks a theme engine how some of its parts look, so a plugin can
+restyle them without replacing the shell. `theme_engine.dart` has the three
+things involved:
+
+- A **piece** is a named part of the shell with a drawing of Denial's own.
+  `ShellPieces` lists them: `mediaSeekBar`, `levelOverlay` (volume and
+  brightness), `battery` and `lockClock`.
+- A **component** is another drawing of one piece, under a name the user can
+  pick.
+- The **theme engine** decides which drawing each piece gets. One can be
+  selected at a time.
+
+Mix (`denial_mix`) is the engine Denial comes with. It lists the components for
+each piece on its page in Settings. Most plugins only add components to it.
+
+### Add a component
+
+```dart
+@Provides(ShellComponent)
+final class DimSeekBar implements ShellComponent {
+  const DimSeekBar();
+
+  @override
+  String get id => 'example_plugin.dim';
+
+  @override
+  String name(BuildContext context) => 'Dim';
+
+  @override
+  ShellPieceDrawing get drawing => ShellPieces.mediaSeekBar.draw(_build);
+
+  Widget _build(
+    BuildContext context,
+    ShellPieceContext<MediaSeekBarFacts> piece,
+  ) => Opacity(
+    opacity: piece.facts.playing ? 1 : 0.5,
+    child: piece.original,
+  );
+}
+```
+
+Declare it in `pubspec.yaml` as
+`package:denial_flutter_sdk/theme_engine.dart#ShellComponent`. One package may
+provide as many as it likes.
+
+- `piece.facts` is what to show. The builder runs again when it changes.
+- `piece.original` is Denial's drawing. Put it inside something to add to it, or
+  leave it out to replace it.
+- The shell keeps the input, the timing and the data: a new seek bar still seeks,
+  and a new volume overlay still comes and goes on its own.
+- When a drawing throws while it builds, Denial's comes back until the shell
+  starts again.
+- Animate only while something moves, and not when `liquidMotionReducedOf`
+  says so. The lock clock is also the always-on picture: use light colors, few
+  lit pixels and no animation.
+
+`plugins/denial_mix/lib/src` has a component for each piece.
+
+### Write a theme engine
+
+```dart
+const calm = SwitchOption('example_engine.calm', initial: true);
+
+@Provides(ShellThemeEngine)
+final class ExampleEngine extends ShellThemeEngine {
+  const ExampleEngine();
+
+  @override
+  ShellLook look(Ref ref) {
+    if (!ref.watch(shellSettingsProvider.select(calm.read))) {
+      return ShellLook.denial;
+    }
+    return ShellLook(pieces: [ShellPieces.battery.draw(_battery)]);
+  }
+
+  static Widget _battery(
+    BuildContext context,
+    ShellPieceContext<BatteryFacts> piece,
+  ) => Text('${piece.facts.status.capacity ?? '?'}');
+}
+```
+
+`look` runs again when something it watches changes. Pieces it leaves out keep
+Denial's drawing.
+
+Everything else is the engine's to decide: what the user can choose, where those
+settings are and which plugins it works with. It can take the standard components
+through a `List<ShellComponent>` in its constructor, as Mix does, declare an
+extension point of its own for components only it understands, or take none.
+
+To use another engine, turn Mix off first: Plugins refuses two at once. Mix has
+nothing an outside engine lacks; its source is a complete example.
+
 ## Make an action available to shortcuts
 
 Implement `ShellAction` as in the example above. A package can contribute multiple

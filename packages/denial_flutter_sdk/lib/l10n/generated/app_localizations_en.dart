@@ -32,6 +32,15 @@ class AppLocalizationsEn extends AppLocalizations {
       'Keep each window’s width when swapping single-window columns on the same workspace and display. On vertical strips, keep height instead. Split columns keep their existing sizes.';
 
   @override
+  String get shellPieceLevelOverlay => 'Volume and brightness';
+
+  @override
+  String get shellPieceLockClock => 'Lock screen clock';
+
+  @override
+  String get shellPieceMediaSeekBar => 'Media seek bar';
+
+  @override
   String get shellPresentationDesktop => 'Desktop view';
 
   @override
@@ -2883,6 +2892,24 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get settingsWorkspaceSwitchingVertical => 'Vertical';
+
+  @override
+  String get themeOriginal => 'Denial';
+
+  @override
+  String get themeStyleDial => 'Dial';
+
+  @override
+  String get themeStyleGlow => 'Glow';
+
+  @override
+  String get themeStyleRing => 'Ring';
+
+  @override
+  String get themeStyleSlim => 'Slim';
+
+  @override
+  String get themeStyleWave => 'Wave';
 
   @override
   String workspaceLabel(int workspace) {

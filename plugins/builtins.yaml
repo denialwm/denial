@@ -10,3 +10,5 @@ plugins:
     default: true
   - path: denial_pets
     default: true
+  - path: denial_mix
+    default: true

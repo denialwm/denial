@@ -17,6 +17,7 @@ import 'package:denial_flutter_sdk/motion.dart';
 
 import '../wallpaper/state/wallpaper_controller.dart';
 import '../wallpaper/wallpaper.dart';
+import '../widgets/shell_piece_slot.dart';
 
 /// Initial touch-panel lag margin before enough touch move intervals are
 /// observed. deniald stamps touch with the panel's own sample time, so at
@@ -213,6 +214,7 @@ Future<void> runDenialShell({
   if (unlockView == null) {
     await readHome();
   }
+  installShellPieceFallback();
   // One scope for the whole process, the unlock view's and then the shell's:
   // providers such as authentication own process-wide platform channels, and
   // a second scope's providers would lose theirs when the first one goes.

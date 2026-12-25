@@ -882,7 +882,10 @@ class _LiveLockClockBlock extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // A theme engine's clock may show anything in any of its parts.
+    final themed = ShellPieceSlot.drawn(ref, ShellPieces.lockClock);
     final needsClock =
+        themed ||
         parts.contains(HomeClockPart.time) ||
         parts.contains(HomeClockPart.date);
     // Keep the status and weather rows' layout size identical across the
@@ -890,9 +893,11 @@ class _LiveLockClockBlock extends ConsumerWidget {
     // another.
     final needsStatus =
         showBattery &&
-        (parts.contains(HomeClockPart.status) ||
+        (themed ||
+            parts.contains(HomeClockPart.status) ||
             style != LockClockStyle.classic);
     final needsWeather =
+        themed ||
         style != LockClockStyle.classic && style != LockClockStyle.stacked;
     final now = needsClock
         ? (ref.watch(clockProvider).value ?? DateTime.now())

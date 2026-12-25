@@ -39,7 +39,12 @@ export 'src/launcher/controllers/widgets_controller.dart'
 export 'src/launcher/launcher_providers.dart'
     show homeTitleProvider, runtimePathsProvider, screenPowerServiceProvider;
 export 'src/launcher/models/home_clock_info.dart'
-    show HomeClockInfo, HomePowerStatus, HomeThermalReading, HomeWeatherInfo;
+    show
+        HomeClockInfo,
+        HomeClockPart,
+        HomePowerStatus,
+        HomeThermalReading,
+        HomeWeatherInfo;
 export 'src/platform/bridge/weather_client.dart'
     show ShellWeatherCondition, ShellWeatherSnapshot;
 export 'src/launcher/models/home_grid_item.dart'
