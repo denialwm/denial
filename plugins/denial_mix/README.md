@@ -67,3 +67,9 @@ is back.
 Only one theme engine can be selected at a time: turn Mix off to use another.
 Mix uses nothing but the public SDK, so it is also the example for writing one.
 See "Change how the shell looks" in `docs/PLUGIN_DEVELOPMENT.md`.
+
+## Credits
+
+The island, the icon packs and shapes, and the choice of animations are ideas
+from [homek1llua's theme for Denial](https://github.com/homek1llua/denial-theme-client)
+(GPL-3.0). The icon shapes and the island's music bars are adapted from its code.
