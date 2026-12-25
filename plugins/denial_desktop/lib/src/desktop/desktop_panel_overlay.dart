@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../features/default_shell/panel_composition.dart';
+import 'desktop_app_menu.dart';
 import 'desktop_application_launcher.dart';
 import 'desktop_dashboard.dart';
 import 'desktop_panel_edges.dart';
@@ -30,6 +31,8 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
     required this.onPanelOpened,
     required this.onLaunchApp,
     required this.onLaunchLocalApp,
+    required this.onLaunchAppAction,
+    required this.onOpenAppInfo,
   });
 
   final Size viewSize;
@@ -52,6 +55,9 @@ class DesktopPanelOverlay extends ConsumerStatefulWidget {
   final VoidCallback onPanelOpened;
   final ValueChanged<DesktopApp> onLaunchApp;
   final ValueChanged<LocalFlutterApplication> onLaunchLocalApp;
+  final void Function(DesktopApp app, DesktopAppAction action)
+  onLaunchAppAction;
+  final ValueChanged<DesktopApp> onOpenAppInfo;
 
   @override
   ConsumerState<DesktopPanelOverlay> createState() =>
@@ -63,6 +69,22 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
   DesktopDashboard? _dashboard;
   bool _launcherActive = false;
   bool _dashboardActive = false;
+  final _appMenu = GlobalKey<DesktopAppMenuState>();
+
+  void _showAppMenu(DesktopApp app, Offset position) =>
+      _appMenu.currentState?.open(app, position);
+
+  /// An app's menu reaches past the launcher, which stays open under it.
+  void _schedulePanelClose() {
+    if (_appMenu.currentState?.isOpen ?? false) return;
+    widget.onSchedulePanelClose();
+  }
+
+  void _handleAppMenuClosed() {
+    if (ref.read(desktopWorkspaceProvider).launcherOpen) {
+      widget.applicationSearchFocusNode.requestFocus();
+    }
+  }
 
   void _handleLauncherClosed() {
     if (!mounted || !_launcherActive) {
@@ -92,7 +114,7 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
         cached.active == active &&
         identical(cached.searchFocusNode, widget.applicationSearchFocusNode) &&
         cached.onEnter == widget.onCancelPanelClose &&
-        cached.onExit == widget.onSchedulePanelClose &&
+        cached.onExit == _schedulePanelClose &&
         cached.onDismiss == widget.onDismissPanel &&
         cached.onLaunch == widget.onLaunchApp &&
         cached.onLaunchLocal == widget.onLaunchLocalApp) {
@@ -102,10 +124,11 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
       active: active,
       searchFocusNode: widget.applicationSearchFocusNode,
       onEnter: widget.onCancelPanelClose,
-      onExit: widget.onSchedulePanelClose,
+      onExit: _schedulePanelClose,
       onDismiss: widget.onDismissPanel,
       onLaunch: widget.onLaunchApp,
       onLaunchLocal: widget.onLaunchLocalApp,
+      onShowMenu: _showAppMenu,
     );
   }
 
@@ -144,6 +167,12 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
         ),
       ),
     );
+    ref.listen(desktopWorkspaceProvider.select((state) => state.launcherOpen), (
+      _,
+      open,
+    ) {
+      if (!open) _appMenu.currentState?.close();
+    });
     final launcherRect = DesktopMetrics.launcherRect(
       widget.viewSize,
       outputRect: widget.shellOutputRect,
@@ -244,7 +273,7 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
           otherOutputs: widget.otherOutputs,
           onOpenLauncher: widget.onOpenLauncher,
           onOpenDashboard: widget.onOpenDashboard,
-          onSchedulePanelClose: widget.onSchedulePanelClose,
+          onSchedulePanelClose: _schedulePanelClose,
         ),
         // Above the hover triggers: a finger has no hover. The compositor
         // hands a swipe over a window to the shell once it moves inward.
@@ -266,6 +295,16 @@ class _DesktopPanelOverlayState extends ConsumerState<DesktopPanelOverlay> {
               ),
             ),
         ],
+        if (hasLauncher)
+          Positioned.fromRect(
+            rect: widget.shellOutputRect ?? Offset.zero & widget.viewSize,
+            child: DesktopAppMenu(
+              key: _appMenu,
+              onLaunchAction: widget.onLaunchAppAction,
+              onOpenAppInfo: widget.onOpenAppInfo,
+              onClosed: _handleAppMenuClosed,
+            ),
+          ),
       ],
     );
   }
