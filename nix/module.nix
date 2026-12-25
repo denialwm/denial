@@ -140,6 +140,11 @@ in
         "org.freedesktop.impl.portal.Inhibit" = "denial";
         "org.freedesktop.impl.portal.ScreenCast" = "wlr";
         "org.freedesktop.impl.portal.Screenshot" = "wlr";
+        # Passwords of sandboxed apps: oo7, else whichever keyring is there.
+        "org.freedesktop.impl.portal.Secret" = [
+          "oo7-portal"
+          "*"
+        ];
       };
     };
   };
