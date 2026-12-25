@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:denial_flutter_sdk/environment.dart'
+    show FrontCamera, frontCameraProvider;
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/motion.dart' show Motion;
@@ -40,8 +42,8 @@ abstract final class Island {
     initial: true,
   );
 
-  /// Pixels of the screen. Where the camera is differs from phone to phone, and
-  /// nothing on the phone says it.
+  /// Pixels of the screen, from the camera where the phone says where it is, and
+  /// from the line of the clock where it does not.
   static const down = SliderOption(
     'denial_mix.island.down',
     initial: 0,
@@ -59,9 +61,11 @@ abstract final class Island {
     unit: '%',
   );
 
-  /// Black hides a camera. One under the screen leaves nothing to hide, and
-  /// nothing on the phone says that it is there.
-  static const glass = SwitchOption('denial_mix.island.glass');
+  /// Black hides a camera. One under the screen leaves nothing to hide.
+  static SwitchOption glass(FrontCamera? camera) => SwitchOption(
+    'denial_mix.island.glass',
+    initial: camera?.underDisplay ?? false,
+  );
 
   static ShellChange get change => ShellPieces.topOverlay.draw(_build);
 
@@ -72,6 +76,10 @@ abstract final class Island {
 
   static SettingsSubpage page(BuildContext context) {
     final l10n = context.l10n;
+    final camera = ProviderScope.containerOf(
+      context,
+      listen: false,
+    ).read(frontCameraProvider);
     return SettingsSubpage(
       'denial_mix.island',
       label: l10n.themeIsland,
@@ -89,7 +97,7 @@ abstract final class Island {
         ),
         SettingsRow(size, label: l10n.themeIslandSize),
         SettingsRow(
-          glass,
+          glass(camera),
           label: l10n.themeIslandGlass,
           description: l10n.themeIslandGlassDescription,
         ),
@@ -271,7 +279,8 @@ class _IslandState extends ConsumerState<_Island> {
     // is glass in a glass theme.
     final glass = islandIsGlass(theme);
     final cardTheme = glass ? theme : _dark!;
-    _clear = glass && Island.glass.watch(ref);
+    final camera = ref.watch(frontCameraProvider);
+    _clear = glass && Island.glass(camera).watch(ref);
     Widget? pane(double corner) => glass
         ? ShellTheme(
             data: theme,
@@ -287,7 +296,14 @@ class _IslandState extends ConsumerState<_Island> {
         ? Island.down.watch(ref) / MediaQuery.devicePixelRatioOf(context)
         : 0.0;
     final metrics = IslandMetrics(_height * Island.size.watch(ref) / 100);
-    final center = facts.statusBar.center.translate(0, down);
+    final bar = facts.statusBar.center;
+    // A camera in a corner is not in the island, which stays with the clock.
+    final around =
+        upright && camera != null && (camera.center.dx - 0.5).abs() < 0.1;
+    final center = Offset(
+      bar.dx,
+      (around ? camera.center.dy * screen.height : bar.dy) + down,
+    );
     final top = math.max(2.0, center.dy - metrics.height / 2);
     final still = liquidMotionReducedOf(context);
 

@@ -37,16 +37,18 @@ recording, music, the flashlight, a charger, an unlock. A tap makes it a card wi
 controls, a swipe up sends it away, and a pull down still opens the shade. While
 two things go on, the second is a small circle beside it. The pill is black, and an
 opened card is glass when the shell is. **Glass when small too** makes all of it
-glass, for a camera hidden under the screen.
+glass, for a camera hidden under the screen; it starts on where the phone says that
+its camera is there.
 
 It has a page of its own in Mix's settings, with a switch for the island first and
 one for each kind of thing. Without its notifications, Denial's banner shows them
 as before. When another plugin brings a version of the top of the screen and the
 user picks it, that one shows instead.
 
-Where the camera is differs from phone to phone, and nothing on the phone says
-it, so **Position** moves the island down or up. A ring shows on it while it moves,
-and when the island is turned on.
+The island sits around the camera of a phone that says where it is
+([FRONT_CAMERA.md](../../docs/hardware/FRONT_CAMERA.md)), and in line with the clock
+on one that does not, or whose camera is in a corner. **Position** moves it down or
+up from there. A ring shows on it while it moves, and when the island is turned on.
 
 ## Animations
 

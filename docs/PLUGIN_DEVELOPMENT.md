@@ -969,6 +969,8 @@ status bar, and can show anything at any time:
   buttons and swipes, to put into a shape of your own.
 - Everything else comes from the public state, such as `batteryProvider`,
   `flashlightProvider` or `screenRecordingProvider`.
+- `frontCameraProvider` says where the front camera is in the screen, on a phone
+  that says it ([FRONT_CAMERA.md](hardware/FRONT_CAMERA.md)).
 - Put a `ShellInputRegion` around what takes touches. Everything outside it goes
   to what is below. `HitTestBehavior.translucent` lets a pull down on the status
   bar still open the shade.
