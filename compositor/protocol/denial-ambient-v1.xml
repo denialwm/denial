@@ -49,7 +49,9 @@
         anchors, margins, layer and exclusive zone are ignored, and it takes
         no input: it is not shown anywhere but on the always-on display.
 
-        One app's picture shows at a time, the newest one made.
+        One app's picture shows at a time, the user's choice: the surface
+        whose layer namespace is the chosen app's desktop entry id, or the
+        newest one made while nothing is chosen. The others get no events.
       </description>
       <arg name="id" type="new_id" interface="denial_ambient_surface_v1"/>
       <arg name="surface" type="object" interface="wl_surface"/>

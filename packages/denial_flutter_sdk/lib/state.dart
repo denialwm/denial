@@ -62,6 +62,8 @@ export 'src/state/display_software_dimming.dart'
     show DisplaySoftwareDimmingController, displaySoftwareDimmingProvider;
 export 'src/state/fingerprint_scene.dart'
     show FingerprintScene, FingerprintSceneController, fingerprintSceneProvider;
+export 'src/state/lock_camera.dart'
+    show LockCameraController, lockCameraProvider;
 export 'src/state/flashlight.dart'
     show FlashlightController, FlashlightState, flashlightProvider;
 export 'src/state/input_device_capabilities.dart'

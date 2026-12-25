@@ -589,6 +589,20 @@ fn count_game_frame_when_ready(
     acquire_point: &smithay::wayland::drm_syncobj::DrmSyncPoint,
 ) -> bool {
     let counted = surface.clone();
+    if let Ok(fence) = acquire_point.export_sync_file() {
+        if super::implicit_fence::signalled(&fence) {
+            return false;
+        }
+        let (_, source) = super::implicit_fence::wait(fence);
+        return loop_handle
+            .insert_source(source, move |_, _, state| {
+                if counted.is_alive() {
+                    state.frontend_mut().count_game_frame(&counted);
+                }
+                Ok(())
+            })
+            .is_ok();
+    }
     acquire_point
         .generate_blocker()
         .ok()
@@ -788,10 +802,35 @@ fn install_surface_readiness_hook(surface: &WlSurface) {
             .map(|target| target.deadline)
             .or_else(|| state.frontend().client_buffer_deadline(surface));
         if let Some(acquire_point) = acquire_point {
-            if let Some(deadline) = buffer_deadline
-                && let Ok(fence) = acquire_point.export_sync_file()
-            {
-                hint_client_fence_deadline(fence.as_fd(), deadline);
+            // Export the timeline point's sync_file once:
+            // - If the fence is already materialized and signaled, complete the
+            //   commit inline with zero eventfd/epoll wakeups.
+            // - If materialized and still pending, set the deadline hint and
+            //   wait on the sync_file directly instead of creating a separate
+            //   eventfd via `generate_blocker()`.
+            // - If not yet materialized (future timeline point), fall back to
+            //   `generate_blocker()` (`DRM_IOCTL_SYNCOBJ_EVENTFD`).
+            if let Ok(fence) = acquire_point.export_sync_file() {
+                if super::implicit_fence::signalled(&fence) {
+                    complete_ready(state, count_game_frame);
+                    return;
+                }
+                if let Some(deadline) = buffer_deadline {
+                    hint_client_fence_deadline(fence.as_fd(), deadline);
+                }
+                let (blocker, source) = super::implicit_fence::wait(fence);
+                install_acquire_blocker(
+                    state,
+                    &loop_handle,
+                    surface,
+                    &client,
+                    blocker,
+                    source,
+                    count_game_frame,
+                    frame_target,
+                    "explicit DMA-BUF acquire fence",
+                );
+                return;
             }
             let (blocker, source) = match acquire_point.generate_blocker() {
                 Ok(pair) => pair,
@@ -1542,6 +1581,7 @@ impl CompositorHandler for RuntimeState {
                 // configure so the client can reveal its own dimensions.
                 if root_committed {
                     opened_away = frontend.open_by_rule(window);
+                    frontend.open_picture_in_picture(window);
                 }
                 frontend.reconcile_window_layout(window);
                 if root_committed {
@@ -2180,28 +2220,38 @@ impl XdgShellHandler for RuntimeState {
             .expect("seat has no keyboard");
         // Denial's own dialogs open pinned and without the keyboard.
         let own_dialog = super::own_dialogs::from_dialog(&focus);
+        let window = Window::new_wayland_window(surface.clone());
+        // The camera over the lock screen runs from the start, and comes to
+        // the front of the apps only if the phone unlocks under it: an unlock
+        // from the lock screen shows the app that was there before.
+        let lock_camera = self.lock_camera.granted()
+            && self
+                .frontend()
+                .window_of_lock_camera(&window, &self.lock_camera);
+        let takes_focus = !own_dialog && !lock_camera;
         let initial_activation = {
             let frontend = self.frontend_mut();
             frontend.register_window(&focus);
             frontend.defer_initial_auxiliary_toplevel_placement(&focus);
-            if frontend.windows_covered() {
+            if frontend.windows_covered() && !lock_camera {
                 // Opened behind the lock screen: suspended from the start.
                 surface.with_pending_state(|pending| {
                     pending.states.set(xdg_toplevel::State::Suspended);
                 });
             }
-            let window = Window::new_wayland_window(surface);
             let offset = frontend.next_window_offset;
             frontend.next_window_offset = (frontend.next_window_offset + 48).min(384);
             let output_geometry = frontend.new_window_output_geometry();
             let location = initial_toplevel_location(output_geometry, offset);
-            frontend.space.map_element(window.clone(), location, true);
+            frontend
+                .space
+                .map_element(window.clone(), location, !lock_camera);
             frontend.update_window_output_membership(&window);
             frontend.remember_layout_insertion_anchor(&window);
             if own_dialog && let Some(window_id) = frontend.surface_id(&focus) {
                 frontend.set_window_pinned(window_id, None, true, false);
             }
-            if !own_dialog {
+            if takes_focus {
                 for candidate in frontend.space.elements() {
                     let changed = candidate.set_activated(candidate == &window);
                     if changed && let Some(toplevel) = candidate.toplevel() {
@@ -2209,10 +2259,10 @@ impl XdgShellHandler for RuntimeState {
                     }
                 }
             }
-            let initial_activation = frontend.surface_id(&focus).filter(|_| !own_dialog);
+            let initial_activation = frontend.surface_id(&focus).filter(|_| takes_focus);
             initial_activation
         };
-        if !own_dialog {
+        if takes_focus {
             request_keyboard_focus(
                 self,
                 &keyboard,
@@ -2250,6 +2300,7 @@ impl XdgShellHandler for RuntimeState {
             let frontend = self.frontend_mut();
             let root = surface.wl_surface();
             if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.adopt_picture_in_picture_before_first_buffer(&window);
                 frontend.update_foreign_toplevel(&window);
                 (true, frontend.surface_id(root))
             } else {
@@ -2268,6 +2319,7 @@ impl XdgShellHandler for RuntimeState {
             let frontend = self.frontend_mut();
             let root = surface.wl_surface();
             if let Some(window) = frontend.window_for_root_surface(root) {
+                frontend.adopt_picture_in_picture_before_first_buffer(&window);
                 frontend.update_foreign_toplevel(&window);
                 (true, frontend.surface_id(root))
             } else {
@@ -2621,6 +2673,20 @@ impl XdgShellHandler for RuntimeState {
     }
 }
 
+/// Decides whether an `xdg_activation_v1` request may focus and raise its
+/// target window or should degrade to a wants-attention hint.
+const fn xdg_activation_allows_focus(
+    stale: bool,
+    attention_only: bool,
+    window_on_phone: bool,
+    recent_phone_press: bool,
+) -> bool {
+    if stale {
+        return false;
+    }
+    !attention_only || (window_on_phone && recent_phone_press)
+}
+
 /// Marks an activation token that came without user interaction.
 struct AttentionOnly;
 
@@ -2689,15 +2755,21 @@ impl XdgActivationHandler for RuntimeState {
             debug!(app_id = ?data.app_id, "ignored XDG activation for an unmanaged surface");
             return;
         };
-        if data.user_data.get::<AttentionOnly>().is_some()
-            || data.timestamp.elapsed() > XDG_ACTIVATION_TOKEN_LIFETIME
-        {
+        let stale = data.timestamp.elapsed() > XDG_ACTIVATION_TOKEN_LIFETIME;
+        let attention_only = data.user_data.get::<AttentionOnly>().is_some();
+        let window_on_phone = self.frontend().window_on_phone(&window);
+        let recent_phone_press = self.frontend().recent_phone_press(MOBILE_ACTIVATION_GRACE);
+        if !xdg_activation_allows_focus(stale, attention_only, window_on_phone, recent_phone_press) {
             // The app may not take the focus, but the user can hear about it.
             if self.frontend_mut().set_wants_attention(&window, true) {
                 self.scene_sync.mark_dirty();
             }
         } else if activate_window(self, &window, SERIAL_COUNTER.next_serial()) {
-            debug!(app_id = ?data.app_id, "honored XDG activation request");
+            debug!(
+                app_id = ?data.app_id,
+                mobile_fallback = attention_only && window_on_phone && recent_phone_press,
+                "honored XDG activation request"
+            );
         }
     }
 }
@@ -2788,5 +2860,25 @@ fn handle_xdg_commit(
         // drained. Reject that popup without escalating a stale resource into
         // a compositor-wide panic.
         warn!(%error, surface_id = ?surface.id(), "initial XDG popup configure failed");
+    }
+}
+
+#[cfg(test)]
+mod xdg_activation_policy_tests {
+    use super::xdg_activation_allows_focus;
+
+    #[test]
+    fn desktop_attention_only_tokens_never_steal_focus() {
+        assert!(!xdg_activation_allows_focus(false, true, false, true));
+        assert!(!xdg_activation_allows_focus(false, true, false, false));
+        assert!(xdg_activation_allows_focus(false, false, false, false));
+    }
+
+    #[test]
+    fn phone_honors_attention_only_tokens_only_after_recent_press() {
+        assert!(xdg_activation_allows_focus(false, true, true, true));
+        assert!(!xdg_activation_allows_focus(false, true, true, false));
+        assert!(!xdg_activation_allows_focus(true, true, true, true));
+        assert!(!xdg_activation_allows_focus(true, false, true, true));
     }
 }

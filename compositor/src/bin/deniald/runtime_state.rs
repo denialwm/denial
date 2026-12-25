@@ -147,9 +147,17 @@ pub(super) struct RuntimeState {
     pub(super) input_devices: InputDevices,
     pub(super) input_device_capabilities_changed: bool,
     pub(super) settings_external_change_pending: bool,
+    /// Pending `(what rings, previous_percent, applied_percent)` HUD updates.
+    pub(super) pending_ring_volume_events: VecDeque<(system_controls::Ringing, u8, u8)>,
+    /// Native updated `sound.ringVolume` or `sound.alarmVolume`; push the new settings document to Flutter.
+    pub(super) ring_settings_sync_pending: bool,
     /// The PIN unlocked the encrypted home that was locked when Denial
     /// started: its files are read at the next Flutter event batch.
     pub(super) home_unlock_pending: bool,
+    /// The plugins chosen in the home just unlocked wait for the main loop.
+    pub(super) unlocked_plugins_pending: bool,
+    /// So do its displays, and the file that keeps changes to them.
+    pub(super) unlocked_outputs: Option<(PathBuf, RuntimeOutputConfiguration)>,
     pub(super) window_events: WindowEventState,
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,
@@ -167,12 +175,15 @@ pub(super) struct RuntimeState {
     pub(super) published_settings_document_revision: Option<u64>,
     pub(super) resolved_theme_accent: DesktopAccentColor,
     pub(super) pending_notification_events: VecDeque<notification_server::NotificationEvent>,
+    pub(super) notification_sounds: notification_sound::NotificationSounds,
     /// The call notifications that stand: the calls app's window shows over
     /// the lock screen while one does.
     pub(super) call_notifications: HashMap<u32, CallNotification>,
     /// Active ringing alarm notifications (`category == "alarm.ringing"`): the
     /// clock app's window shows over the lock screen while one stands.
     pub(super) alarm_notifications: HashMap<u32, String>,
+    /// The camera over the lock screen, while it is let there.
+    pub(super) lock_camera: lock_camera::LockCamera,
     pub(super) control: ControlRequests,
     pub(super) pending_orientation: Option<orientation_sensor::Orientation>,
     pub(super) wake_orientation: orientation_sensor::WakeOrientation,
@@ -336,6 +347,29 @@ impl RuntimeState {
         }
     }
 
+    /// Plays what the notifications in `events` sound like, once
+    /// [`Self::note_call_notifications`] followed them.
+    pub(super) fn play_notification_sounds<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a notification_server::NotificationEvent>,
+    ) {
+        let Some(frontend) = &self.wayland else {
+            return;
+        };
+        let settings = &frontend.settings;
+        let policy = notification_sound::Policy {
+            tone: settings.notification_tone(),
+            phone: frontend.mobile_shell(),
+            do_not_disturb: settings.do_not_disturb(),
+            on_call: self.phone_call_ringing() || self.phone_call_under_way(),
+        };
+        for event in events {
+            let sounds = notification_sound::sounds_for(event, policy);
+            self.notification_sounds
+                .play(sounds, settings.notification_volume());
+        }
+    }
+
     /// The app whose window shows over the lock screen: the calls app while one
     /// of its calls stands, otherwise the clock app while one of its ringing
     /// alarms stands.
@@ -357,6 +391,78 @@ impl RuntimeState {
             .values()
             .any(|app| app == clock_app)
             .then(|| clock_app.to_owned())
+    }
+
+    /// Whether the lock screen's camera may start now; `lock_camera` has the
+    /// terms. What the app itself has to meet is checked as it starts.
+    pub(super) fn lock_camera_allowed(&self) -> bool {
+        self.secure_session_locked()
+            && wayland_frontend::phone_screen_on(self)
+            && self.over_lock_app().is_none()
+            // What the app goes by to keep older photos to itself.
+            && self
+                .authentication
+                .as_ref()
+                .is_some_and(|authentication| authentication.locked_hint_published())
+            // Its photos and settings are in the encrypted home.
+            && !authentication::home_key::locked()
+            && self
+                .wayland
+                .as_ref()
+                .is_some_and(|frontend| frontend.mobile_shell())
+    }
+
+    /// Brings the camera's grant up to date; `outranked` while a call or a
+    /// ringing alarm has the lock screen.
+    pub(super) fn lock_camera_turn(&mut self, outranked: bool) -> lock_camera::Turn {
+        if !self.lock_camera.active() {
+            return lock_camera::Turn::default();
+        }
+        let window = if self.lock_camera.granted() {
+            self.wayland
+                .as_ref()
+                .and_then(|frontend| frontend.lock_camera_window(&self.lock_camera))
+        } else {
+            None
+        };
+        let around = lock_camera::Surroundings {
+            locked: self.secure_session_locked(),
+            screen_on: wayland_frontend::phone_screen_on(self),
+            outranked,
+            window,
+        };
+        self.lock_camera.turn(Instant::now(), around)
+    }
+
+    /// Whether a call of the calls app is currently ringing (`call.incoming`).
+    pub(super) fn phone_call_ringing(&self) -> bool {
+        if self.call_notifications.is_empty() {
+            return false;
+        }
+        self.wayland.as_ref().is_some_and(|frontend| {
+            let calls_app = frontend.settings.calls_app();
+            self.call_notifications
+                .values()
+                .any(|call| call.ringing && call.app == calls_app)
+        })
+    }
+
+    /// What rings now, whose volume the volume keys change. An alarm counts
+    /// on a phone, where denial-sounds plays it at the alarm volume, and not
+    /// over a call, whose voice the keys change.
+    pub(super) fn ringing(&self) -> Option<system_controls::Ringing> {
+        if self.phone_call_ringing() {
+            return Some(system_controls::Ringing::Call);
+        }
+        let frontend = self.wayland.as_ref()?;
+        let clock_app = frontend.settings.clock_app();
+        (frontend.mobile_shell()
+            && self
+                .alarm_notifications
+                .values()
+                .any(|app| app == clock_app)
+            && !self.phone_call_under_way())
+        .then_some(system_controls::Ringing::Alarm)
     }
 
     /// Whether a call of the calls app goes on, past its ringing, on a phone.

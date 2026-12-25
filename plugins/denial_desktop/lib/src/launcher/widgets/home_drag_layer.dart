@@ -5,7 +5,6 @@ import 'package:flutter/widgets.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 
 import '../home_drag_controller.dart';
-import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
 import 'home_item_icon.dart';
 import 'home_tiles.dart';
@@ -181,9 +180,7 @@ class _HomeDragLayerState extends State<HomeDragLayer>
     if (drag == null) return const SizedBox.shrink();
     final item = drag.item;
     // Icons travel without their labels; a widget travels as it is.
-    final size = item.resizable
-        ? drag.size
-        : const Size.square(HomeTileMetrics.icon);
+    final size = item.resizable ? drag.size : Size.square(drag.iconSize);
     return IgnorePointer(
       child: RectFollower(
         rect: _rect,

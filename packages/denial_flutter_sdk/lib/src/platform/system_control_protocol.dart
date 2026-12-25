@@ -41,6 +41,39 @@ abstract final class SystemControlProtocol {
     ..setUint8(0, 6)
     ..setUint32(1, step.clamp(0, 0xffffffff), Endian.little);
 
+  static DenialCallVolumeSnapshot? decodeCallVolumeSnapshot(ByteData? data) {
+    if (data == null || data.lengthInBytes != 9) return null;
+    final available = data.getUint8(0) != 0;
+    final step = data.getUint32(1, Endian.little);
+    final maximum = data.getUint32(5, Endian.little);
+    if (!available) return (available: false, step: 0, maximum: 0);
+    if (maximum == 0 || step > maximum) return null;
+    return (available: true, step: step, maximum: maximum);
+  }
+
+  static ByteData readCallVolume() => ByteData(1)..setUint8(0, 13);
+
+  static ByteData setAnyCallVolume(int step) => ByteData(5)
+    ..setUint8(0, 14)
+    ..setUint32(1, step.clamp(0, 0xffffffff), Endian.little);
+
+  /// The volume of a ringing call or alarm.
+  static DenialRingVolume? decodeRingVolume(ByteData? data) {
+    if (data == null || data.lengthInBytes != 2) return null;
+    final previous = data.getUint8(0);
+    final level = data.getUint8(1);
+    if (previous > 100 || level > 100) return null;
+    return (previous: previous / 100.0, level: level / 100.0);
+  }
+
+  static ByteData setRingVolume(int percent) => ByteData(2)
+    ..setUint8(0, 12)
+    ..setUint8(1, percent.clamp(0, 100));
+
+  static ByteData setAlarmVolume(int percent) => ByteData(2)
+    ..setUint8(0, 15)
+    ..setUint8(1, percent.clamp(0, 100));
+
   static List<DenialAudioStream>? decodeAudioStreams(ByteData? data) =>
       data == null ? null : _PacketReader(data).streams();
 

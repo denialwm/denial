@@ -34,6 +34,12 @@ layout(constant_id = 0) const uint kFeatures = 0xffffffffu;
 #define FEATURE_LAYER_GRADE 0x8000u
 // A layered window's layer sampled as its luma and chroma planes.
 #define FEATURE_LAYER_PLANES 0x10000u
+// A non-identity scrim affine (frost_scale != 1 or frost_bias != 0) on sampleFrost.
+#define FEATURE_FROST_AFFINE 0x20000u
+// Glass bevel wider than at least one corner radius (bevel > radius).
+#define FEATURE_WIDE_BEVEL 0x40000u
+// Glass wide bevel with sharp or small corners (radius < 0.25 * bevel).
+#define FEATURE_SQUARE_BEVEL 0x80000u
 
 #define HAS(feature) ((kFeatures & (feature)) != 0u)
 // `cond`, where the feature can occur; false where it cannot.

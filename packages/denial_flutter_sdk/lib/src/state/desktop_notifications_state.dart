@@ -121,6 +121,8 @@ class DesktopNotificationsState {
   List<DesktopNotificationGroup> get groups =>
       _groups[history] ??= _groupHistory(history);
 
+  bool hasGroup(String key) => groups.any((group) => group.key == key);
+
   int get unreadCount {
     var count = 0;
     for (final record in history) {

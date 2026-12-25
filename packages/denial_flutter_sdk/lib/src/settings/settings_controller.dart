@@ -478,6 +478,15 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  /// Where a wallpaper client, such as a video, shows on a phone.
+  void setLiveWallpaperOn(LiveWallpaperPlaces value) {
+    _update(
+      state.copyWith(
+        appearance: state.appearance.copyWith(liveWallpaperOn: value),
+      ),
+    );
+  }
+
   void setLockScreenAnimationEnabled(bool value) {
     _update(
       state.copyWith(
@@ -488,21 +497,27 @@ class ShellSettingsController extends Notifier<ShellSettings> {
 
   void setLockScreen({
     bool? useSystemWallpaper,
+    String? wallpaper,
+    LockWallpaperPlacement? wallpaperPlacement,
     double? dimAmount,
     double? blurRadius,
     LockClockStyle? clockStyle,
     double? clockScale,
     bool? showSystemStatus,
+    bool? showClockBattery,
   }) {
     _update(
       state.copyWith(
         lockScreen: state.lockScreen.copyWith(
           useSystemWallpaper: useSystemWallpaper,
+          wallpaper: wallpaper,
+          wallpaperPlacement: wallpaperPlacement,
           dimAmount: dimAmount?.clamp(0, 0.85).toDouble(),
           blurRadius: blurRadius?.clamp(0, 32).toDouble(),
           clockStyle: clockStyle,
           clockScale: clockScale?.clamp(0.65, 1.4).toDouble(),
           showSystemStatus: showSystemStatus,
+          showClockBattery: showClockBattery,
         ),
       ),
     );
@@ -646,6 +661,25 @@ class ShellSettingsController extends Notifier<ShellSettings> {
         ),
       ),
     );
+  }
+
+  void setRingVolume(double value) {
+    final clamped =
+        (value.clamp(ringVolumeMinimum, ringVolumeMaximum) * 100).round() /
+        100.0;
+    _update(state.copyWith(sound: state.sound.copyWith(ringVolume: clamped)));
+  }
+
+  void setNotificationVolume(double value) {
+    final clamped = (value.clamp(0, 1) * 100).round() / 100.0;
+    _update(
+      state.copyWith(sound: state.sound.copyWith(notificationVolume: clamped)),
+    );
+  }
+
+  void setAlarmVolume(double value) {
+    final clamped = (value.clamp(alarmVolumeMinimum, 1) * 100).round() / 100.0;
+    _update(state.copyWith(sound: state.sound.copyWith(alarmVolume: clamped)));
   }
 
   void setIdleLockTimeoutSeconds(int value) {

@@ -39,7 +39,8 @@ pub(super) fn synchronize_fingerprint_display_wake(
 
 /// The encrypted home the PIN just unlocked: the person's settings reload as
 /// a live edit does, the session's programs start, their shortcuts and
-/// window placements are read, and Welcome starts if it never ran.
+/// window placements are read, and Welcome starts if it never ran. The main
+/// loop then takes their plugins and displays (`adopt_unlocked_home`).
 pub(super) fn read_unlocked_home(
     runtime: &flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -47,6 +48,7 @@ pub(super) fn read_unlocked_home(
     events.home_unlock_pending = false;
     info!("the encrypted home is unlocked; reading the person's files");
     events.settings_external_change_pending = true;
+    events.unlocked_plugins_pending = true;
     super::session_activation::start_unlocked_session();
     if let Some(mut engine) = events.frontend_mut().read_unlocked_home() {
         engine.set_plugin_actions(&events.plugin_actions);
@@ -138,7 +140,7 @@ pub(super) fn synchronize_system_control_events(
     events: &mut RuntimeState,
 ) -> Result<(), Box<dyn Error>> {
     expire_system_control_waits(events);
-    let Some(controls) = events.system_controls.as_ref() else {
+    if events.system_controls.is_none() {
         runtime.drain_audio_requests().for_each(drop);
         runtime.drain_brightness_requests().for_each(drop);
         runtime.drain_flashlight_requests().for_each(drop);
@@ -150,23 +152,39 @@ pub(super) fn synchronize_system_control_events(
             )));
         }
         return Ok(());
-    };
+    }
     if events.secure_session_locked() {
+        let rings = events.ringing();
         for request in runtime.drain_audio_requests() {
-            if matches!(request, system_controls::AudioRequest::SetCallVolume(_)) {
-                controls.handle_audio_request(request);
+            match request {
+                system_controls::AudioRequest::ReadCallVolume
+                | system_controls::AudioRequest::SetCallVolume(_) => {
+                    if let Some(controls) = events.system_controls.as_ref() {
+                        controls.handle_audio_request(request);
+                    }
+                }
+                system_controls::AudioRequest::SetRingVolume { ringing, percent }
+                    if rings == Some(ringing) =>
+                {
+                    apply_ring_volume_request(events, ringing, percent);
+                }
+                _ => {}
             }
         }
         // A read changes nothing, and the shell shows no brightness slider
         // without its answer.
-        for request in runtime.drain_brightness_requests() {
-            if matches!(request, system_controls::BrightnessRequest::Read { .. }) {
-                controls.handle_brightness_request(request);
+        if let Some(controls) = events.system_controls.as_ref() {
+            for request in runtime.drain_brightness_requests() {
+                if matches!(request, system_controls::BrightnessRequest::Read { .. }) {
+                    controls.handle_brightness_request(request);
+                }
             }
-        }
-        for request in runtime.drain_flashlight_requests() {
-            if matches!(request, system_controls::FlashlightRequest::Read) {
-                controls.handle_flashlight_request(request);
+            // The phone's lock screen has a button for the flashlight.
+            let phone = events.frontend().mobile_shell();
+            for request in runtime.drain_flashlight_requests() {
+                if phone || matches!(request, system_controls::FlashlightRequest::Read) {
+                    controls.handle_flashlight_request(request);
+                }
             }
         }
         while let Some(request) = events.control.system.pop_front() {
@@ -178,80 +196,104 @@ pub(super) fn synchronize_system_control_events(
         }
     } else {
         for request in runtime.drain_audio_requests() {
-            controls.handle_audio_request(request);
-        }
-        for request in runtime.drain_brightness_requests() {
-            controls.handle_brightness_request(request);
-        }
-        for request in runtime.drain_flashlight_requests() {
-            controls.handle_flashlight_request(request);
-        }
-        while let Some(request) = events.control.system.pop_front() {
-            let (command, reply) = request.into_parts();
-            let (accepted, wait) = match command {
-                SystemControlCommand::Audio(request) => {
-                    let wait = match &request {
-                        system_controls::AudioRequest::ReadLevel => {
-                            Some(SystemControlWaitKind::AudioLevel)
-                        }
-                        system_controls::AudioRequest::RequestStreams => {
-                            Some(SystemControlWaitKind::AudioStreams)
-                        }
-                        system_controls::AudioRequest::RequestDevices => {
-                            Some(SystemControlWaitKind::AudioDevices)
-                        }
-                        system_controls::AudioRequest::RequestInputs
-                        | system_controls::AudioRequest::Change(_)
-                        | system_controls::AudioRequest::SetLevel { .. }
-                        | system_controls::AudioRequest::SetCallVolume(_)
-                        | system_controls::AudioRequest::SetStreamLevel { .. }
-                        | system_controls::AudioRequest::SetDevice { .. } => None,
-                    };
-                    (controls.handle_audio_request(request), wait)
+            match request {
+                system_controls::AudioRequest::SetRingVolume { ringing, percent } => {
+                    apply_ring_volume_request(events, ringing, percent);
                 }
-                SystemControlCommand::Brightness(request) => {
-                    let wait = match &request {
-                        system_controls::BrightnessRequest::Read { monitor_id, .. } => {
-                            Some(SystemControlWaitKind::Brightness(*monitor_id))
-                        }
-                        system_controls::BrightnessRequest::Set { .. } => None,
-                    };
-                    (controls.handle_brightness_request(request), wait)
+                other => {
+                    if let Some(controls) = events.system_controls.as_ref() {
+                        controls.handle_audio_request(other);
+                    }
                 }
-                SystemControlCommand::Flashlight(request) => {
-                    let wait = match &request {
-                        system_controls::FlashlightRequest::Read => {
-                            Some(SystemControlWaitKind::Flashlight)
-                        }
-                        system_controls::FlashlightRequest::Set { .. }
-                        | system_controls::FlashlightRequest::Toggle => None,
-                    };
-                    (controls.handle_flashlight_request(request), wait)
-                }
-            };
-            if !accepted {
-                let _ = reply.send(Err(OutputControlFailure::new(
-                    "busy",
-                    "the native system-control queue is full",
-                )));
-            } else if let Some(kind) = wait {
-                const MAX_PENDING_SYSTEM_CONTROL_WAITS: usize = 64;
-                if events.control.system_waits.len() >= MAX_PENDING_SYSTEM_CONTROL_WAITS {
+            }
+        }
+        if let Some(controls) = events.system_controls.as_ref() {
+            for request in runtime.drain_brightness_requests() {
+                controls.handle_brightness_request(request);
+            }
+            for request in runtime.drain_flashlight_requests() {
+                controls.handle_flashlight_request(request);
+            }
+            while let Some(request) = events.control.system.pop_front() {
+                let (command, reply) = request.into_parts();
+                let (accepted, wait) = match command {
+                    SystemControlCommand::Audio(request) => {
+                        let wait = match &request {
+                            system_controls::AudioRequest::ReadLevel => {
+                                Some(SystemControlWaitKind::AudioLevel)
+                            }
+                            system_controls::AudioRequest::RequestStreams => {
+                                Some(SystemControlWaitKind::AudioStreams)
+                            }
+                            system_controls::AudioRequest::RequestDevices => {
+                                Some(SystemControlWaitKind::AudioDevices)
+                            }
+                            system_controls::AudioRequest::RequestInputs
+                            | system_controls::AudioRequest::Change(_)
+                            | system_controls::AudioRequest::SetLevel { .. }
+                            | system_controls::AudioRequest::SetCallVolume(_)
+                            | system_controls::AudioRequest::ReadCallVolume
+                            | system_controls::AudioRequest::SetAnyCallVolume(_)
+                            | system_controls::AudioRequest::SetRingVolume { .. }
+                            | system_controls::AudioRequest::SetStreamLevel { .. }
+                            | system_controls::AudioRequest::SetDevice { .. } => None,
+                        };
+                        (controls.handle_audio_request(request), wait)
+                    }
+                    SystemControlCommand::Brightness(request) => {
+                        let wait = match &request {
+                            system_controls::BrightnessRequest::Read { monitor_id, .. } => {
+                                Some(SystemControlWaitKind::Brightness(*monitor_id))
+                            }
+                            system_controls::BrightnessRequest::Set { .. } => None,
+                        };
+                        (controls.handle_brightness_request(request), wait)
+                    }
+                    SystemControlCommand::Flashlight(request) => {
+                        let wait = match &request {
+                            system_controls::FlashlightRequest::Read => {
+                                Some(SystemControlWaitKind::Flashlight)
+                            }
+                            system_controls::FlashlightRequest::Set { .. }
+                            | system_controls::FlashlightRequest::Toggle => None,
+                        };
+                        (controls.handle_flashlight_request(request), wait)
+                    }
+                };
+                if !accepted {
                     let _ = reply.send(Err(OutputControlFailure::new(
                         "busy",
-                        "too many system-control reads are pending",
+                        "the native system-control queue is full",
                     )));
+                } else if let Some(kind) = wait {
+                    const MAX_PENDING_SYSTEM_CONTROL_WAITS: usize = 64;
+                    if events.control.system_waits.len() >= MAX_PENDING_SYSTEM_CONTROL_WAITS {
+                        let _ = reply.send(Err(OutputControlFailure::new(
+                            "busy",
+                            "too many system-control reads are pending",
+                        )));
+                    } else {
+                        events
+                            .control
+                            .system_waits
+                            .push_back(PendingSystemControlWait::new(kind, reply));
+                    }
                 } else {
-                    events
-                        .control
-                        .system_waits
-                        .push_back(PendingSystemControlWait::new(kind, reply));
+                    let _ = reply.send(Ok(json!({"accepted": true})));
                 }
-            } else {
-                let _ = reply.send(Ok(json!({"accepted": true})));
             }
         }
     }
+    while let Some((ringing, previous, percent)) = events.pending_ring_volume_events.pop_front() {
+        runtime.send_system_control_event(&system_controls::SystemControlEvent::RingVolume {
+            ringing,
+            previous,
+            percent,
+        })?;
+    }
+    let Some(controls) = events.system_controls.as_ref() else {
+        return Ok(());
+    };
     let mut audio_activity = None;
     if controls.take_event_signal() {
         while let Some(mut event) = controls.try_event() {
@@ -283,6 +325,27 @@ pub(super) fn synchronize_system_control_events(
     Ok(())
 }
 
+fn apply_ring_volume_request(
+    events: &mut RuntimeState,
+    ringing: system_controls::Ringing,
+    percent: u8,
+) {
+    let Some(frontend) = events.wayland.as_mut() else {
+        return;
+    };
+    match frontend
+        .settings
+        .set_ringing_volume(ringing, f64::from(percent.min(100)) / 100.0)
+    {
+        Ok(_) => {
+            events.ring_settings_sync_pending = true;
+        }
+        Err(error) => {
+            warn!(%error, "could not set the volume of what rings");
+        }
+    }
+}
+
 fn expire_system_control_waits(events: &mut RuntimeState) {
     let pending = events.control.system_waits.len();
     if pending == 0 {
@@ -310,6 +373,8 @@ fn resolve_system_control_waits(
 ) {
     let (kind, result) = match update {
         system_controls::SystemControlEvent::CallVolume { .. }
+        | system_controls::SystemControlEvent::CallVolumeSnapshot { .. }
+        | system_controls::SystemControlEvent::RingVolume { .. }
         | system_controls::SystemControlEvent::AudioInputs(_)
         | system_controls::SystemControlEvent::AudioActivity(_) => return,
         system_controls::SystemControlEvent::AudioLevel {

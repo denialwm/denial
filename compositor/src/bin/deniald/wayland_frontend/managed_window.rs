@@ -284,6 +284,12 @@ fn x11_is_widget(window_type: Option<WmWindowType>, asks_above: bool, skips_task
         )
 }
 
+/// Whether an X11 window's type alone says it has no frame.
+#[cfg(feature = "xwayland")]
+fn x11_type_is_frameless(window_type: Option<WmWindowType>) -> bool {
+    matches!(window_type, Some(WmWindowType::Dock | WmWindowType::Splash))
+}
+
 /// Notes the client's own request to stay above or not. True when it changed.
 #[cfg(feature = "xwayland")]
 pub(super) fn note_x11_asks_above(surface: &X11Surface, above: bool) -> bool {
@@ -514,13 +520,15 @@ impl<'a> ManagedWindow<'a> {
                     },
                     // Motif hints take only Denial's title bar away
                     // (`client_title_bar`), except from a bar or widget that
-                    // draws its own shape. Protocol-level popups and override-redirect surfaces are
+                    // draws its own shape. Docks and splash screens have no
+                    // frame at all. Protocol-level popups and override-redirect surfaces are
                     // excluded from the managed toplevel frame, and so is a
                     // window that lets clicks through part of its rectangle:
                     // a frame around a desktop pet's transparent area would
                     // float on the screen.
                     server_side_decorated: !surface.is_override_redirect()
                         && !protocol_popup
+                        && !x11_type_is_frameless(surface.window_type())
                         && !x11_click_through(surface)
                         && !x11_draws_own_shape(surface),
                     client_title_bar: motif_hides_title_bar(surface.motif_hints().decorations),
@@ -1115,6 +1123,17 @@ mod tests {
         assert!(x11_is_widget(Some(WmWindowType::Normal), true, false));
         assert!(x11_is_widget(Some(WmWindowType::Normal), false, true));
         assert!(x11_is_widget(Some(WmWindowType::Dock), false, false));
+    }
+
+    #[cfg(feature = "xwayland")]
+    #[test]
+    fn only_docks_and_splash_screens_are_frameless_by_type() {
+        assert!(x11_type_is_frameless(Some(WmWindowType::Dock)));
+        assert!(x11_type_is_frameless(Some(WmWindowType::Splash)));
+        assert!(!x11_type_is_frameless(Some(WmWindowType::Normal)));
+        assert!(!x11_type_is_frameless(Some(WmWindowType::Dialog)));
+        assert!(!x11_type_is_frameless(Some(WmWindowType::Utility)));
+        assert!(!x11_type_is_frameless(None));
     }
 
     #[test]

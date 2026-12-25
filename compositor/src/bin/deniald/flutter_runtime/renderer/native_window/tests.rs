@@ -77,6 +77,30 @@ fn firefox_layers_merge_in_client_space_without_shadow_padding() {
     assert_eq!(child[3].uv, [1.0, 1.0]);
 }
 
+/// denial#367: a 1920x1080 screen at scale 0.95. Without a plan the shell
+/// draws the window from its surfaces, which with a backdrop keeps the whole
+/// output off the scene composer.
+#[test]
+fn windows_merge_on_an_output_scaled_below_one() {
+    let canvas = ClientRect::new(24.0, 24.0, 2024.0, 1088.0).unwrap();
+    let surfaces = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 2072.0, 1136.0).unwrap(),
+            [2072, 1136],
+        ),
+        surface(2, canvas, [2024, 1088]),
+    ];
+    let plan = NativeWindowPlan::new(1, canvas, 0.95, &surfaces).unwrap();
+    assert_eq!((plan.width, plan.height), (1923, 1034));
+    let child = plan.vertices(&plan.layers[1], [2024, 1088]).unwrap();
+    assert_eq!(child[0].uv, [0.0, 0.0]);
+    close(child[3].uv[0], 1.0);
+    close(child[3].uv[1], 1.0);
+    assert!(NativeWindowPlan::new(1, canvas, MIN_OUTPUT_SCALE, &surfaces).is_some());
+    assert!(NativeWindowPlan::new(1, canvas, 0.0, &surfaces).is_none());
+}
+
 #[test]
 fn all_buffer_orientations_preserve_cropped_corner_order() {
     let mut layer = firefox_plan().layers[1].clone();

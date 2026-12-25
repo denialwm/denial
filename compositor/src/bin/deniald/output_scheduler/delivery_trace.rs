@@ -345,6 +345,7 @@ mod tests {
                 in_fences_ready: false,
                 used_submit_lead: Duration::ZERO,
                 switched_mode: false,
+                wake_from_idle: false,
                 feedback: Vec::new(),
                 direct: None,
                 render_fence: None,
@@ -361,6 +362,7 @@ mod tests {
                 now + Duration::from_millis(8),
                 None,
                 Duration::from_millis(1),
+                false,
                 false,
             )
             .unwrap();

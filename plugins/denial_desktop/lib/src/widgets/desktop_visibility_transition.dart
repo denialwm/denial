@@ -71,17 +71,23 @@ class DesktopPresentationOpacity extends StatelessWidget {
     super.key,
   });
 
+  /// The inherited presentation opacity at [context], or 1.0 outside a fade.
+  ///
+  /// Multi-band decoration painters (window shadows, borders, overview
+  /// selection rings) read this directly into their paint colors rather than
+  /// wrapping overlapping draws in an [Opacity] layer.
+  static double of(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<_DesktopVisibilityOpacity>()
+          ?.opacity ??
+      1.0;
+
   final double opacity;
   final Widget child;
 
   @override
   Widget build(BuildContext context) => _DesktopVisibilityOpacity(
-    opacity:
-        opacity *
-        (context
-                .dependOnInheritedWidgetOfExactType<_DesktopVisibilityOpacity>()
-                ?.opacity ??
-            1),
+    opacity: opacity * DesktopPresentationOpacity.of(context),
     child: child,
   );
 }
@@ -130,11 +136,8 @@ class DesktopVisibilityFade extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final opacity = context
-        .dependOnInheritedWidgetOfExactType<_DesktopVisibilityOpacity>()
-        ?.opacity;
     return Opacity(
-      opacity: opacity ?? 1,
+      opacity: DesktopPresentationOpacity.of(context),
       child: _DesktopVisibilityOpacity(opacity: 1, child: child),
     );
   }

@@ -12,9 +12,11 @@ import 'package:denial_flutter_sdk/applications.dart'
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart'
-    show RectCenterSizeConverter, ShellSprings;
+    show Motion, RectCenterSizeConverter, ShellSprings;
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
+import 'package:denial_flutter_sdk/theme_engine.dart'
+    show AppCard, AppFlight, AppMotion, appMotionProvider;
 
 import '../features/mobile/mobile_split_window_stage.dart';
 import '../launcher/home_grid_geometry.dart';
@@ -22,6 +24,8 @@ import '../launcher/home_icon_locator.dart';
 import '../launcher/widgets/home_item_icon.dart';
 import '../launcher/widgets/launcher_icon.dart';
 import '../launcher/widgets/rect_follower.dart';
+import '../state/app_presence.dart';
+import '../state/app_presence_motion.dart';
 import '../state/mobile_split_state.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
@@ -29,6 +33,16 @@ import '../state/reference_shell_metrics.dart';
 import 'overview/overview_geometry.dart';
 
 enum _Heading { open, home }
+
+/// What a drawn card has over a planned one.
+typedef _CardLead = ({
+  double left,
+  double top,
+  double right,
+  double bottom,
+  double radius,
+  double opacity,
+});
 
 /// How far an app opening from home has grown over it, 0 at its icon to 1
 /// at the full screen. Home's clock and icons fade out as it grows.
@@ -38,7 +52,8 @@ final appLaunchGrowthProvider = Provider<ValueNotifier<double>>((ref) {
   return growth;
 });
 
-/// Apps flying between their home icon and the screen, both ways.
+/// Apps flying between their home icon and the screen, both ways, as the
+/// [AppMotion] has them.
 ///
 /// Each app is one flight: one rectangle on a spring, which a launch sends
 /// to the screen and home sends back to the icon. Interrupting a flight only
@@ -46,7 +61,7 @@ final appLaunchGrowthProvider = Provider<ValueNotifier<double>>((ref) {
 /// has: going home mid-launch shrinks the opening card back into its icon,
 /// and tapping the icon of an app still flying home grows it out again.
 ///
-/// The card's look is a function of its size alone, the same in both
+/// Denial's own card is a function of its size alone, the same in both
 /// directions: near the icon's size the icon covers it, and the window, or
 /// the glass a new app opens on, shows as it grows. A new app's first frame
 /// fades in where the glass was, wherever the card is.
@@ -71,11 +86,17 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   static const _converter = RectCenterSizeConverter();
 
   final _flights = <_Flight>[];
+
+  /// Flights home that ended before their icon, drawn no more. Their springs
+  /// run on for [AppPresence] alone.
+  final _recalledFlights = <_Flight>[];
   late final ReferenceShellController _shell = ref.read(
     referenceShellProvider.notifier,
   );
   late final HomeIconLocator _locator = ref.read(homeIconLocatorProvider);
   late final _launchGrowth = ref.read(appLaunchGrowthProvider);
+  late final _presence = ref.read(appPresenceProvider);
+  late AppMotion _motion = ref.read(appMotionProvider);
   late final ValueListenable<Offset> _drag = _shell.gestureDrag;
 
   AppLaunchRequest? _request;
@@ -102,12 +123,20 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     _drag.addListener(_dragged);
     _shell.deck.recall.addListener(_recalled);
     _shell.deck.presenting.addListener(_deckMoved);
+    ref.listenManual(appMotionProvider, (_, motion) => _motion = motion);
     ref.listenManual(
       referenceShellProvider.select(
-        (state) =>
-            (request: state.launchRequest, window: state.launchingWindow),
+        (state) => (
+          request: state.launchRequest,
+          window: state.launchingWindow,
+          inFront: state.primaryWindow != null,
+        ),
       ),
-      (_, next) => _launchChanged(next.request, next.window),
+      (was, next) => _launchChanged(
+        next.request,
+        next.window,
+        overApp: was?.inFront ?? false,
+      ),
     );
     ref.listenManual(
       referenceShellProvider.select((state) => state.homeTransitionActive),
@@ -154,16 +183,24 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     _shell.deck.recall.removeListener(_recalled);
     _shell.deck.presenting.removeListener(_deckMoved);
     for (final flight in _flights) {
-      if (flight.itemId case final id?) _locator.reveal(id);
+      if (flight.hiddenItem case final id?) _locator.reveal(id);
+      flight.dispose();
+    }
+    for (final flight in _recalledFlights) {
       flight.dispose();
     }
     _flights.clear();
+    _recalledFlights.clear();
     super.dispose();
   }
 
   // Launches ------------------------------------------------------------------
 
-  void _launchChanged(AppLaunchRequest? request, DenialWindow? window) {
+  void _launchChanged(
+    AppLaunchRequest? request,
+    DenialWindow? window, {
+    bool overApp = false,
+  }) {
     final previous = _request;
     _request = request;
     if (previous != null && previous.requestId != request?.requestId) {
@@ -179,7 +216,9 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     }
     if (request == null || _size.isEmpty) return;
     final flight =
-        _flightFor(request.requestId) ?? _rejoin(request) ?? _launch(request);
+        _flightFor(request.requestId) ??
+        _rejoin(request) ??
+        _launch(request, overApp: overApp);
     if (window != null && flight.window?.objectId != window.objectId) {
       flight.window = window;
       if (flight.placeholder) flight.ready.animateTo(1);
@@ -229,24 +268,29 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     return null;
   }
 
-  _Flight _launch(AppLaunchRequest request) {
+  /// [overApp]: it opens from the app in front, not from home, so an app is
+  /// as present as before while its card grows.
+  _Flight _launch(AppLaunchRequest request, {required bool overApp}) {
     final source = request.sourceRect;
     final icon = source == null ? null : _toLocal(source);
-    final anchor = icon ?? _launchCardRect();
-    final item = _homeItem(request.sourceItemId);
+    final origin = _motion.origin(icon, _size);
+    final hasIcon = origin == null && icon != null;
+    final anchor = origin ?? icon ?? _launchCardRect();
+    final item = hasIcon ? _homeItem(request.sourceItemId) : null;
     final flight = _Flight(
       vsync: this,
       requestId: request.requestId,
       label: request.appName,
       itemId: request.sourceItemId,
       anchor: anchor,
-      hasIcon: icon != null,
+      hasIcon: hasIcon,
+      elsewhere: origin != null,
       placeholder: request.targetObjectId == null,
       icon: item != null
           ? HomeItemIcon(item: item, rasterize: true)
           : LauncherIcon(iconPath: request.iconPath, rasterize: true),
       from: anchor,
-    );
+    )..presentAt = (grown: 0, presence: overApp ? _presence.arrival : 0);
     _add(flight);
     _head(flight, _Heading.open);
     return flight;
@@ -279,6 +323,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   // Going home ----------------------------------------------------------------
 
   void _homeStarted() {
+    final presence = _presence.ofDeck;
     final hero = _shell.deck.takeFlight();
     final state = ref.read(referenceShellProvider);
     DenialWindow? window;
@@ -298,7 +343,13 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
       }
     }
     if (hero != null && window != null) {
-      _flyHome(window, hero.rect, hero.velocity, homeOf: hero.objectId);
+      _flyHome(
+        window,
+        hero.rect,
+        hero.velocity,
+        homeOf: hero.objectId,
+        presence: presence,
+      );
     } else if (hero != null) {
       _shell.deck.flightLanded(hero.objectId);
     }
@@ -309,12 +360,14 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   }
 
   /// The deck hands over [window] where it draws it, at [rect], moving at
-  /// [velocity] (centre x and y, width and height per second).
+  /// [velocity] (centre x and y, width and height per second), as present
+  /// over home as [presence].
   void _flyHome(
     DenialWindow window,
     Rect rect,
     List<double> velocity, {
     required int homeOf,
+    required double presence,
   }) {
     for (final flight in [..._flights]) {
       if (flight.window?.objectId == window.objectId ||
@@ -324,20 +377,22 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     }
     final target = _locator.iconFor(window);
     final icon = target == null ? null : _toLocal(target.rect);
+    final origin = _motion.origin(icon, _size);
+    final hasIcon = origin == null && icon != null;
     final flight = _Flight(
       vsync: this,
       requestId: null,
       label: null,
       itemId: target?.item.id,
-      anchor: icon ?? _homeCardRect(rect),
-      hasIcon: icon != null,
+      anchor: origin ?? icon ?? _homeCardRect(rect),
+      hasIcon: hasIcon,
+      elsewhere: origin != null,
       placeholder: false,
-      icon: target == null
-          ? null
-          : HomeItemIcon(item: target.item, rasterize: true),
+      icon: hasIcon ? HomeItemIcon(item: target!.item, rasterize: true) : null,
       from: rect,
       window: window,
     )..homeOf = homeOf;
+    flight.presentAt = (grown: _grownTo(flight, rect), presence: presence);
     _add(flight);
     _head(flight, _Heading.home, velocity: velocity);
   }
@@ -376,10 +431,20 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     }
     final dy = _drag.value.dy;
     if (dy < 0) {
-      flight.grabbed = true;
       final card = _card;
       final t = (-dy / _grabTravel(card)).clamp(0.0, 1.0);
-      flight.rect.value = Rect.lerp(_full, card, t)!;
+      final held = Rect.lerp(_full, card, t)!;
+      if (!flight.grabbed) {
+        // The card comes to the finger at once; the wallpaper follows the
+        // finger from where it is.
+        flight
+          ..grabbed = true
+          ..presentAt = (
+            grown: _grownTo(flight, held),
+            presence: flight.presence,
+          );
+      }
+      flight.rect.value = held;
     } else if (flight.grabbed) {
       _head(flight, _Heading.open, velocity: _releaseVelocity());
     }
@@ -407,7 +472,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   // Flights --------------------------------------------------------------------
 
   void _add(_Flight flight) {
-    if (flight.itemId case final id?) _locator.hide(id);
+    if (flight.hiddenItem case final id?) _locator.hide(id);
     flight.rect.addListener(() => _update(flight));
     flight.ready.addListener(() => _update(flight));
     _flights.add(flight);
@@ -415,47 +480,190 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     _rebuild();
   }
 
-  /// Points [flight]'s spring at the screen or at its icon. The spring keeps
+  /// Points [flight]'s spring at the screen or at its origin. The spring keeps
   /// its velocity unless [velocity] replaces it.
   void _head(_Flight flight, _Heading heading, {List<double>? velocity}) {
+    if (flight.heading != heading || flight.grabbed) {
+      flight.presentAt = (grown: flight.grown, presence: flight.presence);
+    }
     flight
       ..heading = heading
       ..grabbed = false
-      ..rect.motion = heading == _Heading.open
-          ? ShellSprings.appOpen
-          : ShellSprings.appClose;
+      ..rect.motion = _springFor(heading)
+      ..setOffAt = flight.grown
+      ..lead = _leadOf(flight);
     flight.rect.animateTo(
       heading == _Heading.open ? _full : flight.anchor,
       withVelocity: velocity == null ? null : _velocityRect(velocity),
     );
   }
 
+  /// Whatever the motion says, an app gets where it is going: the user waits
+  /// for it.
+  motor.Motion _springFor(_Heading heading) {
+    final opening = heading == _Heading.open;
+    final spring = opening ? _motion.opening : _motion.closing;
+    final duration = Duration(
+      microseconds: spring.duration.inMicroseconds.clamp(
+        Duration.microsecondsPerMillisecond * 50,
+        Duration.microsecondsPerSecond * 2,
+      ),
+    );
+    return motor.CupertinoMotion(
+      duration: opening ? Motion.scaled(duration) : duration,
+      bounce: spring.bounce.clamp(0.0, 0.5),
+    );
+  }
+
+  /// The motion's card for [flight], which is [way] through its leg.
+  AppCard _planned(_Flight flight, AppCard own, double way) => _motion.card(
+    own,
+    AppFlight(
+      opening: flight.heading == _Heading.open,
+      grown: flight.grown,
+      way: way,
+      origin: flight.anchor,
+      screen: _size,
+      cardRadius: _windowRadius,
+    ),
+  );
+
+  /// How far off the motion's card the drawn one is as [flight] sets off: it
+  /// may have turned round halfway along another path. Null when it is on it.
+  _CardLead? _leadOf(_Flight flight) {
+    final own = flight.own;
+    final shown = flight.card;
+    final planned = _planned(flight, own, 0);
+    if (identical(planned, own) && identical(shown, own)) return null;
+    return (
+      left: shown.rect.left - planned.rect.left,
+      top: shown.rect.top - planned.rect.top,
+      right: shown.rect.right - planned.rect.right,
+      bottom: shown.rect.bottom - planned.rect.bottom,
+      radius: shown.radius - planned.radius,
+      // Nothing has shown yet of an app that comes from elsewhere than its
+      // icon.
+      opacity: flight.hasIcon || flight.shown
+          ? shown.opacity - planned.opacity
+          : 0,
+    );
+  }
+
+  /// The card to draw for [flight], whose card is [own] by Denial's motion: the
+  /// motion's, led from where the card was as it set off and to where the
+  /// spring arrives. A finger holds the card itself.
+  AppCard _cardOf(_Flight flight, AppCard own) {
+    final setOffAt = flight.setOffAt;
+    if (setOffAt == null || flight.grabbed || flight.handedOver) return own;
+    final opening = flight.heading == _Heading.open;
+    final leg = opening ? 1 - setOffAt : setOffAt;
+    final gone = opening ? flight.grown - setOffAt : setOffAt - flight.grown;
+    final way = leg <= 0.001 ? 1.0 : (gone / leg).clamp(0.0, 1.0);
+    final planned = _planned(flight, own, way);
+    final lead = flight.lead;
+    if (lead == null && identical(planned, own)) return own;
+    final from = lead == null ? 0.0 : 1 - _ease(way);
+    final to = _ease((way - 0.75) / 0.25);
+    double led(double planned, double own, double? lead) =>
+        planned + (own - planned) * to + (lead ?? 0) * from;
+    final rect = Rect.fromLTRB(
+      led(planned.rect.left, own.rect.left, lead?.left),
+      led(planned.rect.top, own.rect.top, lead?.top),
+      led(planned.rect.right, own.rect.right, lead?.right),
+      led(planned.rect.bottom, own.rect.bottom, lead?.bottom),
+    );
+    // An app that goes elsewhere than to its icon may still show as it gets
+    // there.
+    final fades = opening || flight.hasIcon;
+    return AppCard(
+      rect.isEmpty ? own.rect : rect,
+      radius: math.max(0, led(planned.radius, own.radius, lead?.radius)),
+      opacity: led(
+        planned.opacity,
+        fades ? own.opacity : planned.opacity,
+        lead?.opacity,
+      ).clamp(0.0, 1.0),
+    );
+  }
+
   /// Ends [flight]. A flight home tells the deck its app has arrived,
-  /// unless [notify] is false because a new flight home takes over.
+  /// unless [notify] is false because a new flight home takes over. One that
+  /// has not reached its icon shows no more, and the wallpaper settles as it
+  /// would have flown.
   void _land(_Flight flight, {bool notify = true}) {
     if (flight.landed) return;
     flight.landed = true;
     if (flight.homeOf case final id? when notify) {
       _shell.deck.flightLanded(id);
     }
-    if (flight.itemId case final id?) _locator.reveal(id);
-    flight.rect.stop(canceled: true);
+    if (flight.hiddenItem case final id?) _locator.reveal(id);
     flight.ready.stop(canceled: true);
     _flights.remove(flight);
-    _syncLaunchGrowth();
+    if (flight.heading == _Heading.home && !_atAnchor(flight)) {
+      _recalledFlights.add(flight);
+      _syncGrowth();
+      _rebuild();
+      return;
+    }
+    flight.rect.stop(canceled: true);
+    _syncGrowth();
     _rebuild();
     WidgetsBinding.instance.addPostFrameCallback((_) => flight.dispose());
   }
 
-  /// The most any launch has grown; apps flying home leave home shown.
-  void _syncLaunchGrowth() {
+  /// The most any launch has grown; apps flying home leave home shown. And
+  /// how present the apps in flight are over home, both ways. An app handed
+  /// over counts as the one in front.
+  void _syncGrowth() {
     var growth = 0.0;
+    var presence = 0.0;
     for (final flight in _flights) {
       if (flight.homeOf == null && !flight.landed) {
         growth = math.max(growth, flight.grown);
       }
+      if (!flight.handedOver) presence = math.max(presence, flight.presence);
+    }
+    for (final flight in _recalledFlights) {
+      presence = math.max(presence, flight.presence);
     }
     _launchGrowth.value = growth;
+    _presence.flights = presence;
+  }
+
+  /// How far [flight]'s card has grown from its origin with [rect], 0 to 1.
+  double _grownTo(_Flight flight, Rect rect) {
+    final anchor = flight.anchor;
+    if (!flight.elsewhere) {
+      return cardGrowth(rect.width, from: anchor.width, full: _size.width);
+    }
+    // It may be as wide as the screen from the start, so what counts is how far
+    // it has come.
+    final from = _converter.normalize(anchor);
+    final to = _converter.normalize(_full);
+    final at = _converter.normalize(rect);
+    var come = 0.0;
+    var whole = 0.0;
+    for (var i = 0; i < from.length; i++) {
+      final way = to[i] - from[i];
+      come += (at[i] - from[i]) * way;
+      whole += way * way;
+    }
+    return whole <= 1 ? 1 : (come / whole).clamp(0.0, 1.0);
+  }
+
+  bool _atAnchor(_Flight flight) =>
+      _near(flight, flight.anchor, distance: 0.6, speed: 30);
+
+  /// Moves a flight that shows no more, and drops it at its icon.
+  void _updateRecalled(_Flight flight) {
+    if (!_recalledFlights.contains(flight)) return;
+    flight.grown = _grownTo(flight, flight.rect.value);
+    if (_atAnchor(flight)) {
+      flight.rect.stop(canceled: true);
+      _recalledFlights.remove(flight);
+      WidgetsBinding.instance.addPostFrameCallback((_) => flight.dispose());
+    }
+    _syncGrowth();
   }
 
   void _windowsChanged(List<DenialWindow> windows) {
@@ -474,18 +682,19 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
 
   /// Poses [flight] for its rectangle, and lands it once it has arrived.
   void _update(_Flight flight) {
-    if (flight.landed || _size.isEmpty) return;
-    final rect = flight.rect.value;
+    if (_size.isEmpty) return;
+    if (flight.landed) {
+      _updateRecalled(flight);
+      return;
+    }
+    final rect = _bounded(flight.rect.value, flight.anchor.size);
     final full = _full;
     final anchor = flight.anchor.width;
-    // How far the card has grown from its icon, 0 to 1.
-    final grown = full.width - anchor <= 1
-        ? 1.0
-        : ((rect.width - anchor) / (full.width - anchor)).clamp(0.0, 1.0);
+    final grown = _grownTo(flight, rect);
     flight.grown = grown;
-    _syncLaunchGrowth();
+    _syncGrowth();
     // Corners round from the screen's to a card's, as in recents, then to
-    // an icon's.
+    // an icon's. A card from elsewhere stays one.
     final cardWidth = _card.width;
     final carded = full.width - cardWidth <= 1
         ? 0.0
@@ -493,11 +702,13 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
             0.0,
             1.0,
           );
-    final radius = lerpDouble(
-      rect.shortestSide * HomeTileMetrics.iconRadiusFraction,
-      _windowRadius * carded,
-      _ease(grown / 0.3),
-    )!;
+    final radius = flight.elsewhere
+        ? _windowRadius * _ease((1 - grown) / 0.3)
+        : lerpDouble(
+            rect.shortestSide * HomeTileMetrics.iconRadiusFraction,
+            _windowRadius * carded,
+            _ease(grown / 0.3),
+          )!;
     final ready = flight.ready.value.clamp(0.0, 1.0);
     // Out of an icon, the card shows under it by the time it is 1.3 times
     // the icon's size and the icon gives way between 1.1 and 1.7 times,
@@ -509,29 +720,34 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     final iconCovers = flight.hasIcon
         ? 1 - _ease((iconGrowth - 0.1) / 0.6)
         : 0.0;
+    final own = AppCard(rect, radius: radius, opacity: shown);
+    final card = _cardOf(flight, own);
+    flight
+      ..own = own
+      ..card = card;
     final waiting = flight.placeholder ? 1 - ready : 0.0;
     final windowShown =
         flight.window != null &&
         !flight.handedOver &&
         (!flight.placeholder || ready > 0);
     flight.pose.value = WindowPose(
-      rect,
-      radius,
-      opacity: windowShown ? shown : 0,
+      card.rect,
+      card.radius,
+      opacity: windowShown ? card.opacity : 0,
     );
-    flight.glassOpacity.value = shown * waiting;
+    flight.glassOpacity.value = card.opacity * waiting;
     flight.iconOpacity.value = math.max(
       iconCovers,
-      waiting * (flight.hasIcon ? 1 : shown),
+      waiting * (flight.hasIcon ? 1 : card.opacity),
     );
     // A new app's icon rides the card's centre to its placeholder size; an
     // icon turning into its window fills the card.
     final ride = flight.hasIcon
         ? lerpDouble(anchor, _placeholderIcon, grown)!
         : _placeholderIcon;
-    final side = lerpDouble(rect.shortestSide, ride, waiting)!;
+    final side = lerpDouble(card.rect.shortestSide, ride, waiting)!;
     flight.iconRect.value = Rect.fromCenter(
-      center: rect.center,
+      center: card.rect.center,
       width: side,
       height: side,
     );
@@ -545,7 +761,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
           _near(flight, full, distance: 1.5, speed: 120)) {
         _handOver(flight);
       }
-    } else if (_near(flight, flight.anchor, distance: 0.6, speed: 30)) {
+    } else if (_atAnchor(flight)) {
       _land(flight);
     }
   }
@@ -624,6 +840,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     );
     final sceneOrigin =
         ref.watch(phoneDeskProvider)?.phoneRect.topLeft ?? Offset.zero;
+    final homeIconSize = ref.watch(homeIconSizeProvider);
     if (_flights.isEmpty) return const SizedBox.expand();
     final glass = WindowBackdropCache.maybeOf(context);
     final shading = ShellTheme.of(context).windowGlassShading;
@@ -649,6 +866,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
                   windowsOver: riding,
                   sceneOrigin: sceneOrigin,
                   viewSize: _size,
+                  homeIconSize: homeIconSize,
                   over:
                       riding[flight.window?.objectId] ?? const <DenialWindow>[],
                   glass: glass == null
@@ -698,6 +916,7 @@ class _FlightView extends StatelessWidget {
     required this.windowsOver,
     required this.sceneOrigin,
     required this.viewSize,
+    required this.homeIconSize,
     required this.over,
     required this.glass,
   });
@@ -707,6 +926,7 @@ class _FlightView extends StatelessWidget {
   final Map<int, List<DenialWindow>> windowsOver;
   final Offset sceneOrigin;
   final Size viewSize;
+  final double homeIconSize;
 
   /// Windows riding on the flying app's card, such as its dialog.
   final List<DenialWindow> over;
@@ -768,7 +988,7 @@ class _FlightView extends StatelessWidget {
             // decoded image and shows on the flight's first frame.
             size: Size.square(
               flight.hasIcon
-                  ? HomeTileMetrics.icon
+                  ? homeIconSize
                   : _AppFlightLayerState._placeholderIcon,
             ),
             child: FadeTransition(opacity: flight.iconFade, child: icon),
@@ -786,12 +1006,14 @@ class _Flight {
     required this.itemId,
     required this.anchor,
     required this.hasIcon,
+    required this.elsewhere,
     required this.placeholder,
     required this.icon,
     required Rect from,
     this.window,
   }) : rect = motor.MotionController<Rect>(
-         motion: ShellSprings.appOpen,
+         // Each heading brings its own.
+         motion: ShellSprings.recentsOpen,
          vsync: vsync,
          converter: const RectCenterSizeConverter(),
          initialValue: from,
@@ -801,6 +1023,8 @@ class _Flight {
          vsync: vsync,
          initialValue: placeholder ? 0 : 1,
        ),
+       own = AppCard(from, radius: 0, opacity: 0),
+       card = AppCard(from, radius: 0, opacity: 0),
        pose = ValueNotifier(WindowPose(from, 0, opacity: 0));
 
   /// The launch flying this app to the screen; null while it flies home.
@@ -812,12 +1036,20 @@ class _Flight {
   /// The app's name while it opens, for assistive technology.
   String? label;
 
-  /// The home item hidden while this flight draws it.
+  /// The app's item on home.
   final String? itemId;
+
+  /// The home item hidden while this flight draws it.
+  String? get hiddenItem => hasIcon ? itemId : null;
 
   /// The icon, or card, this flight grows from and returns to.
   final Rect anchor;
+
+  /// Whether it is the icon, which turns into the app.
   final bool hasIcon;
+
+  /// Whether the motion chose the place.
+  final bool elsewhere;
 
   /// A new app opens on glass until its first frame arrives.
   final bool placeholder;
@@ -829,6 +1061,27 @@ class _Flight {
 
   /// How far the card has grown from its anchor, 0 to 1.
   double grown = 0;
+
+  /// How far it had grown when it last set off, to the screen or home.
+  double? setOffAt;
+
+  /// How far off the motion's card it was then.
+  _CardLead? lead;
+
+  /// The card as Denial's own motion has it, and as it was last drawn.
+  AppCard own;
+  AppCard card;
+
+  /// Whether anything of the card has shown.
+  bool get shown => homeOf != null || card.opacity > 0;
+
+  /// Where the card was, and how present over home, when it last took over
+  /// or turned round.
+  ({double grown, double presence}) presentAt = (grown: 0, presence: 0);
+
+  /// How present the app is over home, 0 to 1.
+  double get presence =>
+      flightPresence(grown, at: presentAt.grown, value: presentAt.presence);
 
   /// The launch is complete and the shell shows the app; only the glass,
   /// if any, is still fading.
@@ -884,6 +1137,21 @@ Rect _velocityRect(List<double> v) => Rect.fromLTRB(
   v[0] + v[2] / 2,
   v[1] + v[3] / 2,
 );
+
+/// [rect], hardly smaller than [least]. The way from the screen to an icon is
+/// long: a lively spring runs past the icon by more than its whole size.
+Rect _bounded(Rect rect, Size least) {
+  final width = _boundedSide(rect.width, least.width);
+  final height = _boundedSide(rect.height, least.height);
+  if (width == rect.width && height == rect.height) return rect;
+  return Rect.fromCenter(center: rect.center, width: width, height: height);
+}
+
+double _boundedSide(double side, double least) {
+  final free = least * 0.1;
+  final under = least - side - free;
+  return under <= 0 ? side : least - free * (2 - math.exp(-under / free));
+}
 
 double _ease(double t) {
   final x = t.clamp(0.0, 1.0);

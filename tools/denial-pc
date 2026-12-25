@@ -1309,7 +1309,7 @@ check_plugins() (
     "$ROOT/tools/denial-flutter-engine" prepare-app-build
     local dart="$FLUTTER_SDK_ROOT/bin/cache/dart-sdk/bin/dart"
     local package
-    for package in packages/denial_flutter_sdk plugins/denial_top_bar plugins/denial_desktop plugins/denial_launcher plugins/denial_clock plugins/denial_clock/ui plugins/denial_pets; do
+    for package in packages/denial_flutter_sdk plugins/denial_top_bar plugins/denial_desktop plugins/denial_launcher plugins/denial_clock plugins/denial_clock/ui plugins/denial_pets plugins/denial_mix; do
         (
             cd -- "$ROOT/$package"
             "$FLUTTER" pub get --enforce-lockfile
@@ -1709,7 +1709,7 @@ show_session_state() {
         printf 'missing  %-18s %s\n' "wlr portal config" "$WLR_PORTAL_CONFIG"
     elif grep -Fqx "# Installed by $SCRIPT_DIR/denial-pc" "$WLR_PORTAL_CONFIG" \
         && grep -Fqx "chooser_type=dmenu" "$WLR_PORTAL_CONFIG" \
-        && grep -Fq "chooser_cmd=GDK_DEBUG=no-portals zenity --list " "$WLR_PORTAL_CONFIG"; then
+        && grep -Fqx "chooser_cmd=$POLKIT_BINARY --screen-share" "$WLR_PORTAL_CONFIG"; then
         printf 'ok       %-18s %s\n' "wlr portal config" "$WLR_PORTAL_CONFIG"
     else
         printf 'stale    %-18s %s (run install-session)\n' \
@@ -1737,7 +1737,6 @@ doctor() {
     show_path_state "Denial portal descriptor" "$DENIAL_PORTAL_DESCRIPTOR"
     show_path_state "Denial portal D-Bus" "$DENIAL_PORTAL_DBUS_SERVICE"
     show_path_state "Denial portal unit" "$DENIAL_PORTAL_UNIT"
-    show_command_state "portal chooser" zenity
     show_command_state "realtime broker" rtkitctl
     show_session_state
 }
@@ -1792,9 +1791,6 @@ install_session() {
         printf 'warning  xdg-desktop-portal-wlr is not installed (%s is missing)\n' \
             "$WLR_PORTAL_DESCRIPTOR" >&2
     fi
-    if ! command -v zenity >/dev/null 2>&1; then
-        printf 'warning  zenity is not installed; the OBS source selector will not open\n' >&2
-    fi
 
     local rendered portal_rendered wlr_portal_rendered dbus_rendered unit_rendered polkit_rendered
     local protect_rendered
@@ -1812,7 +1808,7 @@ install_session() {
     sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" "$SESSION_TEMPLATE" > "$rendered"
     sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" \
         "$PORTAL_TEMPLATE" > "$portal_rendered"
-    sed "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" \
+    sed -e "s|@LAUNCHER@|$SCRIPT_DIR/denial-pc|g" -e "s|@POLKIT_BINARY@|$POLKIT_BINARY|g" \
         "$WLR_PORTAL_CONFIG_TEMPLATE" > "$wlr_portal_rendered"
     sed -e "s|@PORTAL_BINARY@|$PORTAL_BINARY|g" -e "s|@DIALOG_PROGRAM@|$POLKIT_BINARY|g" \
         "$DENIAL_PORTAL_DBUS_TEMPLATE" > "$dbus_rendered"

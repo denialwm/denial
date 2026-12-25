@@ -24,6 +24,38 @@
     "description": "Scrolling layout swap setting."
   },
   "@@locale": "en",
+  "shellMotionApps": "Apps opening and closing",
+  "@shellMotionApps": {
+    "description": "Part of the shell a theme can change: how applications open from home and close again."
+  },
+  "shellMotionHomeArrival": "Home after unlocking",
+  "@shellMotionHomeArrival": {
+    "description": "Part of the shell a theme can change: how icons and widgets come to their places on home after an unlock."
+  },
+  "shellMotionUnlock": "Lock screen leaving",
+  "@shellMotionUnlock": {
+    "description": "Part of the shell a theme can change: how the lock screen moves away after an unlock."
+  },
+  "shellPieceAppIcons": "App icons",
+  "@shellPieceAppIcons": {
+    "description": "Part of the shell a theme can draw: the icons of applications."
+  },
+  "shellPieceLevelOverlay": "Volume and brightness",
+  "@shellPieceLevelOverlay": {
+    "description": "Part of the shell a theme can draw: the overlay a volume or brightness key shows."
+  },
+  "shellPieceLockClock": "Lock screen clock",
+  "@shellPieceLockClock": {
+    "description": "Part of the shell a theme can draw: the clock on the lock screen."
+  },
+  "shellPieceMediaSeekBar": "Media seek bar",
+  "@shellPieceMediaSeekBar": {
+    "description": "Part of the shell a theme can draw: the position bar on the media card."
+  },
+  "shellPieceTopOverlay": "Top of the screen",
+  "@shellPieceTopOverlay": {
+    "description": "Part of the shell a theme can draw: what comes up at the top of a phone, such as the banner of a notification."
+  },
   "shellPresentationDesktop": "Desktop view",
   "@shellPresentationDesktop": {
     "description": "Desktop presentation toggle in the mobile Quick Settings panel. This changes the widget layout, not native session policy."
@@ -3887,6 +3919,234 @@
   "@settingsWorkspaceSwitchingVertical": {
     "description": "Label for vertical workspace transition motion."
   },
+  "themeAppIconColors": "App icon colors",
+  "@themeAppIconColors": {
+    "description": "Setting for the colors of application icons."
+  },
+  "themeAppIconPack": "App icon pack",
+  "@themeAppIconPack": {
+    "description": "Setting for the icon theme application icons come from."
+  },
+  "themeColorsAccent": "Accent",
+  "@themeColorsAccent": {
+    "description": "Choice for the colors of application icons: a symbol and its plate in the accent color."
+  },
+  "themeColorsGlass": "Glass",
+  "@themeColorsGlass": {
+    "description": "Choice for the colors of application icons: a white symbol on a see-through plate."
+  },
+  "themeColorsGray": "Gray",
+  "@themeColorsGray": {
+    "description": "Choice for the colors of application icons: shades of gray."
+  },
+  "themeColorsOriginal": "Original",
+  "@themeColorsOriginal": {
+    "description": "Choice for the colors and the pack of application icons that keeps the icons as their applications made them."
+  },
+  "themeColorsTinted": "Tinted",
+  "@themeColorsTinted": {
+    "description": "Choice for the colors of application icons: shades of the accent color."
+  },
+  "themeIsland": "Island",
+  "@themeIsland": {
+    "description": "Name of a black shape around the camera at the top of the screen that grows into what is going on, and of the settings page for it."
+  },
+  "themeIslandDown": "Position",
+  "@themeIslandDown": {
+    "description": "Setting: how far down the island is moved so that it sits around the camera."
+  },
+  "themeIslandDownDescription": "Move it until the ring sits around the camera. Upright only.",
+  "@themeIslandDownDescription": {
+    "description": "Description of the island position setting. A ring shows on the island while the user changes it. It does not apply while the phone is held on its side."
+  },
+  "themeIslandGlass": "Glass when small too",
+  "@themeIslandGlass": {
+    "description": "Setting: whether the island is also glass while it is a small pill, instead of black. For phones whose camera is hidden under the screen."
+  },
+  "themeIslandGlassDescription": "For a camera hidden under the screen. Only when the transparent material is glass.",
+  "@themeIslandGlassDescription": {
+    "description": "Description of the setting that makes the small island glass. Glass is one of the shell's transparent materials."
+  },
+  "themeIslandMusic": "Music",
+  "@themeIslandMusic": {
+    "description": "Setting: whether the island shows the playing media."
+  },
+  "themeIslandNotifications": "Notifications",
+  "@themeIslandNotifications": {
+    "description": "Setting: whether notifications come up in the island instead of as banners."
+  },
+  "themeIslandOngoing": "Calls, recording and flashlight",
+  "@themeIslandOngoing": {
+    "description": "Setting: whether the island shows a running call, a screen recording and the flashlight."
+  },
+  "themeIslandPower": "Charging and unlocking",
+  "@themeIslandPower": {
+    "description": "Setting: whether the island shows for a moment that the phone charges or was unlocked."
+  },
+  "themeIslandSize": "Size",
+  "@themeIslandSize": {
+    "description": "Setting: the size of the island."
+  },
+  "themeIslandStopRecording": "Stop",
+  "@themeIslandStopRecording": {
+    "description": "Button on the island that stops the screen recording."
+  },
+  "themeIslandTurnOff": "Turn off",
+  "@themeIslandTurnOff": {
+    "description": "Button on the island that turns the flashlight off."
+  },
+  "themeIslandUnlocked": "Unlocked",
+  "@themeIslandUnlocked": {
+    "description": "What a screen reader says for the open lock on the island after an unlock."
+  },
+  "themeMotionArc": "Arc",
+  "@themeMotionArc": {
+    "description": "Name of a motion a theme can use: apps open and close along an arc."
+  },
+  "themeMotionBouncy": "Bouncy",
+  "@themeMotionBouncy": {
+    "description": "Name of a motion a theme can use: apps open and close with a bounce."
+  },
+  "themeMotionBurst": "Burst",
+  "@themeMotionBurst": {
+    "description": "Name of a motion a theme can use: home icons fly out of the middle of the screen."
+  },
+  "themeMotionCalm": "Calm",
+  "@themeMotionCalm": {
+    "description": "Name of a motion a theme can use: apps open and close slowly."
+  },
+  "themeMotionCurtain": "Curtain",
+  "@themeMotionCurtain": {
+    "description": "Name of a motion a theme can use: the lock screen goes up and home stays behind it."
+  },
+  "themeMotionDeal": "Deal",
+  "@themeMotionDeal": {
+    "description": "Name of a motion a theme can use: home icons are dealt like playing cards."
+  },
+  "themeMotionDown": "Down",
+  "@themeMotionDown": {
+    "description": "Name of a motion a theme can use: the lock screen leaves downwards."
+  },
+  "themeMotionFall": "Fall",
+  "@themeMotionFall": {
+    "description": "Name of a motion a theme can use: the lock screen tips over and drops."
+  },
+  "themeMotionFlip": "Flip",
+  "@themeMotionFlip": {
+    "description": "Name of a motion a theme can use: home icons turn over in their places."
+  },
+  "themeMotionFromBelow": "From below",
+  "@themeMotionFromBelow": {
+    "description": "Name of a motion a theme can use: apps come up from under the screen."
+  },
+  "themeMotionFromMiddle": "From the middle",
+  "@themeMotionFromMiddle": {
+    "description": "Name of a motion a theme can use: apps come forward in the middle of the screen."
+  },
+  "themeMotionGather": "Gather",
+  "@themeMotionGather": {
+    "description": "Name of a motion a theme can use: home icons come together from all over the screen."
+  },
+  "themeMotionGrow": "Grow",
+  "@themeMotionGrow": {
+    "description": "Name of a motion a theme can use: the lock screen fades as it grows."
+  },
+  "themeMotionLeft": "Left",
+  "@themeMotionLeft": {
+    "description": "Name of a motion a theme can use: the lock screen leaves to the left."
+  },
+  "themeMotionPop": "Pop",
+  "@themeMotionPop": {
+    "description": "Name of a motion a theme can use: home icons grow out of their places."
+  },
+  "themeMotionQuick": "Quick",
+  "@themeMotionQuick": {
+    "description": "Name of a motion a theme can use: apps open and close fast."
+  },
+  "themeMotionRain": "Rain",
+  "@themeMotionRain": {
+    "description": "Name of a motion a theme can use: home icons drop from above and bounce."
+  },
+  "themeMotionRight": "Right",
+  "@themeMotionRight": {
+    "description": "Name of a motion a theme can use: the lock screen leaves to the right."
+  },
+  "themeMotionRise": "Rise",
+  "@themeMotionRise": {
+    "description": "Name of a motion a theme can use: home icons come up from below."
+  },
+  "themeMotionShrink": "Shrink",
+  "@themeMotionShrink": {
+    "description": "Name of a motion a theme can use: the lock screen fades as it shrinks."
+  },
+  "themeMotionSides": "From the sides",
+  "@themeMotionSides": {
+    "description": "Name of a motion a theme can use: home icons come in from both sides."
+  },
+  "themeMotionWhirl": "Whirl",
+  "@themeMotionWhirl": {
+    "description": "Name of a motion a theme can use: home icons circle in from outside."
+  },
+  "themeOnHandhelds": "On phones and tablets.",
+  "@themeOnHandhelds": {
+    "description": "Under theme settings that change nothing on a desktop."
+  },
+  "themeOriginal": "Denial",
+  "@themeOriginal": {
+    "description": "Choice in Settings that keeps the drawing Denial comes with for a part of the shell."
+  },
+  "themeShapeCircle": "Circle",
+  "@themeShapeCircle": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeCookie": "Cookie",
+  "@themeShapeCookie": {
+    "description": "Choice for the shape of application icons: a circle with a wavy edge."
+  },
+  "themeShapeFlower": "Flower",
+  "@themeShapeFlower": {
+    "description": "Choice for the shape of application icons: eight round petals."
+  },
+  "themeShapeHexagon": "Hexagon",
+  "@themeShapeHexagon": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeRounded": "Rounded square",
+  "@themeShapeRounded": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeSquare": "Square",
+  "@themeShapeSquare": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeSquircle": "Squircle",
+  "@themeShapeSquircle": {
+    "description": "Choice for the shape of application icons: between a square and a circle."
+  },
+  "themeShapeTeardrop": "Teardrop",
+  "@themeShapeTeardrop": {
+    "description": "Choice for the shape of application icons: a circle with one corner."
+  },
+  "themeStyleDial": "Dial",
+  "@themeStyleDial": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a lock screen clock with hands."
+  },
+  "themeStyleGlow": "Glow",
+  "@themeStyleGlow": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a media seek bar that glows."
+  },
+  "themeStyleRing": "Ring",
+  "@themeStyleRing": {
+    "description": "Name of a drawing the user can pick for a part of the shell: the battery as a ring."
+  },
+  "themeStyleSlim": "Slim",
+  "@themeStyleSlim": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a thin bar."
+  },
+  "themeStyleWave": "Wave",
+  "@themeStyleWave": {
+    "description": "Name of a drawing the user can pick for a part of the shell: a media seek bar drawn as a wave."
+  },
   "workspaceLabel": "Workspace {workspace}",
   "@workspaceLabel": {
     "description": "Accessible and visible label for a numbered workspace.",
@@ -4931,6 +5191,22 @@
   },
   "callVolumeTitle": "In-call volume",
   "@callVolumeTitle": {"description": "Playback volume of a phone call, shown when the volume buttons adjust it."},
+  "alarmVolumeTitle": "Alarm volume",
+  "@alarmVolumeTitle": {"description": "Volume of alarms and timers, shown when the volume buttons adjust it."},
+  "ringVolumeTitle": "Ring volume",
+  "@ringVolumeTitle": {"description": "Incoming-call ringtone volume, shown when the volume buttons adjust it."},
+  "quickSettingsSound": "Sound",
+  "@quickSettingsSound": {"description": "Title of the quick-settings sound detail dialog."},
+  "quickSettingsCall": "Call",
+  "@quickSettingsCall": {"description": "Label of the call volume bar in the quick-settings sound dialog."},
+  "quickSettingsMedia": "Media",
+  "@quickSettingsMedia": {"description": "Label of the media volume bar in the quick-settings sound dialog."},
+  "quickSettingsNotificationVolume": "Alerts",
+  "@quickSettingsNotificationVolume": {"description": "Label of the notification volume bar in the quick-settings sound dialog. It has the width of a bar: a short word."},
+  "quickSettingsAlarm": "Alarm",
+  "@quickSettingsAlarm": {"description": "Label of the alarm volume bar in the quick-settings sound dialog."},
+  "quickSettingsRing": "Ringtone",
+  "@quickSettingsRing": {"description": "Label of the ringtone volume bar in the quick-settings sound dialog."},
   "volumeTitle": "Volume",
   "@volumeTitle": {
     "description": "English UI text for volumeTitle."
@@ -5106,6 +5382,22 @@
   "wallpaperMobileHorizontalPosition": "Horizontal",
   "@wallpaperMobileHorizontalPosition": {
     "description": "Label for precise horizontal wallpaper positioning."
+  },
+  "wallpaperMobilePlace": "Set on",
+  "@wallpaperMobilePlace": {
+    "description": "Accessibility label of the choice between home, the lock screen and both for a picked mobile wallpaper."
+  },
+  "wallpaperMobilePlaceBoth": "Both",
+  "@wallpaperMobilePlaceBoth": {
+    "description": "Sets a picked mobile wallpaper on the home screen and the lock screen."
+  },
+  "wallpaperMobilePlaceHome": "Home",
+  "@wallpaperMobilePlaceHome": {
+    "description": "Sets a picked mobile wallpaper on the home screen alone."
+  },
+  "wallpaperMobilePlaceLock": "Lock screen",
+  "@wallpaperMobilePlaceLock": {
+    "description": "Sets a picked mobile wallpaper on the lock screen alone."
   },
   "wallpaperMobilePosition": "Position",
   "@wallpaperMobilePosition": {
@@ -6874,6 +7166,18 @@
         "type": "String"
       }
     }
+  },
+  "lockShortcutFlashlight": "Flashlight",
+  "@lockShortcutFlashlight": {
+    "description": "Screen reader label for the flashlight button on the lock screen."
+  },
+  "lockShortcutCamera": "Camera",
+  "@lockShortcutCamera": {
+    "description": "Screen reader label for the camera button on the lock screen."
+  },
+  "lockCameraLeave": "Back to the lock screen",
+  "@lockCameraLeave": {
+    "description": "Screen reader label for the pill that closes the camera shown over the lock screen."
   },
   "lockPinProgress": "PIN, {entered} of {length} digits entered",
   "@lockPinProgress": {

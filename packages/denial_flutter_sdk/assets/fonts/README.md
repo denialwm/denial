@@ -19,12 +19,12 @@ sha256sum --check --strict JetBrainsMono.sha256
 
 Denial's Linux engine uses Fontconfig for system font lookup and per-character
 fallback (including color emoji via `Noto Color Emoji`).
-`ShellText.fallbackFontFamilies` lists Latin UI sans-serif families before
-Source Han Sans CN and Noto Sans CJK SC so that styles without an explicit
-`fontFamily` keep Latin UI typography and baseline punctuation while still
-falling back deterministically to Simplified Chinese glyphs. The Arch package
-depends on `adobe-source-han-sans-cn-fonts` and `noto-fonts-emoji` so CJK and
-color emoji render even on a minimal installation.
+`ShellText.fallbackFontFamilies` lists Latin UI sans-serif families so that
+styles without an explicit `fontFamily` keep Latin UI typography and baseline
+punctuation without eagerly mapping multi-weight CJK collections into every
+session. CJK and emoji glyphs fall back lazily through Fontconfig on demand;
+the Arch package still depends on `adobe-source-han-sans-cn-fonts` and
+`noto-fonts-emoji` so CJK and color emoji render even on a minimal installation.
 
 # Roboto Flex font asset
 

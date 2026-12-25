@@ -1384,6 +1384,54 @@ fn always_on_display_settings_default_on_and_follow_the_document() {
 }
 
 #[test]
+fn always_on_picture_follows_the_document_and_only_lets_its_app_through() {
+    let temporary = TemporaryDirectory::new("settings-always-on-picture");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let read = |lock_screen: &str| {
+        fs::write(
+            &path,
+            format!(r#"{{"version":30,"lockScreen":{lock_screen}}}"#),
+        )
+        .unwrap();
+        SettingsManager::load_path(path.clone())
+            .unwrap()
+            .always_on_picture()
+    };
+
+    // Not chosen, or a value from a later version: any app, as before the
+    // choice existed.
+    assert_eq!(read("{}"), AlwaysOnPicture::Newest);
+    assert_eq!(
+        read(r#"{"alwaysOnApp":"org.example.Pet"}"#),
+        AlwaysOnPicture::Newest
+    );
+    assert_eq!(
+        read(r#"{"alwaysOnContent":"hologram"}"#),
+        AlwaysOnPicture::Newest
+    );
+    assert!(AlwaysOnPicture::Newest.allows("anything"));
+
+    for content in ["wallpaper", "clock"] {
+        let chosen = read(&format!(
+            r#"{{"alwaysOnContent":"{content}","alwaysOnApp":"org.example.Pet"}}"#
+        ));
+        assert_eq!(chosen, AlwaysOnPicture::Shell);
+        assert!(!chosen.allows("org.example.Pet"));
+    }
+
+    let chosen = read(r#"{"alwaysOnContent":"app","alwaysOnApp":"org.example.Pet"}"#);
+    assert!(chosen.allows("org.example.Pet"));
+    assert!(!chosen.allows("org.example.Other"));
+    assert!(!chosen.allows(""));
+
+    // An app content without an app names nobody, a nameless surface included.
+    let nobody = read(r#"{"alwaysOnContent":"app"}"#);
+    assert!(!nobody.allows(""));
+    assert!(!nobody.allows("org.example.Pet"));
+}
+
+#[test]
 fn background_persist_coalesces_rapid_commits_and_flushes_on_drop() {
     let temporary = TemporaryDirectory::new("settings-bg-persist");
     let path = temporary.settings_path();
@@ -1704,6 +1752,31 @@ fn the_user_file_holds_only_what_differs_from_the_defaults() {
 }
 
 #[test]
+fn the_lock_screens_camera_app_is_the_setting_or_ours() {
+    for (value, app) in [
+        (serde_json::json!({}), "org.denialwm.Camera"),
+        (serde_json::json!({"cameraApp": ""}), "org.denialwm.Camera"),
+        (serde_json::json!({"cameraApp": 3}), "org.denialwm.Camera"),
+        (
+            serde_json::json!({"cameraApp": "org.example.Cam"}),
+            "org.example.Cam",
+        ),
+        (
+            serde_json::json!({"cameraApp": "org.example.Cam.desktop"}),
+            "org.example.Cam",
+        ),
+    ] {
+        let temporary = TemporaryDirectory::new("settings-lock-camera");
+        let (manager, _) = defaults_manager(
+            &temporary,
+            serde_json::json!({"version": SETTINGS_SCHEMA_VERSION}),
+            Some(serde_json::json!({"version": SETTINGS_SCHEMA_VERSION, "lockScreen": value})),
+        );
+        assert_eq!(manager.camera_app(), app);
+    }
+}
+
+#[test]
 fn defaults_and_the_user_file_reload_live() {
     let temporary = TemporaryDirectory::new("settings-defaults-reload");
     let (mut manager, defaults_path) = defaults_manager(
@@ -1915,4 +1988,84 @@ fn an_old_spelling_in_the_user_file_wins_over_a_default() {
     let document = effective(&manager);
     assert_eq!(document["power"]["idleLockTimeoutSeconds"], 300);
     assert!(document["power"].get("idleLockTimeoutMinutes").is_none());
+}
+
+#[test]
+fn tones_survive_shell_updates_native_saves_and_a_restart() {
+    let temporary = TemporaryDirectory::new("settings-tones");
+    let (mut manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);
+    assert_eq!(manager.notification_tone(), "");
+    assert!((manager.notification_volume() - 0.6).abs() < 1e-6);
+    assert!(!manager.do_not_disturb());
+
+    let tones = serde_json::json!({
+        "ringtone": "/tones/Aurora.wav",
+        "messageTone": "none",
+        "notificationTone": "/tones/Bloom.wav",
+        "alarmTone": "/tones/Horizon.wav",
+        "notificationVolume": 0.25,
+        "vibrateForCalls": false
+    });
+    let document = shell_document(serde_json::json!({
+        "appearance": {"colorSchemePreference": "preferDark"},
+        "notifications": {"doNotDisturb": true},
+        "sound": tones
+    }));
+    let update = manager
+        .prepare_shell_update(manager.revision(), &document)
+        .unwrap();
+    manager.commit(update).unwrap();
+    // The volume keys write the same section on their own.
+    manager.set_ringing_volume(Ringing::Call, 0.5).unwrap();
+    drop(manager);
+
+    let manager = SettingsManager::load_path(temporary.settings_path()).unwrap();
+    assert_eq!(manager.notification_tone(), "/tones/Bloom.wav");
+    assert!((manager.notification_volume() - 0.25).abs() < 1e-6);
+    assert!(manager.do_not_disturb());
+    assert!((manager.ringing_volume(Ringing::Call) - 0.5).abs() < 1e-6);
+    for source in [
+        serde_json::from_str::<Value>(&manager.document_json().unwrap()).unwrap(),
+        runtime_copy(&temporary),
+    ] {
+        for (key, value) in tones.as_object().unwrap() {
+            assert_eq!(&source["sound"][key], value, "{key}");
+        }
+    }
+}
+
+#[test]
+fn ring_volume_defaults_clamps_and_publishes_runtime_immediately() {
+    let temporary = TemporaryDirectory::new("settings-ring-volume");
+    let (mut manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);
+    manager.enable_background_persist(Duration::from_secs(10));
+    assert!((manager.ringing_volume(Ringing::Call) - 0.8).abs() < 1e-6);
+
+    let (prev, next) = manager.set_ringing_volume(Ringing::Call, 0.354).unwrap();
+    assert!((prev - 0.8).abs() < 1e-6);
+    assert!((next - 0.35).abs() < 1e-6);
+    assert!((manager.ringing_volume(Ringing::Call) - 0.35).abs() < 1e-6);
+
+    // The runtime copy must reflect the new ring volume before the 10 s disk
+    // debounce elapses so live ringtone adjustments react immediately.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if runtime_copy(&temporary)["sound"]["ringVolume"] == serde_json::json!(0.35) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "runtime settings did not update");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let (_, clamped_low) = manager.set_ringing_volume(Ringing::Call, -0.2).unwrap();
+    assert_eq!(clamped_low, 0.0);
+    let (_, clamped_high) = manager.set_ringing_volume(Ringing::Call, 1.5).unwrap();
+    assert_eq!(clamped_high, 1.0);
+
+    // An alarm has its own, and is never silent.
+    assert_eq!(manager.ringing_volume(Ringing::Alarm), 0.8);
+    let (_, lowest) = manager.set_ringing_volume(Ringing::Alarm, 0.0).unwrap();
+    assert_eq!(lowest, 0.15);
+    assert_eq!(manager.ringing_volume(Ringing::Alarm), 0.15);
+    assert_eq!(manager.ringing_volume(Ringing::Call), 1.0);
 }

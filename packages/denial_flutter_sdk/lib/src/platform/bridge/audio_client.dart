@@ -14,6 +14,18 @@ final class BridgeAudioClient {
   static const String _audioChannel = 'denial/audio';
   final _callVolumes = StreamController<DenialCallVolume>.broadcast(sync: true);
   Stream<DenialCallVolume> get callVolumes => _callVolumes.stream;
+  DenialCallVolumeSnapshot? _currentCallVolume;
+  DenialCallVolumeSnapshot? get currentCallVolume => _currentCallVolume;
+  final _callVolumeSnapshots =
+      StreamController<DenialCallVolumeSnapshot>.broadcast(sync: true);
+  Stream<DenialCallVolumeSnapshot> get callVolumeSnapshots =>
+      _callVolumeSnapshots.stream;
+  final _ringVolumes = StreamController<DenialRingVolume>.broadcast(sync: true);
+  Stream<DenialRingVolume> get ringVolumes => _ringVolumes.stream;
+  final _alarmVolumes = StreamController<DenialRingVolume>.broadcast(
+    sync: true,
+  );
+  Stream<DenialRingVolume> get alarmVolumes => _alarmVolumes.stream;
 
   Set<Completer<double?>> _pendingAudioReads = {};
   final StreamController<DenialAudioState> _audioStates =
@@ -319,7 +331,16 @@ final class BridgeAudioClient {
 
   Future<ByteData?> handleCallVolume(ByteData? data) async {
     final volume = SystemControlProtocol.decodeCallVolume(data);
-    if (volume != null && !_callVolumes.isClosed) _callVolumes.add(volume);
+    if (volume != null) {
+      final snapshot = (
+        available: true,
+        step: volume.step,
+        maximum: volume.maximum,
+      );
+      _currentCallVolume = snapshot;
+      if (!_callVolumeSnapshots.isClosed) _callVolumeSnapshots.add(snapshot);
+      if (!_callVolumes.isClosed) _callVolumes.add(volume);
+    }
     return null;
   }
 
@@ -329,6 +350,38 @@ final class BridgeAudioClient {
         .send(_audioChannel, payload)
         ?.catchError((Object _) => null);
   }
+
+  Future<ByteData?> handleCallVolumeSnapshot(ByteData? data) async {
+    final snapshot = SystemControlProtocol.decodeCallVolumeSnapshot(data);
+    if (snapshot != null) {
+      _currentCallVolume = snapshot;
+      if (!_callVolumeSnapshots.isClosed) _callVolumeSnapshots.add(snapshot);
+    }
+    return null;
+  }
+
+  void readCallVolume() => _send(SystemControlProtocol.readCallVolume());
+
+  void setAnyCallVolume(int step) =>
+      _send(SystemControlProtocol.setAnyCallVolume(step));
+
+  Future<ByteData?> handleRingVolume(ByteData? data) async {
+    final volume = SystemControlProtocol.decodeRingVolume(data);
+    if (volume != null && !_ringVolumes.isClosed) _ringVolumes.add(volume);
+    return null;
+  }
+
+  void setRingVolume(int percent) =>
+      _send(SystemControlProtocol.setRingVolume(percent));
+
+  Future<ByteData?> handleAlarmVolume(ByteData? data) async {
+    final volume = SystemControlProtocol.decodeRingVolume(data);
+    if (volume != null && !_alarmVolumes.isClosed) _alarmVolumes.add(volume);
+    return null;
+  }
+
+  void setAlarmVolume(int percent) =>
+      _send(SystemControlProtocol.setAlarmVolume(percent));
 
   Future<ByteData?> handleState(ByteData? data) async {
     final update = SystemControlProtocol.decodeAudioState(data);
@@ -387,6 +440,9 @@ final class BridgeAudioClient {
     _pendingAudioReads.clear();
     unawaited(_inputs.close());
     unawaited(_callVolumes.close());
+    unawaited(_callVolumeSnapshots.close());
+    unawaited(_ringVolumes.close());
+    unawaited(_alarmVolumes.close());
     unawaited(_audioStates.close());
     unawaited(_audioStreamStates.close());
     unawaited(_audioDeviceStates.close());

@@ -23,13 +23,15 @@ import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart'
-    show MprisPlaybackState, mediaPlayerServiceProvider;
+    show MprisPlaybackState, mediaPlaybackProvider, mediaPlayerServiceProvider;
 import 'package:denial_flutter_sdk/surfaces.dart' show ShellScaleViewport;
 import 'package:denial_flutter_sdk/glass_configuration.dart';
 import 'package:denial_flutter_sdk/motion.dart';
+import 'package:denial_flutter_sdk/theme_engine.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
+import 'burn_in_shift.dart';
 import 'mobile_ui_metrics.dart';
 import 'notification_media.dart';
 import 'notification_open.dart';
@@ -42,6 +44,8 @@ import 'package:denial_flutter_sdk/rendering.dart'
     show FadeSnapshot, WindowBackdropCache, WindowBackdropSlice;
 
 import 'shade/shade_backdrop_scene.dart';
+import 'shade/status_bar.dart'
+    show StatusBarReach, statusBarLine, statusBarReachProvider, statusBarRoom;
 import '../state/phone_desk.dart';
 
 part 'notification_card.dart';
@@ -51,6 +55,7 @@ part 'notification_transition.dart';
 part 'mobile_notification_banner.dart';
 part 'mobile_notification_card.dart';
 part 'mobile_media_card.dart';
+part 'top_overlay_layer.dart';
 
 class NotificationBannerLayer extends ConsumerWidget {
   const NotificationBannerLayer({super.key, this.mobile = false});
@@ -60,34 +65,20 @@ class NotificationBannerLayer extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     if (!showsTransientOverlay(context, ref)) return const SizedBox.shrink();
-    final notificationState = ref.watch(desktopNotificationsProvider);
-    final locked = ref.watch(
-      referenceShellProvider.select((state) => state.lockLayerVisible),
-    );
-    final previewMode = locked
-        ? notificationState.lockPreview
-        : NotificationPreviewMode.full;
-    final notifications =
-        locked && previewMode == NotificationPreviewMode.hidden
-        ? const <DesktopNotification>[]
-        : notificationState.bannerNotifications;
-    final controller = ref.read(desktopNotificationsProvider.notifier);
     if (mobile) {
-      final shadeVisible = ref.watch(
-        referenceShellProvider.select((state) => state.quickSettingsEngaged),
-      );
-      return MobileNotificationBannerView(
-        notification: shadeVisible || notifications.isEmpty
-            ? null
-            : notifications.first,
-        previewMode: previewMode,
-        interactive: !locked,
-        onHide: controller.hideBanner,
-        onDismiss: controller.dismiss,
-        onDefaultAction: (id) => openNotification(ref, id),
-        onAction: controller.invokeAction,
-      );
+      // A theme engine's drawing has a layer of its own, TopOverlayLayer, which
+      // is behind the lock screen.
+      return ShellPieceSlot.drawn(ref, ShellPieces.topOverlay) &&
+              !ref.watch(
+                referenceShellProvider.select(
+                  (state) => state.lockLayerVisible,
+                ),
+              )
+          ? const SizedBox.shrink()
+          : const _MobileBanner();
     }
+    final (:notifications, :previewMode, :locked) = _watchBanners(ref);
+    final controller = ref.read(desktopNotificationsProvider.notifier);
     final placement = ref.watch(
       shellSettingsProvider.select(
         (settings) => settings.overlays.notifications,
@@ -162,6 +153,27 @@ class NotificationBannerLayer extends ConsumerWidget {
       },
     );
   }
+}
+
+/// The banners to show now, and how much of them.
+({
+  List<DesktopNotification> notifications,
+  NotificationPreviewMode previewMode,
+  bool locked,
+})
+_watchBanners(WidgetRef ref) {
+  final state = ref.watch(desktopNotificationsProvider);
+  final locked = ref.watch(
+    referenceShellProvider.select((state) => state.lockLayerVisible),
+  );
+  final previewMode = locked ? state.lockPreview : NotificationPreviewMode.full;
+  return (
+    notifications: locked && previewMode == NotificationPreviewMode.hidden
+        ? const []
+        : state.bannerNotifications,
+    previewMode: previewMode,
+    locked: locked,
+  );
 }
 
 class NotificationBannerView extends StatefulWidget {

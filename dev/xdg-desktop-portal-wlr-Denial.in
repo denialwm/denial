@@ -1,11 +1,9 @@
 # Installed by @LAUNCHER@
 #
-# Choose the shared source in a regular xdg-shell Zenity window instead of
+# Choose the shared source in Denial's own picker instead of
 # xdg-desktop-portal-wlr's default slurp chooser. In dmenu mode, xdpw writes
-# its valid sources to the chooser's stdin and reads the selected source from
+# its valid sources to the picker's stdin and reads the picked one from its
 # stdout.
-# xdpw waits synchronously for the chooser. Prevent GTK from calling back into
-# the portal while it is waiting, which can deadlock screen-capture setup.
 [screencast]
 chooser_type=dmenu
-chooser_cmd=GDK_DEBUG=no-portals zenity --list --title='Share your screen' --text='Choose a source to share' --column='Source' --width=520 --height=320
+chooser_cmd=@POLKIT_BINARY@ --screen-share

@@ -215,6 +215,15 @@ impl FlutterRuntime {
             .start_application(launch, activation_token)
     }
 
+    /// Starts the camera for the lock screen; `report` hears how it went.
+    pub(crate) fn start_lock_camera(
+        &self,
+        app: String,
+        report: crate::lock_camera::StartReport,
+    ) -> Result<(), system_command::DispatchError> {
+        self.system_commands.start_lock_camera(app, report)
+    }
+
     pub fn start_startup_application(
         &self,
         arguments: Vec<String>,
@@ -683,6 +692,33 @@ impl FlutterRuntime {
                     .engine()
                     .send_platform_message(c"denial/call_volume_state", &packet)?;
             }
+            crate::system_controls::SystemControlEvent::CallVolumeSnapshot {
+                available,
+                step,
+                maximum,
+            } => {
+                let mut packet = [0u8; 9];
+                packet[0] = u8::from(*available);
+                packet[1..5].copy_from_slice(&step.to_le_bytes());
+                packet[5..9].copy_from_slice(&maximum.to_le_bytes());
+                self.host()
+                    .engine()
+                    .send_platform_message(c"denial/call_volume_snapshot", &packet)?;
+            }
+            crate::system_controls::SystemControlEvent::RingVolume {
+                ringing,
+                previous,
+                percent,
+            } => {
+                let packet = [(*previous).min(100), (*percent).min(100)];
+                let channel = match ringing {
+                    crate::system_controls::Ringing::Call => c"denial/ring_volume_state",
+                    crate::system_controls::Ringing::Alarm => c"denial/alarm_volume_state",
+                };
+                self.host()
+                    .engine()
+                    .send_platform_message(channel, &packet)?;
+            }
             crate::system_controls::SystemControlEvent::AudioStreams(streams) => {
                 let mut packet = Vec::new();
                 push_audio_streams(&mut packet, streams)?;
@@ -883,6 +919,22 @@ impl FlutterRuntime {
 
     pub(crate) fn take_accepted_rotation_offer(&mut self) -> Option<u8> {
         self.accepted_rotation_offer.take()
+    }
+
+    pub(crate) fn take_lock_camera_request(&mut self) -> Option<crate::lock_camera::Request> {
+        self.lock_camera_request.take()
+    }
+
+    /// Tells the shell what became of the lock screen's camera, when it
+    /// changed. The shell counts from closed.
+    pub(crate) fn publish_lock_camera(&mut self, packet: [u8; 10]) -> Result<(), Box<dyn Error>> {
+        if packet != self.published_lock_camera {
+            self.host()
+                .engine()
+                .send_platform_message(crate::lock_camera::STATE_CHANNEL, &packet)?;
+            self.published_lock_camera = packet;
+        }
+        Ok(())
     }
 
     pub(crate) fn publish_weather(

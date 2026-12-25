@@ -30,7 +30,6 @@ Requires:       xwayland
 Requires:       xdg-desktop-portal
 Requires:       xdg-desktop-portal-gtk
 Requires:       xdg-desktop-portal-wlr
-Requires:       zenity
 Recommends:     google-noto-coloremoji-fonts
 Recommends:     google-noto-sans-cjk-fonts
 Recommends:     libddcutil.so.5()(64bit)

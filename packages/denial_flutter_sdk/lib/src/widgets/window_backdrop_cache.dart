@@ -96,11 +96,15 @@ RenderObject? _frameObjectOf(GlobalKey? frame) {
 /// image instead of filtering the live scene behind them on every frame.
 ///
 /// Give [frame] when the scene, wallpaper included, can move as a whole: the
-/// backdrop is anchored to the frame, so that motion needs no repaints.
+/// backdrop is anchored to the frame, so that motion needs no repaints. With
+/// [fillsFrame] the boundary covers the frame exactly at rest: a scale that
+/// moves it for a while within the frame is not part of the backdrop,
+/// whenever the capture is taken.
 class FrostedBackdropCapture extends ValueNotifier<FrostedBackdrop?> {
-  FrostedBackdropCapture({this.frame}) : super(null);
+  FrostedBackdropCapture({this.frame, this.fillsFrame = false}) : super(null);
 
   final GlobalKey? frame;
+  final bool fillsFrame;
 
   // A wallpaper change animates for a while. Capture only its final frame.
   static const Duration _settleDelay = Duration(milliseconds: 250);
@@ -170,10 +174,13 @@ class FrostedBackdropCapture extends ValueNotifier<FrostedBackdrop?> {
     final shading = _shading;
     ui.Image? source;
     try {
-      final rect = MatrixUtils.transformRect(
-        boundary.getTransformTo(_frameObjectOf(frame)),
-        Offset.zero & boundary.size,
-      );
+      final bounds = Offset.zero & boundary.size;
+      final rect = fillsFrame
+          ? bounds
+          : MatrixUtils.transformRect(
+              boundary.getTransformTo(_frameObjectOf(frame)),
+              bounds,
+            );
       source = await boundary.toImage(pixelRatio: pixelRatio);
       if (_disposed || generation != _generation) return;
       final frosted = await _frost(source, rect.size, filter, pixelRatio);

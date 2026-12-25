@@ -1,5 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/motion.dart'
@@ -9,6 +10,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
 import '../home_drag_controller.dart';
 import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
+import 'home_arriving_tiles.dart';
 import 'home_tiles.dart';
 
 /// One page of the home grid.
@@ -38,33 +40,32 @@ class HomeGridPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final start = page * geometry.pageSize;
     final end = start + geometry.pageSize;
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        for (var index = start; index < end && index < slots.length; index++)
-          if (slots[index] case final item?
-              when HomeGridLayout.itemFitsInPage(
-                    index,
-                    item,
-                    geometry.pageSize,
-                    columns: geometry.columns,
-                  ) &&
-                  _shared(index) == bottomRow)
-            HomeSlidingTile(
-              key: ValueKey(item.id),
-              rect: geometry.itemRect(index, item),
-              item: item,
-              index: index,
-              isThumbnail: isThumbnail,
-            ),
-      ],
-    );
+    final tiles = [
+      for (var index = start; index < end && index < slots.length; index++)
+        if (slots[index] case final item?
+            when HomeGridLayout.itemFitsInPage(
+                  index,
+                  item,
+                  geometry.pageSize,
+                  columns: geometry.columns,
+                ) &&
+                _shared(index) == bottomRow)
+          HomeSlidingTile(
+            key: ValueKey(item.id),
+            rect: geometry.itemRect(index, item),
+            item: item,
+            index: index,
+            isThumbnail: isThumbnail,
+          ),
+    ];
+    if (isThumbnail) return Stack(clipBehavior: Clip.none, children: tiles);
+    return HomeArrivingTiles(tiles: tiles);
   }
 }
 
 /// A grid or folder tile. It glides to a new place instead of jumping, and
 /// steps aside to preview a trade with a dragged tile.
-class HomeSlidingTile extends StatefulWidget {
+class HomeSlidingTile extends ConsumerStatefulWidget {
   const HomeSlidingTile({
     super.key,
     required this.rect,
@@ -86,7 +87,7 @@ class HomeSlidingTile extends StatefulWidget {
   static const Duration holdDuration = Duration(milliseconds: 380);
 
   @override
-  State<HomeSlidingTile> createState() => _HomeSlidingTileState();
+  ConsumerState<HomeSlidingTile> createState() => _HomeSlidingTileState();
 }
 
 typedef _TileLook = ({
@@ -97,7 +98,7 @@ typedef _TileLook = ({
   Offset preview,
 });
 
-class _HomeSlidingTileState extends State<HomeSlidingTile>
+class _HomeSlidingTileState extends ConsumerState<HomeSlidingTile>
     with SingleTickerProviderStateMixin {
   final _offset = ValueNotifier(Offset.zero);
   late final _slide =
@@ -218,10 +219,14 @@ class _HomeSlidingTileState extends State<HomeSlidingTile>
     if (rect == null) return;
     final item = widget.item;
     final interactions = _interactions!;
+    final icon = HomeTileMetrics.iconRectIn(
+      rect,
+      ref.read(homeIconSizeProvider),
+    );
     if (item.isFolder) {
-      interactions.openFolder(item, HomeTileMetrics.iconRectIn(rect));
+      interactions.openFolder(item, icon);
     } else if (item.isApp) {
-      interactions.launch(item, HomeTileMetrics.iconRectIn(rect));
+      interactions.launch(item, icon);
     }
   }
 

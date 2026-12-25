@@ -1,12 +1,16 @@
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 
 /// Fixed sizes of an app or folder tile: its icon above its label.
 abstract final class HomeTileMetrics {
   static const double iconBox = 92;
+
+  /// An icon at full size; [homeIconSizeProvider] is the size it draws at.
   static const double icon = 85;
   static const double labelGap = 9;
 
@@ -20,13 +24,24 @@ abstract final class HomeTileMetrics {
   /// shrinks into an icon, relative to the icon's size.
   static const double iconRadiusFraction = 0.24;
 
-  /// Where a tile anchored in [cell] draws its icon.
-  static Rect iconRectIn(Rect cell) => Rect.fromCenter(
+  /// Where a tile anchored in [cell] draws its icon, [iconSize] wide.
+  static Rect iconRectIn(Rect cell, double iconSize) => Rect.fromCenter(
     center: Offset(cell.center.dx, cell.top + iconBox / 2),
-    width: icon,
-    height: icon,
+    width: iconSize,
+    height: iconSize,
   );
 }
+
+/// The size home and its drawer draw an app's or folder's icon at.
+final homeIconSizeProvider = Provider<double>(
+  (ref) =>
+      HomeTileMetrics.icon *
+      ref.watch(
+        shellSettingsProvider.select(
+          (settings) => settings.appearance.homeIconScale,
+        ),
+      ),
+);
 
 /// Where the home grid's cells are for one layout of the pager.
 ///

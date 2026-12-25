@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,12 @@ const RTKIT_INTERFACE: &str = "org.freedesktop.RealtimeKit1";
 const DEFAULT_RT_TIME_SOFT_US: libc::rlim_t = 200_000;
 const PREFERRED_NICE_LEVEL: libc::c_int = -10;
 const MAX_REGISTERED_PRIORITY_THREADS: usize = 8;
+/// Cooldown after a `SIGXCPU` realtime overrun before `denial-priority-guard`
+/// re-arms `RLIMIT_RTTIME` and re-promotes registered threads to `SCHED_RR`.
+const RT_RECOVERY_COOLDOWN: Duration = Duration::from_secs(15);
+/// Maximum `SCHED_RR` recoveries per session. Exceeding this cap keeps
+/// registered threads on `HIGH_PRIORITY_NICE` for the remainder of the session.
+const MAX_RT_RECOVERIES: u32 = 3;
 /// How long the UI floor outlasts the last wanted frame, so content that
 /// updates at a steady pace below the refresh rate keeps it between frames.
 const UI_FLOOR_HOLD: Duration = Duration::from_millis(250);
@@ -108,9 +114,11 @@ static SETTLED_THREADS: Mutex<BTreeSet<libc::pid_t>> = Mutex::new(BTreeSet::new(
 static RTKIT: OnceLock<RtKitClient> = OnceLock::new();
 static SCHEDULING_ENABLED: AtomicBool = AtomicBool::new(false);
 static RT_PRIORITY: AtomicI32 = AtomicI32::new(0);
+static SAVED_RT_PRIORITY: AtomicI32 = AtomicI32::new(0);
 static HIGH_PRIORITY_NICE: AtomicI32 = AtomicI32::new(0);
 static RT_LIMIT_ARMED: AtomicBool = AtomicBool::new(false);
 static RT_BUDGET_EXCEEDED: AtomicBool = AtomicBool::new(false);
+static RT_OVERRUN_EVENTS: AtomicU32 = AtomicU32::new(0);
 static PRIORITY_THREAD_IDS: [AtomicI32; MAX_REGISTERED_PRIORITY_THREADS] =
     [const { AtomicI32::new(0) }; MAX_REGISTERED_PRIORITY_THREADS];
 static PRIORITY_THREAD_ROLES: [AtomicU8; MAX_REGISTERED_PRIORITY_THREADS] =
@@ -362,9 +370,29 @@ pub fn outputs_visible(visible: bool) {
     changed.notify_all();
 }
 
-/// The shell started or stopped animating.
-pub fn note_animation(active: bool) {
-    hints::note_animation(active);
+/// What moves the shell's own surfaces, as it reports on `denial/animation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ShellMotion {
+    Still = 0,
+    Animated = 1,
+    /// A pointer that is down drags them.
+    Dragged = 2,
+}
+
+impl ShellMotion {
+    pub fn from_wire(message: &[u8]) -> Self {
+        match message.first() {
+            Some(1) => Self::Animated,
+            Some(2) => Self::Dragged,
+            _ => Self::Still,
+        }
+    }
+}
+
+/// The shell started moving, stopped, or moves for another reason.
+pub fn note_shell_motion(motion: ShellMotion) {
+    hints::note_shell_motion(motion);
 }
 
 /// Requests DENIAL_UI_CPU_MIN for the realtime frame threads only while the
@@ -561,6 +589,7 @@ fn initialize_once() {
         return;
     }
     RT_PRIORITY.store(priority, Ordering::Release);
+    SAVED_RT_PRIORITY.store(priority, Ordering::Release);
     info!(
         priority,
         rt_soft_limit_us = limit.soft,
@@ -646,6 +675,7 @@ fn start_priority_guard() {
             .spawn(|| {
                 normalize_current_worker("priority-guard");
                 let mut backoff = PriorityGuardBackoff::new();
+                let mut rt_recovery = RtRecoveryState::new();
                 let mut observed_epoch = {
                     let (state, _) = &OUTPUTS_VISIBLE;
                     state
@@ -656,7 +686,10 @@ fn start_priority_guard() {
                 loop {
                     let (state, changed) = &OUTPUTS_VISIBLE;
                     let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                    let deadline = Instant::now() + backoff.interval();
+                    let mut deadline = Instant::now() + backoff.interval();
+                    if let Some(recover_at) = rt_recovery.recover_at() {
+                        deadline = deadline.min(recover_at);
+                    }
                     loop {
                         if !guard.visible {
                             guard = changed
@@ -685,8 +718,12 @@ fn start_priority_guard() {
                         }
                     }
                     drop(guard);
+                    let overrun_seen = rt_recovery.poll(Instant::now());
+                    if overrun_seen {
+                        backoff.reset();
+                    }
                     let drift_detected = contain_unregistered_priority_threads_inner();
-                    backoff.record_scan(drift_detected);
+                    backoff.record_scan(drift_detected || overrun_seen);
                 }
             });
         if let Err(error) = spawn {
@@ -1183,6 +1220,134 @@ fn demote_scheduler_raw(tid: libc::pid_t) -> bool {
     !is_realtime_policy(policy) || set_scheduler_raw(tid, normal_policy_preserving_reset(policy), 0)
 }
 
+/// Drops realtime policy on `tid` while retaining `fallback_nice` (negative
+/// nice) when permitted so Denial stays ahead of ordinary app and browser
+/// threads even after a realtime budget overrun.
+fn demote_to_high_priority_raw(tid: libc::pid_t, fallback_nice: libc::c_int) -> bool {
+    let scheduler_ok = demote_scheduler_raw(tid);
+    let nice_ok = if fallback_nice < 0 {
+        set_nice_raw(tid, fallback_nice) || set_nice_raw(tid, 0)
+    } else {
+        set_nice_raw(tid, 0)
+    };
+    scheduler_ok && nice_ok
+}
+
+/// Coordinates high-priority fallback verification and bounded `SCHED_RR`
+/// recovery after `SIGXCPU` on `denial-priority-guard`.
+struct RtRecoveryState {
+    seen_overruns: u32,
+    recoveries: u32,
+    recover_at: Option<Instant>,
+    capped_logged: bool,
+}
+
+impl RtRecoveryState {
+    const fn new() -> Self {
+        Self {
+            seen_overruns: 0,
+            recoveries: 0,
+            recover_at: None,
+            capped_logged: false,
+        }
+    }
+
+    const fn recover_at(&self) -> Option<Instant> {
+        self.recover_at
+    }
+
+    fn note_overrun(&mut self, current_events: u32, now: Instant) -> bool {
+        if current_events == self.seen_overruns {
+            return false;
+        }
+        self.seen_overruns = current_events;
+        if self.recoveries < MAX_RT_RECOVERIES {
+            self.recover_at = Some(now + RT_RECOVERY_COOLDOWN);
+        } else {
+            self.recover_at = None;
+        }
+        true
+    }
+
+    fn take_due_recovery(&mut self, now: Instant) -> bool {
+        if self.recover_at.is_some_and(|at| now >= at) {
+            self.recover_at = None;
+            self.recoveries = self.recoveries.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn poll(&mut self, now: Instant) -> bool {
+        let current_events = RT_OVERRUN_EVENTS.load(Ordering::Acquire);
+        let saw_new = self.note_overrun(current_events, now);
+        if saw_new {
+            // Ensure registered threads have high-priority nice even on hosts
+            // where only RTKit (not direct setpriority inside SIGXCPU) can
+            // grant negative nice levels.
+            for slot in &PRIORITY_THREAD_IDS {
+                let tid = slot.load(Ordering::Acquire);
+                if tid > 0 {
+                    let _ = promote_current_thread_high_priority(tid);
+                }
+            }
+            if self.recover_at.is_none() && !self.capped_logged {
+                self.capped_logged = true;
+                warn!(
+                    recoveries = self.recoveries,
+                    max_recoveries = MAX_RT_RECOVERIES,
+                    "realtime CPU scheduling exceeded its overrun recovery cap; staying on high-priority normal scheduling"
+                );
+            }
+            return true;
+        }
+        if self.take_due_recovery(now) {
+            let saved_priority = SAVED_RT_PRIORITY.load(Ordering::Acquire);
+            if saved_priority > 0 && RT_LIMIT_ARMED.load(Ordering::Acquire) {
+                match current_rt_time_limit()
+                    .ok()
+                    .and_then(safe_realtime_limit)
+                    .map(set_rt_time_limit)
+                {
+                    Some(Ok(())) => {
+                        RT_PRIORITY.store(saved_priority, Ordering::SeqCst);
+                        RT_BUDGET_EXCEEDED.store(false, Ordering::SeqCst);
+                        let mut restored = 0usize;
+                        for slot in &PRIORITY_THREAD_IDS {
+                            let tid = slot.load(Ordering::Acquire);
+                            if tid <= 0 {
+                                continue;
+                            }
+                            if set_scheduler(
+                                tid,
+                                libc::SCHED_RR | libc::SCHED_RESET_ON_FORK,
+                                saved_priority,
+                            )
+                            .is_ok()
+                            {
+                                restored += 1;
+                            }
+                        }
+                        info!(
+                            restored,
+                            recoveries = self.recoveries,
+                            max_recoveries = MAX_RT_RECOVERIES,
+                            "restored realtime CPU scheduling after overrun cooldown"
+                        );
+                    }
+                    _ => {
+                        warn!(
+                            "could not re-arm RLIMIT_RTTIME after overrun cooldown; staying on high-priority normal scheduling"
+                        );
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 fn current_nice() -> io::Result<libc::c_int> {
     nice_for_tid(0)
 }
@@ -1296,6 +1461,8 @@ unsafe extern "C" fn handle_sigxcpu(_signal: libc::c_int) {
     let saved_errno = unsafe { *libc::__errno_location() };
     RT_BUDGET_EXCEEDED.store(true, Ordering::SeqCst);
     RT_PRIORITY.store(0, Ordering::SeqCst);
+    RT_OVERRUN_EVENTS.fetch_add(1, Ordering::SeqCst);
+    let fallback_nice = HIGH_PRIORITY_NICE.load(Ordering::Relaxed);
 
     // The kernel sends SIGXCPU to the process, not to the thread that ran
     // out of budget, and the main thread (the compositor's) gets it first.
@@ -1329,8 +1496,10 @@ unsafe extern "C" fn handle_sigxcpu(_signal: libc::c_int) {
         message.push(b" thread");
     }
 
-    // Also normalize the signal recipient.
-    let mut all_demoted = demote_scheduler_raw(current) & set_nice_raw(current, 0);
+    // Demote the signal recipient and every registered priority thread to
+    // SCHED_OTHER while keeping negative nice when permitted so the compositor
+    // does not fall behind ordinary application and browser threads.
+    let mut all_demoted = demote_to_high_priority_raw(current, fallback_nice);
     for slot in &PRIORITY_THREAD_IDS {
         let tid = slot.load(Ordering::Acquire);
         if tid <= 0 || tid == current {
@@ -1338,10 +1507,10 @@ unsafe extern "C" fn handle_sigxcpu(_signal: libc::c_int) {
         }
         // Retain RESET_ON_FORK while demoting: an unprivileged thread may not
         // clear that flag after it has been set.
-        all_demoted &= demote_scheduler_raw(tid) & set_nice_raw(tid, 0);
+        all_demoted &= demote_to_high_priority_raw(tid, fallback_nice);
     }
     message.push(if all_demoted {
-        b"; dropped realtime CPU scheduling\n".as_slice()
+        b"; dropped realtime CPU scheduling to high-priority fallback\n".as_slice()
     } else {
         b"; failed to drop all realtime CPU scheduling\n".as_slice()
     });
@@ -1558,5 +1727,29 @@ mod tests {
         assert_eq!(backoff.interval(), Duration::from_secs(15));
         backoff.reset();
         assert_eq!(backoff.interval(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn rt_recovery_state_respects_cooldown_and_session_cap() {
+        let mut recovery = RtRecoveryState::new();
+        let t0 = Instant::now();
+        assert_eq!(recovery.recover_at(), None);
+        assert!(!recovery.note_overrun(0, t0));
+
+        for attempt in 1..=MAX_RT_RECOVERIES {
+            let start = t0 + Duration::from_secs(u64::from(attempt) * 30);
+            assert!(recovery.note_overrun(attempt, start));
+            assert_eq!(recovery.recover_at(), Some(start + RT_RECOVERY_COOLDOWN));
+            assert!(!recovery.take_due_recovery(start + RT_RECOVERY_COOLDOWN - Duration::from_secs(1)));
+            assert!(recovery.take_due_recovery(start + RT_RECOVERY_COOLDOWN));
+            assert_eq!(recovery.recover_at(), None);
+        }
+
+        // Once the session recovery cap is reached, further overruns stay on
+        // high-priority normal scheduling instead of arming another recovery.
+        let capped = t0 + Duration::from_secs(200);
+        assert!(recovery.note_overrun(MAX_RT_RECOVERIES + 1, capped));
+        assert_eq!(recovery.recover_at(), None);
+        assert!(!recovery.take_due_recovery(capped + RT_RECOVERY_COOLDOWN));
     }
 }

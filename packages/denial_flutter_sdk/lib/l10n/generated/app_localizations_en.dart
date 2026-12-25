@@ -32,6 +32,30 @@ class AppLocalizationsEn extends AppLocalizations {
       'Keep each window’s width when swapping single-window columns on the same workspace and display. On vertical strips, keep height instead. Split columns keep their existing sizes.';
 
   @override
+  String get shellMotionApps => 'Apps opening and closing';
+
+  @override
+  String get shellMotionHomeArrival => 'Home after unlocking';
+
+  @override
+  String get shellMotionUnlock => 'Lock screen leaving';
+
+  @override
+  String get shellPieceAppIcons => 'App icons';
+
+  @override
+  String get shellPieceLevelOverlay => 'Volume and brightness';
+
+  @override
+  String get shellPieceLockClock => 'Lock screen clock';
+
+  @override
+  String get shellPieceMediaSeekBar => 'Media seek bar';
+
+  @override
+  String get shellPieceTopOverlay => 'Top of the screen';
+
+  @override
   String get shellPresentationDesktop => 'Desktop view';
 
   @override
@@ -2885,6 +2909,179 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsWorkspaceSwitchingVertical => 'Vertical';
 
   @override
+  String get themeAppIconColors => 'App icon colors';
+
+  @override
+  String get themeAppIconPack => 'App icon pack';
+
+  @override
+  String get themeColorsAccent => 'Accent';
+
+  @override
+  String get themeColorsGlass => 'Glass';
+
+  @override
+  String get themeColorsGray => 'Gray';
+
+  @override
+  String get themeColorsOriginal => 'Original';
+
+  @override
+  String get themeColorsTinted => 'Tinted';
+
+  @override
+  String get themeIsland => 'Island';
+
+  @override
+  String get themeIslandDown => 'Position';
+
+  @override
+  String get themeIslandDownDescription =>
+      'Move it until the ring sits around the camera. Upright only.';
+
+  @override
+  String get themeIslandGlass => 'Glass when small too';
+
+  @override
+  String get themeIslandGlassDescription =>
+      'For a camera hidden under the screen. Only when the transparent material is glass.';
+
+  @override
+  String get themeIslandMusic => 'Music';
+
+  @override
+  String get themeIslandNotifications => 'Notifications';
+
+  @override
+  String get themeIslandOngoing => 'Calls, recording and flashlight';
+
+  @override
+  String get themeIslandPower => 'Charging and unlocking';
+
+  @override
+  String get themeIslandSize => 'Size';
+
+  @override
+  String get themeIslandStopRecording => 'Stop';
+
+  @override
+  String get themeIslandTurnOff => 'Turn off';
+
+  @override
+  String get themeIslandUnlocked => 'Unlocked';
+
+  @override
+  String get themeMotionArc => 'Arc';
+
+  @override
+  String get themeMotionBouncy => 'Bouncy';
+
+  @override
+  String get themeMotionBurst => 'Burst';
+
+  @override
+  String get themeMotionCalm => 'Calm';
+
+  @override
+  String get themeMotionCurtain => 'Curtain';
+
+  @override
+  String get themeMotionDeal => 'Deal';
+
+  @override
+  String get themeMotionDown => 'Down';
+
+  @override
+  String get themeMotionFall => 'Fall';
+
+  @override
+  String get themeMotionFlip => 'Flip';
+
+  @override
+  String get themeMotionFromBelow => 'From below';
+
+  @override
+  String get themeMotionFromMiddle => 'From the middle';
+
+  @override
+  String get themeMotionGather => 'Gather';
+
+  @override
+  String get themeMotionGrow => 'Grow';
+
+  @override
+  String get themeMotionLeft => 'Left';
+
+  @override
+  String get themeMotionPop => 'Pop';
+
+  @override
+  String get themeMotionQuick => 'Quick';
+
+  @override
+  String get themeMotionRain => 'Rain';
+
+  @override
+  String get themeMotionRight => 'Right';
+
+  @override
+  String get themeMotionRise => 'Rise';
+
+  @override
+  String get themeMotionShrink => 'Shrink';
+
+  @override
+  String get themeMotionSides => 'From the sides';
+
+  @override
+  String get themeMotionWhirl => 'Whirl';
+
+  @override
+  String get themeOnHandhelds => 'On phones and tablets.';
+
+  @override
+  String get themeOriginal => 'Denial';
+
+  @override
+  String get themeShapeCircle => 'Circle';
+
+  @override
+  String get themeShapeCookie => 'Cookie';
+
+  @override
+  String get themeShapeFlower => 'Flower';
+
+  @override
+  String get themeShapeHexagon => 'Hexagon';
+
+  @override
+  String get themeShapeRounded => 'Rounded square';
+
+  @override
+  String get themeShapeSquare => 'Square';
+
+  @override
+  String get themeShapeSquircle => 'Squircle';
+
+  @override
+  String get themeShapeTeardrop => 'Teardrop';
+
+  @override
+  String get themeStyleDial => 'Dial';
+
+  @override
+  String get themeStyleGlow => 'Glow';
+
+  @override
+  String get themeStyleRing => 'Ring';
+
+  @override
+  String get themeStyleSlim => 'Slim';
+
+  @override
+  String get themeStyleWave => 'Wave';
+
+  @override
   String workspaceLabel(int workspace) {
     return 'Workspace $workspace';
   }
@@ -3689,6 +3886,30 @@ class AppLocalizationsEn extends AppLocalizations {
   String get callVolumeTitle => 'In-call volume';
 
   @override
+  String get alarmVolumeTitle => 'Alarm volume';
+
+  @override
+  String get ringVolumeTitle => 'Ring volume';
+
+  @override
+  String get quickSettingsSound => 'Sound';
+
+  @override
+  String get quickSettingsCall => 'Call';
+
+  @override
+  String get quickSettingsMedia => 'Media';
+
+  @override
+  String get quickSettingsNotificationVolume => 'Alerts';
+
+  @override
+  String get quickSettingsAlarm => 'Alarm';
+
+  @override
+  String get quickSettingsRing => 'Ringtone';
+
+  @override
   String get volumeTitle => 'Volume';
 
   @override
@@ -3807,6 +4028,18 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get wallpaperMobileHorizontalPosition => 'Horizontal';
+
+  @override
+  String get wallpaperMobilePlace => 'Set on';
+
+  @override
+  String get wallpaperMobilePlaceBoth => 'Both';
+
+  @override
+  String get wallpaperMobilePlaceHome => 'Home';
+
+  @override
+  String get wallpaperMobilePlaceLock => 'Lock screen';
 
   @override
   String get wallpaperMobilePosition => 'Position';
@@ -5163,6 +5396,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String lockEnterPinToOpen(String applicationName) {
     return 'Enter PIN to open $applicationName';
   }
+
+  @override
+  String get lockShortcutFlashlight => 'Flashlight';
+
+  @override
+  String get lockShortcutCamera => 'Camera';
+
+  @override
+  String get lockCameraLeave => 'Back to the lock screen';
 
   @override
   String lockPinProgress(int entered, int length) {

@@ -11,7 +11,9 @@ import 'package:motor/motor.dart' as motor;
 
 import 'package:denial_flutter_sdk/rendering.dart' show WindowPose;
 
+import '../launcher/home_grid_geometry.dart' show HomeTileMetrics;
 import '../widgets/overview/overview_geometry.dart';
+import 'app_presence_motion.dart';
 import 'reference_shell_metrics.dart';
 
 final appDeckProvider = Provider<AppDeck>((ref) {
@@ -91,6 +93,11 @@ class AppDeck extends ChangeNotifier {
   Listenable get recall => _recall;
   final _recall = _Recall();
   int? get recalled => _recall.objectId;
+
+  /// Recents sliding out to home when something else took the deck: its cards
+  /// are gone, and its slide runs out for [leavingPresence] alone.
+  late final _leftHomeward = DeckAxis._(this, 1);
+  double _leftOpen = 0;
 
   double? _lastTick;
   double _frameInterval = 1 / 120;
@@ -301,6 +308,10 @@ class AppDeck extends ChangeNotifier {
 
   /// Puts every value at its target at once, where it was about to rest.
   void finish() {
+    if (homeward.moving && homeward.target == 1) {
+      _leftHomeward._continue(homeward);
+      _leftOpen = open.value;
+    }
     for (final axis in [open, row, homeward, attached, ..._slots.values]) {
       axis._set(axis.target);
     }
@@ -315,6 +326,7 @@ class AppDeck extends ChangeNotifier {
     }
     open._set(0);
     homeward._set(0);
+    _leftHomeward._set(1);
     _changed();
   }
 
@@ -332,6 +344,34 @@ class AppDeck extends ChangeNotifier {
   /// How much of recents shows, 0 to 1, for what fades in with it.
   double get shown =>
       open.value.clamp(0.0, 1.0) * (1 - homeward.value.clamp(0.0, 1.0));
+
+  /// How present the app in the middle is over home, 0 to 1.
+  double get presence {
+    var homeShare = 0.0;
+    if (homeInRow) {
+      // Home is a place in the row only outside recents.
+      homeShare =
+          (row.value - (length - 1)).clamp(0.0, 1.0) *
+          (1 - open.value.clamp(0.0, 1.0));
+    }
+    if (_hidden case final id?) {
+      homeShare = math.max(homeShare, 1 - (row.value - slotOf(id)).abs());
+    }
+    return deckPresence(
+      open: open.value,
+      card: geometry.cardGrown,
+      homeward: homeward.value,
+      homeShare: homeShare,
+    );
+  }
+
+  /// [presence] of recents sliding out to home under whatever took the deck.
+  double get leavingPresence => deckPresence(
+    open: _leftOpen,
+    card: geometry.cardGrown,
+    homeward: _leftHomeward.value,
+    homeShare: 0,
+  );
 
   void _start() {
     if (!_ticker.isActive) _ticker.start();
@@ -351,6 +391,7 @@ class AppDeck extends ChangeNotifier {
     for (final axis in [open, row, homeward, attached, ..._slots.values]) {
       if (axis._step(dt)) moving = true;
     }
+    if (_leftHomeward._step(dt)) moving = true;
     if (!moving) {
       _ticker.stop();
       _lastTick = null;
@@ -504,6 +545,16 @@ class DeckAxis {
     _velocity = 0;
   }
 
+  /// Goes on with the motion [other] has.
+  void _continue(DeckAxis other) {
+    _value = other._value;
+    _target = other._target;
+    _velocity = other._velocity;
+    _simulation = other._simulation;
+    _time = other._time;
+    _offset = other._offset;
+  }
+
   bool _step(double dt) {
     final simulation = _simulation;
     if (simulation == null) return false;
@@ -567,6 +618,7 @@ class DeckGeometry {
     required this.windowRadius,
     required this.switchRadius,
     required this.ltr,
+    required this.homeIconSize,
   }) : card = centerPreviewRectFor(
          size,
          cardSizeFor(
@@ -582,6 +634,7 @@ class DeckGeometry {
     windowRadius: 0,
     switchRadius: 0,
     ltr: true,
+    homeIconSize: HomeTileMetrics.icon,
   );
 
   final Size size;
@@ -594,8 +647,18 @@ class DeckGeometry {
   final double switchRadius;
   final bool ltr;
 
+  /// The size of the home icons the cards grow from.
+  final double homeIconSize;
+
   /// The portrait recents card in the screen's centre.
   final Rect card;
+
+  /// How far a recents card has grown from a home icon to the screen.
+  late final double cardGrown = cardGrowth(
+    card.width,
+    from: homeIconSize,
+    full: size.width,
+  );
 
   bool get isEmpty => size.isEmpty;
   Rect get screen => Offset.zero & size;
@@ -696,9 +759,10 @@ class DeckGeometry {
       other.padding == padding &&
       other.windowRadius == windowRadius &&
       other.switchRadius == switchRadius &&
-      other.ltr == ltr;
+      other.ltr == ltr &&
+      other.homeIconSize == homeIconSize;
 
   @override
   int get hashCode =>
-      Object.hash(size, padding, windowRadius, switchRadius, ltr);
+      Object.hash(size, padding, windowRadius, switchRadius, ltr, homeIconSize);
 }

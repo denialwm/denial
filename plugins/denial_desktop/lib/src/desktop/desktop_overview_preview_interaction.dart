@@ -201,26 +201,13 @@ class _DesktopOverviewPreviewInteractionState
                 children: [
                   widget.child,
                   IgnorePointer(
-                    child: DesktopVisibilityFade(
-                      // The ring keeps its shape and fades by opacity: the
-                      // compositor then draws the one recorded ring at each
-                      // step of the fade, while the window moves, instead of
-                      // a new window-sized picture every frame. Unselected,
-                      // nothing is painted at all.
-                      child: AnimatedOpacity(
-                        duration: Motion.tile,
-                        curve: Motion.standard,
-                        opacity: widget.selected ? 1.0 : 0.0,
-                        child: CustomPaint(
-                          painter: _SelectionRingPainter(
-                            color: context.shellTheme.accent,
-                            width:
-                                _selectionRingWidth /
-                                widget.previewScale.clamp(0.05, 4.0),
-                            radius: context.shellTheme.windowRadius,
-                          ),
-                        ),
-                      ),
+                    child: _OverviewSelectionRing(
+                      selected: widget.selected,
+                      color: context.shellTheme.accent,
+                      width:
+                          _selectionRingWidth /
+                          widget.previewScale.clamp(0.05, 4.0),
+                      radius: context.shellTheme.windowRadius,
                     ),
                   ),
                 ],
@@ -228,6 +215,96 @@ class _DesktopOverviewPreviewInteractionState
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Fades [_SelectionRingPainter] directly via paint alpha rather than an
+/// [Opacity] or [AnimatedOpacity] layer.
+///
+/// The ring draws four clipped bands of the same rounded rectangle; wrapping
+/// them in an opacity group triggers `saveLayer-overlap` on every animation
+/// frame and forces a window-sized MSAA offscreen target. Driving the painter
+/// via [CustomPainter.repaint] keeps the fade on Stagecraft direct-draw with
+/// zero per-frame widget rebuilds and zero draws while unselected.
+class _OverviewSelectionRing extends StatefulWidget {
+  const _OverviewSelectionRing({
+    required this.selected,
+    required this.color,
+    required this.width,
+    required this.radius,
+  });
+
+  final bool selected;
+  final Color color;
+  final double width;
+  final double radius;
+
+  @override
+  State<_OverviewSelectionRing> createState() => _OverviewSelectionRingState();
+}
+
+class _OverviewSelectionRingState extends State<_OverviewSelectionRing>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final CurvedAnimation _opacity;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = MotionController(
+      vsync: this,
+      duration: Motion.tile,
+      value: widget.selected ? 1.0 : 0.0,
+    );
+    _opacity = CurvedAnimation(parent: _controller, curve: Motion.standard);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncDuration();
+  }
+
+  @override
+  void didUpdateWidget(covariant _OverviewSelectionRing oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncDuration();
+    if (widget.selected != oldWidget.selected) {
+      if (_controller.duration == Duration.zero) {
+        _controller.value = widget.selected ? 1.0 : 0.0;
+      } else if (widget.selected) {
+        _controller.forward();
+      } else {
+        _controller.reverse();
+      }
+    }
+  }
+
+  void _syncDuration() {
+    _controller.duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : Motion.tile;
+  }
+
+  @override
+  void dispose() {
+    _opacity.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final presentationOpacity = DesktopPresentationOpacity.of(context);
+    return CustomPaint(
+      painter: _SelectionRingPainter(
+        color: widget.color,
+        width: widget.width,
+        radius: widget.radius,
+        opacity: _opacity,
+        presentationOpacity: presentationOpacity,
       ),
     );
   }
@@ -245,21 +322,29 @@ class _SelectionRingPainter extends CustomPainter {
     required this.color,
     required this.width,
     required this.radius,
-  });
+    required this.opacity,
+    required this.presentationOpacity,
+  }) : super(repaint: opacity);
 
   final Color color;
   final double width;
   final double radius;
+  final Animation<double> opacity;
+  final double presentationOpacity;
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (width <= 0 || size.isEmpty) return;
+    final effectiveOpacity = (opacity.value * presentationOpacity).clamp(
+      0.0,
+      1.0,
+    );
+    if (effectiveOpacity <= 0.0 || width <= 0 || size.isEmpty) return;
     final ring = RRect.fromRectAndRadius(
       (Offset.zero & size).deflate(width / 2),
       Radius.circular(math.max(0.0, radius - width / 2)),
     );
     final paint = Paint()
-      ..color = color
+      ..color = color.withValues(alpha: color.a * effectiveOpacity)
       ..style = PaintingStyle.stroke
       ..strokeWidth = width;
     // The corners reach as far in as the radius, the sides only the width;
@@ -288,7 +373,9 @@ class _SelectionRingPainter extends CustomPainter {
   bool shouldRepaint(_SelectionRingPainter oldDelegate) =>
       color != oldDelegate.color ||
       width != oldDelegate.width ||
-      radius != oldDelegate.radius;
+      radius != oldDelegate.radius ||
+      opacity != oldDelegate.opacity ||
+      presentationOpacity != oldDelegate.presentationOpacity;
 }
 
 /// How much a window laid out in [layout] is shrunk to show in [shown].

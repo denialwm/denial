@@ -299,6 +299,8 @@ class DesktopScene extends ConsumerStatefulWidget {
     required this.onPanelOpened,
     required this.onLaunchApp,
     required this.onLaunchLocalApp,
+    required this.onLaunchAppAction,
+    required this.onOpenAppInfo,
     required this.onActivateWindow,
     required this.onCloseWindow,
     required this.onOverviewBarrierTap,
@@ -337,6 +339,9 @@ class DesktopScene extends ConsumerStatefulWidget {
   final VoidCallback onPanelOpened;
   final ValueChanged<DesktopApp> onLaunchApp;
   final ValueChanged<LocalFlutterApplication> onLaunchLocalApp;
+  final void Function(DesktopApp app, DesktopAppAction action)
+  onLaunchAppAction;
+  final ValueChanged<DesktopApp> onOpenAppInfo;
   final ValueChanged<DenialWindow> onActivateWindow;
   final ValueChanged<DenialWindow> onCloseWindow;
   final ValueChanged<Offset> onOverviewBarrierTap;
@@ -1310,6 +1315,7 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                   key: ValueKey<String>('desktop-closing-window-${closing.id}'),
                   rect: closing.frame,
                   child: DesktopVisibilityTransition(
+                    separateSurfaceOpacity: true,
                     child: DesktopClosingWindowFrame(
                       closing: closing,
                       onCompleted: () => _completeCloseAnimation(closing.id),
@@ -1348,6 +1354,8 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
                       onPanelOpened: widget.onPanelOpened,
                       onLaunchApp: onLaunchApp,
                       onLaunchLocalApp: onLaunchLocalApp,
+                      onLaunchAppAction: widget.onLaunchAppAction,
+                      onOpenAppInfo: widget.onOpenAppInfo,
                     ),
               ),
               // Input method popups come after the top and overlay layers.

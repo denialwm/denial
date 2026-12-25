@@ -22,11 +22,11 @@ conflicts=('denial-flutter-engine-git')
 options=('!strip' '!debug')
 source_x86_64=('manifest.json')
 source_aarch64=('manifest.aarch64.json')
-sha256sums_x86_64=('3c2e9149a102bf69c4a721eb9376721e58b5df33d7bcf054d7d2b50053ba028a')
-sha256sums_aarch64=('86c039e82586f2bb3796889b489bb5ce00ab0ea6a9bbaad7bab9bba2e47f0cf8')
+sha256sums_x86_64=('6e15aa20b0d893b8fdaa46503c94b89a33dfeb36a69571cdb6896196f3f16454')
+sha256sums_aarch64=('a6757720c691ca57c1f717846296479f3a9ba0ea3342d94031e089dab6b11b94')
 
-_engine_sha256_x86_64='8b96fb9da1a8f6f0fda64c2e4453f5ecc49721a6e5bed7931697797bf679f249'
-_engine_sha256_aarch64='96fe27887cf6a00fc32262e4a53315f25ac5fe9063c3c01a8399310851ae9595'
+_engine_sha256_x86_64='c9d860a45e6f74816742d1da749532c42ad95c2d8dd8afd0421bf346bad5cd77'
+_engine_sha256_aarch64='edfc6d9fbdd56a1bcdc2de9b6f2c5300372f2b04925bb2d6554e11cfb657eec7'
 _icu_sha256='325a86063d26334c2eabe1743cea073b612540fbf3d8fc2ef0b5708e3763a8c7'
 
 package() {

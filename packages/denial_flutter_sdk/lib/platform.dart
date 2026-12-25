@@ -22,11 +22,15 @@ export 'src/platform/bridge/user_verification_client.dart'
 export 'src/platform/denial_bridge_models.dart'
     show
         DenialCallVolume,
+        DenialCallVolumeSnapshot,
+        DenialRingVolume,
         DenialAudioDevice,
         DenialAudioState,
         DenialAudioStream,
         DenialBrightnessState,
         DenialFlashlightState,
+        DenialLockCamera,
+        DenialLockCameraPhase,
         DenialSettingsDocument,
         DenialShellAction,
         DenialShellActionEvent,

@@ -37,6 +37,7 @@ class LiquidRangeBar extends StatefulWidget {
     this.onChangeStart,
     this.onLongPress,
     this.iconScale = 1,
+    this.least = 0,
     this.valueText,
   });
 
@@ -48,6 +49,9 @@ class LiquidRangeBar extends StatefulWidget {
   final VoidCallback? onChangeStart;
   final VoidCallback? onLongPress;
   final double iconScale;
+
+  /// The lowest level that can be set.
+  final double least;
 
   /// What a level reads as to a screen reader; a percentage without it.
   final String Function(double value)? valueText;
@@ -122,8 +126,8 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   void _dragUpdated(DragUpdateDetails details, double height) {
     _dragTravel += details.delta.dy;
     final raw = _dragStart - _dragTravel / math.max(1.0, height);
-    _motion.follow(raw, height, _reach);
-    widget.onChanged(raw.clamp(0.0, 1.0).toDouble());
+    _motion.follow(raw, height, _reach, widget.least);
+    widget.onChanged(raw.clamp(widget.least, 1.0).toDouble());
   }
 
   void _dragEnded() {
@@ -136,7 +140,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   void _tapped(TapUpDetails details, double height) {
     if (height <= 0) return;
     final value = (1 - details.localPosition.dy / height)
-        .clamp(0.0, 1.0)
+        .clamp(widget.least, 1.0)
         .toDouble();
     widget.onChangeStart?.call();
     _motion.pour(value, tug: true);
@@ -145,7 +149,7 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   }
 
   void _adjust(double delta) {
-    final next = (_motion.target + delta).clamp(0.0, 1.0).toDouble();
+    final next = (_motion.target + delta).clamp(widget.least, 1.0).toDouble();
     if (next == _motion.target) return;
     widget.onChangeStart?.call();
     _motion.pour(next, tug: true);
@@ -202,30 +206,32 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
               onVerticalDragUpdate: (details) => _dragUpdated(details, height),
               onVerticalDragEnd: (_) => _dragEnded(),
               onVerticalDragCancel: _dragEnded,
-              child: Stack(
-                clipBehavior: Clip.none,
-                fit: StackFit.expand,
-                children: [
-                  _LiquidBarOuter(
-                    motion: _motion,
-                    boxSize: constraints.biggest,
-                    grouped: BackdropGroup.of(context) != null,
-                    canBlur: theme.effectivePanelOpacity < 1,
-                    radius: radius,
-                    child: RepaintBoundary(
-                      child: CustomPaint(
-                        painter: _LiquidBarPainter(
-                          motion: _motion,
-                          colors: palette,
-                          radius: radius,
-                          icon: widget.icon,
-                          iconSize: 24 * widget.iconScale,
-                          textDirection: Directionality.of(context),
+              child: RepaintBoundary(
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  fit: StackFit.expand,
+                  children: [
+                    _LiquidBarOuter(
+                      motion: _motion,
+                      boxSize: constraints.biggest,
+                      grouped: BackdropGroup.of(context) != null,
+                      canBlur: theme.effectivePanelOpacity < 1,
+                      radius: radius,
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: _LiquidBarPainter(
+                            motion: _motion,
+                            colors: palette,
+                            radius: radius,
+                            icon: widget.icon,
+                            iconSize: 24 * widget.iconScale,
+                            textDirection: Directionality.of(context),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -414,9 +420,9 @@ class _LiquidBarMotion extends ChangeNotifier {
     _start();
   }
 
-  void follow(double raw, double height, double reach) {
+  void follow(double raw, double height, double reach, double least) {
     _height = height;
-    final value = raw.clamp(0.0, 1.0).toDouble();
+    final value = raw.clamp(least, 1.0).toDouble();
     final dt = math.max(_frameDt, 1 / 240);
     _level.velocity = LiquidTuning.fingerVelocity(
       _level.velocity,
@@ -424,7 +430,7 @@ class _LiquidBarMotion extends ChangeNotifier {
     );
     _level.value = value;
     _level.target = value;
-    final over = raw > 1 ? raw - 1 : (raw < 0 ? raw : 0.0);
+    final over = raw > 1 ? raw - 1 : (raw < least ? raw - least : 0.0);
     final rubber = LiquidTuning.rubber(over * height, reach: reach);
     _stretch
       ..value = rubber
@@ -539,21 +545,39 @@ class _LiquidBarPainter extends CustomPainter {
       rect,
       Radius.circular(math.min(radius, size.shortestSide / 2)),
     );
-    canvas.drawRRect(shape, Paint()..color = colors.track);
-
     final level = motion.level;
-    final fill = liquidFillPath(
-      size,
-      level: level,
-      bulge: motion.surface,
-      time: motion.time,
-    );
-    canvas.save();
-    canvas.clipRRect(shape);
-    if (level > 0 || motion.surface.abs() > 0.5) {
-      canvas.drawPath(fill, Paint()..color = colors.fill);
+    final bulge = motion.surface;
+    final calm = bulge.abs() < 1e-3;
+    final fillY = size.height * (1 - level);
+    Path? fillPath;
+
+    if (calm && level >= 1) {
+      canvas.drawRRect(shape, Paint()..color = colors.fill);
+    } else {
+      canvas.drawRRect(shape, Paint()..color = colors.track);
+      if (calm) {
+        if (level > 0) {
+          canvas.save();
+          canvas.clipRRect(shape);
+          canvas.drawRect(
+            Rect.fromLTRB(0, fillY, size.width, size.height),
+            Paint()..color = colors.fill,
+          );
+          canvas.restore();
+        }
+      } else if (level > 0 || bulge.abs() > 0.5) {
+        fillPath = liquidFillPath(
+          size,
+          level: level,
+          bulge: bulge,
+          time: motion.time,
+        );
+        canvas.save();
+        canvas.clipRRect(shape);
+        canvas.drawPath(fillPath, Paint()..color = colors.fill);
+        canvas.restore();
+      }
     }
-    canvas.restore();
     canvas.drawRRect(
       shape.deflate(0.5),
       Paint()
@@ -572,39 +596,86 @@ class _LiquidBarPainter extends CustomPainter {
     );
     final number = '${(level * 100).round()}';
     final numberCentre = Offset(size.width / 2, 22);
-    for (final onFill in [false, true]) {
-      canvas.save();
-      if (onFill) {
-        canvas.clipPath(fill);
-      } else {
-        canvas.clipPath(
-          Path()
-            ..fillType = PathFillType.evenOdd
-            ..addRect(rect)
-            ..addPath(fill, Offset.zero),
-        );
+
+    // Convex hull bound of the liquid surface curve: outside [waveMinY, waveMaxY]
+    // a glyph lies wholly in dry ink or wholly in fill ink and needs no clip.
+    final wavePad = calm ? 0.0 : bulge.abs() + 1.0;
+    final waveMinY = fillY - wavePad;
+    final waveMaxY = fillY + wavePad;
+
+    Path? dryPath;
+    void paintSplit(
+      TextPainter dryPainter,
+      TextPainter wetPainter,
+      Offset topLeft,
+      double height,
+    ) {
+      final top = topLeft.dy;
+      final bottom = top + height;
+      if (bottom <= waveMinY) {
+        dryPainter.paint(canvas, topLeft);
+        return;
       }
-      final ink = onFill ? colors.inkOnFill : colors.ink;
-      final iconPainter = _text(glyph, iconSize, ink, icon: icon);
-      iconPainter.paint(
-        canvas,
-        iconCentre - Offset(iconPainter.width, iconPainter.height) / 2,
+      if (top >= waveMaxY) {
+        wetPainter.paint(canvas, topLeft);
+        return;
+      }
+      if (calm) {
+        canvas.save();
+        canvas.clipRect(Rect.fromLTRB(0, 0, size.width, fillY));
+        dryPainter.paint(canvas, topLeft);
+        canvas.restore();
+        canvas.save();
+        canvas.clipRect(Rect.fromLTRB(0, fillY, size.width, size.height));
+        wetPainter.paint(canvas, topLeft);
+        canvas.restore();
+        return;
+      }
+      final fill = fillPath ??= liquidFillPath(
+        size,
+        level: level,
+        bulge: bulge,
+        time: motion.time,
       );
-      if (grabbed > 0.02) {
-        // Quantize fade alpha to keep the glyph cache bounded while avoiding
-        // saveLayer-overlap direct-draw fallbacks.
-        final alpha = grabbed >= 1
-            ? 1.0
-            : (grabbed * 16).round().clamp(1, 16) / 16.0;
-        final labelColor = alpha >= 1.0
-            ? ink
-            : ink.withValues(alpha: ink.a * alpha);
-        final label = _text(number, 14, labelColor);
-        final labelOffset =
-            numberCentre - Offset(label.width, label.height) / 2;
-        label.paint(canvas, labelOffset);
-      }
+      dryPath ??= Path()
+        ..fillType = PathFillType.evenOdd
+        ..addRect(rect)
+        ..addPath(fill, Offset.zero);
+      canvas.save();
+      canvas.clipPath(dryPath!);
+      dryPainter.paint(canvas, topLeft);
       canvas.restore();
+      canvas.save();
+      canvas.clipPath(fill);
+      wetPainter.paint(canvas, topLeft);
+      canvas.restore();
+    }
+
+    final iconDry = _text(glyph, iconSize, colors.ink, icon: icon);
+    final iconWet = _text(glyph, iconSize, colors.inkOnFill, icon: icon);
+    paintSplit(
+      iconDry,
+      iconWet,
+      iconCentre - Offset(iconDry.width, iconDry.height) / 2,
+      iconDry.height,
+    );
+
+    if (grabbed > 0.02) {
+      // Quantize fade alpha to keep the glyph cache bounded while avoiding
+      // saveLayer-overlap direct-draw fallbacks.
+      final alpha = grabbed >= 1
+          ? 1.0
+          : (grabbed * 16).round().clamp(1, 16) / 16.0;
+      Color fade(Color ink) =>
+          alpha >= 1.0 ? ink : ink.withValues(alpha: ink.a * alpha);
+      final labelDry = _text(number, 14, fade(colors.ink));
+      final labelWet = _text(number, 14, fade(colors.inkOnFill));
+      paintSplit(
+        labelDry,
+        labelWet,
+        numberCentre - Offset(labelDry.width, labelDry.height) / 2,
+        labelDry.height,
+      );
     }
   }
 

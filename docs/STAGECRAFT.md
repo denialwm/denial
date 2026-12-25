@@ -241,7 +241,9 @@ hide the window in front of it.
 One compute dispatch (`backdrop_sample.comp`, one workgroup per
 cell) averages the cells, decoded to linear light and weighted by alpha,
 into the frame's sample buffer: each cell's mean red, green and blue and
-how much of it the backdrop covers. deniald reads the buffer once the
+how much of it the backdrop covers. One shader core reads a whole cell, so
+a cell of more than 4096 texels, such as a home widget's, reads an even
+grid of about that many. deniald reads the buffer once the
 frame's fence has signalled, from its event loop, and sends the samples on
 `denial/backdrop_sample_state`. Nothing waits for the GPU.
 

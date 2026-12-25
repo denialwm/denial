@@ -6,6 +6,10 @@ precision highp int;
 // by their alpha) from a frost or from the target, and writes the cell's
 // mean colour and how much of it the backdrop covers. Runs after a frame's
 // draws, on frames a request is due.
+//
+// A cell is one workgroup, so one shader core reads it: a home widget's cell
+// is a million texels, 27 ms on a Mali-G615 with the frame waiting. A large
+// cell reads an even grid of about CELL_TEXELS of them instead.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,6 +32,8 @@ layout(push_constant) uniform SamplePass {
   uint _pad;
 }
 pass;
+
+const uint CELL_TEXELS = 4096u;
 
 shared vec4 sums[64];
 
@@ -67,13 +73,19 @@ void main() {
     t1.y = centre.y + 1;
   }
   const ivec2 n = t1 - t0;
-  const uint count = coverage > 0.0 ? uint(n.x * n.y) : 0u;
+  // Texels between two that are read, and how many are read on each axis:
+  // all of a cell of up to CELL_TEXELS.
+  const float apart = max(1.0, ceil(sqrt(float(n.x) * float(n.y) / float(CELL_TEXELS))));
+  const ivec2 taken = (n + int(apart) - 1) / int(apart);
+  const uint count = coverage > 0.0 ? uint(taken.x * taken.y) : 0u;
 
   // Premultiplied linear colour and alpha: a texel with nothing in it
   // counts for no colour and lowers the coverage.
   vec4 sum = vec4(0.0);
   for (uint i = lane; i < count; i += 64u) {
-    const ivec2 texel = t0 + ivec2(int(i % uint(n.x)), int(i / uint(n.x)));
+    const ivec2 at_taken = ivec2(int(i % uint(taken.x)), int(i / uint(taken.x)));
+    // The middle of each equal part; every texel when all are read.
+    const ivec2 texel = t0 + ((2 * at_taken + 1) * n) / (2 * taken);
     const vec4 value = texelFetch(frost, texel, 0);
     const vec3 straight = value.a > 0.0 ? value.rgb / value.a : vec3(0.0);
     sum += vec4(decode(clamp(straight, 0.0, 1.0)) * value.a, value.a);

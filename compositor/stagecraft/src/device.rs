@@ -186,6 +186,11 @@ define_programs! {
     /// Zero-SSBO fast path for solid rect/rrect/circle/oval shapes with one
     /// axis-aligned ClipRect/ClipRRect passed in flat varyings.
     ShapeSimpleClipped => ("shape_simple_clipped.vert", "shape_simple_clipped.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO, zero-clip fast path for unclipped 2-stop clamped linear-gradient shapes.
+    ShapeLinear => ("shape_linear.vert", "shape_linear.frag", TRIANGLE_STRIP, true),
+    /// Zero-SSBO fast path for 2-stop clamped linear-gradient shapes with one
+    /// axis-aligned ClipRect/ClipRRect passed in flat varyings.
+    ShapeLinearClipped => ("shape_linear_clipped.vert", "shape_linear_clipped.frag", TRIANGLE_STRIP, true),
     /// Zero-SSBO, zero-clip fast path for unclipped filled polygon paths.
     ShapePath => ("shape_path.vert", "shape_path.frag", TRIANGLE_STRIP, true),
     /// Zero-SSBO fast path for clipped filled polygon paths.
@@ -236,7 +241,12 @@ impl Program {
     pub(super) fn feature_mask(self) -> u32 {
         use super::record::*;
         const CLIPS: u32 = FEATURE_CLIP | FEATURE_CLIPS | FEATURE_PATH | FEATURE_RRECT;
-        const GLASS: u32 = FEATURE_GLASS | FEATURE_DISPERSION | FEATURE_COLOR;
+        const GLASS: u32 = FEATURE_GLASS
+            | FEATURE_DISPERSION
+            | FEATURE_COLOR
+            | FEATURE_FROST_AFFINE
+            | FEATURE_WIDE_BEVEL
+            | FEATURE_SQUARE_BEVEL;
         match self {
             Self::Compose | Self::ComposeSingle => {
                 FEATURE_SLICE
@@ -1283,6 +1293,85 @@ fn select_upload_queue_family(
         })
 }
 
+/// Device-level support for requesting a high global queue priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlobalPrioritySupport {
+    /// Extension to enable on `vkCreateDevice` (`VK_KHR_global_priority`
+    /// preferred over `VK_EXT_global_priority`).
+    extension: &'static CStr,
+    /// Whether `VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR` and
+    /// `VkQueueFamilyGlobalPriorityPropertiesKHR` are supported to verify
+    /// queue-family priority levels before device creation.
+    query_extension: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobalPriorityOutcome {
+    HighGranted(&'static CStr),
+    FallbackNotPermitted(&'static CStr),
+    DefaultMedium,
+}
+
+impl GlobalPriorityOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::HighGranted(_) => "high",
+            Self::FallbackNotPermitted(_) | Self::DefaultMedium => "medium",
+        }
+    }
+}
+
+fn probe_global_priority_support(
+    extensions: &[vk::ExtensionProperties],
+) -> Option<GlobalPrioritySupport> {
+    let has_khr = has_extension(extensions, ash::khr::global_priority::NAME);
+    let has_ext = has_extension(extensions, ash::ext::global_priority::NAME);
+    let has_ext_query = has_extension(extensions, ash::ext::global_priority_query::NAME);
+    let extension = if has_khr {
+        ash::khr::global_priority::NAME
+    } else if has_ext {
+        ash::ext::global_priority::NAME
+    } else {
+        return None;
+    };
+    Some(GlobalPrioritySupport {
+        extension,
+        query_extension: has_khr || has_ext_query,
+    })
+}
+
+fn should_request_high_global_priority(
+    queried_priorities: Option<&[vk::QueueGlobalPriorityKHR]>,
+) -> bool {
+    match queried_priorities {
+        Some(priorities) => priorities.contains(&vk::QueueGlobalPriorityKHR::HIGH),
+        // Without query support, try HIGH and fall back cleanly if rejected.
+        None => true,
+    }
+}
+
+fn is_global_priority_not_permitted(result: vk::Result) -> bool {
+    result == vk::Result::ERROR_NOT_PERMITTED_KHR || result == vk::Result::ERROR_NOT_PERMITTED_EXT
+}
+
+fn create_device_with_global_priority_fallback<D>(
+    high_extension: Option<&'static CStr>,
+    mut create_fn: impl FnMut(Option<&'static CStr>) -> std::result::Result<D, vk::Result>,
+) -> std::result::Result<(D, GlobalPriorityOutcome), vk::Result> {
+    if let Some(ext) = high_extension {
+        match create_fn(Some(ext)) {
+            Ok(device) => return Ok((device, GlobalPriorityOutcome::HighGranted(ext))),
+            Err(err) if is_global_priority_not_permitted(err) => {
+                let device = create_fn(None)?;
+                return Ok((device, GlobalPriorityOutcome::FallbackNotPermitted(ext)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let device = create_fn(None)?;
+    Ok((device, GlobalPriorityOutcome::DefaultMedium))
+}
+
 /// Monotonic timeline semaphore counter (values `1, 2, 3, ...`).
 struct TimelineCounter(AtomicU64);
 
@@ -1441,6 +1530,9 @@ pub(super) struct GpuInner {
     pipeline_cache_path: Option<std::path::PathBuf>,
     /// Graphics pipelines, compute warmup, and the thread that compiles them.
     pipelines: PipelineStore,
+    /// Target formats whose core unspecialized desktop pipelines have already
+    /// been queued for startup warmup on `stagecraft-pso`.
+    warmed_formats: Mutex<Vec<vk::Format>>,
     /// The device samples YCbCr images through conversions.
     ycbcr_conversion: bool,
     /// Samples P010 as its planes though it has a conversion for it.
@@ -1741,9 +1833,6 @@ impl Gpu {
         let Some((physical, family, families, extensions)) = matched else {
             return Err("Stagecraft found no Vulkan device for the render node".into());
         };
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
-            .dynamic_rendering(true)
-            .synchronization2(true);
         let mut device_extensions: Vec<&'static CStr> = required.to_vec();
         // Impeller enables what the hardware has of these and assumes the
         // embedder did the same.
@@ -1752,16 +1841,22 @@ impl Gpu {
         }
         device_extensions.push(ash::khr::swapchain::NAME);
         let reports = has_extension(&extensions, ash::ext::device_memory_report::NAME);
+        let global_priority = probe_global_priority_support(&extensions);
         let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut supported_reports = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
+        let mut supported_global_priority_query =
+            vk::PhysicalDeviceGlobalPriorityQueryFeaturesKHR::default();
         let mut supported = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut supported11)
             .push_next(&mut supported12)
             .push_next(&mut supported13);
         if reports {
             supported = supported.push_next(&mut supported_reports);
+        }
+        if global_priority.is_some_and(|gp| gp.query_extension) {
+            supported = supported.push_next(&mut supported_global_priority_query);
         }
         let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
@@ -1777,6 +1872,38 @@ impl Gpu {
                 props2.properties,
             )
         };
+        let base = supported.features;
+        let high_global_priority_ext = global_priority.and_then(|gp| {
+            let queried = if gp.query_extension
+                && supported_global_priority_query.global_priority_query == vk::TRUE
+            {
+                // SAFETY: Vulkan 1.3 device advertising globalPriorityQuery.
+                let count =
+                    unsafe { instance.get_physical_device_queue_family_properties2_len(physical) };
+                let mut priority_props =
+                    vec![vk::QueueFamilyGlobalPriorityPropertiesKHR::default(); count];
+                {
+                    let mut family_props2: Vec<vk::QueueFamilyProperties2<'_>> = priority_props
+                        .iter_mut()
+                        .map(|props| vk::QueueFamilyProperties2::default().push_next(props))
+                        .collect();
+                    // SAFETY: `family_props2.len() == count` matches `_len` above.
+                    unsafe {
+                        instance.get_physical_device_queue_family_properties2(
+                            physical,
+                            &mut family_props2,
+                        );
+                    }
+                }
+                priority_props.get(family as usize).map(|props| {
+                    let count = (props.priority_count as usize).min(props.priorities.len());
+                    props.priorities[..count].to_vec()
+                })
+            } else {
+                None
+            };
+            should_request_high_global_priority(queried.as_deref()).then_some(gp.extension)
+        });
         let subgroup_quad = subgroup_props
             .supported_stages
             .contains(vk::ShaderStageFlags::COMPUTE)
@@ -1787,11 +1914,6 @@ impl Gpu {
             && subgroup_props.subgroup_size <= 256
             && subgroup_props.subgroup_size.is_power_of_two()
             && (256 % subgroup_props.subgroup_size == 0);
-        let base = supported.features;
-        // Impeller's shaders demote fragments to helper invocations where
-        // the device can.
-        features13.shader_demote_to_helper_invocation =
-            supported13.shader_demote_to_helper_invocation;
         let bindless_supported = supported12.descriptor_binding_sampled_image_update_after_bind
             == vk::TRUE
             && supported12.descriptor_binding_partially_bound == vk::TRUE
@@ -1815,78 +1937,121 @@ impl Gpu {
         if ledger.is_some() {
             device_extensions.push(ash::ext::device_memory_report::NAME);
         }
-        let mut reports_feature =
-            vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default().device_memory_report(true);
-        let mut reports_create = vk::DeviceDeviceMemoryReportCreateInfoEXT::default()
-            .pfn_user_callback(Some(memory_ledger::report))
-            .user_data(ledger.as_deref().map_or(std::ptr::null_mut(), |ledger| {
-                std::ptr::from_ref(ledger).cast_mut().cast()
-            }));
-        let mut features = vk::PhysicalDeviceFeatures2::default().features(
-            vk::PhysicalDeviceFeatures::default()
-                .fill_mode_non_solid(base.fill_mode_non_solid == vk::TRUE)
-                .sampler_anisotropy(base.sampler_anisotropy == vk::TRUE)
-                .shader_sampled_image_array_dynamic_indexing(
-                    base.shader_sampled_image_array_dynamic_indexing == vk::TRUE,
-                ),
-        );
         let ycbcr_conversion = supported11.sampler_ycbcr_conversion == vk::TRUE;
-        let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
-            .uniform_and_storage_buffer16_bit_access(
-                supported11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+        let ((device, device_extensions), priority_outcome) =
+            create_device_with_global_priority_fallback(
+                high_global_priority_ext,
+                |priority_ext| {
+                    let mut attempt_extensions = device_extensions.clone();
+                    if let Some(ext) = priority_ext {
+                        attempt_extensions.push(ext);
+                    }
+                    // Impeller's shaders demote fragments to helper invocations
+                    // where the device can.
+                    let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+                        .dynamic_rendering(true)
+                        .synchronization2(true);
+                    features13.shader_demote_to_helper_invocation =
+                        supported13.shader_demote_to_helper_invocation;
+                    let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+                        .descriptor_binding_sampled_image_update_after_bind(bindless_supported)
+                        .descriptor_binding_partially_bound(bindless_supported)
+                        .runtime_descriptor_array(bindless_supported)
+                        .shader_sampled_image_array_non_uniform_indexing(bindless_supported)
+                        .timeline_semaphore(timeline_semaphores);
+                    let mut features11 = vk::PhysicalDeviceVulkan11Features::default()
+                        .uniform_and_storage_buffer16_bit_access(
+                            supported11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+                        )
+                        .sampler_ycbcr_conversion(ycbcr_conversion);
+                    let mut features = vk::PhysicalDeviceFeatures2::default().features(
+                        vk::PhysicalDeviceFeatures::default()
+                            .fill_mode_non_solid(base.fill_mode_non_solid == vk::TRUE)
+                            .sampler_anisotropy(base.sampler_anisotropy == vk::TRUE)
+                            .shader_sampled_image_array_dynamic_indexing(
+                                base.shader_sampled_image_array_dynamic_indexing == vk::TRUE,
+                            ),
+                    );
+                    let mut reports_feature =
+                        vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default()
+                            .device_memory_report(true);
+                    let mut reports_create = vk::DeviceDeviceMemoryReportCreateInfoEXT::default()
+                        .pfn_user_callback(Some(memory_ledger::report))
+                        .user_data(ledger.as_deref().map_or(std::ptr::null_mut(), |ledger| {
+                            std::ptr::from_ref(ledger).cast_mut().cast()
+                        }));
+                    let one_priority = [1.0f32];
+                    let two_priorities = [1.0f32, 0.5f32];
+                    let upload_priority = [0.5f32];
+                    let mut global_priority_info =
+                        vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+                            .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
+                    let mut queue_infos = [vk::DeviceQueueCreateInfo::default(); 2];
+                    let queue_info_count = match upload_choice {
+                        Some(UploadQueueChoice::SameFamily { .. }) => {
+                            queue_infos[0] = vk::DeviceQueueCreateInfo::default()
+                                .queue_family_index(family)
+                                .queue_priorities(&two_priorities);
+                            1
+                        }
+                        Some(UploadQueueChoice::DedicatedFamily {
+                            family: upload_family,
+                        }) => {
+                            queue_infos[0] = vk::DeviceQueueCreateInfo::default()
+                                .queue_family_index(family)
+                                .queue_priorities(&one_priority);
+                            queue_infos[1] = vk::DeviceQueueCreateInfo::default()
+                                .queue_family_index(upload_family)
+                                .queue_priorities(&upload_priority);
+                            2
+                        }
+                        None => {
+                            queue_infos[0] = vk::DeviceQueueCreateInfo::default()
+                                .queue_family_index(family)
+                                .queue_priorities(&one_priority);
+                            1
+                        }
+                    };
+                    if priority_ext.is_some() {
+                        queue_infos[0] = queue_infos[0].push_next(&mut global_priority_info);
+                    }
+                    let names: Vec<_> =
+                        attempt_extensions.iter().map(|name| name.as_ptr()).collect();
+                    let mut create = vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&queue_infos[..queue_info_count])
+                        .enabled_extension_names(&names)
+                        .push_next(&mut features13)
+                        .push_next(&mut features12)
+                        .push_next(&mut features11)
+                        .push_next(&mut features);
+                    if ledger.is_some() {
+                        create = create
+                            .push_next(&mut reports_feature)
+                            .push_next(&mut reports_create);
+                    }
+                    // SAFETY: extensions and features were checked above.
+                    let device = unsafe { instance.create_device(physical, &create, None) }?;
+                    Ok((device, attempt_extensions))
+                },
             )
-            .sampler_ycbcr_conversion(ycbcr_conversion);
-        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
-            .descriptor_binding_sampled_image_update_after_bind(bindless_supported)
-            .descriptor_binding_partially_bound(bindless_supported)
-            .runtime_descriptor_array(bindless_supported)
-            .shader_sampled_image_array_non_uniform_indexing(bindless_supported)
-            .timeline_semaphore(timeline_semaphores);
-        let one_priority = [1.0f32];
-        let two_priorities = [1.0f32, 0.5f32];
-        let upload_priority = [0.5f32];
-        let mut queue_infos = [vk::DeviceQueueCreateInfo::default(); 2];
-        let queue_info_count = match upload_choice {
-            Some(UploadQueueChoice::SameFamily { .. }) => {
-                queue_infos[0] = vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(family)
-                    .queue_priorities(&two_priorities);
-                1
-            }
-            Some(UploadQueueChoice::DedicatedFamily {
-                family: upload_family,
-            }) => {
-                queue_infos[0] = vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(family)
-                    .queue_priorities(&one_priority);
-                queue_infos[1] = vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(upload_family)
-                    .queue_priorities(&upload_priority);
-                2
-            }
-            None => {
-                queue_infos[0] = vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(family)
-                    .queue_priorities(&one_priority);
-                1
-            }
-        };
-        let names: Vec<_> = device_extensions.iter().map(|name| name.as_ptr()).collect();
-        let mut create = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_infos[..queue_info_count])
-            .enabled_extension_names(&names)
-            .push_next(&mut features13)
-            .push_next(&mut features12)
-            .push_next(&mut features11)
-            .push_next(&mut features);
-        if ledger.is_some() {
-            create = create
-                .push_next(&mut reports_feature)
-                .push_next(&mut reports_create);
-        }
-        // SAFETY: extensions and features were checked above.
-        let device = unsafe { instance.create_device(physical, &create, None) }
             .map_err(|e| vk_error("create device", e))?;
+        match priority_outcome {
+            GlobalPriorityOutcome::HighGranted(ext) => {
+                tracing::info!(
+                    extension = %ext.to_string_lossy(),
+                    family,
+                    "Stagecraft graphics queue using HIGH global priority"
+                );
+            }
+            GlobalPriorityOutcome::FallbackNotPermitted(ext) => {
+                tracing::warn!(
+                    extension = %ext.to_string_lossy(),
+                    family,
+                    "Stagecraft HIGH global priority not permitted; falling back to default MEDIUM priority"
+                );
+            }
+            GlobalPriorityOutcome::DefaultMedium => {}
+        }
         // SAFETY: queries with validated families and queue indices.
         let queue = unsafe { device.get_device_queue(family, 0) };
         let upload_queue_init = upload_choice.map(|choice| {
@@ -1958,6 +2123,7 @@ impl Gpu {
             pipeline_cache: vk::PipelineCache::null(),
             pipeline_cache_path: pipeline_cache_path(&properties),
             pipelines: PipelineStore::new(),
+            warmed_formats: Mutex::new(Vec::new()),
             ycbcr_conversion,
             #[cfg(test)]
             force_planes: Default::default(),
@@ -2126,6 +2292,7 @@ impl Gpu {
             upload_family = inner.upload_queue.as_ref().map(|u| u.family),
             upload_cross_family = inner.upload_queue.as_ref().is_some_and(|u| u.cross_family),
             timeline_semaphores,
+            global_priority = priority_outcome.label(),
             "Stagecraft initialized; the shell renders with Vulkan"
         );
         Ok(Self(Arc::new(inner)))
@@ -2572,6 +2739,69 @@ impl GpuInner {
             layout: self.program_layout(program),
             features: FEATURES_ALL,
         })
+    }
+
+    /// Queues core unspecialized (`FEATURES_ALL`) desktop graphics pipelines
+    /// for `format` onto `stagecraft-pso` once per output target format so
+    /// first app opens and glass surfaces do not stall `io.flutter.rast` on
+    /// cold sessions or after driver/shader updates.
+    pub(super) fn warm_target_format(&self, format: vk::Format) {
+        {
+            let mut warmed = lock(&self.warmed_formats);
+            if warmed.contains(&format) {
+                return;
+            }
+            warmed.push(format);
+        }
+        const CORE_SHARED: [Program; 17] = [
+            Program::SliceSimple,
+            Program::SliceSimpleOpaque,
+            Program::SliceSimpleBatch,
+            Program::ComposeSingle,
+            Program::ComposeLayered,
+            Program::Glass,
+            Program::GlassFlat,
+            Program::GlassFlatOpaque,
+            Program::WindowGlass,
+            Program::WindowGlassFlat,
+            Program::Shape,
+            Program::ShapeRect,
+            Program::ShapeRectOpaque,
+            Program::ShapeSimple,
+            Program::ShapeSimpleClipped,
+            Program::ShapeLinearClipped,
+            Program::ShapePath,
+        ];
+        const CORE_BINDLESS: [Program; 4] = [
+            Program::SliceSimpleBatchBindless,
+            Program::DirectTexBindless,
+            Program::DirectTexImageBindless,
+            Program::DirectTexGlyphBindless,
+        ];
+        const CORE_FALLBACK_TEX: [Program; 3] = [
+            Program::DirectTex,
+            Program::DirectTexImage,
+            Program::DirectTexGlyph,
+        ];
+        let mut keys = Vec::with_capacity(CORE_SHARED.len() + CORE_BINDLESS.len());
+        let extra: &[Program] = if self.bindless_slots > 0 {
+            &CORE_BINDLESS
+        } else {
+            &CORE_FALLBACK_TEX
+        };
+        for &program in CORE_SHARED.iter().chain(extra.iter()) {
+            let layout = self.program_layout(program);
+            if layout == vk::PipelineLayout::null() {
+                continue;
+            }
+            keys.push(PipelineKey {
+                program,
+                format,
+                layout,
+                features: FEATURES_ALL,
+            });
+        }
+        self.pipelines.warm_keys(keys);
     }
 
     /// The pipeline of `program` on `layout` specialized for draws that need
@@ -4872,7 +5102,7 @@ pub(super) struct Frame {
     /// sync file could not be exported or copied.
     fence: vk::Fence,
     /// A submission was made and has not been seen complete.
-    in_flight: bool,
+    pub(super) in_flight: bool,
     /// `signal` was signalled with nothing to wait for it (its export
     /// failed): it is replaced before the next submission.
     signal_spent: bool,
@@ -5311,6 +5541,7 @@ impl Frame {
                     vk_error("frame fence", vk::Result::ERROR_DEVICE_LOST);
                     self.in_flight = false;
                     self.pending = None;
+                    self.sampling.clear();
                     return;
                 }
                 // Out of memory for the wait itself: the fence may still say
@@ -5326,6 +5557,7 @@ impl Frame {
                             vk_error("frame fence", vk::Result::ERROR_DEVICE_LOST);
                             self.in_flight = false;
                             self.pending = None;
+                            self.sampling.clear();
                             return;
                         }
                         _ => std::thread::sleep(std::time::Duration::from_millis(1)),
@@ -5390,6 +5622,11 @@ impl Frame {
     /// Request ids whose samples the pending submission writes.
     pub(super) fn sampling_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.sampling.iter().map(|&(id, ..)| id)
+    }
+
+    /// Whether this frame has an in-flight submission writing backdrop samples.
+    pub(super) fn has_pending_samples(&self) -> bool {
+        self.in_flight && !self.sampling.is_empty()
     }
 
     /// Makes room for a frame's backdrop samples.
@@ -7681,6 +7918,10 @@ struct PassRecorder<'a> {
     /// Shapes from this one on are not drawn: a backdrop sample's redraw
     /// stops below the surface that asked (`SampleJob`).
     shapes_end: Option<u32>,
+    /// Optional target-space clip box for sub-rect passes without fresh frosts
+    /// (such as backdrop samples and partial damage redraws), skipping steps
+    /// and direct records completely outside the pass's render area.
+    cull_area: Option<[i32; 4]>,
     #[cfg(test)]
     draw_calls: u32,
     #[cfg(test)]
@@ -7762,6 +8003,7 @@ impl<'a> PassRecorder<'a> {
             current_scissor: vk::Rect2D::default(),
             skip_shapes_before: None,
             shapes_end: None,
+            cull_area: None,
             #[cfg(test)]
             draw_calls: 0,
             #[cfg(test)]
@@ -8217,6 +8459,22 @@ impl<'a> PassRecorder<'a> {
                     .is_some_and(super::record::ClipRecord::is_axis_aligned_rrect) =>
             {
                 Program::ShapeSimpleClipped
+            }
+            (super::record::SHAPE_KIND_RRECT, 0, true)
+                if s.flags[2] == 2 && s.params0[2] < 0.5 =>
+            {
+                Program::ShapeLinear
+            }
+            (super::record::SHAPE_KIND_RRECT, 1, true)
+                if s.flags[2] == 2
+                    && s.params0[2] < 0.5
+                    && self
+                        .scene
+                        .clips
+                        .get(s.aux[0] as usize)
+                        .is_some_and(super::record::ClipRecord::is_axis_aligned_rrect) =>
+            {
+                Program::ShapeLinearClipped
             }
             (super::record::SHAPE_KIND_PATH, 0, _) => Program::ShapePath,
             (super::record::SHAPE_KIND_PATH, _, _) => Program::ShapePathClipped,
@@ -8957,6 +9215,7 @@ impl<'a> PassRecorder<'a> {
     }
 
     unsafe fn draw_shapes_step(&mut self, first: u32, count: u32) -> Result<()> {
+        let cull = self.cull_area;
         // SAFETY: upheld by caller.
         unsafe {
             self.draw_direct_runs(
@@ -8964,7 +9223,10 @@ impl<'a> PassRecorder<'a> {
                 count,
                 |this, idx| {
                     let s = &this.scene.shapes[idx as usize];
-                    if this.shape_skipped(idx) || s.quad == [0.0; 4] {
+                    if this.shape_skipped(idx)
+                        || s.quad == [0.0; 4]
+                        || cull.is_some_and(|r| !this.quad_overlaps_padded(s.quad, r))
+                    {
                         None
                     } else {
                         Some(this.shape_program(s))
@@ -8985,6 +9247,7 @@ impl<'a> PassRecorder<'a> {
         if count == 0 {
             return Ok(());
         }
+        let cull = self.cull_area;
         // SAFETY: upheld by caller.
         unsafe {
             self.draw_direct_runs(
@@ -8992,7 +9255,9 @@ impl<'a> PassRecorder<'a> {
                 count,
                 |this, idx| {
                     let tq = &this.scene.tex_quads[idx as usize];
-                    if tq.quad == [0.0; 4] {
+                    if tq.quad == [0.0; 4]
+                        || cull.is_some_and(|r| !this.quad_overlaps_padded(tq.quad, r))
+                    {
                         None
                     } else {
                         Some(this.tex_program(tq))
@@ -9016,6 +9281,7 @@ impl<'a> PassRecorder<'a> {
         if count == 0 {
             return Ok(());
         }
+        let cull = self.cull_area;
         // SAFETY: upheld by caller.
         unsafe {
             self.draw_direct_runs(
@@ -9023,7 +9289,9 @@ impl<'a> PassRecorder<'a> {
                 count,
                 |this, idx| {
                     let tq = &this.scene.tex_quads[idx as usize];
-                    if tq.quad == [0.0; 4] {
+                    if tq.quad == [0.0; 4]
+                        || cull.is_some_and(|r| !this.quad_overlaps_padded(tq.quad, r))
+                    {
                         None
                     } else {
                         Some(this.tex_program_bindless(tq))
@@ -9421,11 +9689,16 @@ impl<'a> PassRecorder<'a> {
         self.bound_layout = vk::PipelineLayout::null();
         self.invalidate_descriptors();
         self.skip_shapes_before = None;
+        let full_target = area.offset.x == 0
+            && area.offset.y == 0
+            && area.extent.width == self.size.0
+            && area.extent.height == self.size.1;
+        let area_rect = self.target_rect(area);
+        self.cull_area = (!frosts && !full_target).then_some(area_rect);
 
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
-        let area_rect = self.target_rect(area);
         let first_overwrites = !preserve_existing && self.first_overwrites(steps, area_rect);
         let clear_fold =
             if !preserve_existing && self.from == 0 && self.from_step == 0 && !first_overwrites {
@@ -9589,6 +9862,11 @@ impl<'a> PassRecorder<'a> {
                                 && self.frosts
                                 && !scratch.frost_done[step_index]
                     )
+                {
+                    continue;
+                }
+                if let Some(cull) = self.cull_area
+                    && !self.step_overlaps(step, cull)
                 {
                     continue;
                 }
@@ -10560,6 +10838,188 @@ mod ycbcr_tests {
         // Single graphics queue only (e.g. mobile Turnip): stays inline.
         let single = [family(gfx, 1, fine)];
         assert_eq!(select_upload_queue_family(0, &single, true), None);
+    }
+
+    #[test]
+    fn probe_global_priority_prefers_khr_and_tracks_query_support() {
+        let make_ext = |name: &CStr| {
+            let mut props = vk::ExtensionProperties::default();
+            let bytes = name.to_bytes_with_nul();
+            for (dst, &src) in props.extension_name.iter_mut().zip(bytes) {
+                *dst = src as std::ffi::c_char;
+            }
+            props
+        };
+
+        // Neither priority extension present (even if query ext alone were advertised).
+        assert_eq!(
+            probe_global_priority_support(&[make_ext(ash::ext::global_priority_query::NAME)]),
+            None
+        );
+
+        // Both KHR and EXT present: KHR wins and carries query support natively.
+        assert_eq!(
+            probe_global_priority_support(&[
+                make_ext(ash::ext::global_priority::NAME),
+                make_ext(ash::khr::global_priority::NAME),
+            ]),
+            Some(GlobalPrioritySupport {
+                extension: ash::khr::global_priority::NAME,
+                query_extension: true,
+            })
+        );
+
+        // EXT alone without query extension.
+        assert_eq!(
+            probe_global_priority_support(&[make_ext(ash::ext::global_priority::NAME)]),
+            Some(GlobalPrioritySupport {
+                extension: ash::ext::global_priority::NAME,
+                query_extension: false,
+            })
+        );
+
+        // EXT paired with EXT_global_priority_query enables priority probing.
+        assert_eq!(
+            probe_global_priority_support(&[
+                make_ext(ash::ext::global_priority::NAME),
+                make_ext(ash::ext::global_priority_query::NAME),
+            ]),
+            Some(GlobalPrioritySupport {
+                extension: ash::ext::global_priority::NAME,
+                query_extension: true,
+            })
+        );
+    }
+
+    #[test]
+    fn should_request_high_global_priority_respects_queried_priorities() {
+        // Query unavailable: attempt HIGH and rely on ERROR_NOT_PERMITTED fallback.
+        assert!(should_request_high_global_priority(None));
+
+        // Queue family explicitly advertises HIGH (with or without REALTIME).
+        assert!(should_request_high_global_priority(Some(&[
+            vk::QueueGlobalPriorityKHR::LOW,
+            vk::QueueGlobalPriorityKHR::MEDIUM,
+            vk::QueueGlobalPriorityKHR::HIGH,
+        ])));
+        assert!(should_request_high_global_priority(Some(&[
+            vk::QueueGlobalPriorityKHR::LOW,
+            vk::QueueGlobalPriorityKHR::MEDIUM,
+            vk::QueueGlobalPriorityKHR::HIGH,
+            vk::QueueGlobalPriorityKHR::REALTIME,
+        ])));
+
+        // Queue family only supports LOW/MEDIUM or returned empty list.
+        assert!(!should_request_high_global_priority(Some(&[
+            vk::QueueGlobalPriorityKHR::LOW,
+            vk::QueueGlobalPriorityKHR::MEDIUM,
+        ])));
+        assert!(!should_request_high_global_priority(Some(&[])));
+    }
+
+    #[test]
+    fn create_device_global_priority_fallback_handles_granted_denied_and_errors() {
+        // No HIGH priority requested -> single default attempt.
+        let mut calls = Vec::new();
+        let (dev, outcome) = create_device_with_global_priority_fallback(None, |ext| {
+            calls.push(ext);
+            Ok("medium-dev")
+        })
+        .expect("default medium succeeds");
+        assert_eq!(dev, "medium-dev");
+        assert_eq!(outcome, GlobalPriorityOutcome::DefaultMedium);
+        assert_eq!(outcome.label(), "medium");
+        assert_eq!(calls, vec![None]);
+
+        // HIGH granted on first attempt.
+        calls.clear();
+        let (dev, outcome) = create_device_with_global_priority_fallback(
+            Some(ash::khr::global_priority::NAME),
+            |ext| {
+                calls.push(ext);
+                Ok("high-dev")
+            },
+        )
+        .expect("high succeeds");
+        assert_eq!(dev, "high-dev");
+        assert_eq!(
+            outcome,
+            GlobalPriorityOutcome::HighGranted(ash::khr::global_priority::NAME)
+        );
+        assert_eq!(outcome.label(), "high");
+        assert_eq!(calls, vec![Some(ash::khr::global_priority::NAME)]);
+
+        // HIGH rejected with ERROR_NOT_PERMITTED_KHR -> retries without global priority.
+        calls.clear();
+        let (dev, outcome) = create_device_with_global_priority_fallback(
+            Some(ash::khr::global_priority::NAME),
+            |ext| {
+                calls.push(ext);
+                if ext.is_some() {
+                    Err(vk::Result::ERROR_NOT_PERMITTED_KHR)
+                } else {
+                    Ok("fallback-dev")
+                }
+            },
+        )
+        .expect("fallback succeeds");
+        assert_eq!(dev, "fallback-dev");
+        assert_eq!(
+            outcome,
+            GlobalPriorityOutcome::FallbackNotPermitted(ash::khr::global_priority::NAME)
+        );
+        assert_eq!(outcome.label(), "medium");
+        assert_eq!(calls, vec![Some(ash::khr::global_priority::NAME), None]);
+
+        // EXT rejected with ERROR_NOT_PERMITTED_EXT -> same fallback path.
+        calls.clear();
+        let (_, outcome) = create_device_with_global_priority_fallback(
+            Some(ash::ext::global_priority::NAME),
+            |ext| {
+                calls.push(ext);
+                if ext.is_some() {
+                    Err(vk::Result::ERROR_NOT_PERMITTED_EXT)
+                } else {
+                    Ok("fallback-ext-dev")
+                }
+            },
+        )
+        .expect("ext fallback succeeds");
+        assert_eq!(
+            outcome,
+            GlobalPriorityOutcome::FallbackNotPermitted(ash::ext::global_priority::NAME)
+        );
+        assert_eq!(calls, vec![Some(ash::ext::global_priority::NAME), None]);
+
+        // Unrelated vkCreateDevice error is NOT retried.
+        calls.clear();
+        let err = create_device_with_global_priority_fallback::<&str>(
+            Some(ash::khr::global_priority::NAME),
+            |ext| {
+                calls.push(ext);
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        assert_eq!(calls, vec![Some(ash::khr::global_priority::NAME)]);
+
+        // Fallback retry failure propagates cleanly.
+        calls.clear();
+        let err = create_device_with_global_priority_fallback::<&str>(
+            Some(ash::khr::global_priority::NAME),
+            |ext| {
+                calls.push(ext);
+                if ext.is_some() {
+                    Err(vk::Result::ERROR_NOT_PERMITTED_KHR)
+                } else {
+                    Err(vk::Result::ERROR_INITIALIZATION_FAILED)
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, vk::Result::ERROR_INITIALIZATION_FAILED);
+        assert_eq!(calls, vec![Some(ash::khr::global_priority::NAME), None]);
     }
 
     #[test]

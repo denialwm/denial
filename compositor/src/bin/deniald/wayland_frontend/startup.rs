@@ -435,6 +435,7 @@ impl WaylandFrontend {
                 == Ok("mobile"),
             mobile_splits: Default::default(),
             last_press_output: None,
+            last_phone_press_at: None,
             dark_panels: Vec::new(),
             idle_inhibitors,
             idle_inhibition_dirty: true,

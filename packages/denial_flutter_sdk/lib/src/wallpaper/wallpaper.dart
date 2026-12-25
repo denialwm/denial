@@ -73,6 +73,18 @@ class WallpaperTarget {
   int get hashCode => outputName.hashCode;
 }
 
+/// Where a phone's wallpaper picker sets a picture.
+enum WallpaperPlace {
+  /// Home alone: the lock screen keeps the picture it shows.
+  home,
+
+  /// The lock screen's own picture (`lockScreen.wallpaper`).
+  lock,
+
+  /// Home, with the lock screen following it.
+  both,
+}
+
 enum WallpaperHorizontalAlignment { left, center, right }
 
 enum WallpaperVerticalAlignment { top, center, bottom }
@@ -219,6 +231,11 @@ class WallpaperAssignment {
   WallpaperSpanAlignment alignmentForTarget(WallpaperTarget target) {
     final outputName = target.outputName;
     return outputName == null ? spanAlignment : alignmentForOutput(outputName);
+  }
+
+  double zoomForTarget(WallpaperTarget target) {
+    final outputName = target.outputName;
+    return outputName == null ? zoom : zoomForOutput(outputName);
   }
 
   double darknessForOutput(String outputName) {

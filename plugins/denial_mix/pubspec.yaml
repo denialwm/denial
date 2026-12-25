@@ -1,0 +1,31 @@
+name: denial_mix
+description: Denial's own theme engine, which lets the user pick a drawing for each part of the shell.
+publish_to: none
+version: 0.0.0
+environment:
+  sdk: ^3.13.0
+  flutter: 3.50.3
+dependencies:
+  denial_sdk:
+    path: ../../packages/denial_sdk
+  denial_flutter_sdk:
+    path: ../../packages/denial_flutter_sdk
+  flutter:
+    sdk: flutter
+  flutter_riverpod: ^3.3.2
+  flutter_svg: ^2.3.0
+  material_ui: ^1.14.0
+dev_dependencies:
+  flutter_lints: ^6.0.0
+
+denial_plugin:
+  schema: 1
+  name: Mix
+  provides:
+    - contract: package:denial_flutter_sdk/theme_engine.dart#ShellThemeEngine
+    - contract: package:denial_flutter_sdk/plugin_settings.dart#ShellSettingsPage
+  requires:
+    - contract: package:denial_flutter_sdk/theme_engine.dart#ShellComponent
+      label: Theme components
+      min: 0
+      max: null

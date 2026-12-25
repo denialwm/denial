@@ -12,6 +12,7 @@ import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../../state/mobile_quick_tile_layout.dart';
 import '../shade/quick_settings_tiles.dart';
+import '../shade/shade_dialog_motion.dart';
 import '../shade/shade_reference_geometry.dart';
 
 /// The title and Settings shortcut stay put while discovery updates the list.
@@ -44,10 +45,9 @@ class MobileConnectionDialog extends StatelessWidget {
   );
 
   Widget _buildContent(BuildContext context, BoxConstraints constraints) {
-    final view = MediaQuery.sizeOf(context);
     final grid = QuickSettingsGridMetrics.forWidth(
       constraints.maxWidth,
-      view.width > view.height ? ShadeReferenceGeometry.landscapeGrowth : 1,
+      ShadeReferenceGeometry.growthOf(context),
     );
     return QuickTileDialogGrid(
       geometry: grid,
@@ -141,41 +141,55 @@ class ShadeDialogFrame extends StatelessWidget {
     children: [
       // Blur the shade once, leaving the popup host to handle outside taps.
       if (context.shellTheme.effectivePanelOpacity < 1)
-        const IgnorePointer(child: ShellBackdropBlur(child: SizedBox.expand())),
+        IgnorePointer(child: _blur(ShadeDialogMotion.maybeOf(context)?.shape)),
       ShadeReferenceViewport(child: Builder(builder: _buildDialog)),
     ],
   );
 
+  static Widget _blur(Animation<double>? shown) => shown == null
+      ? const ShellBackdropBlur(child: SizedBox.expand())
+      : AnimatedBuilder(
+          animation: shown,
+          child: const SizedBox.expand(),
+          builder: (_, child) => ShellBackdropBlur(
+            strength: shown.value.clamp(0.0, 1.0),
+            child: child!,
+          ),
+        );
+
   Widget _buildDialog(BuildContext context) {
     final theme = context.shellTheme;
     final view = MediaQuery.sizeOf(context);
-    final landscape = view.width > view.height;
     const inset = QuickSettingsGridMetrics.gutter;
-    final width = landscape
+    final width = ShadeReferenceGeometry.columnsOf(context)
         ? (view.width / 2).clamp(
             colorOsReferenceShortSide,
-            colorOsReferenceShortSide * ShadeReferenceGeometry.landscapeGrowth,
+            colorOsReferenceShortSide * ShadeReferenceGeometry.columnGrowth,
           )
         : colorOsReferenceShortSide - 68;
-    final radius = BorderRadius.circular(
-      theme.scaledRadius(ShadeReferenceGeometry.cardRadius) + inset,
-    );
+    final radius =
+        theme.scaledRadius(ShadeReferenceGeometry.cardRadius) + inset;
     final panel = theme.panelColor(context.shellColors.panelBackground);
     return Padding(
       padding: MediaQuery.viewInsetsOf(context),
       child: SafeArea(
         minimum: const EdgeInsets.all(inset),
         child: Center(
-          child: Container(
+          child: SizedBox(
             width: width,
             height: height,
-            decoration: BoxDecoration(
+            child: ShadeDialogPanel(
               color: panel.withValues(alpha: panel.a.clamp(0.65, 1.0)),
-              borderRadius: radius,
-              border: Border.all(color: context.shellColors.hairlineSoft),
+              border: context.shellColors.hairlineSoft,
+              radius: radius,
+              child: Padding(
+                // The border's width too, which nothing covers.
+                padding: const EdgeInsets.all(inset + 1),
+                child: FocusTraversalGroup(
+                  child: LayoutBuilder(builder: builder),
+                ),
+              ),
             ),
-            padding: const EdgeInsets.all(inset),
-            child: FocusTraversalGroup(child: LayoutBuilder(builder: builder)),
           ),
         ),
       ),

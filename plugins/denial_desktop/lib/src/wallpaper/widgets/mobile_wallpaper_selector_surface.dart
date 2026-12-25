@@ -21,6 +21,7 @@ import 'wallpaper_darkness_control.dart';
 import 'wallpaper_search_controls.dart';
 import 'wallpaper_span_controls.dart';
 import 'wallpaper_target_selector.dart';
+import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../state/phone_desk.dart';
 
 enum _MobileWallpaperMode { browse, position, preview }
@@ -82,6 +83,7 @@ class _MobileWallpaperSelectorSurfaceState
   ) async {
     final wallpaperState = ref.read(wallpaperControllerProvider);
     final target = wallpaperState.target;
+    final place = wallpaperState.place;
     final targetPixelSize = wallpaperState.targetPixelSize;
     final controller = ref.read(wallpaperControllerProvider.notifier);
     final resource = await controller.resolveCandidate(candidate);
@@ -119,7 +121,11 @@ class _MobileWallpaperSelectorSurfaceState
                   .toDouble(),
       ),
       target: target,
+      place: place,
     );
+    if (place != null) {
+      uncoverPickedWallpaper(ref, place);
+    }
   }
 
   void _selectTarget(
@@ -309,6 +315,8 @@ class _BrowseSurface extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final l10n = context.l10n;
     final controller = ref.read(wallpaperControllerProvider.notifier);
+    final (:picture, :darkness) = ref.watch(wallpaperPickerPictureProvider);
+    final place = state.place;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -326,6 +334,13 @@ class _BrowseSurface extends ConsumerWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (place != null) ...[
+                  _MobileWallpaperPlaceSelector(
+                    selected: place,
+                    onSelected: controller.selectPlace,
+                  ),
+                  const SizedBox(height: 14),
+                ],
                 Text(l10n.wallpaperMobileChoose, style: ShellText.cardTitle),
                 const SizedBox(height: 6),
                 WallpaperFolderHint(
@@ -367,7 +382,7 @@ class _BrowseSurface extends ConsumerWidget {
                             final candidate = state.candidates[index];
                             return _MobileWallpaperCandidateCard(
                               candidate: candidate,
-                              current: candidate.resource == state.current,
+                              current: candidate.resource == picture.resource,
                               downloading:
                                   state.downloadingKey == candidate.key,
                               downloadProgress: state.downloadProgress,
@@ -377,7 +392,7 @@ class _BrowseSurface extends ConsumerWidget {
                           },
                         ),
                 ),
-                if (outputs.length > 1) ...[
+                if (outputs.length > 1 && place != WallpaperPlace.lock) ...[
                   const SizedBox(height: 12),
                   WallpaperTargetSelector(
                     outputs: outputs,
@@ -399,7 +414,7 @@ class _BrowseSurface extends ConsumerWidget {
                 ),
                 const SizedBox(height: 10),
                 WallpaperDarknessControl(
-                  value: state.assignment.darknessForTarget(state.target),
+                  value: darkness,
                   onChanged: controller.setDarkness,
                   onChangeEnd: controller.commitDarkness,
                 ),
@@ -430,10 +445,8 @@ class _PositionSurface extends ConsumerStatefulWidget {
 }
 
 class _PositionSurfaceState extends ConsumerState<_PositionSurface> {
-  WallpaperSpanAlignment get _alignment {
-    final state = ref.read(wallpaperControllerProvider);
-    return state.assignment.alignmentForTarget(state.target);
-  }
+  Alignment get _alignment =>
+      ref.read(wallpaperPickerPictureProvider).picture.alignment;
 
   WallpaperController get _controller =>
       ref.read(wallpaperControllerProvider.notifier);
@@ -464,7 +477,8 @@ class _PositionSurfaceState extends ConsumerState<_PositionSurface> {
   }
 
   Offset _alignmentDelta(Offset dragDelta) {
-    final candidate = _candidateForCurrentResource();
+    final picture = ref.read(wallpaperPickerPictureProvider).picture;
+    final candidate = _candidateFor(picture.resource);
     final sourceWidth = candidate?.width.toDouble() ?? 0.0;
     final sourceHeight = candidate?.height.toDouble() ?? 0.0;
     final target = widget.displaySize;
@@ -477,10 +491,9 @@ class _PositionSurfaceState extends ConsumerState<_PositionSurface> {
         target.height <= 0 ? 0 : -2.0 * dragDelta.dy / target.height,
       );
     }
-    final scale = math.max(
-      target.width / sourceWidth,
-      target.height / sourceHeight,
-    );
+    final scale =
+        math.max(target.width / sourceWidth, target.height / sourceHeight) *
+        picture.zoom;
     final overflowX = sourceWidth * scale - target.width;
     final overflowY = sourceHeight * scale - target.height;
     return Offset(
@@ -489,9 +502,9 @@ class _PositionSurfaceState extends ConsumerState<_PositionSurface> {
     );
   }
 
-  WallpaperCandidate? _candidateForCurrentResource() {
+  WallpaperCandidate? _candidateFor(WallpaperResource resource) {
     for (final candidate in widget.state.candidates) {
-      if (candidate.resource == widget.state.current) {
+      if (candidate.resource == resource) {
         return candidate;
       }
     }
@@ -501,8 +514,8 @@ class _PositionSurfaceState extends ConsumerState<_PositionSurface> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-    final alignment = widget.state.assignment.alignmentForTarget(
-      widget.state.target,
+    final alignment = ref.watch(
+      wallpaperPickerPictureProvider.select((value) => value.picture.alignment),
     );
     return Stack(
       fit: StackFit.expand,
@@ -810,18 +823,63 @@ class _MobileWallpaperCandidateCard extends StatelessWidget {
   }
 }
 
+/// Where the picked picture goes: home, the lock screen or both.
+class _MobileWallpaperPlaceSelector extends StatelessWidget {
+  const _MobileWallpaperPlaceSelector({
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final WallpaperPlace selected;
+  final ValueChanged<WallpaperPlace> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    return Semantics(
+      container: true,
+      label: l10n.wallpaperMobilePlace,
+      child: Row(
+        children: [
+          for (final (index, (place, label)) in [
+            (WallpaperPlace.home, l10n.wallpaperMobilePlaceHome),
+            (WallpaperPlace.lock, l10n.wallpaperMobilePlaceLock),
+            (WallpaperPlace.both, l10n.wallpaperMobilePlaceBoth),
+          ].indexed) ...[
+            if (index > 0) const SizedBox(width: 8),
+            Expanded(
+              child: _MobileWallpaperActionButton(
+                key: ValueKey<String>('mobile-wallpaper-place-${place.name}'),
+                label: label,
+                primary: place == selected,
+                selected: place == selected,
+                onPressed: () => onSelected(place),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _MobileWallpaperActionButton extends StatelessWidget {
   const _MobileWallpaperActionButton({
-    required this.icon,
+    super.key,
+    this.icon,
     required this.label,
     required this.onPressed,
     this.primary = false,
+    this.selected,
   });
 
-  final IconData icon;
+  final IconData? icon;
   final String label;
   final VoidCallback onPressed;
   final bool primary;
+
+  /// Null for an action; whether it is the chosen one, for a choice.
+  final bool? selected;
 
   @override
   Widget build(BuildContext context) {
@@ -829,6 +887,7 @@ class _MobileWallpaperActionButton extends StatelessWidget {
     return Semantics(
       excludeSemantics: true,
       button: true,
+      selected: selected,
       label: label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -844,18 +903,23 @@ class _MobileWallpaperActionButton extends StatelessWidget {
             ),
           ),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            padding: EdgeInsets.symmetric(
+              horizontal: icon == null ? 8 : 16,
+              vertical: 12,
+            ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(
-                  icon,
-                  size: 20,
-                  color: primary
-                      ? accent.onContainer
-                      : context.shellColors.textPrimary,
-                ),
-                const SizedBox(width: 8),
+                if (icon != null) ...[
+                  Icon(
+                    icon,
+                    size: 20,
+                    color: primary
+                        ? accent.onContainer
+                        : context.shellColors.textPrimary,
+                  ),
+                  const SizedBox(width: 8),
+                ],
                 Flexible(
                   child: Text(
                     label,

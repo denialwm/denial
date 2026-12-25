@@ -149,6 +149,23 @@ def development_provenance(root, flutter, engine, platform, version):
             'frontend_server_sha256': digest(flutter / 'bin/cache/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot')}
 
 
+def tool_package_source(config_path, root_uri):
+    """Where a package of the Flutter tool lies.
+
+    Flutter keeps some of them below the tool itself. Nix records those by the
+    path of the folder it built Flutter in, which is gone: they are looked up
+    below this Flutter's tool instead.
+    """
+    source = Path(unquote(urlparse(urljoin(config_path.as_uri(), root_uri)).path))
+    if source.exists():
+        return source
+    tool = config_path.parent.parent
+    _, found, inside = str(source).rpartition('/packages/flutter_tools/')
+    if found and (tool / inside).is_dir():
+        return tool / inside
+    raise FileNotFoundError(f'Flutter tool package is missing: {source}')
+
+
 DEVELOPMENT_ONLY_TREES = {
     'benchmark', 'benchmarks', 'doc', 'docs', 'example', 'examples', 'test', 'tests',
 }
@@ -236,7 +253,7 @@ def main():
     output.mkdir(parents=True)
     runtime = output / 'runtime'
     for path in ['packages/denial_sdk', 'packages/denial_flutter_sdk', 'packages/denial_plugin_discovery',
-                 'plugins/denial_top_bar', 'plugins/denial_desktop', 'plugins/denial_launcher', 'plugins/denial_clock', 'plugins/denial_pets',
+                 'plugins/denial_top_bar', 'plugins/denial_desktop', 'plugins/denial_launcher', 'plugins/denial_clock', 'plugins/denial_pets', 'plugins/denial_mix',
                  'plugins/builtins.yaml', 'protocol/generated/dart', 'LICENSE',
                  'prebuilt/flutter-engine/SOURCE_LOCK.json']:
         copy(root / path, runtime / path, omit_development=True)
@@ -316,7 +333,7 @@ def main():
     config_path = flutter / 'packages/flutter_tools/.dart_tool/package_config.json'
     config = json.loads(config_path.read_text())
     for package in config['packages']:
-        source = Path(unquote(urlparse(urljoin(config_path.as_uri(), package['rootUri'])).path))
+        source = tool_package_source(config_path, package['rootUri'])
         target = sdk / 'packages/flutter_tools' if package['name'] == 'flutter_tools' else output / 'tool-packages' / package['name']
         if package['name'] != 'flutter_tools':
             copy(source, target, omit_development=True)

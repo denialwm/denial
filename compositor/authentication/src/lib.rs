@@ -1012,6 +1012,8 @@ struct SharedAuthentication {
     haptics: std::sync::OnceLock<crate::haptics::HapticsClient>,
     locked: AtomicBool,
     security_gate_locked: AtomicBool,
+    /// logind took `LockedHint` as true: apps can read that it is locked.
+    locked_hint_published: AtomicBool,
     events_pending: AtomicBool,
     fingerprint_unlock_pending: AtomicBool,
     /// A finger asked for the PIN: the screen has to light for the keypad.
@@ -1134,6 +1136,7 @@ impl AuthenticationController {
             haptics: std::sync::OnceLock::new(),
             locked: AtomicBool::new(start_locked),
             security_gate_locked: AtomicBool::new(start_locked),
+            locked_hint_published: AtomicBool::new(false),
             events_pending: AtomicBool::new(false),
             fingerprint_unlock_pending: AtomicBool::new(false),
             fingerprint_pin_wake: AtomicBool::new(false),
@@ -1247,6 +1250,12 @@ impl AuthenticationController {
 
     pub fn security_gate_locked(&self) -> bool {
         self.locked() || self.shared.security_gate_locked.load(Ordering::Acquire)
+    }
+
+    /// Whether logind tells every program that the session is locked. An app
+    /// that keeps to itself while it is must not start before.
+    pub fn locked_hint_published(&self) -> bool {
+        self.shared.locked_hint_published.load(Ordering::Acquire)
     }
 
     pub fn acknowledge_unlocked_boundary(&self) {

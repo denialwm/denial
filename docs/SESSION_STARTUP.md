@@ -284,8 +284,22 @@ keyring's password to the PIN and add the service `denial-pin`:
 
 ```text
 # /etc/pam.d/denial-pin
+auth optional pam_exec.so expose_authtok quiet /usr/bin/true
 auth optional pam_gnome_keyring.so
 ```
+
+Such a module reads a password an earlier module has asked for and never asks
+itself, so `pam_exec.so` stands before it: it takes the PIN from Denial and
+keeps it for the modules after it. The program it runs needs its full path;
+where there is no `/usr/bin/true`, as on NixOS, name another that does nothing.
+
+With GNOME Keyring, two more things have to be right:
+
+- its daemon already runs when the PIN is entered, for example from a user unit
+  that starts with the session. Leave `auto_start` off the module, or it starts
+  a second daemon;
+- the keyring's id is `login`, in lower case. For any other id the module makes
+  a second, empty keyring.
 
 Where this service exists, Denial runs its authentication step with every PIN
 that unlocked the session, after the lock screen opened. Its result does not
@@ -296,7 +310,9 @@ Denial handles logind and elogind session `Lock` requests, including
 `loginctl lock-session` and `loginctl lock-sessions`, through the same native
 security gate as an explicit shell lock. It resolves its own session by PID,
 accepts signals only from logind's unique bus owner for that session, and
-publishes `LockedHint` after lock and unlock transitions. Logind `Unlock`
+publishes `LockedHint` after lock and unlock transitions. The camera opens
+over the lock screen only once logind has taken the hint
+(`LOCK_SCREEN_CAMERA.md`). Logind `Unlock`
 signals do not unlock Denial; password or fingerprint authentication is still
 required.
 

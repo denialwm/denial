@@ -22,9 +22,10 @@
 //! commits it applied and the buffers it published to the scene.
 //!
 //! The phone's lock screen covers every window: all of them are suspended
-//! while the session is locked, so apps stay paused until it unlocks. The
-//! one exception is the calls app's window while its call stands: it shows
-//! over the lock screen and keeps running.
+//! while the session is locked, so apps stay paused until it unlocks. One
+//! window may show over the lock screen and keep running: the calls app's
+//! while its call stands, the clock app's while its alarm rings, or the
+//! camera's on the terms of `lock_camera`.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -136,8 +137,14 @@ pub(super) struct MinimizedWindows {
     kept_textures: Vec<u64>,
     /// The lock screen covers every window.
     covered: bool,
-    /// The calls app's window shown over the lock screen, by root surface.
+    /// The window shown over the lock screen, by root surface.
     over_lock: Option<ObjectId>,
+}
+
+fn window_names_app(window: &Window, app_id: &str) -> bool {
+    ManagedWindow::new(window)
+        .and_then(|managed| managed.identity())
+        .is_some_and(|identity| identity.app_id() == app_id)
 }
 
 impl WaylandFrontend {
@@ -369,21 +376,58 @@ impl WaylandFrontend {
             })
     }
 
-    /// Shows the window of `app_id` over the lock screen and lets it run, or
-    /// none with `None`. Returns the window when it newly shows there.
-    pub(crate) fn set_over_lock_app(&mut self, app_id: Option<&str>) -> Option<Window> {
-        let window = app_id
-            .filter(|_| self.mobile_shell && self.minimized_windows.covered)
-            .and_then(|app_id| {
-                self.space
-                    .elements()
-                    .find(|window| {
-                        ManagedWindow::new(window)
-                            .and_then(|managed| managed.identity())
-                            .is_some_and(|identity| identity.app_id() == app_id)
-                    })
-                    .cloned()
-            });
+    /// The window of `app_id`, as it names itself.
+    pub(super) fn window_of_app(&self, app_id: &str) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|window| window_names_app(window, app_id))
+            .cloned()
+    }
+
+    /// Whether `window` belongs to the process Denial started for the lock
+    /// screen's camera: an unsandboxed Wayland client in that process's
+    /// session.
+    pub(super) fn window_of_lock_camera(
+        &self,
+        window: &Window,
+        camera: &crate::lock_camera::LockCamera,
+    ) -> bool {
+        let Some(process) = camera.process() else {
+            return false;
+        };
+        window
+            .toplevel()
+            .and_then(|toplevel| toplevel.wl_surface().client())
+            .filter(super::security_context::is_public_session_client)
+            .and_then(|client| client.get_credentials(&self.display_handle).ok())
+            // SAFETY: getsid reads a number and touches no memory.
+            .is_some_and(|credentials| unsafe { libc::getsid(credentials.pid) } == process)
+    }
+
+    /// The window the lock screen's camera has open, whatever its state.
+    pub(crate) fn lock_camera_window(
+        &self,
+        camera: &crate::lock_camera::LockCamera,
+    ) -> Option<crate::lock_camera::CameraWindow> {
+        camera.process()?;
+        let app_id = self.settings.camera_app();
+        self.space.elements().find_map(|window| {
+            if !window_names_app(window, app_id) || !self.window_of_lock_camera(window, camera) {
+                return None;
+            }
+            let root = self.window_root_surface(window)?;
+            Some(crate::lock_camera::CameraWindow {
+                id: self.surface_id(&root)?,
+                minimized: self.surface_is_minimized(&root.id()),
+                drawn: !window.bbox().is_empty(),
+            })
+        })
+    }
+
+    /// Shows `window` over the lock screen and lets it run, or none with
+    /// `None`. Returns the window when it newly shows there.
+    pub(super) fn set_over_lock_window(&mut self, window: Option<Window>) -> Option<Window> {
+        let window = window.filter(|_| self.mobile_shell && self.minimized_windows.covered);
         let root = window
             .as_ref()
             .and_then(|window| self.window_root_surface(window))

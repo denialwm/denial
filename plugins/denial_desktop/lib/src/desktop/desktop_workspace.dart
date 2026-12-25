@@ -535,6 +535,7 @@ class DesktopWorkspaceOverview {
     required this.viewport,
     required this.orientation,
     required List<DesktopWorkspaceOverviewCard> cards,
+    required this.grid,
     required this.shelf,
     this.dropSlot,
   }) : cards = List.unmodifiable(cards);
@@ -543,6 +544,7 @@ class DesktopWorkspaceOverview {
   final Rect viewport;
   final WorkspaceSwitchingOrientation orientation;
   final List<DesktopWorkspaceOverviewCard> cards;
+  final DesktopWorkspaceOverviewGrid grid;
 
   /// Background of the minimized-window shelf, or [Rect.zero] when empty.
   final Rect shelf;

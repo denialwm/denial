@@ -110,10 +110,8 @@ disable these defaults:
 }
 ```
 
-Screen sharing uses an absolute Zenity executable path. Denial does not yet
-implement layer-shell, so the module explicitly supplies this regular
-xdg-shell chooser to `xdg-desktop-portal-wlr` instead of relying on its default
-Slurp chooser.
+The module gives `xdg-desktop-portal-wlr` Denial's own screen-share picker, by
+its absolute path in the package, in place of its default Slurp chooser.
 
 Denial resolves its compositor, control client, Settings executable, Flutter
 bundle, and packaged defaults from the installed package prefix. A Nix store

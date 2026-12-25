@@ -1,12 +1,17 @@
 //! Always-on pictures (`protocol/denial-ambient-v1.xml`): layer surfaces an
 //! app keeps on the always-on display, such as a pet in its room.
 //!
-//! The shell shows the newest one there and nowhere else: the window
-//! description says it is ambient, and which frame its last picture
-//! answers. While the always-on clock shows, `ambient_display` asks for a
-//! picture on the interval's grid (`ambient_frame`); the app commits one,
-//! the shell sees the answer and asks deniald to light the output for it
-//! (REDRAW), as for any change to the always-on picture.
+//! The shell shows one of them there and nowhere else: the window description
+//! says it is ambient, and which frame its last picture answers. Which one is
+//! the user's choice (`AlwaysOnPicture`): a surface that is not chosen is
+//! neither published nor asked for pictures, so its app never lights the
+//! output. The choice follows the settings while the always-on picture is not
+//! up, and stays as it is while it is.
+//!
+//! While the always-on clock shows, `ambient_display` asks for a picture on
+//! the interval's grid (`ambient_frame`); the app commits one, the shell sees
+//! the answer and asks deniald to light the output for it (REDRAW), as for
+//! any change to the always-on picture.
 //!
 //! The interval is the app's hint rounded up to a whole number of seconds
 //! that divides a minute, one minute without a hint. Device, user and
@@ -16,6 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::*;
+use crate::settings::AlwaysOnPicture;
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, GlobalDispatch, New};
 use smithay::wayland::compositor::get_role;
 
@@ -75,11 +81,17 @@ pub(super) fn granted(hint: Option<Duration>) -> Duration {
 #[derive(Default)]
 pub(super) struct AmbientSurfaces {
     surfaces: Vec<WlSurface>,
+    /// Whose picture the always-on display shows, and the settings revision
+    /// it was read at.
+    choice: AlwaysOnPicture,
+    chosen_at: Option<u64>,
 }
 
 /// An always-on surface's state, kept in its surface's data map.
 #[derive(Default)]
 struct AmbientState {
+    /// The layer surface's namespace: the app's desktop entry id.
+    namespace: String,
     /// The protocol object; none once it is destroyed.
     resource: Option<DenialAmbientSurfaceV1>,
     hint: Option<Duration>,
@@ -104,13 +116,38 @@ fn with_ambient<T>(surface: &WlSurface, f: impl FnOnce(&mut AmbientState) -> T) 
 }
 
 impl WaylandFrontend {
-    /// The always-on surface that shows: the newest alive one.
+    /// The always-on surface that shows: the newest alive one the user's
+    /// choice allows.
     fn shown_ambient(&self) -> Option<&WlSurface> {
-        self.ambient
-            .surfaces
-            .iter()
-            .rev()
-            .find(|surface| with_ambient(surface, |_| ()).is_some())
+        let choice = &self.ambient.choice;
+        self.ambient.surfaces.iter().rev().find(|surface| {
+            with_ambient(surface, |state| choice.allows(&state.namespace)) == Some(true)
+        })
+    }
+
+    /// Reads whose picture the always-on display shows, when the settings
+    /// changed. True when another one is chosen: the scene then shows it.
+    /// Called while the always-on picture is not up.
+    pub(crate) fn follow_ambient_choice(&mut self) -> bool {
+        let revision = self.settings.revision();
+        if self.ambient.chosen_at == Some(revision) {
+            return false;
+        }
+        self.ambient.chosen_at = Some(revision);
+        let choice = self.settings.always_on_picture();
+        let changed = choice != self.ambient.choice;
+        self.ambient.choice = choice;
+        changed
+    }
+
+    /// The namespace a mapped layer surface was made with.
+    fn layer_namespace(&self, surface: &WlSurface) -> Option<String> {
+        self.outputs.iter().find_map(|output| {
+            layer_map_for_output(&output.output)
+                .layers()
+                .find(|layer| layer.wl_surface() == surface)
+                .map(|layer| layer.namespace().to_owned())
+        })
     }
 
     /// The interval the shown always-on surface gets, if there is one.
@@ -237,6 +274,11 @@ impl Dispatch<DenialAmbientManagerV1, ()> for RuntimeState {
                     );
                     return;
                 }
+                let namespace = state
+                    .wayland
+                    .as_ref()
+                    .and_then(|frontend| frontend.layer_namespace(&surface))
+                    .unwrap_or_default();
                 let taken = with_states(&surface, |states| {
                     states
                         .data_map
@@ -251,6 +293,7 @@ impl Dispatch<DenialAmbientManagerV1, ()> for RuntimeState {
                         return true;
                     }
                     *state = AmbientState {
+                        namespace: namespace.clone(),
                         resource: Some(ambient.clone()),
                         ..AmbientState::default()
                     };
@@ -267,7 +310,7 @@ impl Dispatch<DenialAmbientManagerV1, ()> for RuntimeState {
                     frontend.ambient.surfaces.retain(|known| known.is_alive());
                     frontend.ambient.surfaces.push(surface);
                 }
-                tracing::info!("an app keeps a picture on the always-on display");
+                tracing::info!(namespace, "an app keeps a picture on the always-on display");
                 // The shell learns it is ambient, and stops showing it as a
                 // layer.
                 state.scene_sync.mark_dirty();

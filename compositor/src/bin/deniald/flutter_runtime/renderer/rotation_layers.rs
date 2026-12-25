@@ -176,24 +176,21 @@ impl RotationTurn {
 /// row in memory order) to the texture coordinate of an output-sized layer
 /// turned by `angle`, `[u row, v row]` each `[x, row, 1]`.
 ///
-/// `angle` turns in Flutter's target coordinates, whose rows run from the
-/// top. The output buffers are bottom-up as the GL framebuffers the engine
-/// draws into (target row y is memory row `height - y`), so a turn there is
-/// the opposite turn in memory rows.
+/// `angle` turns in screen coordinates, clockwise when positive. Scanout reads
+/// row 0 at the top of the panel, so memory rows run down the screen as well
+/// and a layer pixel is found by turning back by `angle`.
 pub(crate) fn layer_uv(angle: f64, width: f64, height: f64) -> [[f32; 3]; 2] {
     let (sin, cos) = angle.sin_cos();
     let (center_x, center_y) = (0.5 * width, 0.5 * height);
-    // The layer pixel under (x, m): (x, m) about the centre, turned by
-    // `angle` in memory rows.
     let u = [
         cos / width,
-        -sin / width,
-        0.5 - (cos * center_x - sin * center_y) / width,
+        sin / width,
+        0.5 - (cos * center_x + sin * center_y) / width,
     ];
     let v = [
-        sin / height,
+        -sin / height,
         cos / height,
-        0.5 - (sin * center_x + cos * center_y) / height,
+        0.5 - (cos * center_y - sin * center_x) / height,
     ];
     [u.map(|value| value as f32), v.map(|value| value as f32)]
 }
@@ -274,37 +271,32 @@ mod tests {
         assert!(!held.complete);
     }
 
-    /// Where a layer pixel at target point `(x, y)` shows when the layer
-    /// turns by `angle`: the turn the engine applied to the whole frame
-    /// for the previous animation (`source_to_target_transform` composed
-    /// after a rotation about the target's centre).
-    fn engine_turn(angle: f64, width: f64, height: f64, (x, y): (f64, f64)) -> (f64, f64) {
-        let (sin, cos) = angle.sin_cos();
-        let (cx, cy) = (0.5 * width, 0.5 * height);
-        (
-            cx + cos * (x - cx) - sin * (y - cy),
-            cy + sin * (x - cx) + cos * (y - cy),
-        )
-    }
-
     #[test]
-    fn layers_turn_the_way_the_engine_turns() {
-        let (width, height) = (1080.0, 2400.0);
-        for angle in [0.0, 0.3, -FRAC_PI_2, FRAC_PI_2, std::f64::consts::PI] {
-            let [u, v] = layer_uv(angle, width, height);
-            for point in [(0.0, 0.0), (100.0, 2000.0), (540.0, 1200.0), (1079.0, 7.0)] {
-                let (x, y) = engine_turn(angle, width, height, point);
-                // The target point in the buffer's memory rows, and the
-                // layer pixel's texture coordinate in them.
-                let (fx, fm) = (x, height - y);
-                let at = |row: [f32; 3]| {
-                    f64::from(row[0]) * fx + f64::from(row[1]) * fm + f64::from(row[2])
-                };
-                let expected = (point.0 / width, (height - point.1) / height);
-                assert!((at(u) - expected.0).abs() < 1e-5, "{angle} {point:?}");
-                assert!((at(v) - expected.1).abs() < 1e-5, "{angle} {point:?}");
-            }
-        }
+    fn a_counter_clockwise_turn_takes_the_top_edge_to_the_left() {
+        // Landscape to `Rotate90`, a counter-clockwise turn.
+        let end = RotationTurn::new(-1).unwrap().sample(TURN_90);
+        let (width, height) = (3048.0, 2032.0);
+        let at = |[u, v]: [[f32; 3]; 2], x: f64, row: f64| {
+            [u, v].map(|line| {
+                f64::from(line[0]) * x + f64::from(line[1]) * row + f64::from(line[2])
+            })
+        };
+        // The middle of the old frame's top edge ends left of the centre.
+        let [u, v] = at(
+            layer_uv(end.old.angle, width, height),
+            (width - height) / 2.0,
+            height / 2.0,
+        );
+        assert!((u - 0.5).abs() < 1e-5 && v.abs() < 1e-5, "{u} {v}");
+        // The new frame, whose top is the panel's left edge, starts with it
+        // along the old frame's top.
+        let start = RotationTurn::new(-1).unwrap().sample(Duration::ZERO);
+        let [u, v] = at(
+            layer_uv(start.new.angle, width, height),
+            width / 2.0,
+            (height - width) / 2.0,
+        );
+        assert!(u.abs() < 1e-5 && (v - 0.5).abs() < 1e-5, "{u} {v}");
     }
 
     #[test]

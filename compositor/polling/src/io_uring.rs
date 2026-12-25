@@ -53,6 +53,10 @@ const IORING_CQE_F_MORE: u32 = 1 << 1;
 const SQ_ENTRIES: u32 = 256;
 const CQ_ENTRIES: u32 = 1024;
 const LOW_FD_LIMIT: usize = 4096;
+/// The kernel adds its clock to a timeout in 64-bit nanoseconds. One near the
+/// 292-year limit, such as `Duration::MAX`, wraps into the past and ends every
+/// wait at once, so a wait this long goes without a timeout.
+const ENDLESS_TIMEOUT: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
 /// Reserved `user_data` tokens (never produced by `pack_token`).
 const NOTIFY_USER_DATA: u64 = u64::MAX;
@@ -1160,9 +1164,9 @@ fn io_uring_enter(
     flags: u32,
     timeout: Option<Duration>,
 ) -> io::Result<()> {
-    let rc = if let Some(dur) = timeout.filter(|t| !t.is_zero()) {
+    let rc = if let Some(dur) = timeout.filter(|t| !t.is_zero() && *t < ENDLESS_TIMEOUT) {
         let ts = KernelTimespec {
-            tv_sec: dur.as_secs().min(i64::MAX as u64) as i64,
+            tv_sec: dur.as_secs() as i64,
             tv_nsec: dur.subsec_nanos() as i64,
         };
         let arg = IoUringGeteventsArg {

@@ -15,14 +15,19 @@ Flutter channels are outside this inventory.
 | `denial/input_method_panel_state` | Native → Dart | UTF-8 JSON | fcitx5's candidates and preedit for the keyboard's suggestion strip, and its input methods for the language key (see "Input method candidates") |
 | `denial/input_method_panel` | Dart → native | at most 257 bytes | Pick a candidate (`0` and a little-endian `int32` index), turn to the previous (`1`) or next (`2`) page, or switch input methods (`3` and the method's UTF-8 name) |
 | `denial/haptics` | Dart → native | 1 byte | Prewarm, click, tick, heavy click, texture tick or vibration strength through the optional hapticd system D-Bus service |
-| `denial/audio` | Dart → native | bounded fixed packet | Read/set default output, enumerate/control application streams, or set active call playback (opcode 6 and a little-endian uint32 step) |
+| `denial/audio` | Dart → native | bounded fixed packet | Read/set default output, enumerate/control application streams, set active call playback (opcode 6 and a little-endian uint32 step), set ring volume (opcode 12 and a percent 0..100), read call volume snapshot (opcode 13), set call volume without raising the HUD (opcode 14 and a little-endian uint32 step), or set alarm volume (opcode 15 and a percent 0..100) |
 | `denial/audio_state` | Native → Dart | 8 bytes | Media level, request serial, mute, limit reached and hardware key flag |
 | `denial/call_volume_state` | Native → Dart | 3 little-endian uint32 values | Previous, applied and maximum hardware call volume steps for the on-screen slider |
+| `denial/call_volume_snapshot` | Native → Dart | 9 bytes (availability byte + step and maximum little-endian uint32) | Current hardware call volume snapshot for Quick Settings without showing the transient volume HUD |
+| `denial/ring_volume_state` | Native → Dart | 2 bytes | Previous and applied ring volume percents (0..100) for the on-screen slider while ringing |
+| `denial/alarm_volume_state` | Native → Dart | 2 bytes | The same for the alarm volume, while an alarm or timer rings |
 | `denial/audio_streams_state` | Native → Dart | bounded length-prefixed packet | Application stream identities, names, level, and mute state |
 | `denial/authentication` | Dart → native | bounded `DAUT` packet | Synchronize, lock, begin, respond to, or cancel a native PAM attempt |
 | `denial/authentication_state` | Native → Dart | bounded `DAUT` packet | Authoritative lock state, PAM prompts, results, retry cooldown, and advisory fingerprint feedback |
 | `denial/user_verification` | Bidirectional | bounded little-endian records | Show, reject or close a client's PIN or password sheet; return what the user typed or that they cancelled (`user-verify-v1.md`) |
 | `denial/lock_frame` | Bidirectional | UTF-8 decimal token (`StringCodec`); `sync` query | Prepare a settled lock layout while KMS remains off, then acknowledge the current wake token after layout |
+| `denial/lock_camera` | Dart → native | 1 byte | From the phone's lock screen: `1` asks for the camera over it, `2` says that the person went home or back from it. Denial decides (`../LOCK_SCREEN_CAMERA.md`) |
+| `denial/lock_camera_state` | Native → Dart | 10 bytes | Phase (0 closed, 1 starting, 2 showing, 3 refused: ask for the PIN, 4 unlocked with the window in front), the request's serial, and the window ID (little-endian `uint64`, 0 without one) |
 | `denial/clipboard` | Dart → native → reply | bounded `DCLP` request / `DCLS` response | Search/read clipboard history and activate, pin, delete, clear, or pause it |
 | `denial/clipboard_state` | Native → Dart | bounded `DCLS` snapshot | Authoritative, lock-redacted clipboard-history metadata |
 | `denial/brightness` | Dart → native | little-endian `float64` | Absolute level for the output under the cursor |

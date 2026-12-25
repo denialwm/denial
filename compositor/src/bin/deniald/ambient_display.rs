@@ -14,8 +14,10 @@
 //!
 //! Turning that output off while the session locks goes through the lock
 //! screen first: the shell fades everything but the always-on picture to
-//! black and says when it is on screen, the backlight fades to the
-//! `brightness` code beside it, and the output turns off with the switch set.
+//! black and says when it has drawn it, the backlight fades to the
+//! `brightness` code beside it, and the output turns off with the switch set
+//! once the frame the shell spoke of is on screen: the panel keeps whatever
+//! frame came last.
 //! The panel driver then keeps the picture lit its own way. A panel that
 //! refreshes as slowly as 1 Hz stays in normal mode at that rate, showing the
 //! picture at that code unchanged; one that cannot uses its always-on mode,
@@ -32,9 +34,14 @@
 //! `lockScreen.fingerprintWhileDark` (on by default) keeps only the
 //! fingerprint sensor's mark, where the lock screen marks an under-display
 //! sensor; that picture never changes, so it has no minute refresh. With
-//! neither, the output turns off as usual. Which of the clock's pictures
-//! shows, the wallpaper's or the clock alone over a moving wallpaper, is the
-//! shell's choice.
+//! neither, the output turns off as usual. Beside the clock,
+//! `lockScreen.alwaysOnContent` picks the wallpaper with its subject, nothing,
+//! or the picture of the app `lockScreen.alwaysOnApp` names; without it the
+//! shell chooses: the newest app's picture, the clock alone over a moving
+//! wallpaper, or the wallpaper. The shell draws the choice, and the frontend's
+//! `ambient` keeps the pictures of other apps away from it. The choice is the
+//! one at the blank: a change made while the picture is up waits for the
+//! next.
 //!
 //! The shell may also ask for a frame sooner than the next minute when its
 //! always-on picture changed (REDRAW): the output lights the same way, at
@@ -87,6 +94,10 @@ const SHELL_FADE: Duration = Duration::from_millis(420);
 
 /// Past this the output turns off anyway.
 const FADE_LIMIT: Duration = Duration::from_millis(1200);
+
+/// How long the output stays lit after the shell's READY for the frames it
+/// drew by then to reach the screen.
+const SHOW_LIMIT: Duration = Duration::from_millis(250);
 
 /// Past this the output turns off even if the off-thread panel switch write
 /// has not completed yet.
@@ -175,6 +186,23 @@ impl Look {
             Self::Clock => ENTER,
             Self::Fingerprint => ENTER_FINGERPRINT,
         }
+    }
+}
+
+/// A power-off held while the shell fades to the always-on picture.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    output: OutputId,
+    /// Past this the output turns off without the shell's READY.
+    deadline: Instant,
+    /// The shell's READY came: past this the output turns off even if its
+    /// last frame is not on screen yet.
+    ready: Option<Instant>,
+}
+
+impl Held {
+    fn until(self) -> Instant {
+        self.ready.unwrap_or(self.deadline)
     }
 }
 
@@ -310,8 +338,8 @@ pub(super) struct AmbientDisplay {
     switched: Option<bool>,
     /// Lazily started off-thread writer for the panel's ambient sysfs switch.
     switch_writer: Option<SwitchWriter>,
-    /// A power-off held while the shell fades, with its deadline.
-    held: Option<(OutputId, Instant)>,
+    /// A power-off held while the shell fades.
+    held: Option<Held>,
     /// A power transition waiting for an off-thread panel switch write to
     /// complete before DRM DPMS runs.
     switching: Option<PendingSwitch>,
@@ -418,7 +446,7 @@ impl AmbientDisplay {
     /// The output is still lit only to finish turning off into the always-on
     /// picture (fading, setting the panel switch, or waiting for DPMS off).
     pub(super) fn turning_off(&self, output: OutputId) -> bool {
-        self.held.is_some_and(|(held, _)| held == output)
+        self.held.is_some_and(|held| held.output == output)
             || self
                 .switching
                 .as_ref()
@@ -456,7 +484,7 @@ impl AmbientDisplay {
 
     pub(super) fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
         [
-            self.held.map(|(_, deadline)| deadline),
+            self.held.map(Held::until),
             self.switching.as_ref().map(|pending| pending.deadline),
             self.refresh_due,
             self.refresh.map(|refresh| refresh.started + REFRESH_LIMIT),
@@ -469,6 +497,15 @@ impl AmbientDisplay {
             timeout.min(deadline.saturating_duration_since(now))
         })
     }
+}
+
+/// Whether every frame drawn for `output` so far has gone to the display:
+/// none is being drawn or waits to be shown. READY only says the shell built
+/// its last one, and turning the output off drops a frame still waiting, so
+/// the panel would keep the one before it. (A flip under way is waited for
+/// by the power-off itself.)
+fn frames_shown(runtime: &FlutterRuntime, scheduler: &OutputScheduler, output: OutputId) -> bool {
+    runtime.output_target_available(output) && scheduler.ready_handoff_available(output)
 }
 
 /// Holds the always-on output's power-off until the shell shows the picture,
@@ -488,6 +525,15 @@ pub(super) fn hold_power_off(
     }
     if runtime.take_ambient_display_redraw() {
         events.ambient_display.redraw(now);
+    }
+    if events.ambient_display.entered.is_empty()
+        && events
+            .wayland
+            .as_mut()
+            .is_some_and(|frontend| frontend.follow_ambient_choice())
+    {
+        // The shell learns whose picture it has.
+        events.scene_sync.mark_dirty();
     }
     app_frames(events, now);
 
@@ -511,7 +557,7 @@ pub(super) fn hold_power_off(
         if events
             .ambient_display
             .held
-            .is_some_and(|(held, _)| held == output)
+            .is_some_and(|held| held.output == output)
         {
             events.ambient_display.held = None;
             events.ambient_display.dark.insert(output);
@@ -596,7 +642,13 @@ pub(super) fn hold_power_off(
         }
         return;
     }
-    if let Some((output, deadline)) = events.ambient_display.held {
+    if let Some(mut held) = events.ambient_display.held {
+        let output = held.output;
+        if ready && held.ready.is_none() {
+            held.ready = Some(now + SHOW_LIMIT);
+            events.ambient_display.held = Some(held);
+        }
+        let shown = held.ready.is_some() && frames_shown(runtime, scheduler, output);
         match events.output_power_requests.get(&output) {
             Some(true) => {
                 // Woken while fading: the output stays lit.
@@ -606,9 +658,12 @@ pub(super) fn hold_power_off(
                 leave(runtime, events);
                 info!("always-on display cancelled by a wake");
             }
-            _ if ready || now >= deadline => {
-                if !ready {
-                    warn!("shell did not show the always-on picture in time");
+            _ if shown || now >= held.until() => {
+                if !shown {
+                    warn!(
+                        ready = held.ready.is_some(),
+                        "the always-on picture did not reach the screen in time"
+                    );
                 }
                 events.ambient_display.held = None;
                 if let Some(done) = events.ambient_display.set_switch(true) {
@@ -703,7 +758,11 @@ pub(super) fn hold_power_off(
         super::synchronize_authentication_boundary(events);
     }
     events.output_power_requests.remove(&output);
-    events.ambient_display.held = Some((output, now + FADE_LIMIT));
+    events.ambient_display.held = Some(Held {
+        output,
+        deadline: now + FADE_LIMIT,
+        ready: None,
+    });
     events.ambient_display.entered.insert(output);
     events.ambient_display.look = look;
     events.ambient_display.rate = events
@@ -755,7 +814,7 @@ fn refresh(
             }
         } else if scanout.powered
             && !scheduler.power_on_pending(output)
-            && (!refresh.redraw || state.undrawn == 0)
+            && (!refresh.redraw || state.undrawn == 0 && frames_shown(runtime, scheduler, output))
             || now >= refresh.started + REFRESH_LIMIT
         {
             if now >= refresh.started + REFRESH_LIMIT {
@@ -990,13 +1049,36 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_picture_waits_only_a_moment_to_reach_the_screen() {
+        let now = Instant::now();
+        let mut held = Held {
+            output: OutputId(1),
+            deadline: now + FADE_LIMIT,
+            ready: None,
+        };
+        assert_eq!(held.until(), now + FADE_LIMIT);
+        held.ready = Some(now + SHOW_LIMIT);
+        assert_eq!(held.until(), now + SHOW_LIMIT);
+
+        let state = AmbientDisplay {
+            held: Some(held),
+            ..AmbientDisplay::default()
+        };
+        assert_eq!(state.limit_dispatch_timeout(now, FADE_LIMIT), SHOW_LIMIT);
+    }
+
+    #[test]
     fn turning_off_tracks_only_power_off_transitions() {
         let now = Instant::now();
         let output = OutputId(1);
         let mut state = AmbientDisplay::default();
         assert!(!state.turning_off(output));
 
-        state.held = Some((output, now + FADE_LIMIT));
+        state.held = Some(Held {
+            output,
+            deadline: now + FADE_LIMIT,
+            ready: None,
+        });
         assert!(state.turning_off(output));
         state.held = None;
 

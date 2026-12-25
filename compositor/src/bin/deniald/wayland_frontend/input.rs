@@ -1932,8 +1932,8 @@ impl WaylandFrontend {
             .map_or(InputTarget::Flutter, InputTarget::Client)
     }
 
-    /// While the phone is locked, only the calls app's window shown over the
-    /// lock screen takes input; everything else goes to the lock screen.
+    /// While the phone is locked, only the window shown over the lock screen
+    /// takes input; everything else goes to the lock screen.
     fn locked_input_target(&mut self, position: Point<f64, Logical>) -> InputTarget {
         match self.input_target(position) {
             InputTarget::Client(route)
@@ -2045,6 +2045,20 @@ pub(super) fn phone_panel_dark(state: &RuntimeState) -> bool {
                 .copied()
                 .unwrap_or(output.powered)
         })
+}
+
+/// Whether the mobile shell's phone panel is lit for its user: neither dark,
+/// nor on its way there, nor showing the always-on picture.
+pub(in super::super) fn phone_screen_on(state: &RuntimeState) -> bool {
+    !phone_panel_dark(state)
+        && state
+            .wayland
+            .as_ref()
+            .and_then(|frontend| frontend.phone_output())
+            .is_none_or(|output| {
+                !state.ambient_display.covers(output.id)
+                    && !state.ambient_display.turning_off(output.id)
+            })
 }
 
 fn process_keyboard_transition(
@@ -2738,6 +2752,18 @@ fn process_input_event(
             _ => None,
         };
         frontend.note_press_output(output);
+        match &event {
+            InputEvent::TouchDown { .. } | InputEvent::TouchUp { .. } => {
+                frontend.note_phone_interaction(touch_output_id);
+            }
+            InputEvent::Keyboard { event, .. }
+                if event.state() == smithay::backend::input::KeyState::Pressed =>
+            {
+                let press_output = frontend.last_press_output;
+                frontend.note_phone_interaction(press_output);
+            }
+            _ => {}
+        }
         if matches!(&event, InputEvent::TouchDown { .. })
             && output.is_some_and(|output| state.idle_policy.phone_output() == Some(output))
         {
@@ -3253,12 +3279,49 @@ fn dispatch_system_control_repeat(state: &mut RuntimeState, xkb_keycode: u32) ->
     execute_shortcut_disposition(state, disposition)
 }
 
-fn adjust_locked_call(state: &RuntimeState, disposition: &ShortcutDisposition) -> bool {
+/// Changes the volume of the call or the alarm that rings. False when nothing
+/// rings.
+fn adjust_ringing_volume(state: &mut RuntimeState, up: bool) -> bool {
+    let Some(ringing) = state.ringing() else {
+        return false;
+    };
+    let Some(frontend) = state.wayland.as_mut() else {
+        return false;
+    };
+    const STEP: f64 = 0.05;
+    let delta = if up { STEP } else { -STEP };
+    let current = frontend.settings.ringing_volume(ringing);
+    match frontend
+        .settings
+        .set_ringing_volume(ringing, current + delta)
+    {
+        Ok((previous, applied)) => {
+            let previous_percent = (previous * 100.0).round().clamp(0.0, 100.0) as u8;
+            let applied_percent = (applied * 100.0).round().clamp(0.0, 100.0) as u8;
+            state.pending_ring_volume_events.push_back((
+                ringing,
+                previous_percent,
+                applied_percent,
+            ));
+            state.ring_settings_sync_pending = true;
+            denial_platform::loop_wake::wake();
+        }
+        Err(error) => {
+            warn!(%error, "could not adjust the volume of what rings");
+        }
+    }
+    true
+}
+
+fn adjust_locked_call(state: &mut RuntimeState, disposition: &ShortcutDisposition) -> bool {
     let up = match disposition {
         ShortcutDisposition::RequestVolumeUp => true,
         ShortcutDisposition::RequestVolumeDown => false,
         _ => return false,
     };
+    if adjust_ringing_volume(state, up) {
+        return true;
+    }
     if let Some(controls) = &state.system_controls {
         controls.adjust_locked_call(up);
     }
@@ -3652,13 +3715,17 @@ fn execute_shortcut_disposition_at(
             true
         }
         ShortcutDisposition::RequestVolumeUp => {
-            if let Some(controls) = state.system_controls.as_ref() {
+            if !adjust_ringing_volume(state, true)
+                && let Some(controls) = state.system_controls.as_ref()
+            {
                 controls.volume_up();
             }
             true
         }
         ShortcutDisposition::RequestVolumeDown => {
-            if let Some(controls) = state.system_controls.as_ref() {
+            if !adjust_ringing_volume(state, false)
+                && let Some(controls) = state.system_controls.as_ref()
+            {
                 controls.volume_down();
             }
             true

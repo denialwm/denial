@@ -48,6 +48,12 @@ pub(super) const FEATURE_BOUNDS: u32 = 0x4000;
 /// A colour grade of a layered window's own layer.
 pub(super) const FEATURE_LAYER_GRADE: u32 = 0x8000;
 pub(super) const FEATURE_LAYER_PLANES: u32 = 0x1_0000;
+/// A non-identity scrim affine (`frost_scale != 1` or `frost_bias != 0`) on `sampleFrost`.
+pub(super) const FEATURE_FROST_AFFINE: u32 = 0x2_0000;
+/// Glass bevel wider than at least one corner radius (`bevel > radius`).
+pub(super) const FEATURE_WIDE_BEVEL: u32 = 0x4_0000;
+/// Glass wide bevel with sharp or small corners (`radius < 0.25 * bevel`).
+pub(super) const FEATURE_SQUARE_BEVEL: u32 = 0x8_0000;
 /// Every case: the program as built, without specialization.
 pub(super) const FEATURES_ALL: u32 = u32::MAX;
 
@@ -431,6 +437,98 @@ impl ClipRecord {
         };
         let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
         self.quad_inside_inscribed_bars(scene_quad, sr, inv_sx, inv_sy, pad)
+    }
+
+    /// True when this hard axis-aligned rectangular clip covers the entire
+    /// render target `[0, 0, width, height]`, making it a guaranteed no-op for
+    /// every fragment on screen.
+    pub(super) fn covers_target(
+        &self,
+        scene_from_target: &[[f32; 4]; 3],
+        size: (u32, u32),
+    ) -> bool {
+        if self.path[3] != 0 || !self.is_hard() {
+            return false;
+        }
+        let Some(xform) = self.target_transform(scene_from_target) else {
+            return false;
+        };
+        let Some(tr) = xform.to_target(self.rect) else {
+            return false;
+        };
+        const EPS: f32 = 1e-3;
+        tr[0] <= EPS
+            && tr[1] <= EPS
+            && tr[2] >= size.0 as f32 - EPS
+            && tr[3] >= size.1 as f32 - EPS
+    }
+
+    /// True when this axis-aligned antialiased `ClipRRect` encloses the given
+    /// scene-space rounded rectangle `(rect, [ul, ur, lr, ll])` so its own
+    /// 1px analytic rounded-box AA already enforces every edge and corner.
+    /// Hard clips are excluded because they clip sharply at the boundary where
+    /// analytic AA reaches 0.5 px outside.
+    pub(super) fn encloses_scene_rrect(&self, rect: [f32; 4], radii: [[f32; 2]; 4]) -> bool {
+        if self.path[3] != 0 || self.is_hard() {
+            return false;
+        }
+        let Some((sr, inv_sx, inv_sy)) = self.axis_aligned_scene_space() else {
+            return false;
+        };
+        const EPS: f32 = 0.05;
+        if sr[0] > rect[0] + EPS
+            || sr[1] > rect[1] + EPS
+            || sr[2] < rect[2] - EPS
+            || sr[3] < rect[3] - EPS
+        {
+            return false;
+        }
+        let clip_radii = [
+            [self.radii_top[0] * inv_sx, self.radii_top[1] * inv_sy],
+            [self.radii_top[2] * inv_sx, self.radii_top[3] * inv_sy],
+            [self.radii_bottom[0] * inv_sx, self.radii_bottom[1] * inv_sy],
+            [self.radii_bottom[2] * inv_sx, self.radii_bottom[3] * inv_sy],
+        ];
+        let pad = 2.0 * inv_sx.max(inv_sy).max(1.0);
+        // Check each corner: ul (0), ur (1), lr (2), ll (3).
+        for (idx, ([crx, cry], [rx, ry])) in clip_radii.into_iter().zip(radii).enumerate() {
+            if crx <= 0.0 && cry <= 0.0 {
+                continue;
+            }
+            // If the shape's corner sits strictly inside the clip's corner-free
+            // cross bars, this clip corner never touches the shape.
+            let outside_corner = match idx {
+                0 => rect[0] >= sr[0] + crx + pad || rect[1] >= sr[1] + cry + pad,
+                1 => rect[2] <= sr[2] - crx - pad || rect[1] >= sr[1] + cry + pad,
+                2 => rect[2] <= sr[2] - crx - pad || rect[3] <= sr[3] - cry - pad,
+                _ => rect[0] >= sr[0] + crx + pad || rect[3] <= sr[3] - cry - pad,
+            };
+            if outside_corner {
+                continue;
+            }
+            // Exact elliptical match when the two corners share the same edges.
+            let flush = match idx {
+                0 => (sr[0] - rect[0]).abs() <= EPS && (sr[1] - rect[1]).abs() <= EPS,
+                1 => (sr[2] - rect[2]).abs() <= EPS && (sr[1] - rect[1]).abs() <= EPS,
+                2 => (sr[2] - rect[2]).abs() <= EPS && (sr[3] - rect[3]).abs() <= EPS,
+                _ => (sr[0] - rect[0]).abs() <= EPS && (sr[3] - rect[3]).abs() <= EPS,
+            };
+            if flush && (crx - rx).abs() <= EPS && (cry - ry).abs() <= EPS {
+                continue;
+            }
+            // General circular corner containment: when sr encloses rect and
+            // both corners are circular with c <= r, the shape's arc lies
+            // wholly inside the clip's arc.
+            if (crx - cry).abs() <= EPS
+                && (rx - ry).abs() <= EPS
+                && crx <= rx + EPS
+                && cry <= ry + EPS
+            {
+                continue;
+            }
+            return false;
+        }
+        true
     }
 
     /// Splits a large unrotated zero-radii solid `rect` clipped by this single
@@ -2896,6 +2994,26 @@ impl Glass {
     pub(super) fn has_overlay(&self) -> bool {
         self.overlay[3] > 0.0
     }
+
+    pub(super) fn set_overlay(&mut self, premul: [f32; 4]) {
+        self.overlay = premul;
+    }
+
+    pub(super) fn is_mode_glass(&self) -> bool {
+        self.mode == MODE_GLASS
+    }
+
+    pub(super) fn clip_span(&self) -> ClipSpan {
+        ClipSpan {
+            first: self.clip_first,
+            count: self.clip_count,
+        }
+    }
+
+    pub(super) fn quad_bounds(&self) -> [f32; 4] {
+        self.quad
+    }
+
     /// Feeds everything that decides a flat glass interior's pixels at any
     /// target coordinate (independent of outer shape, radii, bevels, or clips).
     pub(super) fn hash_flat_interior(&self, made: u64, state: &mut impl std::hash::Hasher) {
@@ -3260,12 +3378,31 @@ impl Glass {
         let mut features = 0;
         if self.mode == MODE_GLASS {
             features |= FEATURE_GLASS;
+            let half_min = self.half_size_light[0].min(self.half_size_light[1]);
+            let bevel = (self.thickness.max(0.0001) * self.bevel_width_scale).max(0.0001);
+            let min_radius = self
+                .radii
+                .into_iter()
+                .fold(f32::INFINITY, |acc, r| acc.min(r.clamp(0.0, half_min)));
+            if bevel > min_radius - 1e-4 {
+                features |= FEATURE_WIDE_BEVEL;
+                if min_radius <= 0.26 * bevel || min_radius <= 0.002 {
+                    features |= FEATURE_SQUARE_BEVEL;
+                }
+            }
         }
         if self.dispersion > 0.0 {
             features |= FEATURE_DISPERSION;
         }
         if self.color_identity == 0 {
             features |= FEATURE_COLOR;
+        }
+        if (self.frost_scale - 1.0).abs() > 1e-6
+            || self.frost_bias_r.abs() > 1e-6
+            || self.frost_bias_g.abs() > 1e-6
+            || self.frost_bias_b.abs() > 1e-6
+        {
+            features |= FEATURE_FROST_AFFINE;
         }
         if self.shaped_blur != 0 {
             features |= FEATURE_SHAPED;
@@ -3326,6 +3463,30 @@ impl Glass {
         }
         let target_f = [0.0, 0.0, size.0 as f32, size.1 as f32];
         let mut rect = intersect(self.quad, target_f)?;
+        let area = |[x0, y0, x1, y1]: [f32; 4]| (x1 - x0) * (y1 - y0);
+        if self.mode == MODE_GLASS {
+            let (shape_rect, [r_tl, r_tr, r_br, r_bl]) = self.target_glass_shape()?;
+            let left_r = r_tl.max(r_bl);
+            let top_r = r_tl.max(r_tr);
+            let right_r = r_tr.max(r_br);
+            let bot_r = r_bl.max(r_br);
+            let h_bar = [
+                shape_rect[0],
+                shape_rect[1] + top_r,
+                shape_rect[2],
+                shape_rect[3] - bot_r,
+            ];
+            let v_bar = [
+                shape_rect[0] + left_r,
+                shape_rect[1],
+                shape_rect[2] - right_r,
+                shape_rect[3],
+            ];
+            rect = [h_bar, v_bar]
+                .into_iter()
+                .filter_map(|bar| intersect(rect, bar))
+                .max_by(|a, b| area(*a).total_cmp(&area(*b)))?;
+        }
         if self.clip_count > 0 {
             let start = self.clip_first as usize;
             let end = start.checked_add(self.clip_count as usize)?;
@@ -3345,7 +3506,6 @@ impl Glass {
                 } else if clip.is_hard() {
                     rect = intersect_clip(clip.rect)?;
                 } else {
-                    let area = |[x0, y0, x1, y1]: [f32; 4]| (x1 - x0) * (y1 - y0);
                     rect = clip
                         .inscribed_bars(clip.rect, 1.0, 1.0, 0.0)
                         .into_iter()
@@ -3421,6 +3581,37 @@ impl Glass {
         if !pixels_contain(quad_px, query) {
             return false;
         }
+        if self.mode == MODE_GLASS {
+            let Some((shape_rect, [r_tl, r_tr, r_br, r_bl])) = self.target_glass_shape() else {
+                return false;
+            };
+            let left_r = r_tl.max(r_bl);
+            let top_r = r_tl.max(r_tr);
+            let right_r = r_tr.max(r_br);
+            let bot_r = r_bl.max(r_br);
+            let bars = [
+                [
+                    shape_rect[0],
+                    shape_rect[1] + top_r,
+                    shape_rect[2],
+                    shape_rect[3] - bot_r,
+                ],
+                [
+                    shape_rect[0] + left_r,
+                    shape_rect[1],
+                    shape_rect[2] - right_r,
+                    shape_rect[3],
+                ],
+            ];
+            let inside_glass = bars.into_iter().any(|bar| {
+                intersect(bar, target_f)
+                    .and_then(|r| inscribed_pixels(r, 1))
+                    .is_some_and(|r| pixels_contain(r, query))
+            });
+            if !inside_glass {
+                return false;
+            }
+        }
         if self.clip_count == 0 {
             return true;
         }
@@ -3490,6 +3681,139 @@ impl Glass {
         } else {
             self.flat_interior_rect_with_edges(clips, edges)
         }
+    }
+
+    /// Target-pixel outer rectangle of this axis-aligned `MODE_GLASS` shape
+    /// (before clamping to `self.quad` or clips), together with its circular
+    /// corner radii `[ul, ur, lr, ll]` mapped into target pixels.
+    pub(super) fn target_glass_shape(&self) -> Option<([f32; 4], [f32; 4])> {
+        if self.mode != MODE_GLASS || self.shaped_blur != 0 {
+            return None;
+        }
+        let ax = self.to_material0[0].abs();
+        let ay = self.to_material1[1].abs();
+        if self.to_material0[1].abs() > 1e-6
+            || self.to_material1[0].abs() > 1e-6
+            || ax <= 1e-6
+            || ay <= 1e-6
+            || (ax - ay).abs() > 1e-4 * ax.max(ay)
+        {
+            return None;
+        }
+        let cx = self.half_size_light[0];
+        let cy = self.half_size_light[1];
+        let rect = self.material_centered_rect_to_target([-cx, -cy, cx, cy])?;
+        let limit = cx.min(cy);
+        let inv = 1.0 / ax;
+        // Permute radii from material corners [tl, tr, br, bl] into target-space
+        // corners [tl, tr, br, bl] when `to_material` flips an axis.
+        let mut r = self.radii.map(|v| v.clamp(0.0, limit) * inv);
+        if self.to_material0[0] < 0.0 {
+            r.swap(0, 1);
+            r.swap(3, 2);
+        }
+        if self.to_material1[1] < 0.0 {
+            r.swap(0, 3);
+            r.swap(1, 2);
+        }
+        Some((rect, r))
+    }
+
+    /// Up to two target-pixel rectangles (horizontal and vertical corner-free
+    /// inscribed bars) strictly inside this opaque glass surface's rounded
+    /// boundary (inset by 1 px for edge AA, independent of bevel width) and
+    /// any axis-aligned clips. `glass_shading.glsl` writes `alpha == 1.0`
+    /// across the bevel as well as the flat interior when `is_opaque_flat()`
+    /// holds over an opaque frost.
+    pub(super) fn opaque_inscribed_rects(
+        &self,
+        clips: &[ClipRecord],
+        edges: &[[f32; 4]],
+        size: (u32, u32),
+    ) -> [Option<[i32; 4]>; 2] {
+        if !self.is_opaque_flat() || self.shaped_blur != 0 {
+            return [None, None];
+        }
+        if self.mode != MODE_GLASS {
+            return [self.opaque_quad_cover(clips, edges, size), None];
+        }
+        let Some((shape_rect, [r_tl, r_tr, r_br, r_bl])) = self.target_glass_shape() else {
+            return [None, None];
+        };
+        let target_f = [0.0, 0.0, size.0 as f32, size.1 as f32];
+        let Some(base) = intersect(shape_rect, self.quad).and_then(|r| intersect(r, target_f))
+        else {
+            return [None, None];
+        };
+        let left_r = r_tl.max(r_bl);
+        let top_r = r_tl.max(r_tr);
+        let right_r = r_tr.max(r_br);
+        let bot_r = r_bl.max(r_br);
+        let aa_pad = 1.0;
+        let raw_bars: [Option<[f32; 4]>; 2] = if left_r <= 0.0
+            && top_r <= 0.0
+            && right_r <= 0.0
+            && bot_r <= 0.0
+        {
+            [
+                intersect(
+                    base,
+                    [
+                        shape_rect[0] + aa_pad,
+                        shape_rect[1] + aa_pad,
+                        shape_rect[2] - aa_pad,
+                        shape_rect[3] - aa_pad,
+                    ],
+                ),
+                None,
+            ]
+        } else {
+            let h_bar = intersect(
+                base,
+                [
+                    shape_rect[0] + aa_pad,
+                    shape_rect[1] + if top_r > 0.0 { top_r + aa_pad } else { aa_pad },
+                    shape_rect[2] - aa_pad,
+                    shape_rect[3] - if bot_r > 0.0 { bot_r + aa_pad } else { aa_pad },
+                ],
+            );
+            let v_bar = intersect(
+                base,
+                [
+                    shape_rect[0] + if left_r > 0.0 { left_r + aa_pad } else { aa_pad },
+                    shape_rect[1] + aa_pad,
+                    shape_rect[2] - if right_r > 0.0 { right_r + aa_pad } else { aa_pad },
+                    shape_rect[3] - aa_pad,
+                ],
+            );
+            [h_bar, v_bar]
+        };
+        let to_px = |mut r: [f32; 4]| -> Option<[i32; 4]> {
+            if self.clip_count > 0 {
+                r = shrink_rect_by_clips(
+                    r,
+                    &self.scene,
+                    ClipSpan {
+                        first: self.clip_first,
+                        count: self.clip_count,
+                    },
+                    clips,
+                    edges,
+                )?;
+            }
+            inscribed_pixels(r, 32 * 32)
+        };
+        let mut out = [None, None];
+        let mut n = 0usize;
+        for bar in raw_bars.into_iter().flatten() {
+            if let Some(px) = to_px(bar) {
+                if n == 0 || out[0] != Some(px) {
+                    out[n] = Some(px);
+                    n += 1;
+                }
+            }
+        }
+        out
     }
 
     /// True when `GlassFlat` writes full opacity (`alpha == 1.0`) for an
@@ -7565,5 +7889,74 @@ pub(super) mod tests {
         assert_eq!(hash_tq(&tq), base_tq);
         tq.flags[3] = 1;
         assert_ne!(hash_tq(&tq), base_tq);
+    }
+
+    #[test]
+    fn encloses_scene_rrect_drops_matching_and_keeps_tighter_or_hard() {
+        let rect = [20.0, 40.0, 220.0, 240.0];
+        let r24 = [[24.0, 24.0]; 4];
+        let matching_soft = ClipRecord::rrect(rect, [24.0, 24.0, 24.0, 24.0], [24.0, 24.0, 24.0, 24.0]);
+        assert!(matching_soft.encloses_scene_rrect(rect, r24));
+
+        // Less rounded outer clip still encloses the inner rrect.
+        let wider_soft = ClipRecord::rrect(
+            [10.0, 30.0, 230.0, 250.0],
+            [16.0, 16.0, 16.0, 16.0],
+            [16.0, 16.0, 16.0, 16.0],
+        );
+        assert!(wider_soft.encloses_scene_rrect(rect, r24));
+
+        // More rounded clip cuts corners that the shape does not round.
+        let tighter_corners = ClipRecord::rrect(rect, [36.0, 36.0, 36.0, 36.0], [36.0, 36.0, 36.0, 36.0]);
+        assert!(!tighter_corners.encloses_scene_rrect(rect, r24));
+
+        // Hard rect clip flush with the shape must stay because analytic AA
+        // reaches 0.5 px past the hard edge.
+        let hard_flush = ClipRecord::rect(rect);
+        assert!(!hard_flush.encloses_scene_rrect(rect, r24));
+    }
+
+    #[test]
+    fn glass_shading_features_specialize_bevel_and_frost_affine() {
+        let make = |rect: [f32; 4], radii: [[f32; 2]; 4], thickness: f32| {
+            let mut m = glass_material(rect, radii);
+            m.glass.as_mut().unwrap().thickness = thickness;
+            material(
+                &m,
+                &plain_local(),
+                ClipSpan::default(),
+                &Matrix3::IDENTITY,
+                (1220, 2712),
+            )
+            .expect("valid")
+            .expect("visible")
+            .glass
+        };
+        // Pill/capsule where bevel <= min_radius: neither wide nor square bevel.
+        let pill = make([40.0, 40.0, 440.0, 240.0], [[100.0, 100.0]; 4], 30.0);
+        let f_pill = pill.shading_features();
+        assert_ne!(f_pill & FEATURE_GLASS, 0);
+        assert_eq!(f_pill & (FEATURE_WIDE_BEVEL | FEATURE_SQUARE_BEVEL | FEATURE_FROST_AFFINE), 0);
+
+        // Rounded notification card where bevel > min_radius and rn >= 0.26.
+        let card = make([40.0, 40.0, 1180.0, 320.0], [[60.0, 60.0]; 4], 90.0);
+        let f_card = card.shading_features();
+        assert_ne!(f_card & FEATURE_WIDE_BEVEL, 0);
+        assert_eq!(f_card & FEATURE_SQUARE_BEVEL, 0);
+
+        // Partially rounded sheet with square top corners needs square bevel too.
+        let sheet = make(
+            [0.0, 0.0, 1220.0, 1200.0],
+            [[0.0, 0.0], [0.0, 0.0], [60.0, 60.0], [60.0, 60.0]],
+            90.0,
+        );
+        let f_sheet = sheet.shading_features();
+        assert_ne!(f_sheet & FEATURE_WIDE_BEVEL, 0);
+        assert_ne!(f_sheet & FEATURE_SQUARE_BEVEL, 0);
+
+        // Non-identity frost affine turns on FEATURE_FROST_AFFINE.
+        let mut dimmed = pill;
+        dimmed.set_frost_affine(0.8, [0.0, 0.0, 0.0]);
+        assert_ne!(dimmed.shading_features() & FEATURE_FROST_AFFINE, 0);
     }
 }

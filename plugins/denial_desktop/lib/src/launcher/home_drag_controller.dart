@@ -34,6 +34,7 @@ class HomeDrag {
     required this.source,
     required this.inFolder,
     required this.size,
+    required this.iconSize,
     required this.grip,
     this.fromDrawer = false,
     this.held = false,
@@ -61,8 +62,10 @@ class HomeDrag {
   /// Not on home: an app off home, from the drawer.
   bool get offHome => source < 0;
 
-  /// The lifted tile's size, and where in it the finger holds it.
+  /// The lifted tile's size, its icon's, and where in the tile the finger
+  /// holds it.
   final Size size;
+  final double iconSize;
   final Offset grip;
 
   /// Lifted by a hold that opened the app's menu: the tile keeps near its
@@ -103,6 +106,7 @@ class HomeDrag {
       inFolder: inFolder,
       fromDrawer: fromDrawer,
       size: size,
+      iconSize: iconSize,
       grip: grip ?? this.grip,
       held: held ?? this.held,
       resting: resting ?? this.resting,
@@ -187,6 +191,7 @@ class HomeDragController {
       inFolder: inFolder,
       fromDrawer: fromDrawer,
       size: tileRect.size,
+      iconSize: _host.iconSize,
       grip: global - tileRect.topLeft,
       held: held,
       anchor: global,
@@ -271,7 +276,9 @@ class HomeDragController {
   /// at [global].
   static Rect visualRectFor(HomeDrag drag, Offset global) {
     final tile = global - drag.grip & drag.size;
-    return drag.item.resizable ? tile : HomeTileMetrics.iconRectIn(tile);
+    return drag.item.resizable
+        ? tile
+        : HomeTileMetrics.iconRectIn(tile, drag.iconSize);
   }
 
   /// Where a held tile's lifted icon rests under its menu, in global
@@ -384,7 +391,7 @@ class HomeDragController {
   ) {
     // From the drawer, an app only takes a cell.
     if (!drag.item.isApp || drag.fromDrawer) return null;
-    final center = HomeTileMetrics.iconRectIn(tile).center;
+    final center = HomeTileMetrics.iconRectIn(tile, drag.iconSize).center;
     final cell = geometry.cellAt(center, grid.page);
     if (cell == null) return null;
     final anchor = HomeGridLayout.anchorForCell(cell, grid.slots);
@@ -392,8 +399,11 @@ class HomeDragController {
     if (anchor == null || anchor == drag.source) return null;
     final target = grid.slots[anchor];
     if (target == null || !(target.isApp || target.isFolder)) return null;
-    final icon = HomeTileMetrics.iconRectIn(geometry.itemRect(anchor, target));
-    final reach = HomeTileMetrics.icon * mergeRadius;
+    final icon = HomeTileMetrics.iconRectIn(
+      geometry.itemRect(anchor, target),
+      drag.iconSize,
+    );
+    final reach = drag.iconSize * mergeRadius;
     return (center - icon.center).distance <= reach ? anchor : null;
   }
 
@@ -531,7 +541,10 @@ class HomeDragController {
         final layout = _host.folders.layout;
         if (layout != null) {
           return (
-            rect: HomeTileMetrics.iconRectIn(layout.tileRect(index)),
+            rect: HomeTileMetrics.iconRectIn(
+              layout.tileRect(index),
+              drag.iconSize,
+            ),
             absorbed: false,
           );
         }
@@ -549,7 +562,10 @@ class HomeDragController {
         } else {
           controller.merge(drag.source, index, folderName: name);
         }
-        final icon = HomeTileMetrics.iconRectIn(geometry.rectAt(index));
+        final icon = HomeTileMetrics.iconRectIn(
+          geometry.rectAt(index),
+          drag.iconSize,
+        );
         return (
           rect: _host.gridToGlobal(
             Rect.fromCenter(
@@ -584,7 +600,10 @@ class HomeDragController {
               -1;
           if (position < 0) return null;
           return (
-            rect: HomeTileMetrics.iconRectIn(layout.tileRect(position)),
+            rect: HomeTileMetrics.iconRectIn(
+              layout.tileRect(position),
+              drag.iconSize,
+            ),
             absorbed: false,
           );
         }
@@ -598,12 +617,13 @@ class HomeDragController {
           );
         }
     }
-    return _landingOnGrid(drag.item, geometry);
+    return _landingOnGrid(drag, geometry);
   }
 
-  /// Where [item] now sits on the visible page, or a fade where it is when
+  /// Where the item now sits on the visible page, or a fade where it is when
   /// it went to another page.
-  HomeLanding? _landingOnGrid(HomeGridItem item, HomeGridGeometry geometry) {
+  HomeLanding? _landingOnGrid(HomeDrag drag, HomeGridGeometry geometry) {
+    final item = drag.item;
     final grid = _host.grid;
     if (grid == null) return null;
     final index = grid.slots.indexWhere((slot) => slot?.id == item.id);
@@ -613,7 +633,7 @@ class HomeDragController {
     final rect = geometry.itemRect(index, item);
     return (
       rect: _host.gridToGlobal(
-        item.resizable ? rect : HomeTileMetrics.iconRectIn(rect),
+        item.resizable ? rect : HomeTileMetrics.iconRectIn(rect, drag.iconSize),
       ),
       absorbed: false,
     );

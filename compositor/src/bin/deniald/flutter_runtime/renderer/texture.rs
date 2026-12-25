@@ -659,17 +659,18 @@ impl ExternalTextureSlot {
 
     /// What changed in `current` since the last call, as unit rects of the
     /// rect the engine paints it into (`[x, y, width, height]`); None when it
-    /// changed whole or the mapping is not known.
-    pub(in crate::flutter_runtime) fn take_unit_damage(&mut self) -> Option<Vec<[f64; 4]>> {
-        let rects = match std::mem::take(&mut self.unreported) {
+    /// changed whole or the mapping is not known. Leaves unreported damage
+    /// intact until `take_unit_damage` consumes it.
+    pub(in crate::flutter_runtime) fn peek_unit_damage(&self) -> Option<Vec<[f64; 4]>> {
+        let rects = match &self.unreported {
             PixelDamage::Nothing => return Some(Vec::new()),
             PixelDamage::Whole => return None,
-            PixelDamage::Rects(rects) => rects,
+            PixelDamage::Rects(rects) => rects.as_slice(),
         };
         let (width, height) = self.current.as_ref()?.pixel_size();
         let image = [0.0, 0.0, f64::from(width), f64::from(height)];
         let presentation = &self.presentation;
-        // The engine draws `source` into `destination` of a width × height
+        // The engine draws `source` into `destination` of a width x height
         // canvas, or the whole image when there is no presentation. A
         // backing strip samples one texel of the image: it may change with
         // any pixel.
@@ -691,8 +692,8 @@ impl ExternalTextureSlot {
         let scale = [destination[2] / source[2], destination[3] / source[3]];
         Some(
             rects
-                .into_iter()
-                .filter_map(|[x, y, w, h]| {
+                .iter()
+                .filter_map(|&[x, y, w, h]| {
                     // A texel beside a change can blend into it when scaled.
                     let left = (f64::from(x) - 1.0).max(source[0]);
                     let top = (f64::from(y) - 1.0).max(source[1]);
@@ -709,6 +710,15 @@ impl ExternalTextureSlot {
                 })
                 .collect(),
         )
+    }
+
+    /// What changed in `current` since the last call, as unit rects of the
+    /// rect the engine paints it into (`[x, y, width, height]`); None when it
+    /// changed whole or the mapping is not known.
+    pub(in crate::flutter_runtime) fn take_unit_damage(&mut self) -> Option<Vec<[f64; 4]>> {
+        let damage = self.peek_unit_damage();
+        self.unreported = PixelDamage::Nothing;
+        damage
     }
 
     /// The size of the canvas `take_unit_damage` is a unit of: the

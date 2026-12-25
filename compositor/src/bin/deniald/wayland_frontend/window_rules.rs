@@ -42,6 +42,30 @@ impl WindowRule {
     }
 }
 
+/// Logical margin between a newly opened Picture-in-Picture window and the
+/// desktop work area's edges.
+pub(super) const PIP_MARGIN: i32 = 24;
+
+/// Whether a window's app_id or title identifies a browser Picture-in-Picture
+/// player window.
+pub(super) fn is_picture_in_picture(app_id: Option<&str>, title: &str) -> bool {
+    app_id.is_some_and(|id| id.ends_with(".pip"))
+        || title.eq_ignore_ascii_case("picture-in-picture")
+        || title.eq_ignore_ascii_case("picture in picture")
+        || title == "画中画"
+}
+
+/// Insets `area` by `margin` on each edge, keeping dimensions non-negative.
+pub(super) fn inset_area(area: Rectangle<i32, Logical>, margin: i32) -> Rectangle<i32, Logical> {
+    let margin = margin.max(0);
+    let inset_x = margin.min(area.size.w / 2);
+    let inset_y = margin.min(area.size.h / 2);
+    Rectangle::new(
+        Point::from((area.loc.x + inset_x, area.loc.y + inset_y)),
+        Size::from((area.size.w - 2 * inset_x, area.size.h - 2 * inset_y)),
+    )
+}
+
 /// `size` inside `area`, `at` of the way across the room left over.
 pub(super) fn aligned(
     size: Size<i32, Logical>,
@@ -180,6 +204,7 @@ impl WaylandFrontend {
                 requested_location: geometry.loc,
                 output_id,
                 position: Some(rule.position.unwrap_or_default()),
+                margin: 0,
             });
         }
     }
@@ -229,5 +254,37 @@ mod tests {
             aligned((2000, 300).into(), area, (1.0, 0.0)).loc.x,
             area.loc.x
         );
+    }
+
+    #[test]
+    fn picture_in_picture_recognition_and_corner_inset() {
+        assert!(is_picture_in_picture(
+            Some("org.denialwm.Vector5.pip"),
+            "Video"
+        ));
+        assert!(is_picture_in_picture(Some("firefox"), "Picture-in-Picture"));
+        assert!(is_picture_in_picture(
+            Some("chromium"),
+            "Picture in picture"
+        ));
+        assert!(is_picture_in_picture(Some("firefox"), "画中画"));
+        assert!(!is_picture_in_picture(
+            Some("org.denialwm.Vector5"),
+            "Vector5"
+        ));
+        assert!(!is_picture_in_picture(None, "Watch video"));
+
+        let work_area = Rectangle::new((0, 32).into(), (1920, 1048).into());
+        let placed = aligned(
+            (480, 270).into(),
+            inset_area(work_area, PIP_MARGIN),
+            (1.0, 1.0),
+        );
+        assert_eq!(placed.loc, (1920 - 24 - 480, 32 + 1048 - 24 - 270).into());
+        assert_eq!(placed.size, (480, 270).into());
+
+        // Tiny work areas never underflow.
+        let tiny = inset_area(Rectangle::new((0, 0).into(), (20, 10).into()), PIP_MARGIN);
+        assert_eq!(tiny.size, (0, 0).into());
     }
 }

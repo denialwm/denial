@@ -15,6 +15,14 @@ typedef ShellPopupBuilder = Widget Function(
   ShellPopupHandle handle,
 );
 
+/// Shows a popup's [child] opening and closing: [progress] goes from 0 to 1,
+/// without a curve, and back.
+typedef ShellPopupTransitionBuilder = Widget Function(
+  BuildContext context,
+  Animation<double> progress,
+  Widget child,
+);
+
 @immutable
 class ManagedShellPopup {
   const ManagedShellPopup({
@@ -27,6 +35,8 @@ class ManagedShellPopup {
     required this.compositorPolicy,
     required this.dismissPolicy,
     required this.transitionDuration,
+    required this.reverseTransitionDuration,
+    required this.transitionBuilder,
     required this.barrierColor,
     required this.closing,
     required this.restoreFocus,
@@ -41,6 +51,11 @@ class ManagedShellPopup {
   final ShellCompositorPolicy compositorPolicy;
   final ShellDismissPolicy dismissPolicy;
   final Duration transitionDuration;
+  final Duration reverseTransitionDuration;
+
+  /// Null for the usual one: the popup and its barrier fade as one, and the
+  /// popup grows a little.
+  final ShellPopupTransitionBuilder? transitionBuilder;
   final Color? barrierColor;
   final bool closing;
   final FocusNode? restoreFocus;
@@ -56,6 +71,8 @@ class ManagedShellPopup {
       compositorPolicy: compositorPolicy,
       dismissPolicy: dismissPolicy,
       transitionDuration: transitionDuration,
+      reverseTransitionDuration: reverseTransitionDuration,
+      transitionBuilder: transitionBuilder,
       barrierColor: barrierColor,
       closing: closing ?? this.closing,
       restoreFocus: restoreFocus,
@@ -77,6 +94,9 @@ class ShellPopupController extends Notifier<List<ManagedShellPopup>> {
     return const <ManagedShellPopup>[];
   }
 
+  /// With a [transitionBuilder] the host fades the barrier alone. Glass in the
+  /// popup shows from the start then; under the usual fade it does not until
+  /// the popup is open.
   ShellPopupHandle show({
     required String debugLabel,
     required ShellPopupBuilder builder,
@@ -86,6 +106,8 @@ class ShellPopupController extends Notifier<List<ManagedShellPopup>> {
     ShellCompositorPolicy compositorPolicy = ShellCompositorPolicy.normal,
     ShellDismissPolicy dismissPolicy = ShellDismissPolicy.outsideTapAndEscape,
     Duration? transitionDuration,
+    Duration? reverseTransitionDuration,
+    ShellPopupTransitionBuilder? transitionBuilder,
     Color? barrierColor,
   }) {
     if (keyName != null) {
@@ -107,6 +129,9 @@ class ShellPopupController extends Notifier<List<ManagedShellPopup>> {
       compositorPolicy: compositorPolicy,
       dismissPolicy: dismissPolicy,
       transitionDuration: transitionDuration ?? Motion.cardSettle,
+      reverseTransitionDuration:
+          reverseTransitionDuration ?? transitionDuration ?? Motion.cardSettle,
+      transitionBuilder: transitionBuilder,
       barrierColor: barrierColor,
       closing: false,
       restoreFocus: FocusManager.instance.primaryFocus,
@@ -249,7 +274,7 @@ class _ManagedShellPopupLayerState
           : widget.surface.transitionDuration,
       reverseDuration: reduceMotion
           ? Duration.zero
-          : widget.surface.transitionDuration,
+          : widget.surface.reverseTransitionDuration,
     );
     final curved = CurvedAnimation(
       parent: _controller,
@@ -309,45 +334,54 @@ class _ManagedShellPopupLayerState
     final dismissOnEscape =
         surface.dismissPolicy == ShellDismissPolicy.outsideTapAndEscape;
 
-    return IgnorePointer(
-      ignoring: surface.closing,
-      child: FadeTransition(
-        opacity: _opacity,
-        child: FocusScope(
-          node: _focusScopeNode,
-          onKeyEvent: (_, event) {
-            if (dismissOnEscape &&
-                event is KeyDownEvent &&
-                event.logicalKey == LogicalKeyboardKey.escape) {
-              handle.close();
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          },
-          child: Semantics(
-            scopesRoute: true,
-            explicitChildNodes: true,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: dismissOnOutside ? handle.close : null,
-                  child: ColoredBox(
-                    color:
-                        surface.barrierColor ??
-                        context.shellColors.overviewScrim,
-                  ),
-                ),
-                ScaleTransition(
-                  scale: _scale,
-                  child: surface.builder(context, handle),
-                ),
-              ],
+    final barrierColor =
+        surface.barrierColor ?? context.shellColors.overviewScrim;
+    final transition = surface.transitionBuilder;
+    final popup = surface.builder(context, handle);
+
+    final scene = FocusScope(
+      node: _focusScopeNode,
+      onKeyEvent: (_, event) {
+        if (dismissOnEscape &&
+            event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.escape) {
+          handle.close();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Semantics(
+        scopesRoute: true,
+        explicitChildNodes: true,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: dismissOnOutside ? handle.close : null,
+              child: transition == null
+                  ? ColoredBox(color: barrierColor)
+                  : AnimatedBuilder(
+                      animation: _opacity,
+                      builder: (_, _) => ColoredBox(
+                        color: barrierColor.withValues(
+                          alpha: barrierColor.a * _opacity.value,
+                        ),
+                      ),
+                    ),
             ),
-          ),
+            transition == null
+                ? ScaleTransition(scale: _scale, child: popup)
+                : transition(context, _controller, popup),
+          ],
         ),
       ),
+    );
+    return IgnorePointer(
+      ignoring: surface.closing,
+      child: transition == null
+          ? FadeTransition(opacity: _opacity, child: scene)
+          : scene,
     );
   }
 }

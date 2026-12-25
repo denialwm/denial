@@ -34,11 +34,22 @@ class ExpandedNotificationGroups extends Notifier<Set<String>> {
       state = Set.unmodifiable({...state}..remove(groupKey));
 }
 
-/// The group a lock-screen tap asked to open once the session unlocks.
 /// The lock-open request for the playing media's app, beside group keys.
 /// No notification group key contains a NUL after `media`.
 const mediaPlayerOpenKey = 'media\u0000player';
 
+const _appOpenPrefix = 'app\u0000';
+
+/// The lock-open request for the app of a desktop entry, and that entry back
+/// from it; null for every other request.
+String lockOpenAppKey(String desktopEntry) => '$_appOpenPrefix$desktopEntry';
+String? lockOpenApp(String? key) =>
+    key != null && key.startsWith(_appOpenPrefix)
+    ? key.substring(_appOpenPrefix.length)
+    : null;
+
+/// What the lock screen asked to open once the session unlocks: a group's
+/// key, [mediaPlayerOpenKey] or [lockOpenAppKey].
 final lockNotificationOpenProvider =
     NotifierProvider<LockNotificationOpen, String?>(LockNotificationOpen.new);
 

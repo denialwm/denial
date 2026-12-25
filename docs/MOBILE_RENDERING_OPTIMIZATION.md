@@ -71,6 +71,17 @@ out a live application on every animation frame.
 local `AnimatedBuilder` with those would still build transforms on every tick.
 `FadeTransition`, by contrast, updates render opacity directly.
 
+`CompositedScale` goes one step further, as `CompositedTranslation` does: a
+change updates only its own layer's transform, and at exactly 1 it has no layer.
+The home wallpaper and its client are under one. Their scale follows
+`AppPresence`, how present an app is over home, which the app deck, the flights
+between icons and the screen and an app coming in place report from the motion
+they already have. The wallpaper's picture is not painted again for it, so the
+frost is not captured again either; `FrostedBackdropCapture.fillsFrame` keeps
+the scale out of a capture taken while an app is open.
+`animations.homeWallpaperZoom` set to false, or reduced motion, keeps the
+wallpaper at its own size.
+
 The retained window-motion render object skips unchanged configurations,
 evaluates its interpolated rect only once per paint, supports an unscaled
 overlay inside the moving clip, and applies that clip to hit testing as well.

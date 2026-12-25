@@ -329,12 +329,14 @@ fn shell_maximized_geometry(
     ))
 }
 
-fn preserves_client_fullscreen_geometry(
-    client_fullscreen: bool,
+/// Whether a shell configure only repeats the rectangle a fullscreen or
+/// maximized client already has.
+fn echoes_client_state_geometry(
+    client: ClientWindowState,
     current_target: Rectangle<i32, Logical>,
     requested_target: Rectangle<i32, Logical>,
 ) -> bool {
-    client_fullscreen && current_target == requested_target
+    (client.fullscreen || client.maximized) && current_target == requested_target
 }
 
 fn authoritative_geometry_rejects_configure(
@@ -969,25 +971,21 @@ fn configure_client_window(
         return;
     }
 
-    let (preserve_client_fullscreen, transferred_shell_restore) = {
+    let (preserve_client_state, transferred_shell_restore) = {
         let frontend = state.frontend_mut();
         let current_target = frontend.window_geometry_target(window);
-        let preserve_client_fullscreen = !exact
-            && preserves_client_fullscreen_geometry(
-                facts.client_state.fullscreen,
-                current_target,
-                target,
-            );
+        let preserve_client_state =
+            !exact && echoes_client_state_geometry(facts.client_state, current_target, target);
         let transferred_shell_restore =
             transfer_shell_restore_between_outputs(frontend, root_surface, current_target, target);
-        (preserve_client_fullscreen, transferred_shell_restore)
+        (preserve_client_state, transferred_shell_restore)
     };
-    if !preserve_client_fullscreen {
+    if !preserve_client_state {
         // A different rectangle is a shell-authored move/resize, so the client
-        // protocol must stop constraining geometry. An identical fullscreen
-        // rectangle is only Flutter echoing the XDG/EWMH transition Rust
-        // already granted; clearing it would make browsers require a second
-        // click.
+        // protocol must stop constraining geometry. An identical fullscreen or
+        // maximized rectangle is only Flutter echoing the XDG/EWMH transition
+        // Rust already granted; clearing it would make browsers require a
+        // second click.
         clear_client_geometry_constraints(window);
         state
             .frontend_mut()
@@ -1434,15 +1432,34 @@ fn restore_minimized_window_for_move(state: &mut RuntimeState, window_id: u64) {
         .push(PendingWindowEvent::Action(window_id, WindowAction::Restore));
 }
 
-/// Shows the calls app's window over the phone's lock screen while one of
-/// its calls stands: restored, running, and the screen woken when it first
-/// shows there.
+/// Shows one window over the phone's lock screen, restored and running: the
+/// calls app's while one of its calls stands, the clock app's while its
+/// alarm rings, or the camera's while `lock_camera` lets it. The screen wakes
+/// when a window first shows there.
 pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
     let app_id = state.over_lock_app();
+    let camera = state.lock_camera_turn(app_id.is_some());
     let Some(frontend) = state.wayland.as_mut() else {
         return;
     };
-    let Some(window) = frontend.set_over_lock_app(app_id.as_deref()) else {
+    let window = match app_id {
+        Some(app_id) => frontend.window_of_app(&app_id),
+        None => camera.over_lock.and_then(|id| frontend.window_for_id(id)),
+    };
+    let shown = frontend.set_over_lock_window(window);
+    if let Some(window) = camera.put_away {
+        put_lock_camera_away(state, window);
+    }
+    if let Some(window) = camera
+        .bring_forward
+        .and_then(|id| state.frontend().window_for_id(id))
+    {
+        activate_window(state, &window, SERIAL_COUNTER.next_serial());
+    }
+    let Some(window) = shown else {
+        return;
+    };
+    let Some(frontend) = state.wayland.as_mut() else {
         return;
     };
     if let Some(window_id) = frontend
@@ -1452,6 +1469,25 @@ pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
         restore_minimized_window_for_move(state, window_id);
     }
     state.note_user_activity();
+    state.scene_sync.mark_dirty();
+}
+
+/// The person left the camera over the lock screen: the lock screen covers
+/// it again.
+pub(crate) fn leave_lock_camera(state: &mut RuntimeState) {
+    if let Some(window) = state.lock_camera.leave() {
+        state.frontend_mut().set_over_lock_window(None);
+        put_lock_camera_away(state, window);
+    }
+}
+
+fn put_lock_camera_away(state: &mut RuntimeState, window_id: u64) {
+    let window = state.frontend().window_for_id(window_id);
+    if let Some(window) = window
+        && !state.frontend().window_is_minimized(window_id)
+    {
+        apply_managed_minimize(state, &window, true);
+    }
     state.scene_sync.mark_dirty();
 }
 
@@ -3338,8 +3374,9 @@ mod tests {
     use smithay::utils::{Logical, Point, Rectangle, Size};
 
     use super::{
-        ShellFrame, ShellFrames, authoritative_geometry_rejects_configure, configured_window_size,
-        shell_content_geometry, shell_frame_geometry,
+        ClientWindowState, ShellFrame, ShellFrames, authoritative_geometry_rejects_configure,
+        configured_window_size, echoes_client_state_geometry, shell_content_geometry,
+        shell_frame_geometry,
     };
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> Rectangle<i32, Logical> {
@@ -3358,6 +3395,27 @@ mod tests {
         assert!(!authoritative_geometry_rejects_configure(
             false, tile, fullscreen
         ));
+    }
+
+    #[test]
+    fn a_shell_echo_keeps_the_client_state_and_a_move_ends_it() {
+        let granted = rect(0, 33, 1508, 975);
+        let moved = rect(40, 33, 1508, 975);
+        let normal = ClientWindowState::default();
+        let maximized = ClientWindowState {
+            maximized: true,
+            ..normal
+        };
+        let fullscreen = ClientWindowState {
+            fullscreen: true,
+            ..normal
+        };
+
+        for client in [maximized, fullscreen] {
+            assert!(echoes_client_state_geometry(client, granted, granted));
+            assert!(!echoes_client_state_geometry(client, granted, moved));
+        }
+        assert!(!echoes_client_state_geometry(normal, granted, granted));
     }
 
     #[test]

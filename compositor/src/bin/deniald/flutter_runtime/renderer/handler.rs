@@ -1221,18 +1221,41 @@ impl FlutterGlHandler {
         &self,
         texture_ids: &[i64],
     ) -> Vec<(i64, Vec<[f64; 4]>)> {
+        self.external_texture_damage(texture_ids, true)
+    }
+
+    /// Side-effect-free variant of `take_external_texture_damage` used while
+    /// attempting a retained scene replay so a fallback leaves client damage
+    /// intact for Flutter on the same tick.
+    pub(super) fn peek_external_texture_damage(
+        &self,
+        texture_ids: &[i64],
+    ) -> Vec<(i64, Vec<[f64; 4]>)> {
+        self.external_texture_damage(texture_ids, false)
+    }
+
+    fn external_texture_damage(
+        &self,
+        texture_ids: &[i64],
+        consume: bool,
+    ) -> Vec<(i64, Vec<[f64; 4]>)> {
         if texture_ids.is_empty() {
             return Vec::new();
         }
-        let windows = self.native_window_plans(texture_ids);
+        let windows = self.native_window_plans(texture_ids, consume);
         let mut sources = lock(&self.external_texture_sources);
         if !windows.iter().any(|(_, plan)| plan.is_some()) {
             let mut damage = Vec::new();
             for &texture_id in texture_ids {
                 if let Some(slot) = sources.get_mut(&texture_id) {
                     let has_canvas = slot.canvas_size().is_some();
-                    let _ = slot.take_layer_change();
-                    if let Some(rects) = slot.take_unit_damage()
+                    let rects = if consume {
+                        let _ = slot.take_layer_change();
+                        slot.take_unit_damage()
+                    } else {
+                        slot.peek_unit_damage()
+                    };
+                    if let Some(rects) = rects
                         && has_canvas
                     {
                         damage.push((texture_id, rects));
@@ -1248,10 +1271,20 @@ impl FlutterGlHandler {
             if let Some(slot) = sources.get_mut(&texture_id) {
                 let canvas = slot.canvas_size();
                 // A layer placed anew changed more than its new rect.
-                if slot.take_layer_change() {
+                let layer_moved = if consume {
+                    slot.take_layer_change()
+                } else {
+                    slot.layer_changed()
+                };
+                if layer_moved {
                     moved.push(texture_id);
                 }
-                taken.insert(texture_id, slot.take_unit_damage().zip(canvas));
+                let unit = if consume {
+                    slot.take_unit_damage()
+                } else {
+                    slot.peek_unit_damage()
+                };
+                taken.insert(texture_id, unit.zip(canvas));
             }
         }
         let mut damage = Vec::with_capacity(taken.len() + windows.len());

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/launcher.dart';
 import 'package:denial_flutter_sdk/theme.dart';
+import 'package:flutter/gestures.dart' show kSecondaryButton;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -147,6 +148,9 @@ class _DesktopApplicationLauncherState
   }
 
   void _launch(LauncherApplication entry) => widget.launcher.onLaunch(entry.id);
+
+  void _showMenu(LauncherApplication entry, Offset position) =>
+      widget.launcher.onShowMenu?.call(entry.id, position);
 
   int _selectedIndexFor(List<_DesktopLauncherTarget> targets) {
     if (targets.isEmpty) {
@@ -457,6 +461,7 @@ class _DesktopApplicationLauncherState
                                   selectedTargetId: _selectedTargetId,
                                   tileKeyFor: _tileKey,
                                   onLaunch: _launch,
+                                  onMenu: _showMenu,
                                 ),
                               ),
                               SliverToBoxAdapter(
@@ -517,6 +522,8 @@ class _DesktopApplicationLauncherState
                                           ? suggestedApps.isEmpty && index == 0
                                           : targetId == _selectedTargetId,
                                       onTap: () => _launch(app),
+                                      onMenu: (position) =>
+                                          _showMenu(app, position),
                                     ),
                                   );
                                 }, childCount: apps.length),

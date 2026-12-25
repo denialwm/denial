@@ -11,7 +11,7 @@ export 'src/widgets/mobile_text_input_policy.dart' show MobileTextInputPolicy;
 export 'src/widgets/output_relative_translation.dart'
     show OutputRelativeTranslation, RenderOutputRelativeTranslation;
 export 'src/widgets/posed_window.dart' show PosedWindow, WindowPose;
-export 'src/widgets/retained_scale.dart' show RetainedScale;
+export 'src/widgets/retained_scale.dart' show CompositedScale, RetainedScale;
 export 'src/widgets/fade_snapshot.dart' show FadeSnapshot;
 export 'src/widgets/retained_translation.dart'
     show CompositedTranslation, RetainedTranslation, translationOnPixelGrid;
@@ -20,6 +20,7 @@ export 'src/widgets/shell_cursor.dart' show StagecraftCursor, ShellMouseCursors;
 export 'src/widgets/shell_fade_scale.dart' show ShellFadeScale;
 export 'src/widgets/shell_wallpaper.dart'
     show
+        PlacedWallpaperImage,
         ShellOutputWallpaper,
         ShellWallpaper,
         WallpaperScene,

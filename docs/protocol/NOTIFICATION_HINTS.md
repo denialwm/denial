@@ -30,6 +30,46 @@ Other servers ignore them, so apps can send them everywhere.
 Groups never cross apps: deniald scopes the group to `desktop-entry`, else
 the app name, else the D-Bus sender.
 
+## Sounds
+
+deniald plays the sound of a notification, never the shell. It plays the first
+of these that plays, as a `Notification` stream at `sound.notificationVolume`:
+
+1. The notification's own: `sound-file`, an absolute path, or a `sound-name`
+   that is `denial:` and the name of one of Denial's own tones, such as
+   `denial:Message`. Other sound names are not used.
+2. The tone in `sound.notificationTone`, unless that is `none`.
+3. On a phone, `denial:Notification`, unless the tone is `none`.
+
+Phonewave's `denial-sounds` plays them at that volume, whatever the media
+volume is: when the output is lower it raises it for the sound, with whatever
+else plays silent meanwhile, and puts it back. Denial's own tones are code in
+it, not files. Without it files play with PipeWire's `pw-play`, under the media
+volume, and Denial's own tones are silent.
+
+A desktop has no default tone and plays nothing, a notification's own sound
+included, until `sound.notificationTone` names one.
+
+What stays silent:
+
+- a notification with `suppress-sound`;
+- a new one with `x-denial-alert` false;
+- an update of a notification that still stands, unless the update brings its
+  own sound; with one it sounds even when its words did not change;
+- categories `call.incoming`, `call` and `alarm.ringing`, whose senders ring;
+- everything during do not disturb, critical ones included, and while a call
+  of the calls app rings or, on a phone, is under way.
+
+One sound plays at a time and the next starts a second after it at the
+soonest; a notification that arrives before that shows without a sound of its
+own. A sound ends after 10 seconds. Without
+either program notifications are silent.
+
+A messaging app sets its sound on each new message, also when it replaces
+the conversation's notification, and `suppress-sound` when messages are to be
+silent. Droidloom sets `suppress-sound` on every Android notification, because
+Android plays their sounds itself.
+
 ## Calls
 
 A call ringing here is category `call.incoming` with urgency critical: its

@@ -29,6 +29,48 @@ pub struct OutputColor {
     pub pq_white: f32,
 }
 
+impl OutputColor {
+    /// The same linear-light gamut matrix in row-major order (`out[r] = sum_c m[3r + c] * in[c]`),
+    /// as DRM `CTM` expects.
+    pub fn row_major_matrix(self) -> [f32; 9] {
+        let m = self.matrix;
+        [m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]]
+    }
+}
+
+/// Minimum `DEGAMMA_LUT_SIZE` needed to decode sRGB to linear light with
+/// sub-half-LSB accuracy across 8-bit tones.
+pub const MIN_CRTC_DEGAMMA_LUT_SIZE: u32 = 33;
+/// Minimum `GAMMA_LUT_SIZE` needed to encode linear light back to sRGB without
+/// shadow banding (uniformly spaced hardware LUTs).
+pub const MIN_CRTC_GAMMA_LUT_SIZE_FOR_GAMUT: u32 = 256;
+
+/// IEC 61966-2-1 sRGB EOTF (encoded 0..=1 to linear light 0..=1).
+/// The linear toe near zero has finite slope, keeping linear hardware LUT
+/// interpolation accurate to < 0.5/255 even at 256-512 entries.
+pub fn srgb_to_linear(value: f64) -> f64 {
+    let v = value.clamp(0.0, 1.0);
+    if v >= 1.0 {
+        1.0
+    } else if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// IEC 61966-2-1 sRGB OETF (linear light 0..=1 to encoded 0..=1).
+pub fn linear_to_srgb(value: f64) -> f64 {
+    let v = value.clamp(0.0, 1.0);
+    if v >= 1.0 {
+        1.0
+    } else if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 /// What a display's EDID, and the ICC profile assigned to it, say about its
 /// color.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -545,18 +587,29 @@ pub struct ProfiledDisplay {
     pub crtc: CrtcStages,
 }
 
-/// The color stages of a CRTC a grade without a table can use.
+/// The color stages of a CRTC a grade without a table, or SDR gamut
+/// correction, can use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CrtcStages {
-    /// `CTM`: white balance, exposure, saturation.
+    /// `DEGAMMA_LUT` (size >= 33): sRGB decode before `CTM`.
+    pub degamma: bool,
+    /// `CTM`: white balance, exposure, saturation, or linear gamut matrix.
     pub matrix: bool,
-    /// `GAMMA_LUT`: contrast, lift, gamma, gain.
+    /// `GAMMA_LUT`: contrast, lift, gamma, gain, or sRGB encode.
     pub curves: bool,
+    /// `GAMMA_LUT_SIZE >= 256`: enough resolution to encode linear->sRGB cleanly.
+    pub curves_precise: bool,
 }
 
 impl CrtcStages {
     pub fn any(self) -> bool {
         self.matrix || self.curves
+    }
+
+    /// Whether these stages can apply SDR display gamut correction in hardware
+    /// (`DEGAMMA_LUT` sRGB EOTF -> `CTM` linear matrix -> `GAMMA_LUT` sRGB OETF).
+    pub fn can_correct_gamut(self) -> bool {
+        self.degamma && self.matrix && self.curves && self.curves_precise
     }
 
     /// Whether these stages alone show `look`.
@@ -573,6 +626,10 @@ static CRTC_GRADE_REFUSED: Mutex<Vec<OutputId>> = Mutex::new(Vec::new());
 /// The outputs whose CRTC shows the desktop grade, with their stages, and
 /// the desktop look generation they were last given.
 static CRTC_GRADED: Mutex<(Vec<(OutputId, CrtcStages)>, u64)> = Mutex::new((Vec::new(), 0));
+static CRTC_GAMUT_REFUSED: Mutex<Vec<OutputId>> = Mutex::new(Vec::new());
+/// The outputs whose CRTC shows SDR display gamut correction (row-major linear
+/// 3x3 matrix in `CTM`, with sRGB EOTF in `DEGAMMA_LUT` and OETF in `GAMMA_LUT`).
+static CRTC_GAMUTS: Mutex<Vec<(OutputId, [f32; 9])>> = Mutex::new(Vec::new());
 
 /// The driver refused a grade in `id`'s CRTC: its pools copy from now on.
 pub fn refuse_crtc_grade(id: OutputId) {
@@ -589,6 +646,47 @@ pub fn crtc_grade_refused(id: OutputId) -> bool {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .contains(&id)
+}
+
+/// The driver refused CRTC gamut correction (`DEGAMMA_LUT + CTM + GAMMA_LUT`)
+/// on `id`: its pools copy on the GPU from now on.
+pub fn refuse_crtc_gamut(id: OutputId) {
+    let mut refused = CRTC_GAMUT_REFUSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !refused.contains(&id) {
+        refused.push(id);
+    }
+}
+
+pub fn crtc_gamut_refused(id: OutputId) -> bool {
+    CRTC_GAMUT_REFUSED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&id)
+}
+
+/// The outputs whose CRTC shows SDR gamut correction now. Returns true when
+/// the set or any matrix changed since the last call.
+pub fn set_crtc_gamuts(outputs: Vec<(OutputId, [f32; 9])>) -> bool {
+    let mut gamuts = CRTC_GAMUTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let changed = *gamuts != outputs;
+    *gamuts = outputs;
+    changed
+}
+
+/// The row-major linear gamut correction matrix output `id`'s CRTC should show,
+/// or `None` while correction is off, refused, or handled elsewhere.
+pub fn crtc_gamut(id: OutputId) -> Option<[f32; 9]> {
+    if !correction_enabled() || crtc_gamut_refused(id) || hdr_output(id).is_some() {
+        return None;
+    }
+    CRTC_GAMUTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(output, _)| *output == id)
+        .map(|&(_, matrix)| matrix)
 }
 
 /// Whether output `id` copies its scene for the desktop look, given the
@@ -1137,5 +1235,46 @@ mod tests {
         set_hdr_displays(Vec::new());
         assert!(hdr_generation() > g2);
         assert_eq!(scene_encoding(), SceneEncoding::SDR);
+    }
+
+    #[test]
+    fn row_major_matrix_transposes_column_major_output_color() {
+        let color = OutputColor {
+            // Column-major: col0=[1,2,3], col1=[4,5,6], col2=[7,8,9]
+            matrix: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            pq_white: 0.0,
+        };
+        assert_eq!(
+            color.row_major_matrix(),
+            [1.0, 4.0, 7.0, 2.0, 5.0, 8.0, 3.0, 6.0, 9.0]
+        );
+    }
+
+    #[test]
+    fn srgb_transfer_round_trips_and_handles_endpoints() {
+        assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert_eq!(srgb_to_linear(1.0), 1.0);
+        assert_eq!(linear_to_srgb(0.0), 0.0);
+        assert_eq!(linear_to_srgb(1.0), 1.0);
+        for k in 0..=255 {
+            let x = f64::from(k) / 255.0;
+            let round = linear_to_srgb(srgb_to_linear(x));
+            assert!((round - x).abs() < 1e-6, "k={k}: {round} vs {x}");
+        }
+    }
+
+    #[test]
+    fn crtc_gamut_tracks_changes_and_refusal() {
+        let output = OutputId(991);
+        let matrix = [0.9, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert!(set_crtc_gamuts(vec![(output, matrix)]));
+        assert!(!set_crtc_gamuts(vec![(output, matrix)]));
+        if correction_enabled() {
+            assert_eq!(crtc_gamut(output), Some(matrix));
+        }
+        refuse_crtc_gamut(output);
+        assert!(crtc_gamut_refused(output));
+        assert_eq!(crtc_gamut(output), None);
+        assert!(set_crtc_gamuts(Vec::new()));
     }
 }

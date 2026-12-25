@@ -16,8 +16,8 @@ const DEFAULT_DEVICE: &str = "/dev/dri/by-path/pci-0000:0a:00.0-card";
 const MAX_OUTPUT_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_CONFIGURED_OUTPUTS: usize = 128;
 const REFRESH_MILLIHERTZ_LITERAL_THRESHOLD: u32 = 10_000;
-const MIN_OUTPUT_SCALE: f64 = 0.25;
-const MAX_OUTPUT_SCALE: f64 = 8.0;
+pub(super) const MIN_OUTPUT_SCALE: f64 = 0.25;
+pub(super) const MAX_OUTPUT_SCALE: f64 = 8.0;
 const MANAGED_OUTPUT_CONFIG_HEADER: &str = "# Output settings managed by Denial output control.";
 static OUTPUT_CONFIG_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const DEFAULT_SYSTEM_BAR_THICKNESS: f64 = 32.0;
@@ -241,6 +241,24 @@ impl Options {
             work_area: WorkAreaOptions::default(),
             frames: 0,
         }
+    }
+
+    /// The displays `path` describes, and nothing else.
+    pub(super) fn from_output_config(path: PathBuf) -> Result<Self, Box<dyn Error>> {
+        let configured = load_output_config(&path)?;
+        Ok(Self {
+            output_config: Some(path),
+            primary_output: configured.primary_output,
+            positions: configured.positions,
+            mode_sizes: configured.mode_sizes,
+            refresh_millihz: configured.refresh_millihz,
+            scales_120: configured.scales_120,
+            transforms: configured.transforms,
+            scrolling_layout_axes: configured.scrolling_layout_axes,
+            vrr_outputs: configured.vrr_outputs,
+            disabled_outputs: configured.disabled_outputs,
+            ..Self::terminal()
+        })
     }
 
     pub(super) fn parse() -> Result<Self, Box<dyn Error>> {

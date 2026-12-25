@@ -673,6 +673,119 @@ impl WaylandFrontend {
         }
     }
 
+    pub(super) fn window_is_picture_in_picture(&self, window: &Window) -> bool {
+        let Some(managed) = ManagedWindow::new(window) else {
+            return false;
+        };
+        let (title, app_id) = managed.metadata();
+        let app_id = (!app_id.is_empty()).then_some(app_id.as_str());
+        super::window_rules::is_picture_in_picture(app_id, &title)
+    }
+
+    /// Pins a Picture-in-Picture window on its initial XDG commit so it floats
+    /// always-on-top above every desktop layout and opens in the bottom-right
+    /// corner when it has no saved position.
+    pub(super) fn open_picture_in_picture(&mut self, window: &Window) {
+        if self.window_on_phone(window) || self.window_has_transient_parent(window) {
+            return;
+        }
+        let Some(toplevel) = window.toplevel().cloned() else {
+            return;
+        };
+        if toplevel.is_initial_configure_sent()
+            || self.window_rule(window).is_some()
+            || !self.window_is_picture_in_picture(window)
+        {
+            return;
+        }
+        let root = toplevel.wl_surface();
+        let Some(window_id) = self.surface_id(root) else {
+            return;
+        };
+        self.set_window_pinned(window_id, None, true, false);
+        let has_saved_location = self.window_identity(window).is_some_and(|identity| {
+            !self.window_has_same_identity_sibling(window, &identity)
+                && self
+                    .fallback_output_geometry()
+                    .and_then(|fallback| self.restored_placement_for_identity(&identity, fallback))
+                    .is_some()
+        });
+        let fallback_output = if has_saved_location {
+            None
+        } else {
+            let geometry = self.window_geometry_target(window);
+            self.output_for_geometry(geometry)
+                .or_else(|| self.first_window_output())
+                .map(|output| (output.id, output.logical_geometry))
+        };
+        let object_id = root.id();
+        let Some(record) = self.ensure_window_record_for_surface(&object_id) else {
+            return;
+        };
+        record.pending_auxiliary_toplevel_placement = None;
+        if let Some((output_id, output_geometry)) = fallback_output {
+            record.restored_position = true;
+            record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
+                requested_location: output_geometry.loc,
+                output_id,
+                position: Some((1.0, 1.0)),
+                margin: super::window_rules::PIP_MARGIN,
+            });
+        }
+    }
+
+    /// Pins a Picture-in-Picture window whose title arrives after the initial
+    /// commit but before its first buffer (for example Chromium's PiP window).
+    pub(super) fn adopt_picture_in_picture_before_first_buffer(&mut self, window: &Window) {
+        if self.window_on_phone(window)
+            || self.window_has_transient_parent(window)
+            || self.window_is_pinned(window)
+            || self.window_rule(window).is_some()
+            || !self.window_is_picture_in_picture(window)
+            // Let `open_picture_in_picture` handle windows whose PiP metadata
+            // already arrived before the initial commit so saved positions restore.
+            || !window
+                .toplevel()
+                .is_some_and(|toplevel| toplevel.is_initial_configure_sent())
+        {
+            return;
+        }
+        let Some(root) = self.window_root_surface(window) else {
+            return;
+        };
+        let object_id = root.id();
+        if self
+            .window_record_for_surface(&object_id)
+            .is_some_and(|record| record.shown)
+        {
+            return;
+        }
+        let Some(window_id) = self.surface_id(&root) else {
+            return;
+        };
+        self.set_window_pinned(window_id, Some(window), true, false);
+        let geometry = self.window_geometry_target(window);
+        let Some(output) = self
+            .output_for_geometry(geometry)
+            .or_else(|| self.first_window_output())
+        else {
+            return;
+        };
+        let (output_id, output_geometry) = (output.id, output.logical_geometry);
+        if let Some(record) = self.ensure_window_record_for_surface(&object_id) {
+            record.pending_auxiliary_toplevel_placement = None;
+            if record.pending_client_sized_placement.is_none() {
+                record.restored_position = true;
+                record.pending_client_sized_placement = Some(PendingClientSizedPlacement {
+                    requested_location: output_geometry.loc,
+                    output_id,
+                    position: Some((1.0, 1.0)),
+                    margin: super::window_rules::PIP_MARGIN,
+                });
+            }
+        }
+    }
+
     pub(super) fn restore_xdg_window_placement(
         &mut self,
         window: &Window,
@@ -724,6 +837,13 @@ impl WaylandFrontend {
             maximized: toplevel_has_state(toplevel, xdg_toplevel::State::Maximized),
             fullscreen: toplevel_has_state(toplevel, xdg_toplevel::State::Fullscreen),
         };
+        // Picture-in-Picture players restore only their last position and
+        // always keep the new video's aspect-ratio size.
+        let saved_state = if self.window_is_picture_in_picture(window) {
+            WindowPlacementState::default()
+        } else {
+            restored.state
+        };
         let policy = initial_xdg_placement_policy(
             has_parent,
             self.window_has_same_identity_sibling(window, &identity),
@@ -731,7 +851,7 @@ impl WaylandFrontend {
             self.window_record_for_surface(&object_id)
                 .is_some_and(|record| record.client_geometry_state_requested),
             client_state,
-            restored.state,
+            saved_state,
         );
         if policy == InitialXdgPlacementPolicy::SkipSaved {
             return None;
@@ -760,6 +880,7 @@ impl WaylandFrontend {
                 requested_location: restored.geometry.loc,
                 output_id,
                 position: None,
+                margin: 0,
             });
             record.restored_position = true;
             info!(
@@ -830,6 +951,7 @@ impl WaylandFrontend {
             requested_location: geometry.loc,
             output_id,
             position: None,
+            margin: 0,
         });
         true
     }
@@ -861,10 +983,17 @@ impl WaylandFrontend {
         let target = pending.position.map_or(target, |position| {
             let area =
                 self.maximize_work_area(output.map(|output| &output.output), output_geometry);
-            super::window_rules::aligned(committed.size, area, position)
+            let area = super::window_rules::inset_area(area, pending.margin);
+            clamp_window_geometry(
+                super::window_rules::aligned(committed.size, area, position),
+                output_geometry,
+            )
         });
         self.space.relocate_element(window, target.loc);
         self.update_window_output_membership(window);
+        if self.window_is_pinned(window) {
+            self.raise_window(window, false);
+        }
         self.window_record_for_surface_mut(&object_id)?
             .pending_client_sized_placement = None;
         info!(

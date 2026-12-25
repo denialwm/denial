@@ -74,6 +74,19 @@ class RenderShadeBackdropScene extends RenderProxyBox {
   final _regions = <_RenderShadeBackdropRegion>{};
   final _clip = LayerHandle<ClipPathLayer>();
   final _filter = LayerHandle<BackdropFilterLayer>();
+  bool? _lastShown;
+  double? _lastBlur;
+  double? _lastDim;
+
+  void _onAnimationTick() {
+    final shown = _progress.value > 0;
+    final blur = shown ? ColorOsShadeMotion.blurFraction(_progress.value) : 0.0;
+    final dim = shown ? ColorOsShadeMotion.blurFraction(_dim.value) : 0.0;
+    if (shown == _lastShown && blur == _lastBlur && dim == _lastDim) {
+      return;
+    }
+    markNeedsPaint();
+  }
 
   void update(
     Animation<double> progress,
@@ -89,19 +102,22 @@ class RenderShadeBackdropScene extends RenderProxyBox {
       return;
     }
     if (attached && (progressChanged || dimChanged)) {
-      _progress.removeListener(markNeedsPaint);
+      _progress.removeListener(_onAnimationTick);
       if (!identical(_dim, _progress)) {
-        _dim.removeListener(markNeedsPaint);
+        _dim.removeListener(_onAnimationTick);
       }
     }
     _progress = progress;
     _dim = dim;
     _theme = theme;
     _cached = cached;
+    _lastShown = null;
+    _lastBlur = null;
+    _lastDim = null;
     if (attached && (progressChanged || dimChanged)) {
-      _progress.addListener(markNeedsPaint);
+      _progress.addListener(_onAnimationTick);
       if (!identical(_dim, _progress)) {
-        _dim.addListener(markNeedsPaint);
+        _dim.addListener(_onAnimationTick);
       }
     }
     markNeedsPaint();
@@ -121,34 +137,41 @@ class RenderShadeBackdropScene extends RenderProxyBox {
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
-    _progress.addListener(markNeedsPaint);
-    if (_dim != _progress) _dim.addListener(markNeedsPaint);
+    _progress.addListener(_onAnimationTick);
+    if (!identical(_dim, _progress)) _dim.addListener(_onAnimationTick);
   }
 
   @override
   void detach() {
-    _progress.removeListener(markNeedsPaint);
-    if (_dim != _progress) _dim.removeListener(markNeedsPaint);
+    _progress.removeListener(_onAnimationTick);
+    if (!identical(_dim, _progress)) _dim.removeListener(_onAnimationTick);
     super.detach();
   }
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (_progress.value <= 0) return;
+    final shown = _progress.value > 0;
+    _lastShown = shown;
+    if (!shown) {
+      _lastBlur = 0.0;
+      _lastDim = 0.0;
+      return;
+    }
+    final blurFraction = ColorOsShadeMotion.blurFraction(_progress.value);
+    final dimFraction = ColorOsShadeMotion.blurFraction(_dim.value);
+    _lastBlur = blurFraction;
+    _lastDim = dimFraction;
     if (_cached) {
       super.paint(context, offset);
       return;
     }
-    final blurFraction = ColorOsShadeMotion.blurFraction(_progress.value);
     // Dim the scene before taking its shared backdrop sample. The panel and
     // cards stay bright, and the shade follows interactive motion directly.
     context.canvas.drawRect(
       offset & size,
       Paint()
         ..color = ShadeBackdropScene.dim.withValues(
-          alpha:
-              ShadeBackdropScene.dim.a *
-              ColorOsShadeMotion.blurFraction(_dim.value),
+          alpha: ShadeBackdropScene.dim.a * dimFraction,
         ),
     );
     if (_theme.transparencyMode == ShellTransparencyMode.blur &&

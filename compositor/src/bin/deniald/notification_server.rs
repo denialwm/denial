@@ -1082,3 +1082,5 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 #[path = "notification_server/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::test_notification;

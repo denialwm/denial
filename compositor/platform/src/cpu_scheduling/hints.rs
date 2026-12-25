@@ -19,11 +19,10 @@
 //!   game is in front. Each demotion remembers the processes it moved, so
 //!   a job that left the tree, such as a build a terminal detached, comes
 //!   back with its application, or when that application exits.
-//! - For the same interaction hold, a GPU that its platform lets Denial raise
-//!   runs at its highest frequency, unless something caps it lower. See
-//!   `gpu_floor`. The shell also reports
-//!   its own animations, such as an arriving banner, which no input drives;
-//!   those raise only the GPU, for the animation and a short hold after it.
+//! - For the same interaction hold, and while the shell itself moves (a finger
+//!   dragging it, or an animation such as an arriving banner plus a short hold
+//!   after), a GPU that its platform lets Denial raise runs at no less than
+//!   half its highest frequency, unless something caps it. See `gpu_floor`.
 //!
 //! Configuration is read once:
 //! - DENIAL_CPU_HINTS=0 disables the CPU hints, DENIAL_GPU_HINTS=0 the GPU
@@ -34,6 +33,7 @@
 //! - _PIN=0 keeps the caps but never changes affinity.
 //! - _THREADS adds comma-separated frame thread names.
 use super::GameReport;
+use super::ShellMotion;
 use super::capacity::SchedAttr;
 use super::game::{Game, Source};
 use super::gpu_floor::GpuFloor;
@@ -44,7 +44,8 @@ use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -56,15 +57,19 @@ const HOMOGENEOUS_BOOST: u32 = 512;
 const MAX_TREE_PROCESSES: usize = 512;
 /// How long a process's frame threads are reused without rescanning
 /// `/proc/PID/task`. Focus that briefly visits the shell, such as an overview
-/// toggle, reapplies floors to the same few threads; reading the name of every
-/// thread of a browser each time costs more than the hint itself.
-const FRAME_THREAD_REFRESH: Duration = Duration::from_secs(1);
+/// toggle or workspace switch, reapplies floors to the same few threads;
+/// reading the name of every thread of a browser each time costs more than the
+/// hint itself. The cache is keyed by PID + start time and rescans immediately
+/// if a cached thread exits (`ESRCH`).
+const FRAME_THREAD_REFRESH: Duration = Duration::from_secs(5);
 const UTIL_MAX: u32 = 1024;
-/// How long the GPU floor outlasts a shell animation, so back-to-back
-/// animations and the frame that completes one keep the clock.
+/// How long the GPU's shell floor outlasts the shell's motion, so
+/// back-to-back animations, the frame that completes one, and the start of the
+/// animation after a drag keep the clock.
 const ANIMATION_HOLD: Duration = Duration::from_millis(100);
 /// A shell animation that runs this long without input is a looping
-/// indicator rather than a transition, and no longer holds the GPU floor.
+/// indicator rather than a transition, and no longer holds the GPU floor. A
+/// drag has no such limit: it holds the floor for as long as input arrives.
 const ANIMATION_LIMIT: Duration = Duration::from_secs(3);
 
 static SENDER: OnceLock<Sender<Event>> = OnceLock::new();
@@ -76,7 +81,7 @@ static LAST_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 static INTERACTING: AtomicBool = AtomicBool::new(false);
 /// Set once a GPU floor exists, so animation reports cost nothing elsewhere.
 static GPU_FLOOR: AtomicBool = AtomicBool::new(false);
-static ANIMATING: AtomicBool = AtomicBool::new(false);
+static SHELL_MOTION: AtomicU8 = AtomicU8::new(ShellMotion::Still as u8);
 /// Whether the CPU hints run, and the floor the focused application's frame
 /// threads have while the user interacts, for clients that pass it on to the
 /// threads that make their content (`focused_floor`). Between interactions it
@@ -100,7 +105,7 @@ static REMOTE_PENDING: AtomicBool = AtomicBool::new(false);
 enum Event {
     Focus(Option<libc::pid_t>),
     Interaction,
-    Animation(bool),
+    ShellMotion(ShellMotion),
     GameStart {
         key: u64,
         pid: Option<libc::pid_t>,
@@ -249,17 +254,17 @@ pub(super) fn note_interaction() {
     }
 }
 
-/// Called when the shell starts or stops animating. Only a GPU floor uses it;
-/// CPU placement follows input alone.
-pub(super) fn note_animation(active: bool) {
+/// Called when the shell's own motion changes. Only a GPU floor uses it; CPU
+/// placement follows input alone.
+pub(super) fn note_shell_motion(motion: ShellMotion) {
     if !GPU_FLOOR.load(Ordering::Relaxed) {
         return;
     }
     let Some(sender) = SENDER.get() else {
         return;
     };
-    if ANIMATING.swap(active, Ordering::Relaxed) != active {
-        let _ = sender.send(Event::Animation(active));
+    if SHELL_MOTION.swap(motion as u8, Ordering::Relaxed) != motion as u8 {
+        let _ = sender.send(Event::ShellMotion(motion));
     }
 }
 
@@ -534,7 +539,9 @@ struct Worker {
     gpu: Option<GpuFloor>,
     /// When the current shell animation started, while one runs.
     animation: Option<Instant>,
-    /// Until when the GPU floor outlasts the last shell animation.
+    /// Whether a finger drags the shell.
+    dragging: bool,
+    /// Until when the GPU's shell floor outlasts the shell's last motion.
     animation_hold: Option<Instant>,
     uid: u32,
     own_pid: libc::pid_t,
@@ -555,6 +562,7 @@ impl Worker {
             boosting: false,
             gpu: None,
             animation: None,
+            dragging: false,
             animation_hold: None,
             // SAFETY: getuid has no arguments and cannot fail.
             uid: unsafe { libc::getuid() },
@@ -602,8 +610,8 @@ impl Worker {
                 self.interaction_started();
                 false
             }
-            Event::Animation(active) => {
-                self.animation(active);
+            Event::ShellMotion(motion) => {
+                self.shell_motion(motion);
                 false
             }
             Event::GameStart { key, pid } => {
@@ -812,28 +820,29 @@ impl Worker {
         }
     }
 
-    fn animation(&mut self, active: bool) {
-        if active {
-            self.animation.get_or_insert_with(Instant::now);
-            self.animation_hold = None;
-        } else if self.animation.take().is_some() {
-            self.animation_hold = Some(Instant::now() + ANIMATION_HOLD);
-        }
+    fn shell_motion(&mut self, motion: ShellMotion) {
+        let moved = self.animation.is_some() || self.dragging;
+        self.dragging = motion == ShellMotion::Dragged;
+        self.animation = (motion == ShellMotion::Animated).then(Instant::now);
+        self.animation_hold =
+            (moved && motion == ShellMotion::Still).then(|| Instant::now() + ANIMATION_HOLD);
     }
 
-    /// Holds the GPU floor during input and its hold, and during a shell
-    /// animation, bounded by [`ANIMATION_LIMIT`], plus [`ANIMATION_HOLD`].
+    /// Holds the GPU floor while the shell moves (a drag for as long as input
+    /// arrives, an animation up to [`ANIMATION_LIMIT`], and [`ANIMATION_HOLD`]
+    /// after either) or during other unpaced input and its hold.
     fn update_gpu(&mut self) {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
         let now = Instant::now();
         self.animation_hold = self.animation_hold.filter(|until| *until > now);
-        let animating = self
+        let shell = self
             .animation
             .is_some_and(|start| now < start + ANIMATION_LIMIT)
+            || (self.dragging && self.boosting)
             || self.animation_hold.is_some();
-        if (self.boosting && !PACED.load(Ordering::Relaxed)) || animating {
+        if shell || (self.boosting && !PACED.load(Ordering::Relaxed)) {
             gpu.raise();
         } else {
             gpu.lower();
@@ -918,6 +927,45 @@ impl Worker {
         }
     }
 
+    fn scan_frame_tids(&self, process: Process) -> Vec<libc::pid_t> {
+        let mut procs = ProcessTree::new();
+        let mut tids = Vec::new();
+        for pid in self.subtree(&mut procs, process.pid) {
+            if self.game.as_ref().is_some_and(|game| game.owns(pid)) {
+                continue;
+            }
+            let tasks = threads(pid);
+            tids.extend(select_frame_tids(
+                pid,
+                pid == process.pid,
+                &tasks,
+                &self.config.extra_names,
+            ));
+        }
+        tids
+    }
+
+    fn apply_tids_floor(&mut self, tids: &[libc::pid_t], floor: u32) -> bool {
+        let mut exited = false;
+        for &tid in tids {
+            // Leave realtime, deadline, batch and idle threads to the policy
+            // their owner chose.
+            let Some(current) = get_attr(tid) else {
+                exited = true;
+                continue;
+            };
+            if current.sched_policy as libc::c_int != libc::SCHED_OTHER {
+                continue;
+            }
+            let result = set_clamp_with_attr(tid, &current, Some(floor), None, true);
+            exited |= result
+                .as_ref()
+                .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH));
+            self.report(result, tid, "application frame thread");
+        }
+        exited
+    }
+
     fn apply_frame_floor(&mut self, process: Process, floor: u32) {
         // A game's threads have the floors its frames demand.
         if self
@@ -934,43 +982,21 @@ impl Worker {
             self.frame_threads.remove(&process);
             return;
         }
-        let (scanned, tids) = self.frame_threads.remove(&process).unwrap_or_else(|| {
-            let children = process_children();
-            let mut tids = Vec::new();
-            for pid in self.subtree(&children, process.pid) {
-                if self.game.as_ref().is_some_and(|game| game.owns(pid)) {
-                    continue;
-                }
-                let tasks = threads(pid);
-                tids.extend(select_frame_tids(
-                    pid,
-                    pid == process.pid,
-                    &tasks,
-                    &self.config.extra_names,
-                ));
-            }
-            (now, tids)
-        });
-        let mut exited = false;
-        for &tid in &tids {
-            // Leave realtime, deadline, batch and idle threads to the policy
-            // their owner chose.
-            let Some(current) = get_attr(tid) else {
-                exited = true;
-                continue;
-            };
-            if current.sched_policy as libc::c_int != libc::SCHED_OTHER {
-                continue;
-            }
-            let result = set_clamp_with_attr(tid, &current, Some(floor), None, true);
-            exited |= result
-                .as_ref()
-                .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH));
-            self.report(result, tid, "application frame thread");
-        }
-        // A thread that exited invalidates the list; rescan next time.
+        let (from_cache, scanned, tids) = match self.frame_threads.remove(&process) {
+            Some((scanned, tids)) => (true, scanned, tids),
+            None => (false, now, self.scan_frame_tids(process)),
+        };
+        let exited = self.apply_tids_floor(&tids, floor);
         if !exited {
             self.frame_threads.insert(process, (scanned, tids));
+        } else if from_cache && process.alive() {
+            // A cached thread exited (ESRCH): rescan once immediately so newly
+            // spawned replacement frame threads receive the floor right away.
+            let fresh_tids = self.scan_frame_tids(process);
+            let fresh_exited = self.apply_tids_floor(&fresh_tids, floor);
+            if !fresh_exited {
+                self.frame_threads.insert(process, (now, fresh_tids));
+            }
         }
         tracing::debug!(pid = process.pid, floor, "applied frame-thread CPU floor");
     }
@@ -981,19 +1007,19 @@ impl Worker {
         if maximum >= UTIL_MAX && pin.is_none() {
             return;
         }
-        let children = process_children();
+        let mut procs = ProcessTree::new();
         // The focused application keeps its domain even when it descends
         // from the one leaving focus, as a game its launcher started does.
         let focused = self
             .focused
-            .map(|focused| self.subtree(&children, focused.pid))
+            .map(|focused| self.subtree(&mut procs, focused.pid))
             .unwrap_or_default()
             .into_iter()
             .collect::<HashSet<_>>();
         let mut members = Vec::new();
         let mut capped = 0usize;
         let mut pinned = 0usize;
-        for pid in self.subtree(&children, process.pid) {
+        for pid in self.subtree(&mut procs, process.pid) {
             if focused.contains(&pid) {
                 continue;
             }
@@ -1049,21 +1075,22 @@ impl Worker {
         if self.demoted.is_empty() {
             return;
         }
-        let children = process_children();
+        let mut procs = ProcessTree::new();
         // Only processes a demotion moved, or that they started since, which
         // inherited its affinity; the rest of the tree has nothing to undo.
-        let moved = self
+        let demoted_seeds = self
             .demoted
             .iter()
             .flat_map(|(root, members)| {
                 std::iter::once(root.pid).chain(members.iter().map(|member| member.pid))
             })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flat_map(|pid| self.subtree(&children, pid))
-            .collect::<HashSet<_>>();
+            .collect::<Vec<_>>();
+        let mut moved = HashSet::new();
+        for pid in demoted_seeds {
+            moved.extend(self.subtree(&mut procs, pid));
+        }
         let mut pids = self
-            .subtree(&children, process.pid)
+            .subtree(&mut procs, process.pid)
             .into_iter()
             .filter(|pid| moved.contains(pid))
             .collect::<HashSet<_>>();
@@ -1076,7 +1103,7 @@ impl Worker {
         for root in roots {
             let members = self.demoted.remove(&root).unwrap_or_default();
             for member in members.into_iter().filter(Process::alive) {
-                pids.extend(self.subtree(&children, member.pid));
+                pids.extend(self.subtree(&mut procs, member.pid));
             }
         }
         // What the focused application took over from another one's
@@ -1104,12 +1131,12 @@ impl Worker {
         if exited.is_empty() {
             return;
         }
-        let children = process_children();
+        let mut procs = ProcessTree::new();
         let mut pids = HashSet::new();
         for root in exited {
             let members = self.demoted.remove(&root).unwrap_or_default();
             for member in members.into_iter().filter(Process::alive) {
-                pids.extend(self.subtree(&children, member.pid));
+                pids.extend(self.subtree(&mut procs, member.pid));
             }
         }
         if !pids.is_empty() {
@@ -1141,26 +1168,15 @@ impl Worker {
     }
 
     /// Returns the process and its same-user descendants, such as browser
-    /// content processes or a terminal's jobs. The walk is bounded so a fork
-    /// storm cannot stall the worker.
-    fn subtree(
-        &self,
-        children: &HashMap<libc::pid_t, Vec<libc::pid_t>>,
-        root: libc::pid_t,
-    ) -> Vec<libc::pid_t> {
-        let mut tree = Vec::new();
-        let mut queue = VecDeque::from([root]);
-        while let Some(pid) = queue.pop_front() {
-            if tree.len() >= MAX_TREE_PROCESSES {
-                break;
-            }
-            if pid == self.own_pid || !self.owned(pid) {
-                continue;
-            }
-            tree.push(pid);
-            queue.extend(children.get(&pid).into_iter().flatten());
-        }
-        tree
+    /// content processes or a terminal's jobs. The walk is bounded and cycle-safe
+    /// so a fork storm or PID reuse race cannot stall the worker.
+    fn subtree(&self, procs: &mut ProcessTree<'_>, root: libc::pid_t) -> Vec<libc::pid_t> {
+        walk_subtree(
+            root,
+            MAX_TREE_PROCESSES,
+            |pid| pid != self.own_pid && self.owned(pid),
+            |pid| procs.children_of(pid),
+        )
     }
 
     fn report(&mut self, result: io::Result<()>, tid: libc::pid_t, role: &'static str) {
@@ -1181,10 +1197,182 @@ impl Worker {
     }
 }
 
-/// Every process's children, from one read of `/proc`.
-fn process_children() -> HashMap<libc::pid_t, Vec<libc::pid_t>> {
+/// Lazily discovers direct child processes via `/proc/<pid>/task/*/children`,
+/// falling back to a single full `/proc` scan only when procfs lacks
+/// `CONFIG_PROC_CHILDREN` (`ENOENT` on an existing task) or denies access
+/// (`EACCES`).
+struct ProcessTree<'a> {
+    proc_root: &'a Path,
+    cache: HashMap<libc::pid_t, Vec<libc::pid_t>>,
+    fallback: Option<HashMap<libc::pid_t, Vec<libc::pid_t>>>,
+}
+
+impl ProcessTree<'static> {
+    fn new() -> Self {
+        Self::with_proc_root(Path::new("/proc"))
+    }
+}
+
+impl<'a> ProcessTree<'a> {
+    fn with_proc_root(proc_root: &'a Path) -> Self {
+        Self {
+            proc_root,
+            cache: HashMap::new(),
+            fallback: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn used_fallback(&self) -> bool {
+        self.fallback.is_some()
+    }
+
+    fn children_of(&mut self, pid: libc::pid_t) -> Vec<libc::pid_t> {
+        if let Some(fallback) = self.fallback.as_ref() {
+            return fallback.get(&pid).cloned().unwrap_or_default();
+        }
+        if let Some(cached) = self.cache.get(&pid) {
+            return cached.clone();
+        }
+        match read_direct_children_from(self.proc_root, pid) {
+            Ok(children) => {
+                self.cache.insert(pid, children.clone());
+                children
+            }
+            Err(ChildrenLookupError::FallbackRequired) => {
+                let full = scan_all_process_children_from(self.proc_root);
+                let result = full.get(&pid).cloned().unwrap_or_default();
+                self.fallback = Some(full);
+                result
+            }
+        }
+    }
+}
+
+fn walk_subtree(
+    root: libc::pid_t,
+    max_processes: usize,
+    mut include: impl FnMut(libc::pid_t) -> bool,
+    mut children_of: impl FnMut(libc::pid_t) -> Vec<libc::pid_t>,
+) -> Vec<libc::pid_t> {
+    let mut tree = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    if root > 0 && visited.insert(root) {
+        queue.push_back(root);
+    }
+    while let Some(pid) = queue.pop_front() {
+        if tree.len() >= max_processes {
+            break;
+        }
+        if !include(pid) {
+            continue;
+        }
+        tree.push(pid);
+        if tree.len() >= max_processes {
+            break;
+        }
+        for child in children_of(pid) {
+            if child > 0 && visited.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+    tree
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChildrenReadDisposition {
+    SkipExited,
+    Fallback,
+}
+
+fn classify_children_read_error(
+    error: &io::Error,
+    task_dir_exists: impl FnOnce() -> bool,
+) -> ChildrenReadDisposition {
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return ChildrenReadDisposition::SkipExited;
+    }
+    if error.kind() == io::ErrorKind::NotFound && !task_dir_exists() {
+        return ChildrenReadDisposition::SkipExited;
+    }
+    ChildrenReadDisposition::Fallback
+}
+
+fn parse_children(contents: &str) -> Vec<libc::pid_t> {
+    contents
+        .split_whitespace()
+        .filter_map(|token| token.parse::<libc::pid_t>().ok())
+        .filter(|&pid| pid > 0)
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChildrenLookupError {
+    FallbackRequired,
+}
+
+/// Reads direct child PIDs across every thread's `/proc/<pid>/task/<tid>/children`.
+/// Exited processes or threads (`ESRCH`, or `ENOENT` after the task directory
+/// vanishes) are skipped without triggering a full `/proc` scan.
+fn read_direct_children_from(
+    proc_root: &Path,
+    pid: libc::pid_t,
+) -> Result<Vec<libc::pid_t>, ChildrenLookupError> {
+    let task_dir = proc_root.join(pid.to_string()).join("task");
+    let tasks = match fs::read_dir(&task_dir) {
+        Ok(tasks) => tasks,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(_) => return Err(ChildrenLookupError::FallbackRequired),
+    };
+
+    let mut children = Vec::new();
+    for entry in tasks {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(ChildrenLookupError::FallbackRequired),
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+            .is_none()
+        {
+            continue;
+        }
+        let task_path = entry.path();
+        match fs::read_to_string(task_path.join("children")) {
+            Ok(contents) => children.extend(parse_children(&contents)),
+            Err(error) => match classify_children_read_error(&error, || {
+                fs::metadata(&task_path).is_ok()
+            }) {
+                ChildrenReadDisposition::SkipExited => continue,
+                ChildrenReadDisposition::Fallback => {
+                    return Err(ChildrenLookupError::FallbackRequired);
+                }
+            },
+        }
+    }
+    Ok(children)
+}
+
+/// Fallback full `/proc` scan used only when `/proc/<pid>/task/<tid>/children`
+/// is unavailable (kernels without `CONFIG_PROC_CHILDREN`) or restricted.
+fn scan_all_process_children_from(proc_root: &Path) -> HashMap<libc::pid_t, Vec<libc::pid_t>> {
     let mut children: HashMap<libc::pid_t, Vec<libc::pid_t>> = HashMap::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
+    let Ok(entries) = fs::read_dir(proc_root) else {
         return children;
     };
     for entry in entries.flatten() {
@@ -1192,6 +1380,7 @@ fn process_children() -> HashMap<libc::pid_t, Vec<libc::pid_t>> {
             .file_name()
             .to_str()
             .and_then(|name| name.parse::<libc::pid_t>().ok())
+            .filter(|&pid| pid > 0)
         else {
             continue;
         };
@@ -1400,11 +1589,11 @@ mod tests {
     #[test]
     fn a_looping_animation_past_its_limit_schedules_no_wakeup() {
         let mut worker = Worker::new(Config::from_lookup(|_| None));
-        worker.animation(true);
+        worker.shell_motion(ShellMotion::Animated);
         assert!(worker.next_deadline().is_some());
         worker.animation = Some(Instant::now() - ANIMATION_LIMIT);
         assert_eq!(worker.next_deadline(), None);
-        worker.animation(false);
+        worker.shell_motion(ShellMotion::Still);
         assert!(
             worker
                 .next_deadline()
@@ -1656,7 +1845,7 @@ mod tests {
             let pid = shell.id() as libc::pid_t;
             let deadline = Instant::now() + Duration::from_secs(5);
             let job = loop {
-                if let Some(&job) = process_children().get(&pid).and_then(|jobs| jobs.first()) {
+                if let Some(job) = ProcessTree::new().children_of(pid).into_iter().next() {
                     break job;
                 }
                 assert!(Instant::now() < deadline, "the job never started");
@@ -1878,5 +2067,227 @@ mod tests {
             (365, UTIL_MAX)
         );
         assert!(!worker.warned);
+    }
+
+    struct TempProcDir {
+        root: std::path::PathBuf,
+        restore_modes: Vec<std::path::PathBuf>,
+    }
+
+    impl TempProcDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "denial-hints-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create temp proc root");
+            Self {
+                root,
+                restore_modes: Vec::new(),
+            }
+        }
+
+        fn add_task_children(&self, pid: libc::pid_t, tid: libc::pid_t, children: &str) {
+            let task_dir = self.root.join(pid.to_string()).join("task").join(tid.to_string());
+            fs::create_dir_all(&task_dir).expect("create task dir");
+            fs::write(task_dir.join("children"), children).expect("write children file");
+        }
+
+        fn add_task_without_children(&self, pid: libc::pid_t, tid: libc::pid_t) {
+            let task_dir = self.root.join(pid.to_string()).join("task").join(tid.to_string());
+            fs::create_dir_all(&task_dir).expect("create task dir");
+        }
+
+        fn add_stat(&self, pid: libc::pid_t, ppid: libc::pid_t) {
+            let pid_dir = self.root.join(pid.to_string());
+            fs::create_dir_all(&pid_dir).expect("create pid dir");
+            let stat = format!(
+                "{pid} (proc) S {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0"
+            );
+            fs::write(pid_dir.join("stat"), stat).expect("write stat file");
+        }
+    }
+
+    impl Drop for TempProcDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for path in &self.restore_modes {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn parses_space_separated_children_files() {
+        assert!(parse_children("").is_empty());
+        assert!(parse_children("   \n\t ").is_empty());
+        assert_eq!(parse_children("123 456 "), vec![123, 456]);
+        assert_eq!(parse_children("10  20\n30\t40"), vec![10, 20, 30, 40]);
+        assert_eq!(parse_children("0 -5 nope 42 99"), vec![42, 99]);
+    }
+
+    #[test]
+    fn classifies_children_read_errors_without_fallback_on_exited_tasks() {
+        let esrch = io::Error::from_raw_os_error(libc::ESRCH);
+        assert_eq!(
+            classify_children_read_error(&esrch, || panic!("ESRCH must not stat task dir")),
+            ChildrenReadDisposition::SkipExited
+        );
+
+        let enoent = io::Error::from_raw_os_error(libc::ENOENT);
+        assert_eq!(
+            classify_children_read_error(&enoent, || false),
+            ChildrenReadDisposition::SkipExited
+        );
+        assert_eq!(
+            classify_children_read_error(&enoent, || true),
+            ChildrenReadDisposition::Fallback
+        );
+
+        for code in [libc::EACCES, libc::EPERM] {
+            let err = io::Error::from_raw_os_error(code);
+            assert_eq!(
+                classify_children_read_error(&err, || true),
+                ChildrenReadDisposition::Fallback
+            );
+        }
+    }
+
+    #[test]
+    fn walks_multilevel_children_across_threads_with_cycle_and_bound_protection() {
+        let procfs = TempProcDir::new("fast-walk");
+        // Root 100 has children split across two threads (including a duplicate).
+        procfs.add_task_children(100, 100, "200 201 ");
+        procfs.add_task_children(100, 101, "202 200 ");
+        // Multi-level descendants plus cycles back to root, self, and ancestor.
+        procfs.add_task_children(200, 200, "300 ");
+        procfs.add_task_children(201, 201, "100 201 ");
+        procfs.add_task_children(202, 202, "");
+        procfs.add_task_children(300, 300, "400 ");
+        procfs.add_task_children(400, 400, "200 ");
+        // Unrelated process with only /stat to verify no full scan occurred.
+        procfs.add_stat(999, 100);
+
+        let mut procs = ProcessTree::with_proc_root(&procfs.root);
+        let mut found = walk_subtree(100, MAX_TREE_PROCESSES, |_| true, |pid| {
+            procs.children_of(pid)
+        });
+        assert!(!procs.used_fallback());
+        found.sort_unstable();
+        assert_eq!(found, vec![100, 200, 201, 202, 300, 400]);
+
+        // Enforcing the process limit bounds traversal cleanly.
+        let capped = walk_subtree(100, 3, |_| true, |pid| procs.children_of(pid));
+        assert_eq!(capped.len(), 3);
+        assert_eq!(capped[0], 100);
+
+        // Excluding a branch skips it and all its descendants.
+        let mut filtered = walk_subtree(
+            100,
+            MAX_TREE_PROCESSES,
+            |pid| pid != 200,
+            |pid| procs.children_of(pid),
+        );
+        filtered.sort_unstable();
+        assert_eq!(filtered, vec![100, 201, 202]);
+
+        // An exited process (no task directory) returns empty without fallback.
+        assert!(procs.children_of(555).is_empty());
+        assert!(!procs.used_fallback());
+    }
+
+    #[test]
+    fn falls_back_to_full_proc_scan_when_children_file_is_missing_or_unreadable() {
+        // Missing `children` on an existing task directory (!CONFIG_PROC_CHILDREN).
+        let missing = TempProcDir::new("fallback-enoent");
+        missing.add_task_without_children(100, 100);
+        missing.add_stat(100, 1);
+        missing.add_stat(200, 100);
+        missing.add_stat(300, 200);
+        missing.add_stat(999, 1);
+
+        let mut procs = ProcessTree::with_proc_root(&missing.root);
+        let mut found = walk_subtree(100, MAX_TREE_PROCESSES, |_| true, |pid| {
+            procs.children_of(pid)
+        });
+        assert!(procs.used_fallback());
+        found.sort_unstable();
+        assert_eq!(found, vec![100, 200, 300]);
+
+        // Unreadable `children` file (EACCES) also falls back cleanly (skip if root).
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let mut denied = TempProcDir::new("fallback-eacces");
+            denied.add_task_children(100, 100, "200 ");
+            denied.add_stat(100, 1);
+            denied.add_stat(200, 100);
+            let children_file = denied.root.join("100/task/100/children");
+            fs::set_permissions(&children_file, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 children");
+            denied.restore_modes.push(children_file);
+
+            let mut procs = ProcessTree::with_proc_root(&denied.root);
+            let mut found = walk_subtree(100, MAX_TREE_PROCESSES, |_| true, |pid| {
+                procs.children_of(pid)
+            });
+            assert!(procs.used_fallback());
+            found.sort_unstable();
+            assert_eq!(found, vec![100, 200]);
+        }
+    }
+
+    #[test]
+    fn live_proc_children_walk_finds_spawned_child_without_fallback() {
+        let app = App::start();
+        let mut procs = ProcessTree::new();
+        let children = procs.children_of(app.root.pid);
+        assert!(children.contains(&app.job.pid));
+        let self_children = format!(
+            "/proc/{}/task/{}/children",
+            app.root.pid, app.root.pid
+        );
+        if Path::new(&self_children).exists() {
+            assert!(
+                !procs.used_fallback(),
+                "expected fast /proc/<pid>/task/*/children traversal without full /proc scan"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_thread_cache_refreshes_immediately_on_esrch_and_pid_change() {
+        let app = App::start();
+        let mut worker = Worker::new(Config::from_lookup(|key| match key {
+            "DENIAL_GPU_HINTS" => Some("0".to_owned()),
+            _ => None,
+        }));
+        // Seed the cache with a non-existent TID (triggers ESRCH in get_attr).
+        let stale_tid = libc::pid_t::MAX;
+        worker
+            .frame_threads
+            .insert(app.root, (Instant::now(), vec![stale_tid]));
+
+        worker.apply_frame_floor(app.root, 0);
+
+        // Cache was invalidated by ESRCH and immediately refreshed with live TIDs.
+        let (_, cached_tids) = worker
+            .frame_threads
+            .get(&app.root)
+            .expect("refreshed live frame threads must be cached");
+        assert!(!cached_tids.contains(&stale_tid));
+        assert!(cached_tids.contains(&app.root.pid));
+
+        // Switching to a different process immediately populates its own entry.
+        worker.apply_frame_floor(app.job, 0);
+        let (_, job_tids) = worker
+            .frame_threads
+            .get(&app.job)
+            .expect("new process must populate cache immediately");
+        assert!(job_tids.contains(&app.job.pid));
     }
 }

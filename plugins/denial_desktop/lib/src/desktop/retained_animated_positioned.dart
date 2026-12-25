@@ -246,11 +246,18 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
 
   Rect _visualRect;
 
+  bool get _hasEmptyVisualRect =>
+      !(_visualRect.width > 0 && _visualRect.height > 0);
+
   set visualRect(Rect value) {
     if (_visualRect == value) {
       return;
     }
+    final wasEmpty = _hasEmptyVisualRect;
     _visualRect = value;
+    if (wasEmpty != _hasEmptyVisualRect) {
+      markNeedsPaint();
+    }
     _transformChanged();
   }
 
@@ -297,6 +304,9 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
   }) => (oldLayer ?? TransformLayer())..transform = _visualTransform;
 
   Matrix4 get _visualTransform {
+    if (_hasEmptyVisualRect) {
+      return Matrix4.identity();
+    }
     final scaleX = _retainedSize.width > 0
         ? _visualRect.width / _retainedSize.width
         : 1.0;
@@ -318,7 +328,7 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
   @override
   bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
     final child = this.child;
-    if (child == null) {
+    if (child == null || _hasEmptyVisualRect) {
       return false;
     }
     return result.addWithPaintTransform(
@@ -331,7 +341,7 @@ class _RenderRetainedTransformBox extends RenderProxyBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (child == null) {
+    if (child == null || _hasEmptyVisualRect) {
       return;
     }
     // The composited TransformLayer applies _visualTransform.

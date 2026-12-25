@@ -772,6 +772,7 @@ impl FrameScheduler {
         presented_at: Instant,
         sequence: Option<u64>,
         track_period: bool,
+        wake_from_idle: bool,
     ) {
         self.outputs.observe_presentation(
             output,
@@ -779,6 +780,7 @@ impl FrameScheduler {
             presented_at,
             sequence,
             track_period,
+            wake_from_idle,
         );
         if let Some(onset) = self.onset.as_mut()
             && presented_at >= onset.requested
@@ -1180,6 +1182,7 @@ impl OutputTimelines {
         presented_at: Instant,
         sequence: Option<u64>,
         track_period: bool,
+        wake_from_idle: bool,
     ) {
         if let Some(timeline) = self
             .timelines
@@ -1191,6 +1194,7 @@ impl OutputTimelines {
                 presented_at,
                 sequence,
                 track_period,
+                wake_from_idle,
             );
         }
     }
@@ -1354,6 +1358,7 @@ struct OutputTimeline {
     /// instead of slewing over 20+ frames.
     snap_phase_on_next_presentation: bool,
     next_tick: Instant,
+    last_tick_deadline: Option<Instant>,
     next_sequence: u64,
     pending_phase_adjustment_nanos: i64,
     phase: AdaptiveTickPhase,
@@ -1368,6 +1373,7 @@ impl OutputTimeline {
             period_samples: 0,
             snap_phase_on_next_presentation: true,
             next_tick: now,
+            last_tick_deadline: None,
             next_sequence: 1,
             pending_phase_adjustment_nanos: 0,
             phase: AdaptiveTickPhase::new(source.interval),
@@ -1387,6 +1393,7 @@ impl OutputTimeline {
         presented_at: Instant,
         sequence: Option<u64>,
         track_period: bool,
+        wake_from_idle: bool,
     ) {
         if !track_period {
             self.last_presented = None;
@@ -1397,6 +1404,12 @@ impl OutputTimeline {
         else {
             return;
         };
+        if wake_from_idle {
+            // Across an idle pause a PSR/DRRS panel can shift its vblank phase
+            // or drop its refresh rate; re-anchor `last_presented` to this flip
+            // without letting the idle gap skew the learned physical period.
+            return;
+        }
         let Some(dt) = presented_at.checked_duration_since(previous_at) else {
             return;
         };
@@ -1452,8 +1465,31 @@ impl OutputTimeline {
         presented_at: Instant,
         sequence: Option<u64>,
         track_period: bool,
+        wake_from_idle: bool,
     ) {
-        self.update_effective_interval(presented_at, sequence, track_period);
+        self.update_effective_interval(presented_at, sequence, track_period, wake_from_idle);
+        if wake_from_idle {
+            self.phase.reset(self.effective_interval);
+            // When no subsequent tick has been emitted yet, re-anchor directly
+            // onto the wake flip's physical edge so frame 2 targets the very
+            // next hardware vblank with zero phase error and no skipped refresh,
+            // while preserving strict deadline and target monotonicity.
+            if self.next_tick == presentation_target
+                && self
+                    .last_tick_deadline
+                    .is_none_or(|deadline| presented_at > deadline)
+                && presented_at + self.effective_interval > self.next_tick
+            {
+                self.next_tick = presented_at;
+                self.pending_phase_adjustment_nanos = 0;
+                self.snap_phase_on_next_presentation = false;
+                return;
+            }
+            // If a newer tick was already emitted (or the wake timestamp could
+            // not safely move `next_tick` directly), arm the fast bounded snap
+            // even if the loop never ran `skip_elapsed_edges`.
+            self.snap_phase_on_next_presentation = true;
+        }
         let phase_error = nearest_phase_error(
             signed_instant_delta(presented_at, presentation_target),
             self.effective_interval,
@@ -1514,6 +1550,7 @@ impl OutputTimeline {
         let missed_periods = now.saturating_duration_since(wakeup).as_nanos() / interval_nanos;
         let edge = advance_deadline(self.next_tick, interval, missed_periods);
         let render_deadline = edge + delay;
+        self.last_tick_deadline = Some(render_deadline);
         let sequence = self.next_sequence.wrapping_add(missed_periods as u64);
         let nominal_next_tick = edge + interval;
         self.next_tick = shift_instant(
@@ -1970,7 +2007,7 @@ mod tests {
                 .unwrap();
             let tick = slow.take_tick(slow.next_tick).expect("slow tick");
             phys_edge += slow_physical;
-            slow.observe_presentation(tick.presentation_target, phys_edge, None, true);
+            slow.observe_presentation(tick.presentation_target, phys_edge, None, true, false);
         }
         let slow_before = scheduler
             .outputs
@@ -2168,7 +2205,7 @@ mod tests {
             let tick = timeline.take_tick(timeline.next_tick).expect("tick");
             assert_eq!(tick.nominal_interval, nominal);
             phys_edge += physical;
-            timeline.observe_presentation(tick.presentation_target, phys_edge, None, true);
+            timeline.observe_presentation(tick.presentation_target, phys_edge, None, true, false);
         }
 
         // After 2 seconds of active frames, effective_interval has locked
@@ -2220,13 +2257,14 @@ mod tests {
             t1.presentation_target - offset,
             None,
             true,
+            false,
         );
 
         let t2 = timeline.take_tick(timeline.next_tick).expect("tick 2");
         assert!(t2.presentation_target > t1.presentation_target);
         assert!(t2.interval >= interval * 2 / 3);
         let phys2 = t1.presentation_target - offset + interval;
-        timeline.observe_presentation(t2.presentation_target, phys2, None, true);
+        timeline.observe_presentation(t2.presentation_target, phys2, None, true, false);
 
         let t3 = timeline.take_tick(timeline.next_tick).expect("tick 3");
         assert!(t3.presentation_target > t2.presentation_target);
@@ -2474,7 +2512,13 @@ mod tests {
             assert_eq!(tick.nominal_interval, nominal);
             phys_edge += physical * 2;
             seq += 2;
-            timeline.observe_presentation(tick.presentation_target, phys_edge, Some(seq), true);
+            timeline.observe_presentation(
+                tick.presentation_target,
+                phys_edge,
+                Some(seq),
+                true,
+                false,
+            );
         }
 
         // Fast initial convergence brings effective_interval within 5 us of physical.
@@ -2494,7 +2538,13 @@ mod tests {
         let before_vrr = timeline.effective_interval;
         phys_edge += Duration::from_millis(12);
         seq += 1;
-        timeline.observe_presentation(tick.presentation_target, phys_edge, Some(seq), false);
+        timeline.observe_presentation(
+            tick.presentation_target,
+            phys_edge,
+            Some(seq),
+            false,
+            false,
+        );
         assert_eq!(timeline.effective_interval, before_vrr);
     }
 
@@ -2560,5 +2610,161 @@ mod tests {
             .expect("recovered tick");
         assert!(tick_recovered.render_deadline > prev_deadline);
         assert_eq!(tick_recovered.interval, period);
+    }
+
+    #[test]
+    fn wake_from_idle_reanchors_phase_immediately_without_skewing_effective_interval() {
+        let now = Instant::now();
+        // 60.033 Hz laptop eDP panel with PSR/DRRS.
+        let period = Duration::from_micros(16_658);
+        let mut timeline = OutputTimeline::new(
+            TimelineSource {
+                output: OutputId(1),
+                interval: period,
+            },
+            now,
+        );
+
+        // Train steady-state phase and ramp adaptive late-phase delay.
+        let mut phys_edge = now;
+        let mut seq = 100u64;
+        let clean = PresentationBudget {
+            cpu_work: Duration::from_micros(900),
+            gpu_work: None,
+            submit_lead: Duration::from_micros(1_500),
+            in_fences_ready: true,
+            on_time: true,
+        };
+        for _ in 0..20 {
+            let tick = timeline.take_tick(timeline.wakeup_at()).expect("tick");
+            phys_edge += period;
+            seq += 1;
+            timeline.observe_presentation(
+                tick.presentation_target,
+                phys_edge,
+                Some(seq),
+                true,
+                false,
+            );
+            timeline.observe_presentation_budget(clean);
+        }
+        let trained_interval = timeline.effective_interval;
+        assert!(timeline.phase.tick_delay > Duration::ZERO);
+
+        // Simulate a 10-refresh idle pause (within PERIOD_TRACK_MAX_SPAN_PERIODS)
+        // where PSR/DRRS shifts the panel's physical vblank phase by -10.6 ms
+        // (equivalently +6.058 ms relative to the stale pre-idle grid).
+        let idle_wake = phys_edge + period * 10 - Duration::from_millis(2);
+        timeline.skip_elapsed_edges(idle_wake);
+        let wake_tick = timeline.take_tick(timeline.wakeup_at()).expect("wake tick");
+
+        // Immediate KMS submission latches on the real hardware edge 6.0 ms
+        // after wake_tick.render_deadline (10.658 ms before the stale target).
+        let post_idle_edge = wake_tick.render_deadline + Duration::from_millis(6);
+        let post_idle_seq = seq + 10;
+        timeline.observe_presentation(
+            wake_tick.presentation_target,
+            post_idle_edge,
+            Some(post_idle_seq),
+            true,
+            true,
+        );
+
+        // The PSR/DRRS phase shift must not skew effective_interval, late-phase
+        // delay resets cleanly, and frame 2 targets the exact next hardware edge.
+        assert_eq!(timeline.effective_interval, trained_interval);
+        assert_eq!(timeline.phase.tick_delay, Duration::ZERO);
+        assert_eq!(timeline.next_tick, post_idle_edge);
+        assert!(!timeline.snap_phase_on_next_presentation);
+
+        let frame2 = timeline
+            .take_tick(post_idle_edge + Duration::from_micros(100))
+            .expect("frame 2 immediately due after re-anchored edge");
+        assert!(frame2.render_deadline > wake_tick.render_deadline);
+        assert!(frame2.presentation_target > wake_tick.presentation_target);
+        assert_eq!(frame2.render_deadline, post_idle_edge);
+        assert_eq!(
+            frame2.presentation_target,
+            post_idle_edge + trained_interval
+        );
+        assert_eq!(frame2.interval, trained_interval);
+
+        // Frame 2 presentation resumes steady-state period tracking cleanly.
+        let edge2 = post_idle_edge + period;
+        timeline.observe_presentation(
+            frame2.presentation_target,
+            edge2,
+            Some(post_idle_seq + 1),
+            true,
+            false,
+        );
+        let frame3 = timeline
+            .take_tick(timeline.wakeup_at())
+            .expect("frame 3 tick");
+        let remaining = nearest_phase_error(
+            signed_instant_delta(edge2 + period, frame3.presentation_target),
+            period,
+        );
+        assert!(
+            remaining.unsigned_abs() <= PHASE_LOCK_DEADBAND.as_nanos(),
+            "expected steady lock after wake re-anchor, got {} us",
+            remaining / 1000
+        );
+    }
+
+    #[test]
+    fn wake_from_idle_after_successor_tick_snaps_monotonically_without_backtracking() {
+        let now = Instant::now();
+        let period = Duration::from_micros(16_658);
+        let mut timeline = OutputTimeline::new(
+            TimelineSource {
+                output: OutputId(2),
+                interval: period,
+            },
+            now,
+        );
+
+        // Clear initial snap flag via one steady presentation.
+        let t0 = timeline.take_tick(now).expect("initial tick");
+        timeline.observe_presentation(
+            t0.presentation_target,
+            t0.presentation_target,
+            Some(1),
+            true,
+            false,
+        );
+        assert!(!timeline.snap_phase_on_next_presentation);
+
+        // Multi-output partial idle: another output kept the loop awake, so
+        // skip_elapsed_edges never ran, yet this output woke from idle.
+        let wake_tick = timeline.take_tick(timeline.next_tick).expect("wake tick");
+        // Frame 2 already ticked before Frame 1's completion arrived (e.g. slow
+        // DRRS wake landed +4 ms after wake_tick.presentation_target).
+        let frame2 = timeline.take_tick(timeline.next_tick).expect("frame 2");
+        let next_before = timeline.next_tick;
+
+        let wake_edge = wake_tick.presentation_target + Duration::from_millis(4);
+        timeline.observe_presentation(
+            wake_tick.presentation_target,
+            wake_edge,
+            Some(120),
+            true,
+            true,
+        );
+
+        // Must never backtrack next_tick past frame 2; instead arms fast snap.
+        assert_eq!(timeline.next_tick, next_before);
+        let frame3 = timeline.take_tick(timeline.next_tick).expect("frame 3");
+        assert!(frame3.render_deadline > frame2.render_deadline);
+        assert!(frame3.presentation_target > frame2.presentation_target);
+        let remaining = nearest_phase_error(
+            signed_instant_delta(wake_edge + period * 2, frame3.presentation_target),
+            period,
+        );
+        assert!(
+            remaining.unsigned_abs() <= PHASE_LOCK_DEADBAND.as_nanos(),
+            "expected frame 3 snapped to post-idle hardware phase, got {} us",
+            remaining / 1000
+        );
     }
 }

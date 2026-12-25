@@ -27,6 +27,28 @@ void main() {
     }
   });
 
+  test('every Arabic letter and vowel mark has a key', () {
+    final arabic = oskLetterLayout('ara', '');
+    expect(arabic.hasCapitals, isFalse);
+    final typed = <String>{};
+    for (final (row, keys) in arabic.keys.indexed) {
+      expect(arabic.shifted[row].split(' '), hasLength(keys.length));
+      for (final (column, key) in keys.indexed) {
+        expect(typed.add(key), isTrue, reason: key);
+        expect(typed.add(arabic.shiftOf(row, column)!), isTrue);
+      }
+    }
+    // Hamza to ghain, then tatweel to sukun.
+    for (var code = 0x0621; code <= 0x0652; code++) {
+      if (code > 0x063A && code < 0x0640) continue;
+      expect(
+        typed.contains(String.fromCharCode(code)),
+        isTrue,
+        reason: code.toRadixString(16),
+      );
+    }
+  });
+
   test('capitals stay with the scripts that have them', () {
     expect(oskLetterLayout('ru', '').hasCapitals, isTrue);
     expect(oskLetterLayout('il', '').hasCapitals, isFalse);

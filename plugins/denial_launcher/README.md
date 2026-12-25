@@ -8,8 +8,9 @@ Flutter.
 The plugin owns search, recent-app suggestions, tile presentation, scrolling,
 keyboard navigation and search reset on reopening. The runtime supplies the
 localized application catalog (including local Flutter applications), history,
-icons, cursor roles, focus node and launch/dismiss actions. It retains native
-input ownership, placement and surface transitions.
+icons, cursor roles, focus node, launch/dismiss actions and the menu a right
+click on an application opens. It retains native input ownership, placement and
+surface transitions.
 
 The built-in default preset and handwritten development entry point select this
 plugin. Existing saved selections are preserved: select **App Launcher** and

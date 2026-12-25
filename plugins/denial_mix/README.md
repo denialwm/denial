@@ -1,0 +1,69 @@
+# Mix
+
+Denial's own theme engine. For each part of the shell it lets the user pick in
+Settings: Denial's own, or one of the components for that part.
+
+| Part | What comes with Mix |
+| --- | --- |
+| App icons | Circle, Squircle, Rounded square, Square, Teardrop, Hexagon, Flower, Cookie |
+| Volume and brightness | Slim |
+| Lock screen clock | Dial |
+| Battery | Ring |
+| Media seek bar | Wave, Glow, Slim |
+| Apps opening and closing | Quick, Calm, Bouncy, Arc, From below, From the middle |
+| Lock screen leaving | Curtain, Down, Left, Right, Shrink, Grow, Fall |
+| Home after unlocking | Pop, Burst, Rise, Rain, From the sides, Deal, Whirl, Gather, Flip |
+
+All of these start on Denial's own. The one thing Mix brings from the start is the
+island, on phones and tablets.
+
+App icons have two more choices, which also work with Denial's own shape:
+
+- **Colors**: the application's own, the accent color, tinted, gray or glass. A
+  plugin's drawing keeps its own colors.
+- **Pack**: any icon theme installed on the system, such as Papirus. An
+  application the pack does not know keeps its icon. It also applies under a
+  plugin's drawing. Settings lists a pack installed since once the shell starts
+  again.
+
+Mix draws each icon again once and keeps the result, so showing one costs the
+same as before. No file is written.
+
+## The island
+
+The island is a black shape around the camera of a phone or tablet. It is there
+only while there is something to show: a notification, a call, a screen
+recording, music, the flashlight, a charger, an unlock. A tap makes it a card with
+controls, a swipe up sends it away, and a pull down still opens the shade. While
+two things go on, the second is a small circle beside it. The pill is black, and an
+opened card is glass when the shell is. **Glass when small too** makes all of it
+glass, for a camera hidden under the screen; it starts on where the phone says that
+its camera is there.
+
+It has a page of its own in Mix's settings, with a switch for the island first and
+one for each kind of thing. Without its notifications, Denial's banner shows them
+as before. When another plugin brings a version of the top of the screen and the
+user picks it, that one shows instead.
+
+The island sits around the camera of a phone that says where it is
+([FRONT_CAMERA.md](../../docs/hardware/FRONT_CAMERA.md)), and in line with the clock
+on one that does not, or whose camera is in a corner. **Position** moves it down or
+up from there. A ring shows on it while it moves, and when the island is turned on.
+
+## Animations
+
+The last three in the table work on phones and tablets. The lock screen and home
+can be combined freely. Denial's own lock screen pulls home up behind it, so once
+home arrives in a way of its own and the lock screen is still on Denial's, Mix uses
+Curtain: the lock screen goes up and home stays in place.
+
+## For plugin writers
+
+Other plugins add more by providing `ShellComponent` from
+`package:denial_flutter_sdk/theme_engine.dart`. When the plugin a choice came
+from is gone, Denial's own shows, and the choice counts again when the plugin
+is back.
+
+Only one theme engine can be selected at a time: turn Mix off to use another.
+Mix uses nothing but the public SDK, so it is also the example for writing one.
+See "Change how the shell looks" in `docs/PLUGIN_DEVELOPMENT.md`.

@@ -30,6 +30,30 @@ class AppLocalizationsZh extends AppLocalizations {
       '在同一工作区和显示器上交换两个单窗口列时，保留各自的宽度。纵向滚动布局保留高度。拆分列保持原有大小。';
 
   @override
+  String get shellMotionApps => '应用打开和关闭';
+
+  @override
+  String get shellMotionHomeArrival => '解锁后的主屏幕';
+
+  @override
+  String get shellMotionUnlock => '锁屏离开方式';
+
+  @override
+  String get shellPieceAppIcons => '应用图标';
+
+  @override
+  String get shellPieceLevelOverlay => '音量和亮度';
+
+  @override
+  String get shellPieceLockClock => '锁屏时钟';
+
+  @override
+  String get shellPieceMediaSeekBar => '媒体进度条';
+
+  @override
+  String get shellPieceTopOverlay => '屏幕顶部';
+
+  @override
   String get shellPresentationDesktop => '桌面视图';
 
   @override
@@ -2757,6 +2781,177 @@ class AppLocalizationsZh extends AppLocalizations {
   String get settingsWorkspaceSwitchingVertical => '垂直';
 
   @override
+  String get themeAppIconColors => '应用图标颜色';
+
+  @override
+  String get themeAppIconPack => '应用图标包';
+
+  @override
+  String get themeColorsAccent => '强调色';
+
+  @override
+  String get themeColorsGlass => '玻璃';
+
+  @override
+  String get themeColorsGray => '灰色';
+
+  @override
+  String get themeColorsOriginal => '原始';
+
+  @override
+  String get themeColorsTinted => '着色';
+
+  @override
+  String get themeIsland => '岛';
+
+  @override
+  String get themeIslandDown => '位置';
+
+  @override
+  String get themeIslandDownDescription => '移动它，直到圆环套住摄像头。仅竖屏时有效。';
+
+  @override
+  String get themeIslandGlass => '缩小时也用玻璃';
+
+  @override
+  String get themeIslandGlassDescription => '适合摄像头藏在屏幕下的手机。仅当透明材质为玻璃时有效。';
+
+  @override
+  String get themeIslandMusic => '音乐';
+
+  @override
+  String get themeIslandNotifications => '通知';
+
+  @override
+  String get themeIslandOngoing => '通话、录屏和手电筒';
+
+  @override
+  String get themeIslandPower => '充电和解锁';
+
+  @override
+  String get themeIslandSize => '大小';
+
+  @override
+  String get themeIslandStopRecording => '停止';
+
+  @override
+  String get themeIslandTurnOff => '关闭';
+
+  @override
+  String get themeIslandUnlocked => '已解锁';
+
+  @override
+  String get themeMotionArc => '弧线';
+
+  @override
+  String get themeMotionBouncy => '弹跳';
+
+  @override
+  String get themeMotionBurst => '迸发';
+
+  @override
+  String get themeMotionCalm => '舒缓';
+
+  @override
+  String get themeMotionCurtain => '幕布';
+
+  @override
+  String get themeMotionDeal => '发牌';
+
+  @override
+  String get themeMotionDown => '向下';
+
+  @override
+  String get themeMotionFall => '掉落';
+
+  @override
+  String get themeMotionFlip => '翻转';
+
+  @override
+  String get themeMotionFromBelow => '从下方';
+
+  @override
+  String get themeMotionFromMiddle => '从中间';
+
+  @override
+  String get themeMotionGather => '聚拢';
+
+  @override
+  String get themeMotionGrow => '放大';
+
+  @override
+  String get themeMotionLeft => '向左';
+
+  @override
+  String get themeMotionPop => '弹出';
+
+  @override
+  String get themeMotionQuick => '快速';
+
+  @override
+  String get themeMotionRain => '雨落';
+
+  @override
+  String get themeMotionRight => '向右';
+
+  @override
+  String get themeMotionRise => '升起';
+
+  @override
+  String get themeMotionShrink => '缩小';
+
+  @override
+  String get themeMotionSides => '从两侧';
+
+  @override
+  String get themeMotionWhirl => '旋涡';
+
+  @override
+  String get themeOnHandhelds => '仅限手机和平板电脑。';
+
+  @override
+  String get themeOriginal => 'Denial';
+
+  @override
+  String get themeShapeCircle => '圆形';
+
+  @override
+  String get themeShapeCookie => '曲奇';
+
+  @override
+  String get themeShapeFlower => '花朵';
+
+  @override
+  String get themeShapeHexagon => '六边形';
+
+  @override
+  String get themeShapeRounded => '圆角方形';
+
+  @override
+  String get themeShapeSquare => '方形';
+
+  @override
+  String get themeShapeSquircle => '方圆形';
+
+  @override
+  String get themeShapeTeardrop => '水滴';
+
+  @override
+  String get themeStyleDial => '表盘';
+
+  @override
+  String get themeStyleGlow => '辉光';
+
+  @override
+  String get themeStyleRing => '圆环';
+
+  @override
+  String get themeStyleSlim => '纤细';
+
+  @override
+  String get themeStyleWave => '波浪';
+
+  @override
   String workspaceLabel(int workspace) {
     return 'Workspace $workspace';
   }
@@ -3517,6 +3712,30 @@ class AppLocalizationsZh extends AppLocalizations {
   String get callVolumeTitle => '通话音量';
 
   @override
+  String get alarmVolumeTitle => '闹钟音量';
+
+  @override
+  String get ringVolumeTitle => '铃声音量';
+
+  @override
+  String get quickSettingsSound => '声音';
+
+  @override
+  String get quickSettingsCall => '通话';
+
+  @override
+  String get quickSettingsMedia => '媒体';
+
+  @override
+  String get quickSettingsNotificationVolume => '通知';
+
+  @override
+  String get quickSettingsAlarm => '闹钟';
+
+  @override
+  String get quickSettingsRing => '铃声';
+
+  @override
   String get volumeTitle => '音量';
 
   @override
@@ -3632,6 +3851,18 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get wallpaperMobileHorizontalPosition => '水平';
+
+  @override
+  String get wallpaperMobilePlace => '设置到';
+
+  @override
+  String get wallpaperMobilePlaceBoth => '两者';
+
+  @override
+  String get wallpaperMobilePlaceHome => '主屏幕';
+
+  @override
+  String get wallpaperMobilePlaceLock => '锁屏';
 
   @override
   String get wallpaperMobilePosition => '位置';
@@ -4910,6 +5141,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String lockEnterPinToOpen(String applicationName) {
     return '输入 PIN 码以打开$applicationName';
   }
+
+  @override
+  String get lockShortcutFlashlight => '手电筒';
+
+  @override
+  String get lockShortcutCamera => '相机';
+
+  @override
+  String get lockCameraLeave => '返回锁屏';
 
   @override
   String lockPinProgress(int entered, int length) {

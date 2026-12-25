@@ -763,8 +763,8 @@ pub fn forget(view_id: i64) {
 /// What wants composed frames for a while.
 #[derive(Clone, Copy, Debug)]
 pub enum Block {
-    /// A Wayland capture waits, or an output wakes: they read or commit
-    /// the output buffer.
+    /// A Wayland capture waits or just ran, or an output wakes: they read or
+    /// commit the output buffer.
     Output = 1,
     /// Denial's screenshot waits for its frame.
     Screenshot = 2,
@@ -1133,16 +1133,22 @@ pub(crate) fn direct_ready_to_promote(view_id: i64, output: (u32, u32)) -> bool 
     }
     let transparent = is_transparent(view_id);
     let allow_overlay = is_overlay_allowed(view_id) && max_overlay_planes(view_id) >= 1;
+    let underlay_ready = transparent
+        && allow_overlay
+        && underlay_dmabuf(view_id)
+            .is_some_and(|dmabuf| (dmabuf.width(), dmabuf.height()) == output);
     let now = Instant::now();
     let views = views();
     let Some(view) = views.iter().find(|view| view.view_id == view_id) else {
         return false;
     };
-    if view.was_direct
-        || view.accepted == 0
-        || view.accepted != view.serial
-        || now.saturating_duration_since(view.since) < SETTLE
-    {
+    if view.was_direct || now.saturating_duration_since(view.since) < SETTLE {
+        return false;
+    }
+    if matches!(view.observed.cover, Cover::UnderlayPending { .. }) {
+        return underlay_ready;
+    }
+    if view.accepted == 0 || view.accepted != view.serial {
         return false;
     }
     let Cover::Buffer { buffer, .. } = &view.observed.cover else {
@@ -1159,23 +1165,116 @@ pub(crate) fn direct_ready_to_promote(view_id: i64, output: (u32, u32)) -> bool 
 /// True when a retained direct-scanout scene captured at `serial` may keep
 /// replaying natively without waking Flutter.
 pub(crate) fn can_replay_direct(view_id: i64, serial: u64, direct: &Direct) -> bool {
+    can_replay_direct_with(
+        view_id,
+        serial,
+        direct,
+        direct_mode(),
+        BLOCKED.load(Ordering::Relaxed),
+        DISABLED.load(Ordering::Relaxed),
+    )
+}
+
+fn can_replay_direct_with(
+    view_id: i64,
+    serial: u64,
+    direct: &Direct,
+    direct_on: bool,
+    blocked: u8,
+    disabled: bool,
+) -> bool {
     if serial == 0
-        || direct.underlay.is_some()
-        || !direct_mode()
-        || BLOCKED.load(Ordering::Relaxed) != 0
-        || DISABLED.load(Ordering::Relaxed)
+        || !direct_on
+        || blocked != 0
+        || disabled
         || is_refused(&direct.buffer)
         || is_transparent(view_id) != direct.transparent
-        || (direct.overlay.is_some() && !is_overlay_allowed(view_id))
+        || (direct.overlay.is_some()
+            && (!is_overlay_allowed(view_id)
+                || max_overlay_planes(view_id) < direct.overlay_count()))
     {
         return false;
+    }
+    if let Some((split_step, underlay_key)) = direct.underlay {
+        if !direct.transparent
+            || direct.overlay.is_none()
+            || direct.overlay_extra.is_some()
+            || direct.strip.is_some()
+            || underlay_dmabuf(view_id).as_ref() != Some(&direct.buffer.dmabuf)
+        {
+            return false;
+        }
+        return views().iter().any(|view| {
+            view.view_id == view_id
+                && view.serial == serial
+                && view.accepted == serial
+                && view.was_direct
+                && matches!(
+                    &view.observed.cover,
+                    Cover::Buffer {
+                        buffer,
+                        overlay,
+                        overlay_extra,
+                        strip: None,
+                        underlay: Some((obs_split, obs_key)),
+                        cursor: false,
+                        ..
+                    } if *obs_split == split_step
+                        && *obs_key == underlay_key
+                        && *overlay == direct.overlay
+                        && *overlay_extra == direct.overlay_extra
+                        && buffer.same_shape(&direct.buffer)
+                )
+        });
     }
     views().iter().any(|view| {
         view.view_id == view_id
             && view.serial == serial
             && view.accepted == serial
             && view.was_direct
+            && matches!(&view.observed.cover, Cover::Buffer { underlay: None, .. })
     })
+}
+
+/// Test-only helper that observes, accepts, settles, and publishes an active
+/// hardware underlay `Direct` arrangement for `view_id`.
+#[cfg(test)]
+pub(crate) fn publish_settled_underlay_for_test(
+    view_id: i64,
+    observed: Observed,
+    overlay_key: Option<u64>,
+    size: (u32, u32),
+) -> Option<Direct> {
+    let _ = publish(
+        view_id,
+        observed.clone(),
+        None,
+        || [overlay_key, None],
+        0,
+        true,
+        true,
+        size,
+    );
+    let s = serial(view_id);
+    accept(view_id, s);
+    {
+        let mut list = views();
+        let view = list
+            .iter_mut()
+            .find(|v| v.view_id == view_id)
+            .expect("view registered");
+        view.since = Instant::now() - SETTLE - Duration::from_millis(50);
+    }
+    publish(
+        view_id,
+        observed,
+        None,
+        || [overlay_key, None],
+        0,
+        true,
+        true,
+        size,
+    )
 }
 
 /// True when `view_id`'s on-screen direct overlay buffer already holds `key`.
@@ -2712,7 +2811,7 @@ fn hash_steps_prefix_inner(staged: &Staged, end_step: usize, size: (u32, u32)) -
 
 /// Content key for everything drawn in `staged.steps[split_step..]` overlapping
 /// `region`. Used for `kept` detection on hardware underlay frames.
-fn overlay_key_from_step(
+pub(crate) fn overlay_key_from_step(
     staged: &Staged,
     split_step: usize,
     region: [i32; 4],
@@ -3603,5 +3702,272 @@ mod tests {
         assert_eq!(sub_cover_strip([0, 1500, 1220, 2712], output), None);
         // Narrower than full width is rejected.
         assert_eq!(sub_cover_strip([10, 250, 1220, 2712], output), None);
+    }
+
+    #[test]
+    fn can_replay_direct_underlay_accepts_active_and_rejects_invalid_state() {
+        let view_id = 0x554E_4452_504C;
+        let size = (257u32, 257u32);
+        let whole = [0, 0, 257, 257];
+        let (mut buffer, _) = held_buffer(257);
+        buffer.guard = None;
+        let dmabuf = buffer.dmabuf.clone();
+        let key = 0x1234_5678_9ABC_DEF0u64;
+
+        transparent(view_id, true);
+        allow_overlay(view_id, true);
+        set_max_overlay_planes(view_id, 1);
+        set_underlay(view_id, Some(dmabuf.clone()));
+
+        let observed = Observed {
+            cover: Cover::Buffer {
+                buffer: buffer.clone(),
+                above: 3,
+                overlay: Some(whole),
+                overlay_extra: None,
+                strip: None,
+                cover_layer: None,
+                cover_over_material: false,
+                underlay: Some((2, key)),
+                glass: 0,
+                reads: [0; 4],
+                cursor: false,
+                held: false,
+            },
+            videos: Vec::new(),
+        };
+        let _ = publish(
+            view_id,
+            observed.clone(),
+            None,
+            || [Some(0x2222), None],
+            0,
+            true,
+            true,
+            size,
+        );
+        let s = serial(view_id);
+        accept(view_id, s);
+        {
+            let mut list = views();
+            let view = list
+                .iter_mut()
+                .find(|v| v.view_id == view_id)
+                .expect("view exists");
+            view.since = Instant::now() - SETTLE - Duration::from_millis(50);
+        }
+        let direct = publish(
+            view_id,
+            observed,
+            None,
+            || [Some(0x2222), None],
+            0,
+            true,
+            true,
+            size,
+        )
+        .expect("settled accepted underlay publishes Direct");
+        assert_eq!(direct.underlay, Some((2, key)));
+
+        // Active, accepted, settled underlay is eligible for native retained replay.
+        assert!(can_replay_direct_with(view_id, s, &direct, true, 0, false));
+        assert!(can_replay_direct(view_id, s, &direct));
+
+        // Planes off, blocked (Output/Screenshot/Rotation), or disabled reject replay.
+        assert!(!can_replay_direct_with(view_id, s, &direct, false, 0, false));
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &direct,
+            true,
+            Block::Output as u8,
+            false
+        ));
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &direct,
+            true,
+            Block::Screenshot as u8,
+            false
+        ));
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &direct,
+            true,
+            Block::Rotation as u8,
+            false
+        ));
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, true));
+
+        // Zero or stale serial rejects replay.
+        assert!(!can_replay_direct_with(view_id, 0, &direct, true, 0, false));
+        assert!(!can_replay_direct_with(
+            view_id,
+            s + 1,
+            &direct,
+            true,
+            0,
+            false
+        ));
+
+        // Mismatched split_step or underlay_key rejects replay.
+        let mut wrong_split = direct.clone();
+        wrong_split.underlay = Some((3, key));
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &wrong_split,
+            true,
+            0,
+            false
+        ));
+        let mut wrong_key = direct.clone();
+        wrong_key.underlay = Some((2, key ^ 1));
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &wrong_key,
+            true,
+            0,
+            false
+        ));
+
+        // Malformed underlay templates (missing overlay, non-transparent, strip, extra band) reject.
+        let mut no_overlay = direct.clone();
+        no_overlay.overlay = None;
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &no_overlay,
+            true,
+            0,
+            false
+        ));
+        let mut opaque_overlay = direct.clone();
+        opaque_overlay.transparent = false;
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &opaque_overlay,
+            true,
+            0,
+            false
+        ));
+        let mut with_strip = direct.clone();
+        with_strip.strip = Some([0, 0, 257, 32]);
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &with_strip,
+            true,
+            0,
+            false
+        ));
+        let mut with_extra = direct.clone();
+        with_extra.overlay_extra = Some([0, 0, 64, 32]);
+        assert!(!can_replay_direct_with(
+            view_id,
+            s,
+            &with_extra,
+            true,
+            0,
+            false
+        ));
+
+        // Overlay eligibility / transparency / underlay DMA-BUF changes reject replay.
+        allow_overlay(view_id, false);
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, false));
+        allow_overlay(view_id, true);
+
+        set_max_overlay_planes(view_id, 0);
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, false));
+        set_max_overlay_planes(view_id, 1);
+
+        transparent(view_id, false);
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, false));
+        transparent(view_id, true);
+
+        let (other_buffer, _) = held_buffer(257);
+        set_underlay(view_id, Some(other_buffer.dmabuf));
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, false));
+        clear_underlay(view_id);
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, false));
+        set_underlay(view_id, Some(dmabuf));
+        assert!(can_replay_direct_with(view_id, s, &direct, true, 0, false));
+
+        // `forget` clears acceptance and `was_direct`, blocking replay until re-accepted.
+        forget(view_id);
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, false));
+        accept(view_id, s);
+        {
+            let mut list = views();
+            let view = list
+                .iter_mut()
+                .find(|v| v.view_id == view_id)
+                .expect("view exists");
+            view.was_direct = true;
+        }
+        assert!(can_replay_direct_with(view_id, s, &direct, true, 0, false));
+
+        // Refusing the underlay buffer shape rejects replay permanently for the session.
+        refuse(&direct.buffer, "underlay test refusal");
+        assert!(!can_replay_direct_with(view_id, s, &direct, true, 0, false));
+    }
+
+    #[test]
+    fn direct_ready_to_promote_wakes_for_underlay_pending_once_buffer_registered() {
+        let view_id = 0x554E_4450_524D;
+        let size = (259u32, 259u32);
+        let whole = [0, 0, 259, 259];
+        let key = 0xAABB_CCDD_1122_3344u64;
+
+        transparent(view_id, false);
+        allow_overlay(view_id, true);
+        set_max_overlay_planes(view_id, 1);
+        clear_underlay(view_id);
+
+        let pending = Observed {
+            cover: Cover::UnderlayPending {
+                underlay_key: key,
+                overlay: whole,
+            },
+            videos: Vec::new(),
+        };
+        let _ = publish(
+            view_id,
+            pending,
+            None,
+            || [None; MAX_OVERLAY_BANDS],
+            0,
+            false,
+            true,
+            size,
+        );
+        {
+            let mut list = views();
+            let view = list
+                .iter_mut()
+                .find(|v| v.view_id == view_id)
+                .expect("view exists");
+            view.since = Instant::now() - SETTLE - Duration::from_millis(50);
+        }
+
+        // Not ready before transparent overlay + matching underlay DMA-BUF exist.
+        assert!(!direct_ready_to_promote(view_id, size));
+        transparent(view_id, true);
+        assert!(!direct_ready_to_promote(view_id, size));
+
+        let (wrong_size, _) = held_buffer(128);
+        set_underlay(view_id, Some(wrong_size.dmabuf));
+        assert!(!direct_ready_to_promote(view_id, size));
+
+        let (matching, _) = held_buffer(259);
+        set_underlay(view_id, Some(matching.dmabuf));
+        assert!(direct_ready_to_promote(view_id, size));
+
+        allow_overlay(view_id, false);
+        assert!(!direct_ready_to_promote(view_id, size));
     }
 }

@@ -6,12 +6,14 @@ class _DesktopApplicationSuggestionsRow extends StatelessWidget {
     required this.selectedTargetId,
     required this.tileKeyFor,
     required this.onLaunch,
+    required this.onMenu,
   });
 
   final List<LauncherApplication> apps;
   final String? selectedTargetId;
   final GlobalKey<_DesktopAppTileState> Function(String targetId) tileKeyFor;
   final ValueChanged<LauncherApplication> onLaunch;
+  final void Function(LauncherApplication app, Offset position) onMenu;
 
   @override
   Widget build(BuildContext context) {
@@ -44,6 +46,7 @@ class _DesktopApplicationSuggestionsRow extends StatelessWidget {
                     : targetId == selectedTargetId,
                 singleLineName: true,
                 onTap: () => onLaunch(app),
+                onMenu: (position) => onMenu(app, position),
               ),
             );
           },
@@ -227,12 +230,16 @@ class _DesktopAppTile extends StatefulWidget {
     required this.selected,
     this.singleLineName = false,
     required this.onTap,
+    required this.onMenu,
   });
 
   final LauncherApplication app;
   final bool selected;
   final bool singleLineName;
   final VoidCallback onTap;
+
+  /// A right click, at its position in global coordinates.
+  final ValueChanged<Offset> onMenu;
 
   @override
   State<_DesktopAppTile> createState() => _DesktopAppTileState();
@@ -281,34 +288,42 @@ class _DesktopAppTileState extends State<_DesktopAppTile> {
         cursor: _LauncherScope.of(context).linkCursor,
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: Motion.tile,
-            curve: Motion.standard,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              // Keep the idle endpoint in the accent hue so the implicit
-              // alpha transition never flashes through neutral grey before
-              // reaching the highlighted state.
-              color: highlighted
-                  ? theme.cardColor(accent.container)
-                  : accent.container.withValues(alpha: 0),
-              borderRadius: context.shellTheme.borderRadius(18),
-              border: _selected ? Border.all(color: accent.primary) : null,
-            ),
-            child: Column(
-              children: [
-                SizedBox(
-                  width: 54,
-                  height: 54,
-                  child: _LauncherScope.of(context)
-                      .buildIcon(context, widget.app.id),
-                ),
-                const SizedBox(height: 8),
-                if (widget.singleLineName) name else Expanded(child: name),
-              ],
+        child: Listener(
+          // Not a tap: the open menu of another app consumes those.
+          onPointerDown: (event) {
+            if (event.buttons == kSecondaryButton) {
+              widget.onMenu(event.position);
+            }
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: Motion.tile,
+              curve: Motion.standard,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                // Keep the idle endpoint in the accent hue so the implicit
+                // alpha transition never flashes through neutral grey before
+                // reaching the highlighted state.
+                color: highlighted
+                    ? theme.cardColor(accent.container)
+                    : accent.container.withValues(alpha: 0),
+                borderRadius: context.shellTheme.borderRadius(18),
+                border: _selected ? Border.all(color: accent.primary) : null,
+              ),
+              child: Column(
+                children: [
+                  SizedBox(
+                    width: 54,
+                    height: 54,
+                    child: _LauncherScope.of(context)
+                        .buildIcon(context, widget.app.id),
+                  ),
+                  const SizedBox(height: 8),
+                  if (widget.singleLineName) name else Expanded(child: name),
+                ],
+              ),
             ),
           ),
         ),

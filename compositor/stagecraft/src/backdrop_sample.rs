@@ -14,6 +14,7 @@
 //! nothing waits for the GPU. Nothing is sampled without a request, and a
 //! still screen draws no frames, so it samples nothing either.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use denial_flutter_engine::scene::Matrix3;
@@ -144,6 +145,10 @@ impl Sampler {
 
     pub(super) fn is_empty(&self) -> bool {
         self.tracked.is_empty()
+    }
+
+    pub(super) fn has_ready(&self) -> bool {
+        !self.out.is_empty()
     }
 
     /// Whether a request whose rectangle reaches a target of `size` through
@@ -277,6 +282,105 @@ impl Sampler {
 
     pub(super) fn take(&mut self) -> Vec<BackdropSample> {
         std::mem::take(&mut self.out)
+    }
+}
+
+/// Sentinel value in `BackdropFastState::catch_up_ns` when no catch-up frame
+/// is scheduled (`Sampler::catch_up_at() == None`).
+const NO_CATCH_UP: u64 = u64::MAX;
+/// Sentinel value in `BackdropFastState::catch_up_ns` when a catch-up deadline
+/// cannot be encoded as an exact nanosecond offset from `epoch` and callers
+/// must fall back to locking `State`.
+const CATCH_UP_SLOW_PATH: u64 = u64::MAX - 1;
+
+/// Lock-free lookup result for `Sampler::catch_up_at()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FastCatchUp {
+    /// Exact cached catch-up deadline (or `None` when no catch-up is active).
+    Exact(Option<Instant>),
+    /// Deadline could not be represented relative to `epoch`; lock `State`.
+    SlowPath,
+}
+
+/// Lock-free mirror of `Sampler` and per-frame pending backdrop readbacks.
+///
+/// Writers always call `sync` while holding Stagecraft's `state` mutex so
+/// updates are serialized and published with `Release` ordering; main-thread
+/// readers inspect it with `Acquire` ordering and skip locking `state` when
+/// nothing is due or pending.
+pub(super) struct BackdropFastState {
+    epoch: Instant,
+    catch_up_ns: AtomicU64,
+    samples_pending: AtomicBool,
+}
+
+impl Default for BackdropFastState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackdropFastState {
+    pub(super) fn new() -> Self {
+        Self::with_epoch(Instant::now())
+    }
+
+    fn with_epoch(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            catch_up_ns: AtomicU64::new(NO_CATCH_UP),
+            samples_pending: AtomicBool::new(false),
+        }
+    }
+
+    /// Publishes the current sampler and per-frame pending backdrop work.
+    /// Must be called while holding Stagecraft's `state` mutex.
+    pub(super) fn sync(&self, sampler: &Sampler, frames_have_samples: bool) {
+        let encoded_catch_up = match sampler.catch_up_at() {
+            None => NO_CATCH_UP,
+            Some(deadline) => match deadline.checked_duration_since(self.epoch) {
+                Some(offset) => {
+                    let nanos = offset.as_nanos();
+                    if nanos < u128::from(CATCH_UP_SLOW_PATH)
+                        && self.epoch + Duration::from_nanos(nanos as u64) == deadline
+                    {
+                        nanos as u64
+                    } else {
+                        CATCH_UP_SLOW_PATH
+                    }
+                }
+                None => CATCH_UP_SLOW_PATH,
+            },
+        };
+        let pending = !sampler.is_empty() && (sampler.has_ready() || frames_have_samples);
+        self.catch_up_ns.store(encoded_catch_up, Ordering::Release);
+        self.samples_pending.store(pending, Ordering::Release);
+    }
+
+    /// Lock-free read of the cached catch-up deadline.
+    pub(super) fn catch_up_at(&self) -> FastCatchUp {
+        match self.catch_up_ns.load(Ordering::Acquire) {
+            NO_CATCH_UP => FastCatchUp::Exact(None),
+            CATCH_UP_SLOW_PATH => FastCatchUp::SlowPath,
+            ns => FastCatchUp::Exact(Some(self.epoch + Duration::from_nanos(ns))),
+        }
+    }
+
+    /// Whether `take_backdrop_sample_catch_up(now)` needs to lock `State`.
+    /// Returns `false` lock-free when no catch-up is active or `now` is still
+    /// before the cached deadline.
+    pub(super) fn catch_up_due_or_slow(&self, now: Instant) -> bool {
+        match self.catch_up_ns.load(Ordering::Acquire) {
+            NO_CATCH_UP => false,
+            CATCH_UP_SLOW_PATH => true,
+            ns => now >= self.epoch + Duration::from_nanos(ns),
+        }
+    }
+
+    /// Whether `take_backdrop_samples()` might have ready or in-flight samples
+    /// to poll or collect.
+    pub(super) fn samples_pending(&self) -> bool {
+        self.samples_pending.load(Ordering::Acquire)
     }
 }
 
@@ -703,5 +807,141 @@ mod tests {
         assert_eq!(pass.origin, [40.0, 2000.0]);
         assert_eq!(pass.column, [0.0, -250.0]);
         assert_eq!(pass.row, [-40.0, 0.0]);
+    }
+
+    #[test]
+    fn fast_state_tracks_sample_lifecycle_from_empty_to_drain() {
+        let now = Instant::now();
+        let fast = BackdropFastState::with_epoch(now);
+        let mut sampler = Sampler::default();
+        let sample = || BackdropSample {
+            id: 1,
+            columns: 4,
+            rows: 1,
+            cells: vec![[0.25, 0.5, 0.75, 1.0]; 4],
+        };
+
+        // Initially empty: no samples pending, no catch-up.
+        assert!(!fast.samples_pending());
+        assert_eq!(fast.catch_up_at(), FastCatchUp::Exact(None));
+        assert!(!fast.catch_up_due_or_slow(now));
+
+        // Adding a request without an in-flight or ready sample keeps fast-path idle.
+        sampler.set(&[request(1, [0.0, 0.0, 100.0, 20.0])], now);
+        fast.sync(&sampler, false);
+        assert!(!fast.samples_pending());
+        assert_eq!(fast.catch_up_at(), FastCatchUp::Exact(None));
+
+        // Recording a frame's sample job activates samples_pending.
+        let jobs = sampler.jobs(now, &Matrix3::IDENTITY, SIZE, true, Vec::new);
+        assert_eq!(jobs.len(), 1);
+        sampler.recorded([1].into_iter());
+        fast.sync(&sampler, true);
+        assert!(fast.samples_pending());
+
+        // Frame finishes and collect_samples moves the sample into sampler.out.
+        sampler.finished([sample()].into_iter(), now + Duration::from_millis(5));
+        fast.sync(&sampler, false);
+        assert!(sampler.has_ready());
+        assert!(fast.samples_pending());
+
+        // Draining sampler.out clears samples_pending back to false while request stays active.
+        let taken = sampler.take();
+        assert_eq!(taken.len(), 1);
+        fast.sync(&sampler, false);
+        assert!(!sampler.is_empty());
+        assert!(!fast.samples_pending());
+
+        // Unreadable target pushes an immediate sample into out without any frame job.
+        let later = now + Duration::from_millis(300);
+        let jobs = sampler.jobs(later, &Matrix3::IDENTITY, SIZE, false, Vec::new);
+        assert!(jobs.is_empty());
+        fast.sync(&sampler, false);
+        assert!(fast.samples_pending());
+        assert_eq!(sampler.take().len(), 1);
+        fast.sync(&sampler, false);
+        assert!(!fast.samples_pending());
+
+        // Clearing requests disables samples_pending even if an old frame still has readbacks,
+        // and re-adding a request while that frame is still pending re-arms it.
+        sampler.set(&[], later);
+        fast.sync(&sampler, true);
+        assert!(!fast.samples_pending());
+        sampler.set(&[request(2, [0.0, 0.0, 100.0, 20.0])], later);
+        fast.sync(&sampler, true);
+        assert!(fast.samples_pending());
+    }
+
+    #[test]
+    fn fast_state_tracks_catch_up_deadline_set_clear_take_and_pre_epoch_fallback() {
+        let epoch = Instant::now();
+        let fast = BackdropFastState::with_epoch(epoch);
+        let mut sampler = Sampler::default();
+        let sample = || BackdropSample {
+            id: 1,
+            columns: 4,
+            rows: 1,
+            cells: vec![[0.5; 4]; 4],
+        };
+
+        sampler.set(&[request(1, [0.0, 0.0, 100.0, 20.0])], epoch);
+        assert_eq!(
+            sampler
+                .jobs(epoch, &Matrix3::IDENTITY, SIZE, true, Vec::new)
+                .len(),
+            1
+        );
+        sampler.recorded([1].into_iter());
+        // Frame drawn while sample is pending marks request stale, but catch_up_at stays None
+        // until the in-flight sample finishes.
+        assert!(
+            sampler
+                .jobs(
+                    epoch + Duration::from_millis(10),
+                    &Matrix3::IDENTITY,
+                    SIZE,
+                    true,
+                    Vec::new,
+                )
+                .is_empty()
+        );
+        fast.sync(&sampler, true);
+        assert_eq!(fast.catch_up_at(), FastCatchUp::Exact(None));
+        assert!(!fast.catch_up_due_or_slow(epoch + Duration::from_secs(1)));
+
+        // Once the in-flight sample finishes at +20ms, due = +270ms becomes the exact catch-up.
+        sampler.finished([sample()].into_iter(), epoch + Duration::from_millis(20));
+        let _ = sampler.take();
+        fast.sync(&sampler, false);
+        let due = epoch + Duration::from_millis(270);
+        assert_eq!(fast.catch_up_at(), FastCatchUp::Exact(Some(due)));
+        assert!(!fast.catch_up_due_or_slow(due - Duration::from_nanos(1)));
+        assert!(fast.catch_up_due_or_slow(due));
+        assert!(fast.catch_up_due_or_slow(due + Duration::from_millis(5)));
+
+        // Taking catch-up at `due` clears the deadline back to None.
+        assert!(sampler.catch_up(due));
+        fast.sync(&sampler, false);
+        assert_eq!(fast.catch_up_at(), FastCatchUp::Exact(None));
+        assert!(!fast.catch_up_due_or_slow(due));
+
+        // Pre-epoch deadline safely degrades to SlowPath so callers fall back to locking.
+        let future_epoch = due + Duration::from_secs(10);
+        let pre_epoch_fast = BackdropFastState::with_epoch(future_epoch);
+        assert!(
+            sampler
+                .jobs(
+                    epoch + Duration::from_millis(30),
+                    &Matrix3::IDENTITY,
+                    SIZE,
+                    true,
+                    Vec::new,
+                )
+                .is_empty()
+        );
+        assert_eq!(sampler.catch_up_at(), Some(due));
+        pre_epoch_fast.sync(&sampler, false);
+        assert_eq!(pre_epoch_fast.catch_up_at(), FastCatchUp::SlowPath);
+        assert!(pre_epoch_fast.catch_up_due_or_slow(epoch));
     }
 }

@@ -7,6 +7,8 @@
 //! Without a built-in panel, or without a desk, the whole session is the
 //! phone, as before.
 
+use std::time::{Duration, Instant};
+
 use denial_core::topology::OutputId;
 use smithay::desktop::Window;
 use smithay::reexports::wayland_server::Resource;
@@ -133,7 +135,28 @@ impl WaylandFrontend {
     pub(super) fn note_press_output(&mut self, output: Option<OutputId>) {
         if output.is_some() {
             self.last_press_output = output;
+            self.note_phone_interaction(output);
         }
+    }
+
+    /// Remembers a user press on the phone so an already-open app asked to
+    /// show itself right after can come to the front even without a forwarded
+    /// `xdg_activation_v1` serial.
+    pub(super) fn note_phone_interaction(&mut self, output: Option<OutputId>) {
+        if !self.mobile_shell {
+            return;
+        }
+        let on_phone = !self.phone_with_desk()
+            || output.is_some_and(|id| self.phone_output().is_some_and(|phone| phone.id == id));
+        if on_phone {
+            self.last_phone_press_at = Some(Instant::now());
+        }
+    }
+
+    /// Whether the user pressed on the phone within `grace`.
+    pub(super) fn recent_phone_press(&self, grace: Duration) -> bool {
+        self.last_phone_press_at
+            .is_some_and(|at| at.elapsed() <= grace)
     }
 
     /// The output that contains `point`.

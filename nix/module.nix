@@ -65,7 +65,6 @@ in
     );
     environment.systemPackages = [
       cfg.package
-      pkgs.zenity
     ]
     ++ lib.optional cfg.plugins.enable cfg.plugins.package;
     fonts.packages = [ pkgs.source-han-sans ];
@@ -108,12 +107,11 @@ in
       wlr = {
         enable = true;
         settings.screencast = {
-          # Denial does not expose layer-shell yet, so slurp cannot be used as
-          # the chooser. Keep this absolute: the wlr portal does not inherit
-          # the interactive session's PATH on NixOS.
-          # xdpw waits for the chooser, so GTK must not call back into portals.
+          # Denial's own picker, in place of the default slurp. Keep this
+          # absolute: the wlr portal does not inherit the interactive
+          # session's PATH on NixOS.
           chooser_type = "dmenu";
-          chooser_cmd = "GDK_DEBUG=no-portals ${pkgs.zenity}/bin/zenity --list --title='Share your screen' --text='Choose a source to share' --column='Source' --width=520 --height=320";
+          chooser_cmd = "${cfg.package}/lib/denial-apps/polkit --screen-share";
         };
       };
       extraPortals = [
@@ -142,6 +140,11 @@ in
         "org.freedesktop.impl.portal.Inhibit" = "denial";
         "org.freedesktop.impl.portal.ScreenCast" = "wlr";
         "org.freedesktop.impl.portal.Screenshot" = "wlr";
+        # Passwords of sandboxed apps: oo7, else whichever keyring is there.
+        "org.freedesktop.impl.portal.Secret" = [
+          "oo7-portal"
+          "*"
+        ];
       };
     };
   };

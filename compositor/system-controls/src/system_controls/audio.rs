@@ -1,3 +1,4 @@
+use super::raised_output::RaisedOutput;
 use super::*;
 
 #[repr(C)]
@@ -1359,8 +1360,25 @@ fn apply_operation(
 
 fn read_pulse_state(api: &PulseApi, connection: &PulseConnection) -> Option<(f64, bool)> {
     let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
+    let state = query_media_volume(api, connection, &sink)?;
     Some((pulse_level(api, &state.volume), state.muted))
+}
+
+/// The output `sink` with the media volume: its own, or the one it goes back
+/// to while something raised it.
+fn query_media_volume(
+    api: &PulseApi,
+    connection: &PulseConnection,
+    sink: &CStr,
+) -> Option<PulseSinkState> {
+    let mut state = query_sink(api, connection, sink)?;
+    if let Some(raised) = RaisedOutput::of(sink) {
+        state.muted = raised.muted;
+        for (value, noted) in state.volume.values.iter_mut().zip(&raised.volume) {
+            *value = *noted;
+        }
+    }
+    Some(state)
 }
 
 fn pulse_volume(api: &PulseApi, channels: u8, level: f64) -> PaCVolume {
@@ -1391,6 +1409,11 @@ fn apply_pulse_sink_level(
 ) -> Option<f64> {
     let target = target.clamp(0.0, MAX_AUDIO_LEVEL);
     let volume = pulse_volume(api, state.channels, target);
+    if let Some(mut raised) = RaisedOutput::of(sink) {
+        raised.volume = volume.values[..usize::from(volume.channels)].to_vec();
+        raised.muted &= target <= 0.0;
+        return raised.note().is_ok().then_some(target);
+    }
     // SAFETY: see apply_operation.
     let applied = apply_operation(api, connection, |context, done, data| unsafe {
         (api.context_set_sink_volume_by_name)(context, sink.as_ptr(), &volume, done, data)
@@ -1413,13 +1436,17 @@ fn set_pulse_level(api: &PulseApi, connection: &PulseConnection, target: f64) ->
 
 fn adjust_pulse_level(api: &PulseApi, connection: &PulseConnection, delta: f64) -> Option<f64> {
     let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
+    let state = query_media_volume(api, connection, &sink)?;
     // SAFETY: state.volume is a valid pa_cvolume copied from libpulse.
     let current = f64::from(unsafe { (api.cvolume_avg)(&state.volume) }) / 65_536.0;
     apply_pulse_sink_level(api, connection, &sink, &state, current + delta)
 }
 
 fn mute_pulse_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr, muted: bool) -> bool {
+    if let Some(mut raised) = RaisedOutput::of(sink) {
+        raised.muted = muted;
+        return raised.note().is_ok();
+    }
     // SAFETY: see apply_operation.
     apply_operation(api, connection, |context, done, data| unsafe {
         (api.context_set_sink_mute_by_name)(context, sink.as_ptr(), c_int::from(muted), done, data)
@@ -1428,7 +1455,7 @@ fn mute_pulse_sink(api: &PulseApi, connection: &PulseConnection, sink: &CStr, mu
 
 fn toggle_pulse_mute(api: &PulseApi, connection: &PulseConnection) -> Option<()> {
     let sink = query_default_sink(api, connection)?;
-    let state = query_sink(api, connection, &sink)?;
+    let state = query_media_volume(api, connection, &sink)?;
     mute_pulse_sink(api, connection, &sink, !state.muted).then_some(())
 }
 
@@ -1850,6 +1877,8 @@ pub(super) fn run_audio_worker(
         let mut selected_device = None;
         let mut inputs_requested = false;
         let mut activity_requested = false;
+        let mut call_volume_read = false;
+        let mut call_volume_set = None;
         let mut changes = Vec::new();
 
         let mut absorb = |command: AudioCommand| -> bool {
@@ -1867,6 +1896,13 @@ pub(super) fn run_audio_worker(
                 }
                 AudioCommand::SetCallVolume(step) => {
                     calls.handle(call_volume::Change::Set(step), &events);
+                }
+                AudioCommand::ReadCallVolume => {
+                    call_volume_read = true;
+                }
+                AudioCommand::SetAnyCallVolume(step) => {
+                    call_volume_set = Some(step);
+                    call_volume_read = false;
                 }
                 AudioCommand::AdjustCallOnly(up) => {
                     calls.handle(call_volume::Change::Step(up), &events);
@@ -1951,6 +1987,11 @@ pub(super) fn run_audio_worker(
             if !absorb(command) {
                 break 'worker;
             }
+        }
+        if let Some(step) = call_volume_set {
+            calls.set_any(step, &events);
+        } else if call_volume_read {
+            calls.read(&events);
         }
         if !(state_requested
             || streams_requested

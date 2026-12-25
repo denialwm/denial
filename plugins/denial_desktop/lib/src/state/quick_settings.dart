@@ -137,6 +137,7 @@ class QuickSettingsController extends Notifier<QuickSettingsState>
   }
 
   Future<void> _loadInitialVolume(int generation) async {
+    _audio.readCallVolume();
     final volume = await _audio.readLevel();
     if (!isBuildGenerationActive(generation)) {
       return;

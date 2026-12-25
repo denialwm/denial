@@ -28,6 +28,7 @@ use denial_core::portal_protocol::{DesktopColorSchemePreference, DesktopThemeSna
 use denial_core::topology::OutputTransform;
 
 use super::atomic_file::{self, AtomicFileError};
+use super::system_controls::Ringing;
 use super::window_layout::{
     DEFAULT_SCROLLING_COLUMN_FRACTION, MIN_SCROLLING_COLUMN_FRACTION, WindowLayoutKind,
 };
@@ -38,7 +39,17 @@ pub(super) const MIN_WORKSPACE_COUNT: u8 = 2;
 pub(super) const MAX_WORKSPACE_COUNT: u8 = 9;
 pub(super) const DEFAULT_WORKSPACE_COUNT: u8 = 4;
 pub(super) const DEFAULT_CALLS_APP: &str = "org.denialwm.Calls";
+/// Where the volume of `ringing` is under `sound`, and the least it can be:
+/// an alarm at 0 would wake nobody. Phonewave's denial-sounds has the same.
+fn ringing_volume_key(ringing: Ringing) -> (&'static str, f64) {
+    match ringing {
+        Ringing::Call => ("ringVolume", 0.0),
+        Ringing::Alarm => ("alarmVolume", 0.15),
+    }
+}
+
 pub(super) const DEFAULT_CLOCK_APP: &str = "org.denialwm.Clock";
+pub(super) const DEFAULT_CAMERA_APP: &str = "org.denialwm.Camera";
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 const MAX_APPLICATION_ENVIRONMENT_ENTRIES: usize = 256;
 const MAX_APPLICATION_ENVIRONMENT_APPLICATIONS: usize = 256;
@@ -1053,6 +1064,14 @@ fn run_settings_persist_worker(
             guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
             continue;
         }
+        if let Some(effective) = guard.pending_effective.take() {
+            drop(guard);
+            if let Some(runtime_path) = runtime_path {
+                publish_effective(runtime_path, &effective);
+            }
+            guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
         if !guard.closing
             && let Some(deadline) = guard.debounce_until
         {
@@ -1067,7 +1086,6 @@ fn run_settings_persist_worker(
         }
         let pending_write = guard.pending_write.take();
         let pending_theme = guard.pending_theme.take();
-        let pending_effective = guard.pending_effective.take();
         let known_disk = guard.last_disk_bytes.clone();
         guard.debounce_until = None;
         if pending_write.is_some() {
@@ -1094,9 +1112,6 @@ fn run_settings_persist_worker(
                     );
                 }
             }
-        }
-        if let (Some(runtime_path), Some(effective)) = (runtime_path, pending_effective) {
-            publish_effective(runtime_path, &effective);
         }
         if let (Some(syncer), Some(theme)) = (&theme_syncer, pending_theme) {
             syncer.apply(theme);
@@ -1440,6 +1455,18 @@ impl SettingsManager {
         self.lock_screen_flag("fingerprintWhileDark")
     }
 
+    /// Whose picture the always-on display shows
+    /// (`lockScreen.alwaysOnContent` and `lockScreen.alwaysOnApp`).
+    pub(super) fn always_on_picture(&self) -> AlwaysOnPicture {
+        let lock = self.document.get("lockScreen").and_then(Value::as_object);
+        let text = |key| lock.and_then(|lock| lock.get(key)).and_then(Value::as_str);
+        match text("alwaysOnContent") {
+            Some("wallpaper" | "clock") => AlwaysOnPicture::Shell,
+            Some("app") => AlwaysOnPicture::App(text("alwaysOnApp").unwrap_or_default().to_owned()),
+            _ => AlwaysOnPicture::Newest,
+        }
+    }
+
     /// A live wallpaper pauses while an app shows over it, translucent or
     /// not (`appearance.pauseLiveWallpaperUnderApps`). Off by default.
     pub(super) fn pause_wallpaper_under_apps(&self) -> bool {
@@ -1500,6 +1527,98 @@ impl SettingsManager {
             .and_then(Value::as_str)
             .filter(|app| !app.is_empty())
             .unwrap_or(DEFAULT_CLOCK_APP)
+    }
+
+    /// The desktop entry of the app the lock screen's camera button opens. It
+    /// shows over the lock screen on the terms of [`super::lock_camera`].
+    pub(super) fn camera_app(&self) -> &str {
+        self.document
+            .get("lockScreen")
+            .and_then(Value::as_object)
+            .and_then(|lock| lock.get("cameraApp"))
+            .and_then(Value::as_str)
+            .map(|app| app.strip_suffix(".desktop").unwrap_or(app))
+            .filter(|app| !app.is_empty())
+            .unwrap_or(DEFAULT_CAMERA_APP)
+    }
+
+    /// How loud `ringing` is, 0 to 1: `sound.ringVolume` for calls,
+    /// `sound.alarmVolume` for alarms and timers.
+    pub(super) fn ringing_volume(&self, ringing: Ringing) -> f64 {
+        const DEFAULT: f64 = 0.8;
+        let (key, least) = ringing_volume_key(ringing);
+        self.document
+            .get("sound")
+            .and_then(|sound| sound.get(key))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(DEFAULT)
+            .clamp(least, 1.0)
+    }
+
+    /// The sound of notifications (`sound.notificationTone`): empty for the
+    /// default, `none`, `denial:NAME`, or a file's absolute path.
+    pub(super) fn notification_tone(&self) -> &str {
+        self.document
+            .get("sound")
+            .and_then(|sound| sound.get("notificationTone"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
+    /// How loud notifications sound (`sound.notificationVolume`, 0 to 1,
+    /// default 0.6).
+    pub(super) fn notification_volume(&self) -> f64 {
+        const DEFAULT_NOTIFICATION_VOLUME: f64 = 0.6;
+        self.document
+            .get("sound")
+            .and_then(|sound| sound.get("notificationVolume"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map_or(DEFAULT_NOTIFICATION_VOLUME, |value| value.clamp(0.0, 1.0))
+    }
+
+    /// Whether notifications hold back popups and sound
+    /// (`notifications.doNotDisturb`).
+    pub(super) fn do_not_disturb(&self) -> bool {
+        self.document
+            .get("notifications")
+            .and_then(|notifications| notifications.get("doNotDisturb"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Persists a new volume of `ringing` (0 to 1, quantized to whole percents)
+    /// and returns `(previous, applied)`.
+    pub(super) fn set_ringing_volume(
+        &mut self,
+        ringing: Ringing,
+        level: f64,
+    ) -> Result<(f64, f64), SettingsError> {
+        let (key, least) = ringing_volume_key(ringing);
+        let previous = self.ringing_volume(ringing);
+        let applied = (level.clamp(least, 1.0) * 100.0).round() / 100.0;
+        if (applied - previous).abs() < 1e-6
+            && self
+                .document
+                .get("sound")
+                .and_then(Value::as_object)
+                .and_then(|sound| sound.get(key))
+                .is_some()
+        {
+            return Ok((previous, applied));
+        }
+        let mut document = self.document.clone();
+        document.insert("revision".to_owned(), Value::from(self.next_revision()?));
+        if !document.get("sound").is_some_and(Value::is_object) {
+            document.insert("sound".to_owned(), Value::Object(Map::new()));
+        }
+        if let Some(sound) = document.get_mut("sound").and_then(Value::as_object_mut) {
+            sound.insert(key.to_owned(), Value::from(applied));
+        }
+        let prepared = self.prepare(document, self.typed.clone())?;
+        self.commit(prepared)?;
+        Ok((previous, applied))
     }
 
     /// Where a shoulder trigger touches for an app: a fraction of the phone's
@@ -2156,6 +2275,30 @@ impl SettingsManager {
         commit_bytes_to_disk(&self.path, &bytes, self.persisted_bytes.as_deref())?;
         self.persisted_bytes = Some(bytes);
         Ok(())
+    }
+}
+
+/// Whose picture the always-on display shows beside the clock.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum AlwaysOnPicture {
+    /// No choice made: the newest app that offers one.
+    #[default]
+    Newest,
+    /// No app's: the shell shows the wallpaper or the clock alone.
+    Shell,
+    /// The app with this desktop entry id; without its picture, the clock
+    /// alone.
+    App(String),
+}
+
+impl AlwaysOnPicture {
+    /// Whether the always-on surface with this layer namespace may show.
+    pub(super) fn allows(&self, namespace: &str) -> bool {
+        match self {
+            Self::Newest => true,
+            Self::Shell => false,
+            Self::App(app) => !app.is_empty() && app == namespace,
+        }
     }
 }
 

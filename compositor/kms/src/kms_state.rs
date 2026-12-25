@@ -1410,6 +1410,10 @@ pub struct OutputSwapchain {
     /// The CRTC stages that show a grade without a table instead of a copy
     /// (`output_color::look_would_copy`).
     pub crtc: denial_color::output_color::CrtcStages,
+    /// Row-major linear SDR gamut correction matrix shown by the CRTC
+    /// (`DEGAMMA_LUT` + `CTM` + `GAMMA_LUT`) when no desktop look is active,
+    /// avoiding a scene copy blit.
+    pub crtc_gamut: Option<[f32; 9]>,
     /// Deferred AR24 overlay allocation parameters; consumed on first demand
     /// when direct+overlay composition is actually needed on this output.
     overlay_plan: Option<OverlayAllocationPlan>,
@@ -1541,24 +1545,28 @@ impl OutputSwapchains {
             if let Some(pipeline) = &mut plane_color {
                 pipeline.set_shows(hdr.is_none() && !offscreen_blit);
             }
-            // An output that copies for nothing else can show a grade
-            // without a table in its CRTC instead.
-            let crtc = if !offscreen_blit
-                && display_color.correction.is_none()
-                && hdr.is_none()
-                && !plane_color
-                    .as_ref()
-                    .is_some_and(denial_color::plane_color::PlaneColor::shows)
-            {
+            let plane_colored = plane_color
+                .as_ref()
+                .is_some_and(denial_color::plane_color::PlaneColor::shows);
+            // Probe CRTC color stages whenever the output is SDR without a
+            // plane color pipeline or forced offscreen blit:
+            // - Without display gamut correction, CTM/GAMMA_LUT can show a
+            //   table-less desktop grade directly.
+            // - With display gamut correction and no active desktop look,
+            //   DEGAMMA_LUT + CTM + GAMMA_LUT can show linear gamut correction
+            //   directly in hardware without copying the scene through GLES.
+            let raw_crtc = if !offscreen_blit && hdr.is_none() && !plane_colored {
                 crtc_stages(&allocator_guard.0.drm_fd, scanout.output.crtc)
+            } else {
+                denial_color::output_color::CrtcStages::default()
+            };
+            let crtc = if display_color.correction.is_none() {
+                raw_crtc
             } else {
                 denial_color::output_color::CrtcStages::default()
             };
             let desktop_look = desktop_look
                 && denial_color::output_color::look_would_copy(scanout.output.id, crtc);
-            let plane_colored = plane_color
-                .as_ref()
-                .is_some_and(denial_color::plane_color::PlaneColor::shows);
 
             let is_amdgpu = is_amdgpu(scanout.surface.device_fd());
             let planes_on =
@@ -1570,9 +1578,23 @@ impl OutputSwapchains {
             let allocate_pool = |allocator: &mut ScanoutAllocator,
                                  hdr: Option<denial_color::output_color::HdrOutput>,
                                  formats: &[AtlasFormat]| {
+                let crtc_gamut = (hdr.is_none()
+                    && !offscreen_blit
+                    && !plane_colored
+                    && !desktop_look
+                    && raw_crtc.can_correct_gamut()
+                    && !denial_color::output_color::crtc_gamut_refused(scanout.output.id))
+                .then(|| {
+                    display_color
+                        .correction
+                        .map(denial_color::output_color::OutputColor::row_major_matrix)
+                })
+                .flatten();
                 let color = hdr
                     .map(|hdr| hdr.output_color())
-                    .or(display_color.correction.filter(|_| !plane_colored));
+                    .or(display_color
+                        .correction
+                        .filter(|_| !plane_colored && crtc_gamut.is_none()));
                 let scene_target = if offscreen_blit {
                     SceneTarget::Required
                 } else if color.is_some() || (desktop_look && !plane_colored) {
@@ -1606,11 +1628,13 @@ impl OutputSwapchains {
                                 hdr = hdr.is_some(),
                                 desktop_look,
                                 plane_colored,
+                                crtc_degamma = raw_crtc.degamma,
                                 crtc_matrix = crtc.matrix,
                                 crtc_curves = crtc.curves,
+                                crtc_gamut = crtc_gamut.is_some(),
                                 "allocated output pool"
                             );
-                            return Ok((pool, color, scene_target));
+                            return Ok((pool, color, crtc_gamut, scene_target));
                         }
                         Err(error) if index + 1 < ordered.len() => {
                             warn!(output = %scanout.output.name, format = ?format.code, %error, "output pool format failed; trying the next");
@@ -1628,7 +1652,7 @@ impl OutputSwapchains {
                 }
                 result => result,
             };
-            let (buffers, mut color, scene_target) = match allocated {
+            let (buffers, mut color, mut crtc_gamut, scene_target) = match allocated {
                 Ok(result) => result,
                 Err(error) if !used_destination_formats && allocator_guard.0.transfer.is_some() => {
                     let dest_formats = compatible_scanout_formats(
@@ -1675,6 +1699,7 @@ impl OutputSwapchains {
             {
                 warn!(output = %scanout.output.name, %error, "the display did not take the HDR signal; showing SDR");
                 if hdr.take().is_some() {
+                    crtc_gamut = None;
                     color = display_color.correction.filter(|_| !plane_colored);
                 }
             }
@@ -1782,6 +1807,7 @@ impl OutputSwapchains {
                 current: 0,
                 copies_for_look,
                 crtc,
+                crtc_gamut,
                 color,
                 plane_color,
                 overlay_plan,
@@ -2066,23 +2092,50 @@ pub struct AtlasFormat {
 
 /// Return, in the order of `fourccs`, each format that every plane can scan
 /// out and EGL can render into, with its usable modifiers.
-/// The color stages `crtc` offers a grade without a table.
+/// The color stages `crtc` offers a grade without a table, or SDR gamut
+/// correction (`DEGAMMA_LUT + CTM + GAMMA_LUT`).
 fn crtc_stages(
     drm: &impl ControlDevice,
     crtc: crtc::Handle,
 ) -> denial_color::output_color::CrtcStages {
+    const MAX_LUT_ENTRIES: u64 = 65_536;
     let mut stages = denial_color::output_color::CrtcStages::default();
     let Ok(properties) = drm.get_properties(crtc) else {
         return stages;
     };
-    let (handles, _) = properties.as_props_and_values();
-    for info in handles.iter().filter_map(|handle| drm.get_property(*handle).ok()) {
+    let mut has_degamma_lut = false;
+    let mut degamma_size_ok = false;
+    let (handles, values) = properties.as_props_and_values();
+    for (&handle, &value) in handles.iter().zip(values.iter()) {
+        let Ok(info) = drm.get_property(handle) else {
+            continue;
+        };
         match info.name().to_bytes() {
-            b"CTM" => stages.matrix = true,
-            b"GAMMA_LUT" => stages.curves = true,
+            b"DEGAMMA_LUT" if matches!(info.value_type(), property::ValueType::Blob) => {
+                has_degamma_lut = true;
+            }
+            b"DEGAMMA_LUT_SIZE"
+                if matches!(info.value_type(), property::ValueType::UnsignedRange(_, _)) =>
+            {
+                let min = u64::from(denial_color::output_color::MIN_CRTC_DEGAMMA_LUT_SIZE);
+                degamma_size_ok = (min..=MAX_LUT_ENTRIES).contains(&value);
+            }
+            b"CTM" if matches!(info.value_type(), property::ValueType::Blob) => {
+                stages.matrix = true;
+            }
+            b"GAMMA_LUT" if matches!(info.value_type(), property::ValueType::Blob) => {
+                stages.curves = true;
+            }
+            b"GAMMA_LUT_SIZE"
+                if matches!(info.value_type(), property::ValueType::UnsignedRange(_, _)) =>
+            {
+                let min = u64::from(denial_color::output_color::MIN_CRTC_GAMMA_LUT_SIZE_FOR_GAMUT);
+                stages.curves_precise = (min..=MAX_LUT_ENTRIES).contains(&value);
+            }
             _ => {}
         }
     }
+    stages.degamma = has_degamma_lut && degamma_size_ok;
     stages
 }
 

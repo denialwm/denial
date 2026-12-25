@@ -470,6 +470,76 @@ pub(super) struct UiDevelopmentController {
     plugin_autostart: bool,
 }
 
+/// What the saved plugin selection starts at login.
+struct PluginStart {
+    plugins: PluginSelection,
+    bundle: Option<PathBuf>,
+    engine_differs: bool,
+    rebuild: Option<PluginRebuild>,
+    error: String,
+}
+
+impl PluginStart {
+    fn read(config_path: Option<&Path>, official_bundle: &Path) -> Self {
+        let plugin_path = config_path
+            .and_then(|p| p.parent())
+            .map(|p| p.join("plugin-composition.json"));
+        let mut plugin_error = String::new();
+        let mut plugin_rebuild = None;
+        let mut plugins = PluginSelection::open(plugin_path).unwrap_or_else(|error| {
+            plugin_error = error;
+            PluginSelection::empty()
+        });
+        let rebuild = |reason, bundle: PathBuf| PluginRebuild::new(reason, bundle, official_bundle);
+        // The previous login did not survive starting the confirmed
+        // composition. On another engine than it was compiled against, that
+        // is a reason to rebuild it.
+        if let Some(interrupted) = plugins.interrupted()
+            && plugin_bundle::built_for_another_engine(interrupted, official_bundle)
+        {
+            plugin_rebuild = Some(rebuild(
+                plugin_bundle::UpdateReason::Engine,
+                interrupted.to_owned(),
+            ));
+        }
+        // Only a confirmed selection reaches this point: an interrupted start
+        // was already demoted by `open` and is never classified as an update.
+        let bundle = plugins
+            .selected()
+            .map(Path::to_owned)
+            .and_then(|candidate| {
+                let validated = plugin_bundle::validate_bundle(&candidate, official_bundle)
+                    .and_then(|bundle| {
+                        plugins.begin(&bundle, true)?;
+                        Ok(bundle)
+                    });
+                match validated {
+                    Ok(bundle) => Some(bundle),
+                    Err(plugin_bundle::Rejection {
+                        update: Some(reason),
+                        ..
+                    }) => {
+                        plugin_rebuild = Some(rebuild(reason, candidate));
+                        None
+                    }
+                    Err(rejection) => {
+                        plugin_error = rejection.message;
+                        None
+                    }
+                }
+            });
+        Self {
+            engine_differs: bundle.as_deref().is_some_and(|bundle| {
+                plugin_bundle::built_for_another_engine(bundle, official_bundle)
+            }),
+            plugins,
+            bundle,
+            rebuild: plugin_rebuild,
+            error: plugin_error,
+        }
+    }
+}
+
 impl UiDevelopmentController {
     pub(super) fn new(
         official_bundle: &Path,
@@ -523,72 +593,20 @@ impl UiDevelopmentController {
         } else {
             "Live development needs a configured JIT Flutter bundle.".to_owned()
         };
-        let plugin_path = config_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("plugin-composition.json"));
-        let mut plugin_error = String::new();
-        let mut plugin_rebuild = None;
-        let mut plugins = PluginSelection::open(plugin_path).unwrap_or_else(|error| {
-            plugin_error = error;
-            PluginSelection::empty()
-        });
-        let rebuild = |reason, bundle: PathBuf| PluginRebuild::new(reason, bundle, official_bundle);
-        // The previous login did not survive starting the confirmed
-        // composition. On another engine than it was compiled against, that
-        // is a reason to rebuild it.
-        if let Some(interrupted) = plugins.interrupted()
-            && plugin_bundle::built_for_another_engine(interrupted, official_bundle)
-        {
-            plugin_rebuild = Some(rebuild(
-                plugin_bundle::UpdateReason::Engine,
-                interrupted.to_owned(),
-            ));
-        }
-        // Only a confirmed selection reaches this point: an interrupted start
-        // was already demoted by `open` and is never classified as an update.
-        let release_bundle = plugins
-            .selected()
-            .map(Path::to_owned)
-            .and_then(|candidate| {
-                let validated = plugin_bundle::validate_bundle(&candidate, official_bundle)
-                    .and_then(|bundle| {
-                        plugins.begin(&bundle, true)?;
-                        Ok(bundle)
-                    });
-                match validated {
-                    Ok(bundle) => Some(bundle),
-                    Err(plugin_bundle::Rejection {
-                        update: Some(reason),
-                        ..
-                    }) => {
-                        plugin_rebuild = Some(rebuild(reason, candidate));
-                        None
-                    }
-                    Err(rejection) => {
-                        plugin_error = rejection.message;
-                        None
-                    }
-                }
-            });
-        let desired_mode = if release_bundle.is_some() {
+        let start = PluginStart::read(config_path.as_deref(), official_bundle);
+        let desired_mode = if start.bundle.is_some() {
             UiRuntimeMode::CustomOptimized
         } else {
             UiRuntimeMode::OfficialOptimized
         };
-        let plugin_engine_differs = release_bundle
-            .as_deref()
-            .is_some_and(|bundle| plugin_bundle::built_for_another_engine(bundle, official_bundle));
-        let plugin_previous = plugins.previous().map(Path::to_owned);
         Self {
             official_bundle: official_bundle.to_owned(),
             debug_bundle,
             custom_bundle,
             config_path,
             vm_service_path,
-            plugins,
-            plugin_autostart: release_bundle.is_some(),
-            release_bundle,
+            plugin_autostart: start.bundle.is_some(),
+            release_bundle: start.bundle,
             plugin_start: None,
             state: UiDevelopmentState {
                 active_mode: UiRuntimeMode::OfficialOptimized,
@@ -608,21 +626,55 @@ impl UiDevelopmentController {
                 acknowledged_request_id: 0,
                 workspace: workspace_string,
                 status,
-                error: plugin_error,
+                error: start.error,
                 diagnostics: Vec::new(),
                 progress_basis_points: None,
                 plugin_bundle: None,
                 plugin_healthy: false,
                 plugin_waits_for_screen: false,
-                plugin_previous,
-                plugin_engine_differs,
-                plugin_rebuild,
+                plugin_previous: start.plugins.previous().map(Path::to_owned),
+                plugin_engine_differs: start.engine_differs,
+                plugin_rebuild: start.rebuild,
                 session_activity: None,
                 native_client_composition: None,
                 output_frame_delivery: None,
                 capabilities: vec!["pluginActionsV1", "pluginBundleV2"],
             },
+            plugins: start.plugins,
         }
+    }
+
+    /// The home that holds the plugin selection was locked at login: does now
+    /// what the login could not, unless a composition was asked for since.
+    pub(super) fn read_unlocked_home(&mut self) -> UiDevelopmentEffect {
+        if self.release_bundle.is_some()
+            || self.state.desired_mode != UiRuntimeMode::OfficialOptimized
+        {
+            return UiDevelopmentEffect::None;
+        }
+        let start = PluginStart::read(self.config_path.as_deref(), &self.official_bundle);
+        self.state.plugin_previous = start.plugins.previous().map(Path::to_owned);
+        self.state.plugin_engine_differs = start.engine_differs;
+        self.state.plugin_rebuild = start.rebuild;
+        self.state.error = start.error;
+        self.plugins = start.plugins;
+        self.plugin_autostart = start.bundle.is_some();
+        self.release_bundle = start.bundle;
+        let effect = if self.release_bundle.is_some() {
+            self.start_plugins()
+        } else {
+            UiDevelopmentEffect::None
+        };
+        self.bump_revision();
+        effect
+    }
+
+    fn start_plugins(&mut self) -> UiDevelopmentEffect {
+        self.plugin_start = None;
+        self.state.operation = UiDevelopmentOperation::SwitchingRuntime;
+        self.state.status = "Starting the compiled plugin composition…".into();
+        self.state.desired_mode = UiRuntimeMode::CustomOptimized;
+        UiDevelopmentEffect::Reload(UiRuntimeMode::CustomOptimized)
     }
 
     pub(super) fn plugin_rebuild_needed(&self) -> bool {
@@ -777,12 +829,8 @@ impl UiDevelopmentController {
                 self.state.plugin_engine_differs =
                     plugin_bundle::built_for_another_engine(&bundle, &self.official_bundle);
                 self.release_bundle = Some(bundle);
-                self.plugin_start = None;
                 self.plugin_autostart = false;
-                self.state.operation = UiDevelopmentOperation::SwitchingRuntime;
-                self.state.status = "Starting the compiled plugin composition…".into();
-                self.state.desired_mode = UiRuntimeMode::CustomOptimized;
-                UiDevelopmentEffect::Reload(UiRuntimeMode::CustomOptimized)
+                self.start_plugins()
             }
             Err(error) => {
                 self.reject(error);
@@ -1589,6 +1637,43 @@ mod tests {
         // It was just built: building it again would change nothing.
         assert!(!controller.plugin_rebuild_needed());
         assert!(controller.state.error.contains("wrong snapshot version"));
+    }
+
+    #[test]
+    fn unlocking_the_home_starts_the_plugins_the_login_could_not_read() {
+        use plugin_bundle::fixtures::Fixture;
+        let fixture = Fixture::new();
+        let (bundle, official) = fixture.bundle();
+        let config = fixture.0.join("config");
+        let mut controller = UiDevelopmentController::with_paths(
+            &official,
+            None,
+            None,
+            None,
+            Some(config.join("ui-development.json")),
+            None,
+        );
+        controller.runtime_started(UiRuntimeMode::OfficialOptimized, 1);
+        // Nothing was chosen: the shell that runs stays.
+        assert_eq!(controller.read_unlocked_home(), UiDevelopmentEffect::None);
+        assert_eq!(controller.desired_mode(), UiRuntimeMode::OfficialOptimized);
+
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("plugin-composition.json"),
+            serde_json::to_vec(&serde_json::json!({"schema": 1, "selected": bundle})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            controller.read_unlocked_home(),
+            UiDevelopmentEffect::Reload(UiRuntimeMode::CustomOptimized)
+        );
+        assert_eq!(
+            controller.bundle_for(controller.desired_mode()),
+            Some(bundle.as_path())
+        );
+        // Asked again, it leaves what is starting alone.
+        assert_eq!(controller.read_unlocked_home(), UiDevelopmentEffect::None);
     }
 
     #[test]

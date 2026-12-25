@@ -83,6 +83,9 @@ class HomeWeatherInfo {
   );
 }
 
+/// The pieces of the clock face, for drawing them on separate layers.
+enum HomeClockPart { time, date, status }
+
 class HomeClockInfo {
   const HomeClockInfo({
     required this.now,
