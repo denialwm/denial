@@ -13,18 +13,20 @@
 library;
 
 import 'package:denial_sdk/composition.dart';
-import 'package:denial_sdk/system.dart' show BatteryStatus;
+import 'package:denial_sdk/system.dart' show BatteryStatus, MprisPlaybackState;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart' show Ref;
 
 import 'applications.dart' show DesktopApp, HomeClockInfo, HomeClockPart;
 import 'localization.dart';
+import 'models.dart' show DesktopNotification;
 import 'settings.dart' show LockClockStyle;
 import 'src/theme/shell_motions.dart';
 
-export 'package:denial_sdk/system.dart' show BatteryStatus;
+export 'package:denial_sdk/system.dart' show BatteryStatus, MprisPlaybackState;
 
 export 'applications.dart' show DesktopApp, HomeClockInfo, HomeClockPart;
+export 'models.dart' show DesktopNotification;
 export 'settings.dart' show LockClockStyle;
 export 'src/state/shell_motion_providers.dart'
     show appMotionProvider, homeArrivalMotionProvider, unlockMotionProvider;
@@ -221,6 +223,20 @@ abstract final class ShellPieces {
     title: _lockClockTitle,
   );
 
+  /// What comes up at the top of a phone's or tablet's screen. Denial's is the
+  /// banner of a notification that comes in; a drawing can show other things
+  /// there too, at any time.
+  ///
+  /// The drawing covers the whole screen, over home, the apps and the status
+  /// bar. It gets the touches on every `ShellInputRegion` in it. The shell takes
+  /// it away while the shade, the lock screen or the always-on picture is there;
+  /// on the lock screen Denial's banner shows. It also moves it a little now and
+  /// then, so it does not burn in.
+  static const topOverlay = ShellPiece<TopOverlayFacts>(
+    'denial.topOverlay',
+    title: _topOverlayTitle,
+  );
+
   static String _appIconTitle(BuildContext context) =>
       context.l10n.shellPieceAppIcons;
   static String _mediaSeekBarTitle(BuildContext context) =>
@@ -231,6 +247,8 @@ abstract final class ShellPieces {
       context.l10n.batteryTitle;
   static String _lockClockTitle(BuildContext context) =>
       context.l10n.shellPieceLockClock;
+  static String _topOverlayTitle(BuildContext context) =>
+      context.l10n.shellPieceTopOverlay;
 }
 
 /// What [ShellPieces.appIcon] shows.
@@ -391,4 +409,76 @@ final class LockClockFacts {
 
   /// A line that goes with the date.
   final String? caption;
+}
+
+/// What [ShellPieces.topOverlay] has to work with. Anything else it shows comes
+/// from the shell's public state, such as `batteryProvider`.
+@immutable
+final class TopOverlayFacts {
+  const TopOverlayFacts({
+    required this.statusBar,
+    required this.room,
+    required this.statusBarShown,
+    required this.openNotification,
+    this.banner,
+    this.player,
+  });
+
+  /// The line across the screen that the clock and the marks are on.
+  final Rect statusBar;
+
+  /// The part of [statusBar] between the clock and the marks.
+  final Rect room;
+
+  /// False while an application fills the screen.
+  final bool statusBarShown;
+
+  /// The notification that comes in, if one does now.
+  final TopBanner? banner;
+
+  /// The media player in use, playing or paused, if there is one.
+  final TopPlayer? player;
+
+  /// Opens what a notification belongs to, given its id, as a tap on it does.
+  final ValueChanged<int> openNotification;
+}
+
+/// A notification that comes in. Do not Disturb and the lock screen's privacy
+/// have been seen to, and it goes when its time is up.
+@immutable
+final class TopBanner {
+  const TopBanner({
+    required this.notification,
+    required this.card,
+    required this.hide,
+  });
+
+  final DesktopNotification notification;
+
+  /// Denial's card of it, without a background: as wide as it may be and as
+  /// tall as it needs. It takes taps, the buttons and the swipes that send it
+  /// away.
+  final Widget card;
+
+  /// Ends the banner. The notification stays in the shade.
+  final VoidCallback hide;
+}
+
+/// The media player in use.
+@immutable
+final class TopPlayer {
+  const TopPlayer({
+    required this.playback,
+    required this.card,
+    required this.cover,
+  });
+
+  final MprisPlaybackState playback;
+
+  /// Denial's controls for it, without a background: as wide as they may be and
+  /// as tall as they need. A tap beside the buttons opens the application.
+  final Widget card;
+
+  /// The track's picture as a square, or a note when it has none.
+  final Widget Function(double size) cover;
 }

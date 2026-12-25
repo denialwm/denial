@@ -52,6 +52,10 @@
   "@shellPieceMediaSeekBar": {
     "description": "Part of the shell a theme can draw: the position bar on the media card."
   },
+  "shellPieceTopOverlay": "Top of the screen",
+  "@shellPieceTopOverlay": {
+    "description": "Part of the shell a theme can draw: what comes up at the top of a phone, such as the banner of a notification."
+  },
   "shellPresentationDesktop": "Desktop view",
   "@shellPresentationDesktop": {
     "description": "Desktop presentation toggle in the mobile Quick Settings panel. This changes the widget layout, not native session policy."
@@ -3942,6 +3946,50 @@
   "themeColorsTinted": "Tinted",
   "@themeColorsTinted": {
     "description": "Choice for the colors of application icons: shades of the accent color."
+  },
+  "themeIsland": "Island",
+  "@themeIsland": {
+    "description": "Choice for the top of the screen: a black shape around the camera that grows into what is going on."
+  },
+  "themeIslandDown": "Island: position",
+  "@themeIslandDown": {
+    "description": "Setting: how far down the island is moved so that it sits around the camera."
+  },
+  "themeIslandDownDescription": "Move it until the ring sits around the camera. Upright only.",
+  "@themeIslandDownDescription": {
+    "description": "Description of the island position setting. A ring shows on the island while the user changes it. It does not apply while the phone is held on its side."
+  },
+  "themeIslandMusic": "Island: music",
+  "@themeIslandMusic": {
+    "description": "Setting: whether the island shows the playing media."
+  },
+  "themeIslandNotifications": "Island: notifications",
+  "@themeIslandNotifications": {
+    "description": "Setting: whether notifications come up in the island instead of as banners."
+  },
+  "themeIslandOngoing": "Island: calls, recording and flashlight",
+  "@themeIslandOngoing": {
+    "description": "Setting: whether the island shows a running call, a screen recording and the flashlight."
+  },
+  "themeIslandPower": "Island: charging and unlocking",
+  "@themeIslandPower": {
+    "description": "Setting: whether the island shows for a moment that the phone charges or was unlocked."
+  },
+  "themeIslandSize": "Island: size",
+  "@themeIslandSize": {
+    "description": "Setting: the size of the island."
+  },
+  "themeIslandStopRecording": "Stop",
+  "@themeIslandStopRecording": {
+    "description": "Button on the island that stops the screen recording."
+  },
+  "themeIslandTurnOff": "Turn off",
+  "@themeIslandTurnOff": {
+    "description": "Button on the island that turns the flashlight off."
+  },
+  "themeIslandUnlocked": "Unlocked",
+  "@themeIslandUnlocked": {
+    "description": "What a screen reader says for the open lock on the island after an unlock."
   },
   "themeMotionArc": "Arc",
   "@themeMotionArc": {

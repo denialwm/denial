@@ -5,6 +5,7 @@ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/rendering.dart' show RenderProxyBox;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:motor/motor.dart' as motor;
@@ -113,6 +114,74 @@ class _StatusGeometry {
 
   @override
   int get hashCode => Object.hash(topPadding, referenceScale, headerRoom);
+}
+
+/// How far the clock and the marks of the closed status bar reach in from their
+/// ends of it.
+typedef StatusBarReach = ({double clock, double marks});
+
+final statusBarReachProvider = Provider<ValueNotifier<StatusBarReach>>((ref) {
+  final notifier = ValueNotifier<StatusBarReach>((clock: 0, marks: 0));
+  ref.onDispose(notifier.dispose);
+  return notifier;
+});
+
+/// The line across the screen that the closed status bar's row is on.
+Rect statusBarLine(BuildContext context) => Rect.fromLTWH(
+  0,
+  _StatusGeometry.of(context).collapsedTop,
+  MediaQuery.sizeOf(context).width,
+  _StatusGeometry.collapsedHeight,
+);
+
+/// The part of [statusBarLine] between the clock and the marks.
+Rect statusBarRoom(BuildContext context, StatusBarReach reach) {
+  const inset = _StatusGeometry.collapsedHorizontalInset;
+  final line = statusBarLine(context);
+  final (left, right) = Directionality.of(context) == TextDirection.ltr
+      ? (reach.clock, reach.marks)
+      : (reach.marks, reach.clock);
+  return Rect.fromLTRB(
+    line.left + inset + left,
+    line.top,
+    math.max(line.left + inset + left, line.right - inset - right),
+    line.bottom,
+  );
+}
+
+/// Tells [onWidth] how wide [child] is, after each frame that changes it.
+class _WidthReporter extends SingleChildRenderObjectWidget {
+  const _WidthReporter({required this.onWidth, required super.child});
+
+  final ValueChanged<double> onWidth;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderWidthReporter(onWidth);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderWidthReporter renderObject,
+  ) => renderObject.onWidth = onWidth;
+}
+
+class _RenderWidthReporter extends RenderProxyBox {
+  _RenderWidthReporter(this.onWidth);
+
+  ValueChanged<double> onWidth;
+  double? _reported;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final width = size.width;
+    if (width == _reported) return;
+    _reported = width;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (attached) onWidth(width);
+    });
+  }
 }
 
 typedef _StatusSampledInks = ({Color? clock, Color? cluster});
@@ -359,6 +428,7 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
                           geometry: geometry,
                           fallback: fallback,
                           sampledInks: sampledInks,
+                          reach: ref.read(statusBarReachProvider),
                         ),
                 ),
               ),
@@ -475,11 +545,13 @@ class _SampledStatusRow extends StatelessWidget {
     required this.geometry,
     required this.fallback,
     required this.sampledInks,
+    required this.reach,
   });
 
   final _StatusGeometry geometry;
   final Color fallback;
   final ValueListenable<_StatusSampledInks> sampledInks;
+  final ValueNotifier<StatusBarReach> reach;
 
   @override
   Widget build(BuildContext context) {
@@ -497,11 +569,15 @@ class _SampledStatusRow extends StatelessWidget {
             child: Row(
               children: [
                 const Spacer(),
-                TweenAnimationBuilder<Color?>(
-                  tween: ColorTween(end: sampled.cluster ?? fallback),
-                  duration: Motion.scaled(const Duration(milliseconds: 220)),
-                  curve: Curves.easeOut,
-                  builder: (context, ink, _) => _StatusCluster(color: ink!),
+                _WidthReporter(
+                  onWidth: (width) =>
+                      reach.value = (clock: reach.value.clock, marks: width),
+                  child: TweenAnimationBuilder<Color?>(
+                    tween: ColorTween(end: sampled.cluster ?? fallback),
+                    duration: Motion.scaled(const Duration(milliseconds: 220)),
+                    curve: Curves.easeOut,
+                    builder: (context, ink, _) => _StatusCluster(color: ink!),
+                  ),
                 ),
               ],
             ),
@@ -509,11 +585,15 @@ class _SampledStatusRow extends StatelessWidget {
           PositionedDirectional(
             start: _StatusGeometry.collapsedHorizontalInset,
             top: geometry.clockStartTop,
-            child: TweenAnimationBuilder<Color?>(
-              tween: ColorTween(end: sampled.clock ?? fallback),
-              duration: Motion.scaled(const Duration(milliseconds: 220)),
-              curve: Curves.easeOut,
-              builder: (context, ink, _) => _StatusClock(color: ink!),
+            child: _WidthReporter(
+              onWidth: (width) =>
+                  reach.value = (clock: width, marks: reach.value.marks),
+              child: TweenAnimationBuilder<Color?>(
+                tween: ColorTween(end: sampled.clock ?? fallback),
+                duration: Motion.scaled(const Duration(milliseconds: 220)),
+                curve: Curves.easeOut,
+                builder: (context, ink, _) => _StatusClock(color: ink!),
+              ),
             ),
           ),
         ],

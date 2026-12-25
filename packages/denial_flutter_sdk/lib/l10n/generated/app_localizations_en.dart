@@ -53,6 +53,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get shellPieceMediaSeekBar => 'Media seek bar';
 
   @override
+  String get shellPieceTopOverlay => 'Top of the screen';
+
+  @override
   String get shellPresentationDesktop => 'Desktop view';
 
   @override
@@ -2925,6 +2928,40 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get themeColorsTinted => 'Tinted';
+
+  @override
+  String get themeIsland => 'Island';
+
+  @override
+  String get themeIslandDown => 'Island: position';
+
+  @override
+  String get themeIslandDownDescription =>
+      'Move it until the ring sits around the camera. Upright only.';
+
+  @override
+  String get themeIslandMusic => 'Island: music';
+
+  @override
+  String get themeIslandNotifications => 'Island: notifications';
+
+  @override
+  String get themeIslandOngoing => 'Island: calls, recording and flashlight';
+
+  @override
+  String get themeIslandPower => 'Island: charging and unlocking';
+
+  @override
+  String get themeIslandSize => 'Island: size';
+
+  @override
+  String get themeIslandStopRecording => 'Stop';
+
+  @override
+  String get themeIslandTurnOff => 'Turn off';
+
+  @override
+  String get themeIslandUnlocked => 'Unlocked';
 
   @override
   String get themeMotionArc => 'Arc';

@@ -887,8 +887,8 @@ things involved:
 
 - A **part** is something named in the shell that Denial has its own version of.
   Some are pieces, which are drawn. `ShellPieces` lists them: `appIcon`,
-  `mediaSeekBar`, `levelOverlay` (volume and brightness), `battery` and
-  `lockClock`. Others are motions. `ShellMotions` lists them: `apps`, `unlock`
+  `mediaSeekBar`, `levelOverlay` (volume and brightness), `battery`,
+  `lockClock` and `topOverlay`. Others are motions. `ShellMotions` lists them: `apps`, `unlock`
   and `homeArrival`.
 - A **component** is another version of one part, under a name the user can
   pick.
@@ -943,6 +943,28 @@ provide as many as it likes.
   is made once, never layers, clips or filters. `facts.app` says whose icon it
   is, so a component can give a single application a picture of its own, and
   `AppIconImage(iconPath: ...)` shows another file the way Denial does.
+
+`topOverlay` is what comes up at the top of a phone's or tablet's screen. Denial's
+is the banner of a notification. A drawing covers the whole screen, over the
+status bar, and can show anything at any time:
+
+- `facts.statusBar` and `facts.room` are where the bar's line is and how much of
+  it is free between the clock and the marks. `facts.statusBarShown` is false
+  while an application fills the screen.
+- `facts.banner` is the notification that comes in, `facts.player` the media
+  player in use. Each has a `card`, Denial's own without a background, with its
+  buttons and swipes, to put into a shape of your own.
+- Everything else comes from the public state, such as `batteryProvider`,
+  `flashlightProvider` or `screenRecordingProvider`.
+- Put a `ShellInputRegion` around what takes touches. Everything outside it goes
+  to what is below. `HitTestBehavior.translucent` lets a pull down on the status
+  bar still open the shade.
+- Draw nothing while there is nothing to show, and use few frames for what stays
+  for long.
+- The shell takes it away for the shade and the lock screen, hides a banner when
+  its time is up, and moves the drawing now and then so it does not burn in.
+
+Mix's island (`island.dart`) is an example with all of it.
 
 `plugins/denial_mix/lib/src` has a component for each part.
 

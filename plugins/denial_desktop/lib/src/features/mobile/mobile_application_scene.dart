@@ -22,6 +22,7 @@ import '../../state/app_presence.dart';
 import '../../widgets/app_flight_layer.dart';
 import '../../widgets/back_gesture_layer.dart';
 import '../../widgets/edge_panel_layer.dart';
+import '../../widgets/notification_banner.dart' show TopOverlayLayer;
 import '../../widgets/shade/shade_progress.dart';
 import '../../widgets/shade/system_shade_layer.dart';
 import 'mobile_launcher_layer.dart';
@@ -299,6 +300,7 @@ class MobileShellChrome extends ConsumerWidget {
         children: [
           SystemShadeLayer(ignoring: launchActive),
           const MobileBackGestureLayer(),
+          TopOverlayLayer(ignoring: launchActive),
         ],
       ),
     );

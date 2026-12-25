@@ -51,6 +51,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get shellPieceMediaSeekBar => '媒体进度条';
 
   @override
+  String get shellPieceTopOverlay => '屏幕顶部';
+
+  @override
   String get shellPresentationDesktop => '桌面视图';
 
   @override
@@ -2797,6 +2800,39 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get themeColorsTinted => '着色';
+
+  @override
+  String get themeIsland => '岛';
+
+  @override
+  String get themeIslandDown => '岛：位置';
+
+  @override
+  String get themeIslandDownDescription => '移动它，直到圆环套住摄像头。仅竖屏时有效。';
+
+  @override
+  String get themeIslandMusic => '岛：音乐';
+
+  @override
+  String get themeIslandNotifications => '岛：通知';
+
+  @override
+  String get themeIslandOngoing => '岛：通话、录屏和手电筒';
+
+  @override
+  String get themeIslandPower => '岛：充电和解锁';
+
+  @override
+  String get themeIslandSize => '岛：大小';
+
+  @override
+  String get themeIslandStopRecording => '停止';
+
+  @override
+  String get themeIslandTurnOff => '关闭';
+
+  @override
+  String get themeIslandUnlocked => '已解锁';
 
   @override
   String get themeMotionArc => '弧线';

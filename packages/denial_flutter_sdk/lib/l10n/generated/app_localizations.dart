@@ -173,6 +173,12 @@ abstract class AppLocalizations {
   /// **'Media seek bar'**
   String get shellPieceMediaSeekBar;
 
+  /// Part of the shell a theme can draw: what comes up at the top of a phone, such as the banner of a notification.
+  ///
+  /// In en, this message translates to:
+  /// **'Top of the screen'**
+  String get shellPieceTopOverlay;
+
   /// Desktop presentation toggle in the mobile Quick Settings panel. This changes the widget layout, not native session policy.
   ///
   /// In en, this message translates to:
@@ -5245,6 +5251,72 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Tinted'**
   String get themeColorsTinted;
+
+  /// Choice for the top of the screen: a black shape around the camera that grows into what is going on.
+  ///
+  /// In en, this message translates to:
+  /// **'Island'**
+  String get themeIsland;
+
+  /// Setting: how far down the island is moved so that it sits around the camera.
+  ///
+  /// In en, this message translates to:
+  /// **'Island: position'**
+  String get themeIslandDown;
+
+  /// Description of the island position setting. A ring shows on the island while the user changes it. It does not apply while the phone is held on its side.
+  ///
+  /// In en, this message translates to:
+  /// **'Move it until the ring sits around the camera. Upright only.'**
+  String get themeIslandDownDescription;
+
+  /// Setting: whether the island shows the playing media.
+  ///
+  /// In en, this message translates to:
+  /// **'Island: music'**
+  String get themeIslandMusic;
+
+  /// Setting: whether notifications come up in the island instead of as banners.
+  ///
+  /// In en, this message translates to:
+  /// **'Island: notifications'**
+  String get themeIslandNotifications;
+
+  /// Setting: whether the island shows a running call, a screen recording and the flashlight.
+  ///
+  /// In en, this message translates to:
+  /// **'Island: calls, recording and flashlight'**
+  String get themeIslandOngoing;
+
+  /// Setting: whether the island shows for a moment that the phone charges or was unlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Island: charging and unlocking'**
+  String get themeIslandPower;
+
+  /// Setting: the size of the island.
+  ///
+  /// In en, this message translates to:
+  /// **'Island: size'**
+  String get themeIslandSize;
+
+  /// Button on the island that stops the screen recording.
+  ///
+  /// In en, this message translates to:
+  /// **'Stop'**
+  String get themeIslandStopRecording;
+
+  /// Button on the island that turns the flashlight off.
+  ///
+  /// In en, this message translates to:
+  /// **'Turn off'**
+  String get themeIslandTurnOff;
+
+  /// What a screen reader says for the open lock on the island after an unlock.
+  ///
+  /// In en, this message translates to:
+  /// **'Unlocked'**
+  String get themeIslandUnlocked;
 
   /// Name of a motion a theme can use: apps open and close along an arc.
   ///
