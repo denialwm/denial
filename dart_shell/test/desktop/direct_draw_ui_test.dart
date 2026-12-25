@@ -220,9 +220,12 @@ void main() {
           radius: 12,
           shadowColor: Color(0x80000000),
           opacity: 0.5,
+          holeOutset: 2.0,
+          devicePixelRatio: 1.0,
         ).paint(half, const Size(400, 300));
         final rrectDraws = half.ops.where((op) => op.kind == 'drawRRect');
-        expect(rrectDraws, isNotEmpty);
+        expect(rrectDraws.length, 8);
+        expect(half.ops.where((op) => op.kind == 'clipPath').length, 4);
         expect(half.ops.where((op) => op.kind == 'saveLayer'), isEmpty);
         for (final draw in rrectDraws) {
           expect(draw.paint!.color.a, closeTo(0.25, 0.02));
@@ -247,6 +250,7 @@ void main() {
                   frameColor: Color(0xFF202020),
                   borderColor: Color(0xFF4DA3FF),
                   borderWidth: 2.0,
+                  shadowHoleOutset: 2.0,
                   child: SizedBox.expand(),
                 ),
               ),
@@ -256,6 +260,15 @@ void main() {
 
         expect(find.byType(Opacity), findsNothing);
         expect(find.byType(DesktopVisibilityFade), findsNothing);
+        final stack = tester.widget<Stack>(
+          find.descendant(
+            of: find.byType(DesktopWindowFrameLayers),
+            matching: find.byType(Stack),
+          ),
+        );
+        expect(stack.children.length, 3);
+        expect(stack.children[0], isA<SizedBox>());
+        expect(stack.children[1], isA<DesktopWindowRepaintBoundary>());
       },
     );
 

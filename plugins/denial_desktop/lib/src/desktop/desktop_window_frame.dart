@@ -234,6 +234,27 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
       borderWidth: border.plane ? border.width : 0,
       borderColor: border.color,
     );
+    final shadowAfterContent =
+        pluginFrame == null && closing.frameMargins == EdgeInsets.zero;
+    final Widget? closingShadow = drawsServerFrame
+        ? Builder(
+            builder: (context) => IgnorePointer(
+              child: CustomPaint(
+                painter: DesktopWindowShadowPainter(
+                  windowId: closing.window.objectId,
+                  radius: radius,
+                  shadowColor: context.shellColors.shadow,
+                  opacity: DesktopPresentationOpacity.of(context),
+                  frameMargins: closing.frameMargins,
+                  devicePixelRatio: devicePixelRatio,
+                  holeOutset: shadowAfterContent && border.plane
+                      ? border.width
+                      : 0.0,
+                ),
+              ),
+            ),
+          )
+        : null;
     Widget result = DesktopWindowCloseAnimation(
       effect: closing.effect,
       seed: Object.hash(closing.window.objectId, closing.id),
@@ -242,19 +263,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
         fit: StackFit.expand,
         clipBehavior: Clip.none,
         children: [
-          if (drawsServerFrame)
-            Builder(
-              builder: (context) => IgnorePointer(
-                child: CustomPaint(
-                  painter: DesktopWindowShadowPainter(
-                    windowId: closing.window.objectId,
-                    radius: radius,
-                    shadowColor: context.shellColors.shadow,
-                    opacity: DesktopPresentationOpacity.of(context),
-                  ),
-                ),
-              ),
-            ),
+          if (closingShadow != null && !shadowAfterContent) closingShadow,
           if (pluginFrame == null)
             content
           else
@@ -269,6 +278,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
               scale: DesktopMetrics.shellScaleOf(closing.window.monitorId),
               child: content,
             ),
+          if (closingShadow != null && shadowAfterContent) closingShadow,
           if (!border.plane && border.width > 0.0)
             Builder(
               builder: (context) => IgnorePointer(
@@ -662,6 +672,9 @@ class DesktopWindowFrame extends ConsumerWidget {
                                     context.shellColors.windowFrameSurface,
                                 borderColor: border.color,
                                 borderWidth: border.plane ? 0 : border.width,
+                                shadowHoleOutset: border.plane
+                                    ? border.width
+                                    : 0.0,
                                 child: pluginFrame == null
                                     ? client
                                     : DesktopPluginWindowFrame(
