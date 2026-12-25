@@ -827,9 +827,117 @@ impl GammaController {
 
     /// Leaves each CRTC's `CTM` at the identity, not off: that shows the
     /// same and spares the next Denial a modeset on its first grade.
+    /// Outputs with active CRTC gamut correction restore `DEGAMMA_LUT`,
+    /// `CTM`, and `GAMMA_LUT` in a single atomic commit so losing DRM master
+    /// mid-shutdown can never strand an OETF `GAMMA_LUT` without `DEGAMMA_LUT`.
     pub(super) fn restore_all(&mut self, drm: &DrmDevice) -> Vec<String> {
         let mut failures = Vec::new();
-        for (output, mut degamma) in std::mem::take(&mut self.degammas) {
+        let mut degammas = std::mem::take(&mut self.degammas);
+        let mut matrices = std::mem::take(&mut self.matrices);
+        let mut outputs = std::mem::take(&mut self.outputs);
+
+        let gamut_outputs: Vec<OutputId> = outputs
+            .iter()
+            .filter_map(|(&output, state)| {
+                let degamma_active = degammas
+                    .get(&output)
+                    .is_some_and(|d| d.active || d.inherited_set || d.blob.is_some());
+                (state.gamut.is_some() || degamma_active).then_some(output)
+            })
+            .collect();
+
+        for output in gamut_outputs {
+            let mut state = outputs.remove(&output).expect("gamut output present");
+            let mut degamma = degammas.remove(&output);
+            let mut matrix = matrices.remove(&output);
+
+            state.external_ramp = None;
+            state.grade = None;
+            state.gamut = None;
+            state.calibration_source = None;
+            state.calibration = None;
+            state.night = NightStage::OFF;
+            state.by_flip = false;
+
+            let restore_res = (|| -> Result<(), String> {
+                let mut created = Vec::with_capacity(2);
+                let mut request = AtomicModeReq::new();
+                if let Some(d) = degamma.as_ref() {
+                    request.add_raw_property(d.crtc.into(), d.property, 0);
+                }
+                let mut ctm_blob = None;
+                if let Some(m) = matrix.as_ref()
+                    && m.matrix.is_some()
+                {
+                    let mut bytes = ctm_bytes(&IDENTITY);
+                    let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                        .map_err(|error| format!("creating identity CTM blob failed: {error}"))?;
+                    let id = u64::from(blob.blob_id);
+                    created.push(id);
+                    ctm_blob = Some(id);
+                    request.add_raw_property(m.crtc.into(), m.property, id);
+                }
+                let gamma_blob = match output_lut(&state, 1.0)? {
+                    Some(mut bytes) => {
+                        let blob = drm_ffi::mode::create_property_blob(drm.as_fd(), &mut bytes)
+                            .map_err(|error| format!("creating GAMMA_LUT blob failed: {error}"))?;
+                        let id = u64::from(blob.blob_id);
+                        created.push(id);
+                        Some(id)
+                    }
+                    None => None,
+                };
+                request.add_raw_property(
+                    state.crtc.into(),
+                    state.property,
+                    gamma_blob.unwrap_or(0),
+                );
+                if let Err(error) = drm.atomic_commit(AtomicCommitFlags::empty(), request) {
+                    for blob in created {
+                        let _ = drm.destroy_property_blob(blob);
+                    }
+                    return Err(format!("atomic CRTC color restore failed: {error}"));
+                }
+                if let Some(d) = degamma.as_mut()
+                    && let Some(prev) = d.blob.take()
+                {
+                    let _ = drm.destroy_property_blob(prev);
+                }
+                if let Some(m) = matrix.as_mut()
+                    && let Some(prev) = std::mem::replace(&mut m.blob, ctm_blob)
+                {
+                    let _ = drm.destroy_property_blob(prev);
+                }
+                if let Some(prev) = std::mem::replace(&mut state.installed_blob, gamma_blob) {
+                    let _ = drm.destroy_property_blob(prev);
+                }
+                Ok(())
+            })();
+
+            if let Err(error) = restore_res {
+                failures.push(format!("output {} CRTC color restore failed: {error}", output.0));
+            }
+            for blob in state
+                .installed_blob
+                .take()
+                .into_iter()
+                .chain(state.retired.drain(..))
+            {
+                let _ = drm.destroy_property_blob(blob);
+            }
+            if let Some(mut m) = matrix
+                && let Some(blob) = m.blob.take()
+            {
+                let _ = drm.destroy_property_blob(blob);
+            }
+            if let Some(mut d) = degamma
+                && let Some(blob) = d.blob.take()
+            {
+                let _ = drm.destroy_property_blob(blob);
+            }
+        }
+
+        for (output, mut degamma) in degammas {
             if let Err(error) = degamma.clear(drm) {
                 failures.push(format!(
                     "output {} DEGAMMA_LUT restore failed: {error}",
@@ -837,12 +945,12 @@ impl GammaController {
                 ));
             }
         }
-        for (output, mut matrix) in std::mem::take(&mut self.matrices) {
+        for (output, mut matrix) in matrices {
             if let Err(error) = matrix.set(drm, None) {
                 failures.push(format!("output {} CTM restore failed: {error}", output.0));
             }
         }
-        for (output, mut state) in std::mem::take(&mut self.outputs) {
+        for (output, mut state) in outputs {
             if let Err(error) = restore_output(drm, &mut state) {
                 failures.push(format!("output {} gamma restore failed: {error}", output.0));
             }
@@ -976,6 +1084,7 @@ pub(super) fn synchronize_gamma_control(
 fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<dyn Error>> {
     let mut gamma_lut = None;
     let mut gamma_lut_size = None;
+    let mut degamma_blob = 0u64;
     for (handle, value) in drm.get_properties(scanout.output.crtc)? {
         let info = drm.get_property(handle)?;
         let Ok(name) = info.name().to_str() else {
@@ -990,6 +1099,9 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
             {
                 gamma_lut_size = Some(value);
             }
+            "DEGAMMA_LUT" if matches!(info.value_type(), property::ValueType::Blob) => {
+                degamma_blob = value;
+            }
             _ => {}
         }
     }
@@ -998,7 +1110,7 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
     if !(2..=MAX_GAMMA_LUT_ENTRIES).contains(&size) {
         return Err(format!("invalid gamma LUT size {size}").into());
     }
-    let original_ramp = if original_blob == 0 {
+    let decoded_ramp = if original_blob == 0 || degamma_blob != 0 {
         None
     } else {
         match drm.get_property_blob(original_blob) {
@@ -1013,16 +1125,21 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
             }
         }
     };
-    // An inherited LUT that is not a full ramp (a boot splash leaves a
-    // 256-entry legacy one) cannot be our base, and must not stay: amdgpu
-    // takes a legacy LUT as an sRGB encode at the output with an implicit
-    // sRGB decode on planes, which a plane color pipeline turns off, so the
-    // picture would be encoded twice. Replace it with our own state now.
+    let inherited_oetf = decoded_ramp
+        .as_deref()
+        .is_some_and(|ramp| looks_like_oetf_ramp(ramp, size));
+    let original_ramp = if inherited_oetf { None } else { decoded_ramp };
+    // An inherited LUT that is not a full sRGB-domain calibration ramp (a boot
+    // splash's 256-entry legacy LUT, or a linear-to-sRGB OETF left behind when
+    // a previous session exited without DRM master) cannot be our base:
+    // composing our own sRGB OETF on top would double-encode gamma.
     let replace_inherited = original_blob != 0 && original_ramp.is_none();
     if replace_inherited {
         info!(
             output = scanout.output.name,
-            "replacing an inherited DRM gamma LUT that is not a full ramp"
+            degamma_set = degamma_blob != 0,
+            inherited_oetf,
+            "replacing an inherited DRM gamma LUT instead of composing over it"
         );
     }
     Ok(OutputGamma {
@@ -1059,6 +1176,39 @@ fn decode_drm_lut(bytes: &[u8], size: u32) -> Option<Vec<u16>> {
         ramp[size * 2 + index] = u16::from_ne_bytes(entry[4..6].try_into().ok()?);
     }
     Some(ramp)
+}
+
+/// True when `ramp` has the steep linear-to-sRGB OETF knee (e.g. a leftover
+/// post-CTM `GAMMA_LUT` from a session that lost DRM master before restoring),
+/// rather than a near-linear sRGB-domain VCGT calibration ramp.
+///
+/// Normalized by each channel's endpoint so night-light tinting or dimming
+/// cannot mask an orphaned OETF:
+/// - linear: `(0.05, 0.25, 0.50)`
+/// - extreme VCGT `x^0.75`: `(0.106, 0.354, 0.595)`
+/// - sRGB OETF: `(0.249, 0.537, 0.735)`
+/// - double-stacked sRGB OETF: `(0.537, 0.758, 0.873)`
+fn looks_like_oetf_ramp(ramp: &[u16], size: u32) -> bool {
+    let Ok(size) = usize::try_from(size) else {
+        return false;
+    };
+    if size < 32 || ramp.len() != size.saturating_mul(3) {
+        return false;
+    }
+    let last = size - 1;
+    let idx = |frac: f64| ((frac * last as f64).round() as usize).min(last);
+    let (i05, i25, i50) = (idx(0.05), idx(0.25), idx(0.50));
+    (0..3).all(|channel| {
+        let curve = &ramp[channel * size..(channel + 1) * size];
+        let peak = f64::from(curve[last]);
+        if peak < 4096.0 {
+            return false;
+        }
+        let y05 = f64::from(curve[i05]) / peak;
+        let y25 = f64::from(curve[i25]) / peak;
+        let y50 = f64::from(curve[i50]) / peak;
+        y05 >= 0.20 && y25 >= 0.48 && y50 >= 0.68
+    })
 }
 
 fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<(), String> {
@@ -2038,5 +2188,51 @@ mod tests {
         assert!(lut[sz - 1].abs_diff(32_768) <= 1);
         assert!(lut[sz * 2 - 1].abs_diff(26_214) <= 1);
         assert!(lut[sz * 3 - 1].abs_diff(16_384) <= 1);
+    }
+
+    #[test]
+    fn looks_like_oetf_ramp_catches_orphaned_oetf_and_preserves_vcgt() {
+        let size = 1024u32;
+        let sz = size as usize;
+
+        // Linear ramp and typical / extreme sRGB-domain VCGT calibrations stay intact.
+        assert!(!looks_like_oetf_ramp(&linear_ramp(size), size));
+        for gamma in [0.75f64, 0.9, 1.1, 1.35] {
+            let mut vcgt = Vec::with_capacity(sz * 3);
+            for _ in 0..3 {
+                for i in 0..sz {
+                    let x = i as f64 / (sz - 1) as f64;
+                    vcgt.push((x.powf(gamma) * f64::from(u16::MAX)).round() as u16);
+                }
+            }
+            assert!(
+                !looks_like_oetf_ramp(&vcgt, size),
+                "VCGT gamma={gamma} must not be classified as an OETF"
+            );
+        }
+
+        // Single sRGB OETF (with or without night-light tinting) and double-stacked
+        // OETF must be detected so probe_output never composes linear_to_srgb twice.
+        let mut state = calibrated_state(None);
+        state.size = size;
+        state.gamut = Some(IDENTITY);
+        let oetf_bytes = output_lut(&state, 1.0).unwrap().unwrap();
+        let oetf_ramp = decode_drm_lut(&oetf_bytes, size).unwrap();
+        assert!(looks_like_oetf_ramp(&oetf_ramp, size));
+
+        state.night = NightStage {
+            strength: 1.0,
+            gains: [1.0, 0.78, 0.48],
+        };
+        let tinted_bytes = output_lut(&state, 0.7).unwrap().unwrap();
+        let tinted_ramp = decode_drm_lut(&tinted_bytes, size).unwrap();
+        assert!(looks_like_oetf_ramp(&tinted_ramp, size));
+
+        // Double-stacked OETF (what happens if an older run leaked an OETF).
+        state.night = NightStage::OFF;
+        state.original_ramp = Some(oetf_ramp);
+        let double_bytes = output_lut(&state, 1.0).unwrap().unwrap();
+        let double_ramp = decode_drm_lut(&double_bytes, size).unwrap();
+        assert!(looks_like_oetf_ramp(&double_ramp, size));
     }
 }
