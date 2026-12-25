@@ -16,22 +16,48 @@ abstract interface class ShellSettingsPage {
 
   String title(BuildContext context);
 
-  List<SettingsRow> rows(BuildContext context);
+  List<SettingsEntry> rows(BuildContext context);
 }
 
-/// One option on a [ShellSettingsPage], in the user's language.
+/// One row on a [ShellSettingsPage], in the user's language.
 @immutable
-final class SettingsRow {
+sealed class SettingsEntry {
+  const SettingsEntry({required this.label, this.description = ''});
+
+  final String label;
+  final String description;
+}
+
+/// A row that opens a page of its own, for options that belong together.
+final class SettingsSubpage extends SettingsEntry {
+  const SettingsSubpage(
+    this.id, {
+    required super.label,
+    super.description,
+    this.on,
+    required this.rows,
+  });
+
+  /// Unique, package-qualified identity, as [ShellSettingsPage.id].
+  final String id;
+
+  /// Turns what the page is about on and off. It comes first on the page, the
+  /// row that opens the page says how it is, and [rows] show while it is on.
+  final SwitchOption? on;
+
+  final List<SettingsRow> rows;
+}
+
+/// A row with one option.
+final class SettingsRow extends SettingsEntry {
   const SettingsRow(
     this.option, {
-    required this.label,
-    this.description = '',
+    required super.label,
+    super.description,
     this.choices = const {},
   });
 
   final PluginOption<Object> option;
-  final String label;
-  final String description;
 
   /// A [ChoiceOption]'s values, in order, each with what Settings calls it.
   final Map<String, String> choices;

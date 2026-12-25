@@ -690,6 +690,11 @@ titles and labels in the shell's language. A row is
 settings document, where the ID is one key, dot included. Without it the value
 is `initial`.
 
+A row of kind `page` opens a page of its own. It has `rows`, of the kinds above,
+and no value. Its optional `on` is `{id,initial}`, a switch that turns what the
+page is about on and off: it comes first on the page, and the other rows show
+while it is on.
+
 ### Plugin compositions in `ui status`
 
 `capabilities` contains `pluginBundleV2` when deniald loads compositions that
