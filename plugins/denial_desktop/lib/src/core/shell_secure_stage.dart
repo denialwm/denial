@@ -8,7 +8,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/state.dart';
+import 'package:denial_flutter_sdk/theme_engine.dart';
 
+import '../launcher/home_arrival.dart';
 import '../state/over_lock_window.dart';
 import '../state/phone_desk.dart';
 import '../widgets/lock/lock_camera_layer.dart';
@@ -17,6 +19,7 @@ import '../widgets/lock/sim_pin_lock.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 
 import '../widgets/lock/lock_screen_layer.dart';
+import '../widgets/shell_posed.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart';
 
@@ -30,11 +33,16 @@ class ShellSecureStage extends ConsumerWidget {
     required this.scene,
     this.chrome = const SizedBox.shrink(),
     this.useConfiguredLockAnimation = false,
+    this.themedUnlock = false,
   });
 
   final Widget scene;
   final Widget chrome;
   final bool useConfiguredLockAnimation;
+
+  /// The lock screen leaves and home arrives as the theme engine has them.
+  /// Only a phone's scene is one screen it can move about.
+  final bool themedUnlock;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -62,6 +70,11 @@ class ShellSecureStage extends ConsumerWidget {
       locked: lock.locked,
       lockLayerVisible: lock.visible,
       animateLock: animateLock,
+      motion: themedUnlock
+          ? ref.watch(unlockMotionProvider)
+          : const UnlockMotion(),
+      onUnlocked: themedUnlock ? () => _homeArrives(context, ref) : null,
+      onLocked: themedUnlock ? ref.read(homeArrivalProvider).finish : null,
       onUnlockComplete: ref
           .read(referenceShellProvider.notifier)
           .completeUnlockTransition,
@@ -88,6 +101,14 @@ class ShellSecureStage extends ConsumerWidget {
         ? MobileSimLockGuard(child: stage)
         : stage;
   }
+
+  void _homeArrives(BuildContext context, WidgetRef ref) {
+    if (MediaQuery.disableAnimationsOf(context) ||
+        ref.read(referenceShellProvider).primaryWindow != null) {
+      return;
+    }
+    ref.read(homeArrivalProvider).start(ref.read(homeArrivalMotionProvider));
+  }
 }
 
 /// Owns the secure-lock transition without ever reparenting [scene].
@@ -111,7 +132,21 @@ class UnlockTransitionHost extends StatefulWidget {
     this.lockFrameToken = 0,
     this.onLockFrameLaidOut,
     this.overLock,
+    this.motion = const UnlockMotion(),
+    this.onLocked,
+    this.onUnlocked,
   });
+
+  /// How the lock and the scene behind it move apart.
+  final UnlockMotion motion;
+
+  /// Called as the session locks, and as it unlocks, before anything moves.
+  final VoidCallback? onLocked;
+  final VoidCallback? onUnlocked;
+
+  /// The longest a lock screen may take to leave, whatever [motion] says:
+  /// until it has, nothing behind it can be used.
+  static const Duration longestUnlock = Duration(seconds: 2);
 
   /// The lock comes as the phone turns off: its dark picture fades in over
   /// the scene as it was, which stays in place beneath it for that fade.
@@ -144,6 +179,9 @@ class UnlockTransitionHost extends StatefulWidget {
 class _UnlockTransitionHostState extends State<UnlockTransitionHost>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
+
+  /// The motion this lock leaves with: another one waits for the next.
+  late UnlockMotion _motion = widget.motion;
   var _unlockCompletionScheduled = false;
   var _preparedLockFrame = false;
   Timer? _darkLock;
@@ -153,16 +191,32 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
     super.initState();
     _controller = MotionController(
       vsync: this,
-      duration: Motion.unlock,
+      duration: _duration,
       value: widget.lockLayerVisible ? 0.0 : 1.0,
       animationBehavior: AnimationBehavior.preserve,
     )..addStatusListener(_handleStatus);
     _prepareLockFrame();
   }
 
+  Duration get _duration {
+    final duration = _motion.duration;
+    return Motion.scaled(
+      duration > UnlockTransitionHost.longestUnlock
+          ? UnlockTransitionHost.longestUnlock
+          : duration,
+    );
+  }
+
   @override
   void didUpdateWidget(covariant UnlockTransitionHost oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.locked != widget.locked) {
+      (widget.locked ? widget.onLocked : widget.onUnlocked)?.call();
+    }
+    if (!identical(_motion, widget.motion) && !_controller.isAnimating) {
+      _motion = widget.motion;
+      _controller.duration = _duration;
+    }
     if (!oldWidget.lockLayerVisible &&
         widget.lockLayerVisible &&
         widget.lockingDark) {
@@ -233,7 +287,8 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
       builder: (context, child) {
         final rawProgress = _controller.value;
         final progress = widget.lockLayerVisible ? rawProgress : 1.0;
-        return _UnlockVerticalStack(
+        return _UnlockStack(
+          motion: _motion,
           progress: progress,
           backdrop: widget.backdrop,
           scene: widget.scene,
@@ -332,8 +387,9 @@ class _UnlockTransitionHostState extends State<UnlockTransitionHost>
   }
 }
 
-class _UnlockVerticalStack extends StatelessWidget {
-  const _UnlockVerticalStack({
+class _UnlockStack extends StatelessWidget {
+  const _UnlockStack({
+    required this.motion,
     required this.progress,
     required this.backdrop,
     required this.scene,
@@ -344,6 +400,7 @@ class _UnlockVerticalStack extends StatelessWidget {
     this.lockingDark = false,
   });
 
+  final UnlockMotion motion;
   final double progress;
 
   /// While locked nothing behind the lock may hold or take keyboard focus.
@@ -361,9 +418,17 @@ class _UnlockVerticalStack extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final slide = Motion.sessionTransitionCurve.transform(unit(progress));
+        final screen = constraints.biggest;
         final currentLockLayer = lockLayer;
-        final offstage = currentLockLayer != null && slide <= 0 && !lockingDark;
+        // Locked and at rest, the lock covers everything whatever the motion.
+        final covered = progress <= 0;
+        final offstage = currentLockLayer != null && covered && !lockingDark;
+        final lock = covered
+            ? ShellPose.rest
+            : motion.lockScreen(progress, screen);
+        final behind = currentLockLayer == null || lockingDark
+            ? Offset.zero
+            : motion.behind(progress, screen);
         return ClipRect(
           child: Stack(
             fit: StackFit.expand,
@@ -371,8 +436,8 @@ class _UnlockVerticalStack extends StatelessWidget {
             children: [
               OutputRelativeTranslation(
                 key: const ValueKey<String>('unlock-desktop-stage'),
-                offsetFactor: lockingDark ? Offset.zero : Offset(0, 1 - slide),
-                fallbackSize: constraints.biggest,
+                offsetFactor: behind.scale(1 / screen.width, 1 / screen.height),
+                fallbackSize: screen,
                 child: IgnorePointer(
                   ignoring: currentLockLayer != null,
                   // A window or panel behind the lock that asks for focus
@@ -404,13 +469,19 @@ class _UnlockVerticalStack extends StatelessWidget {
               if (currentLockLayer != null)
                 OutputRelativeTranslation(
                   key: const ValueKey<String>('unlock-lock-stage'),
-                  offsetFactor: Offset(0, -slide),
-                  fallbackSize: constraints.biggest,
-                  // Its own scope, so the prompt's autofocus applies even
-                  // when the desktop scope already holds a focused node.
-                  child: FocusScope(
-                    debugLabel: 'lock-screen',
-                    child: currentLockLayer,
+                  offsetFactor: lock.offset.scale(
+                    1 / screen.width,
+                    1 / screen.height,
+                  ),
+                  fallbackSize: screen,
+                  child: ShellPosed(
+                    pose: lock.inPlace,
+                    // Its own scope, so the prompt's autofocus applies even
+                    // when the desktop scope already holds a focused node.
+                    child: FocusScope(
+                      debugLabel: 'lock-screen',
+                      child: currentLockLayer,
+                    ),
                   ),
                 ),
               if (currentLockLayer != null && overLock != null) overLock!,

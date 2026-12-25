@@ -63,7 +63,7 @@ class ShellPieceSlot<F extends Object> extends ConsumerWidget {
     ShellPiece<F> piece,
   ) {
     final builder = ref.watch(
-      shellLookProvider.select((look) => look.drawingOf(piece)),
+      shellLookProvider.select((look) => look.of(piece)?.builder),
     );
     if (builder == null) return null;
     final failed = ref.watch(

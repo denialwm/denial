@@ -32,6 +32,15 @@ class AppLocalizationsEn extends AppLocalizations {
       'Keep each window’s width when swapping single-window columns on the same workspace and display. On vertical strips, keep height instead. Split columns keep their existing sizes.';
 
   @override
+  String get shellMotionApps => 'Apps opening and closing';
+
+  @override
+  String get shellMotionHomeArrival => 'Home after unlocking';
+
+  @override
+  String get shellMotionUnlock => 'Lock screen leaving';
+
+  @override
   String get shellPieceAppIcons => 'App icons';
 
   @override
@@ -2916,6 +2925,75 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get themeColorsTinted => 'Tinted';
+
+  @override
+  String get themeMotionArc => 'Arc';
+
+  @override
+  String get themeMotionBouncy => 'Bouncy';
+
+  @override
+  String get themeMotionBurst => 'Burst';
+
+  @override
+  String get themeMotionCalm => 'Calm';
+
+  @override
+  String get themeMotionCurtain => 'Curtain';
+
+  @override
+  String get themeMotionDeal => 'Deal';
+
+  @override
+  String get themeMotionDown => 'Down';
+
+  @override
+  String get themeMotionFall => 'Fall';
+
+  @override
+  String get themeMotionFlip => 'Flip';
+
+  @override
+  String get themeMotionFromBelow => 'From below';
+
+  @override
+  String get themeMotionFromMiddle => 'From the middle';
+
+  @override
+  String get themeMotionGather => 'Gather';
+
+  @override
+  String get themeMotionGrow => 'Grow';
+
+  @override
+  String get themeMotionLeft => 'Left';
+
+  @override
+  String get themeMotionPop => 'Pop';
+
+  @override
+  String get themeMotionQuick => 'Quick';
+
+  @override
+  String get themeMotionRain => 'Rain';
+
+  @override
+  String get themeMotionRight => 'Right';
+
+  @override
+  String get themeMotionRise => 'Rise';
+
+  @override
+  String get themeMotionShrink => 'Shrink';
+
+  @override
+  String get themeMotionSides => 'From the sides';
+
+  @override
+  String get themeMotionWhirl => 'Whirl';
+
+  @override
+  String get themeOnHandhelds => 'On phones and tablets.';
 
   @override
   String get themeOriginal => 'Denial';

@@ -162,6 +162,9 @@ class _HomePagerState extends State<HomePager> {
               valueListenable: _mode!,
               builder: (context, mode, _) => PageView.builder(
                 controller: widget.controller,
+                // As wide as the screen; what comes in from above or below
+                // it is not cut off.
+                clipBehavior: Clip.none,
                 physics: mode.locked
                     ? const NeverScrollableScrollPhysics()
                     : null,

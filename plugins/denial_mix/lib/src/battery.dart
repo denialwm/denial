@@ -18,7 +18,7 @@ final class RingBattery implements ShellComponent {
   String name(BuildContext context) => context.l10n.themeStyleRing;
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.battery.draw(_build);
+  ShellChange get change => ShellPieces.battery.draw(_build);
 
   Widget _build(BuildContext context, ShellPieceContext<BatteryFacts> piece) {
     final facts = piece.facts;

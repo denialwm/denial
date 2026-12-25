@@ -1,18 +1,21 @@
 # Mix
 
-Denial's own theme engine. For each piece of the shell it lets the user pick a
-drawing in Settings: Denial's own, or one of the components for that piece.
+Denial's own theme engine. For each part of the shell it lets the user pick in
+Settings: Denial's own, or one of the components for that part.
 
-| Piece | Drawings that come with Mix |
+| Part | What comes with Mix |
 | --- | --- |
 | App icons | Circle, Squircle, Rounded square, Square, Teardrop, Hexagon, Flower, Cookie |
 | Volume and brightness | Slim |
 | Lock screen clock | Dial |
 | Battery | Ring |
 | Media seek bar | Wave, Glow, Slim |
+| Apps opening and closing | Quick, Calm, Bouncy, Arc, From below, From the middle |
+| Lock screen leaving | Curtain, Down, Left, Right, Shrink, Grow, Fall |
+| Home after unlocking | Pop, Burst, Rise, Rain, From the sides, Deal, Whirl, Gather, Flip |
 
-Everything starts on Denial's own drawing, so turning Mix on changes nothing
-until the user picks something.
+Everything starts on Denial's own, so turning Mix on changes nothing until the
+user picks something.
 
 App icons have two more choices, which also work with Denial's own shape:
 
@@ -26,9 +29,14 @@ App icons have two more choices, which also work with Denial's own shape:
 Mix draws each icon again once and keeps the result, so showing one costs the
 same as before. No file is written.
 
-Other plugins add drawings by providing `ShellComponent` from
+The last three work on phones and tablets. The lock screen and home can be
+combined freely. Denial's own lock screen pulls home up behind it, so once home
+arrives in a way of its own and the lock screen is still on Denial's, Mix uses
+Curtain: the lock screen goes up and home stays in place.
+
+Other plugins add more by providing `ShellComponent` from
 `package:denial_flutter_sdk/theme_engine.dart`. When the plugin a choice came
-from is gone, Denial's drawing shows, and the choice counts again when the plugin
+from is gone, Denial's own shows, and the choice counts again when the plugin
 is back.
 
 Only one theme engine can be selected at a time: turn Mix off to use another.

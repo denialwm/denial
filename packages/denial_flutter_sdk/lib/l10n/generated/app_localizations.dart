@@ -131,6 +131,24 @@ abstract class AppLocalizations {
   /// **'Keep each window’s width when swapping single-window columns on the same workspace and display. On vertical strips, keep height instead. Split columns keep their existing sizes.'**
   String get settingsScrollingLayoutPreserveSwapSizesDescription;
 
+  /// Part of the shell a theme can change: how applications open from home and close again.
+  ///
+  /// In en, this message translates to:
+  /// **'Apps opening and closing'**
+  String get shellMotionApps;
+
+  /// Part of the shell a theme can change: how icons and widgets come to their places on home after an unlock.
+  ///
+  /// In en, this message translates to:
+  /// **'Home after unlocking'**
+  String get shellMotionHomeArrival;
+
+  /// Part of the shell a theme can change: how the lock screen moves away after an unlock.
+  ///
+  /// In en, this message translates to:
+  /// **'Lock screen leaving'**
+  String get shellMotionUnlock;
+
   /// Part of the shell a theme can draw: the icons of applications.
   ///
   /// In en, this message translates to:
@@ -5227,6 +5245,144 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Tinted'**
   String get themeColorsTinted;
+
+  /// Name of a motion a theme can use: apps open and close along an arc.
+  ///
+  /// In en, this message translates to:
+  /// **'Arc'**
+  String get themeMotionArc;
+
+  /// Name of a motion a theme can use: apps open and close with a bounce.
+  ///
+  /// In en, this message translates to:
+  /// **'Bouncy'**
+  String get themeMotionBouncy;
+
+  /// Name of a motion a theme can use: home icons fly out of the middle of the screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Burst'**
+  String get themeMotionBurst;
+
+  /// Name of a motion a theme can use: apps open and close slowly.
+  ///
+  /// In en, this message translates to:
+  /// **'Calm'**
+  String get themeMotionCalm;
+
+  /// Name of a motion a theme can use: the lock screen goes up and home stays behind it.
+  ///
+  /// In en, this message translates to:
+  /// **'Curtain'**
+  String get themeMotionCurtain;
+
+  /// Name of a motion a theme can use: home icons are dealt like playing cards.
+  ///
+  /// In en, this message translates to:
+  /// **'Deal'**
+  String get themeMotionDeal;
+
+  /// Name of a motion a theme can use: the lock screen leaves downwards.
+  ///
+  /// In en, this message translates to:
+  /// **'Down'**
+  String get themeMotionDown;
+
+  /// Name of a motion a theme can use: the lock screen tips over and drops.
+  ///
+  /// In en, this message translates to:
+  /// **'Fall'**
+  String get themeMotionFall;
+
+  /// Name of a motion a theme can use: home icons turn over in their places.
+  ///
+  /// In en, this message translates to:
+  /// **'Flip'**
+  String get themeMotionFlip;
+
+  /// Name of a motion a theme can use: apps come up from under the screen.
+  ///
+  /// In en, this message translates to:
+  /// **'From below'**
+  String get themeMotionFromBelow;
+
+  /// Name of a motion a theme can use: apps come forward in the middle of the screen.
+  ///
+  /// In en, this message translates to:
+  /// **'From the middle'**
+  String get themeMotionFromMiddle;
+
+  /// Name of a motion a theme can use: home icons come together from all over the screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Gather'**
+  String get themeMotionGather;
+
+  /// Name of a motion a theme can use: the lock screen fades as it grows.
+  ///
+  /// In en, this message translates to:
+  /// **'Grow'**
+  String get themeMotionGrow;
+
+  /// Name of a motion a theme can use: the lock screen leaves to the left.
+  ///
+  /// In en, this message translates to:
+  /// **'Left'**
+  String get themeMotionLeft;
+
+  /// Name of a motion a theme can use: home icons grow out of their places.
+  ///
+  /// In en, this message translates to:
+  /// **'Pop'**
+  String get themeMotionPop;
+
+  /// Name of a motion a theme can use: apps open and close fast.
+  ///
+  /// In en, this message translates to:
+  /// **'Quick'**
+  String get themeMotionQuick;
+
+  /// Name of a motion a theme can use: home icons drop from above and bounce.
+  ///
+  /// In en, this message translates to:
+  /// **'Rain'**
+  String get themeMotionRain;
+
+  /// Name of a motion a theme can use: the lock screen leaves to the right.
+  ///
+  /// In en, this message translates to:
+  /// **'Right'**
+  String get themeMotionRight;
+
+  /// Name of a motion a theme can use: home icons come up from below.
+  ///
+  /// In en, this message translates to:
+  /// **'Rise'**
+  String get themeMotionRise;
+
+  /// Name of a motion a theme can use: the lock screen fades as it shrinks.
+  ///
+  /// In en, this message translates to:
+  /// **'Shrink'**
+  String get themeMotionShrink;
+
+  /// Name of a motion a theme can use: home icons come in from both sides.
+  ///
+  /// In en, this message translates to:
+  /// **'From the sides'**
+  String get themeMotionSides;
+
+  /// Name of a motion a theme can use: home icons circle in from outside.
+  ///
+  /// In en, this message translates to:
+  /// **'Whirl'**
+  String get themeMotionWhirl;
+
+  /// Under theme settings that change nothing on a desktop.
+  ///
+  /// In en, this message translates to:
+  /// **'On phones and tablets.'**
+  String get themeOnHandhelds;
 
   /// Choice in Settings that keeps the drawing Denial comes with for a part of the shell.
   ///

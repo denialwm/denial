@@ -10,6 +10,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
 import '../home_drag_controller.dart';
 import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
+import 'home_arriving_tiles.dart';
 import 'home_tiles.dart';
 
 /// One page of the home grid.
@@ -39,27 +40,26 @@ class HomeGridPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final start = page * geometry.pageSize;
     final end = start + geometry.pageSize;
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        for (var index = start; index < end && index < slots.length; index++)
-          if (slots[index] case final item?
-              when HomeGridLayout.itemFitsInPage(
-                    index,
-                    item,
-                    geometry.pageSize,
-                    columns: geometry.columns,
-                  ) &&
-                  _shared(index) == bottomRow)
-            HomeSlidingTile(
-              key: ValueKey(item.id),
-              rect: geometry.itemRect(index, item),
-              item: item,
-              index: index,
-              isThumbnail: isThumbnail,
-            ),
-      ],
-    );
+    final tiles = [
+      for (var index = start; index < end && index < slots.length; index++)
+        if (slots[index] case final item?
+            when HomeGridLayout.itemFitsInPage(
+                  index,
+                  item,
+                  geometry.pageSize,
+                  columns: geometry.columns,
+                ) &&
+                _shared(index) == bottomRow)
+          HomeSlidingTile(
+            key: ValueKey(item.id),
+            rect: geometry.itemRect(index, item),
+            item: item,
+            index: index,
+            isThumbnail: isThumbnail,
+          ),
+    ];
+    if (isThumbnail) return Stack(clipBehavior: Clip.none, children: tiles);
+    return HomeArrivingTiles(tiles: tiles);
   }
 }
 

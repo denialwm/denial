@@ -881,20 +881,22 @@ plugin can be selected at a time; without one the desktop draws its own border.
 
 ## Change how the shell looks
 
-The shell asks a theme engine how some of its parts look, so a plugin can
-restyle them without replacing the shell. `theme_engine.dart` has the three
+The shell asks a theme engine how some of its parts look and move, so a plugin
+can restyle them without replacing the shell. `theme_engine.dart` has the three
 things involved:
 
-- A **piece** is a named part of the shell with a drawing of Denial's own.
-  `ShellPieces` lists them: `appIcon`, `mediaSeekBar`, `levelOverlay` (volume
-  and brightness), `battery` and `lockClock`.
-- A **component** is another drawing of one piece, under a name the user can
+- A **part** is something named in the shell that Denial has its own version of.
+  Some are pieces, which are drawn. `ShellPieces` lists them: `appIcon`,
+  `mediaSeekBar`, `levelOverlay` (volume and brightness), `battery` and
+  `lockClock`. Others are motions. `ShellMotions` lists them: `apps`, `unlock`
+  and `homeArrival`.
+- A **component** is another version of one part, under a name the user can
   pick.
-- The **theme engine** decides which drawing each piece gets. One can be
-  selected at a time.
+- The **theme engine** decides which version each part gets. One can be selected
+  at a time.
 
 Mix (`denial_mix`) is the engine Denial comes with. It lists the components for
-each piece on its page in Settings. Most plugins only add components to it.
+each part on its page in Settings. Most plugins only add components to it.
 
 ### Add a component
 
@@ -910,7 +912,7 @@ final class DimSeekBar implements ShellComponent {
   String name(BuildContext context) => 'Dim';
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.mediaSeekBar.draw(_build);
+  ShellChange get change => ShellPieces.mediaSeekBar.draw(_build);
 
   Widget _build(
     BuildContext context,
@@ -942,7 +944,64 @@ provide as many as it likes.
   is, so a component can give a single application a picture of its own, and
   `AppIconImage(iconPath: ...)` shows another file the way Denial does.
 
-`plugins/denial_mix/lib/src` has a component for each piece.
+`plugins/denial_mix/lib/src` has a component for each part.
+
+### Change a motion
+
+A motion is a class with Denial's own movement in it. Extend it and override
+what should differ:
+
+```dart
+class SpinMotion extends HomeArrivalMotion {
+  const SpinMotion();
+
+  @override
+  Duration get duration => const Duration(milliseconds: 700);
+
+  @override
+  ShellPose tile(HomeTile tile, double time) {
+    final left = 1 - Curves.easeOutCubic.transform(time);
+    return ShellPose(scale: 1 - left, turn: 3 * left);
+  }
+}
+
+@Provides(ShellComponent)
+final class Spin implements ShellComponent {
+  const Spin();
+
+  @override
+  String get id => 'example_plugin.spin';
+
+  @override
+  String name(BuildContext context) => 'Spin';
+
+  @override
+  ShellChange get change => ShellMotions.homeArrival.change(const SpinMotion());
+}
+```
+
+| Part | Class | What it decides |
+| --- | --- | --- |
+| `ShellMotions.apps` | `AppMotion` | The springs an app opens and closes with, where it comes from and goes to, and the card it is on the way |
+| `ShellMotions.unlock` | `UnlockMotion` | How the lock screen leaves, and where what is behind it is meanwhile |
+| `ShellMotions.homeArrival` | `HomeArrivalMotion` | How each icon and widget comes to its place on home after an unlock |
+
+The methods are asked on every frame, so they only calculate: they give a place,
+a size, a turn and an opacity for a moment, and keep no state. The shell does the
+rest:
+
+- It moves on a spring, or on a clock that runs from 0 to 1, and follows the
+  user's animation speed.
+- An app can be caught, turned round or opened again at any moment. It goes on
+  from where it is, whatever path the motion takes, and always gets to the screen
+  or to its place on home.
+- Home takes touches as soon as the lock screen is gone. A touch ends what is
+  still on its way, and locking puts everything back.
+- Nothing moves on its own when the user asked for less motion.
+- When a motion throws, or answers with something that cannot be drawn, Denial's
+  own takes over until the shell starts again.
+
+These motions belong to phones and tablets. A desktop keeps Denial's.
 
 ### Write a theme engine
 
@@ -958,7 +1017,7 @@ final class ExampleEngine extends ShellThemeEngine {
     if (!ref.watch(shellSettingsProvider.select(calm.read))) {
       return ShellLook.denial;
     }
-    return ShellLook(pieces: [ShellPieces.battery.draw(_battery)]);
+    return ShellLook(changes: [ShellPieces.battery.draw(_battery)]);
   }
 
   static Widget _battery(
@@ -968,8 +1027,8 @@ final class ExampleEngine extends ShellThemeEngine {
 }
 ```
 
-`look` runs again when something it watches changes. Pieces it leaves out keep
-Denial's drawing.
+`look` runs again when something it watches changes. Parts it leaves out stay
+Denial's.
 
 Everything else is the engine's to decide: what the user can choose, where those
 settings are and which plugins it works with. It can take the standard components

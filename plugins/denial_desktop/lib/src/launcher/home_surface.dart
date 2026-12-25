@@ -20,6 +20,7 @@ import '../desktop/settings_application.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
 import '../state/reference_shell_metrics.dart';
+import 'home_arrival.dart';
 import 'home_drag_controller.dart';
 import 'home_grid_geometry.dart';
 import 'home_icon_locator.dart';
@@ -236,6 +237,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final box = key.currentContext?.findRenderObject();
     return box is RenderBox && box.hasSize ? box : null;
   }
+
+  @override
+  Offset restingPlace(RenderBox box) =>
+      box.localToGlobal(Offset.zero, ancestor: _boxOf(_surfaceKey));
 
   @override
   Offset globalToGrid(Offset global) =>
@@ -729,6 +734,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   void _pointerDown(PointerDownEvent event) {
     if (_pointer != null) return;
     _pointer = event.pointer;
+    ref.read(homeArrivalProvider).hurry();
     _touchedWidgetId = _liveWidgetIdAt(event.position);
     _swallowTap = false;
     _regripped = false;

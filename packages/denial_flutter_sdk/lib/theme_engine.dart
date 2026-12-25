@@ -1,10 +1,11 @@
-/// Changing how the shell looks without replacing it.
+/// Changing how the shell looks and moves without replacing it.
 ///
-/// The shell is made of named pieces ([ShellPiece]), each with a drawing of
-/// Denial's own. One theme engine ([ShellThemeEngine]) may draw some of them
-/// instead: it gets the facts to show and Denial's drawing, and answers with a
-/// widget. The shell keeps the data, the input and the timing, and draws every
-/// piece the engine leaves out.
+/// The shell has named parts ([ThemePart]), each as Denial made it. One theme
+/// engine ([ShellThemeEngine]) may change some of them. A piece ([ShellPieces])
+/// is drawn: the engine gets the facts to show and Denial's drawing, and
+/// answers with a widget. A motion ([ShellMotions]) moves: the engine says
+/// where things are at each moment. The shell keeps the data, the input and the
+/// timing, and every part the engine leaves out stays Denial's.
 ///
 /// An engine decides everything else: what it can be told, where its settings
 /// live and which plugins it works with. It may take the standard components
@@ -19,11 +20,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart' show Ref;
 import 'applications.dart' show DesktopApp, HomeClockInfo, HomeClockPart;
 import 'localization.dart';
 import 'settings.dart' show LockClockStyle;
+import 'src/theme/shell_motions.dart';
 
 export 'package:denial_sdk/system.dart' show BatteryStatus;
 
 export 'applications.dart' show DesktopApp, HomeClockInfo, HomeClockPart;
 export 'settings.dart' show LockClockStyle;
+export 'src/state/shell_motion_providers.dart'
+    show appMotionProvider, homeArrivalMotionProvider, unlockMotionProvider;
+export 'src/theme/shell_motions.dart';
 export 'src/widgets/shell_piece_slot.dart'
     show ShellPieceSlot, shellLookProvider, shellThemeEngineProvider;
 
@@ -41,42 +46,66 @@ abstract class ShellThemeEngine {
 /// What a theme engine changes. Everything it leaves out stays Denial's.
 @immutable
 final class ShellLook {
-  const ShellLook({this.pieces = const []});
+  const ShellLook({this.changes = const []});
 
   /// The look without a theme engine.
   static const denial = ShellLook();
 
-  /// The pieces the engine draws. The last of several for one piece counts.
-  final List<ShellPieceDrawing> pieces;
+  /// The last of several for one part counts.
+  final List<ShellChange> changes;
 
-  /// The engine's drawing of [piece], or null for Denial's own.
-  ShellPieceBuilder<F>? drawingOf<F extends Object>(ShellPiece<F> piece) {
-    for (final drawing in pieces.reversed) {
-      if (identical(drawing.piece, piece)) {
-        return (drawing as ShellPieceDrawing<F>).builder;
-      }
+  /// What the engine puts in place of Denial's [part], or null for Denial's.
+  T? of<T extends Object>(ThemePart<T> part) {
+    for (final change in changes.reversed) {
+      if (identical(change.part, part)) return (change as ShellChange<T>).to;
     }
     return null;
   }
 }
 
-/// A named part of the shell a theme engine can draw, shown wherever a
-/// [ShellPieceSlot] holds it. [F] is what the shell tells the drawing.
+/// A named part of the shell a theme engine can change. [T] is what an engine
+/// puts in its place.
 ///
-/// Denial's pieces are in [ShellPieces]. A plugin with parts of its own to
-/// offer declares a constant for each and shows them in slots.
-final class ShellPiece<F extends Object> {
-  const ShellPiece(this.id, {required this.title});
+/// Denial's parts are in [ShellPieces] and [ShellMotions]. A plugin with parts
+/// of its own to offer declares a constant for each.
+base class ThemePart<T extends Object> {
+  const ThemePart(this.id, {required this.title});
 
   /// Unique, package-qualified identity.
   final String id;
 
-  /// What Settings calls the piece, in the user's language.
+  /// What Settings calls the part, in the user's language.
   final String Function(BuildContext context) title;
 
-  /// Draws the piece with [builder] in a [ShellLook].
-  ShellPieceDrawing<F> draw(ShellPieceBuilder<F> builder) =>
-      ShellPieceDrawing._(this, builder);
+  /// Puts [to] in place of Denial's.
+  ShellChange<T> change(T to) => ShellChange._(this, to);
+}
+
+/// One part changed, from [ThemePart.change] or [ShellPiece.draw].
+@immutable
+final class ShellChange<T extends Object> {
+  const ShellChange._(this.part, this.to);
+
+  final ThemePart<T> part;
+  final T to;
+}
+
+/// A part that is drawn, shown wherever a [ShellPieceSlot] holds it. [F] is
+/// what the shell tells the drawing.
+final class ShellPiece<F extends Object> extends ThemePart<ShellDrawing<F>> {
+  const ShellPiece(super.id, {required super.title});
+
+  /// Draws the piece with [builder].
+  ShellChange<ShellDrawing<F>> draw(ShellPieceBuilder<F> builder) =>
+      change(ShellDrawing._(builder));
+}
+
+/// An engine's drawing of a piece, from [ShellPiece.draw].
+@immutable
+final class ShellDrawing<F extends Object> {
+  const ShellDrawing._(this.builder);
+
+  final ShellPieceBuilder<F> builder;
 }
 
 /// Builds a piece in place of Denial's drawing. It runs again whenever the
@@ -86,15 +115,6 @@ typedef ShellPieceBuilder<F extends Object> = Widget Function(
   BuildContext context,
   ShellPieceContext<F> piece,
 );
-
-/// An engine's or a component's drawing of one piece, from [ShellPiece.draw].
-@immutable
-final class ShellPieceDrawing<F extends Object> {
-  const ShellPieceDrawing._(this.piece, this.builder);
-
-  final ShellPiece<F> piece;
-  final ShellPieceBuilder<F> builder;
-}
 
 /// What a [ShellPieceBuilder] has to work with.
 @immutable
@@ -109,9 +129,9 @@ final class ShellPieceContext<F extends Object> {
   final Widget original;
 }
 
-/// A standard component: one drawing of one piece, under a name the user can
-/// pick. Any theme engine can take them; Denial's own, Mix, lists them for each
-/// piece in Settings.
+/// A standard component: another look for one part of the shell, under a name
+/// the user can pick. Any theme engine can take them; Denial's own, Mix, lists
+/// them for each part in Settings.
 ///
 /// Without an engine that takes them, components do nothing.
 @ExtensionPoint(cardinality: ContributionCardinality.zeroOrMore)
@@ -123,11 +143,40 @@ abstract interface class ShellComponent {
   /// What the user picks, in the user's language.
   String name(BuildContext context);
 
-  /// Return the same drawing every time.
-  ShellPieceDrawing get drawing;
+  /// Return the same change every time.
+  ShellChange get change;
 }
 
-/// The pieces of Denial's own shell.
+/// How Denial's own shell moves.
+abstract final class ShellMotions {
+  /// How apps open from home and close again, on phones and tablets.
+  static const apps = ThemePart<AppMotion>(
+    'denial.appMotion',
+    title: _appsTitle,
+  );
+
+  /// How the lock screen leaves, on phones and tablets.
+  static const unlock = ThemePart<UnlockMotion>(
+    'denial.unlockMotion',
+    title: _unlockTitle,
+  );
+
+  /// How what is on home comes to its places after an unlock, on phones and
+  /// tablets.
+  static const homeArrival = ThemePart<HomeArrivalMotion>(
+    'denial.homeArrival',
+    title: _homeArrivalTitle,
+  );
+
+  static String _appsTitle(BuildContext context) =>
+      context.l10n.shellMotionApps;
+  static String _unlockTitle(BuildContext context) =>
+      context.l10n.shellMotionUnlock;
+  static String _homeArrivalTitle(BuildContext context) =>
+      context.l10n.shellMotionHomeArrival;
+}
+
+/// What Denial's own shell draws.
 abstract final class ShellPieces {
   /// An application's icon, wherever the shell shows one: on home and in the
   /// app drawer, in folders, over the overview's cards, on the lock screen, in

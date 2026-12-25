@@ -24,6 +24,18 @@
     "description": "Scrolling layout swap setting."
   },
   "@@locale": "en",
+  "shellMotionApps": "Apps opening and closing",
+  "@shellMotionApps": {
+    "description": "Part of the shell a theme can change: how applications open from home and close again."
+  },
+  "shellMotionHomeArrival": "Home after unlocking",
+  "@shellMotionHomeArrival": {
+    "description": "Part of the shell a theme can change: how icons and widgets come to their places on home after an unlock."
+  },
+  "shellMotionUnlock": "Lock screen leaving",
+  "@shellMotionUnlock": {
+    "description": "Part of the shell a theme can change: how the lock screen moves away after an unlock."
+  },
   "shellPieceAppIcons": "App icons",
   "@shellPieceAppIcons": {
     "description": "Part of the shell a theme can draw: the icons of applications."
@@ -3930,6 +3942,98 @@
   "themeColorsTinted": "Tinted",
   "@themeColorsTinted": {
     "description": "Choice for the colors of application icons: shades of the accent color."
+  },
+  "themeMotionArc": "Arc",
+  "@themeMotionArc": {
+    "description": "Name of a motion a theme can use: apps open and close along an arc."
+  },
+  "themeMotionBouncy": "Bouncy",
+  "@themeMotionBouncy": {
+    "description": "Name of a motion a theme can use: apps open and close with a bounce."
+  },
+  "themeMotionBurst": "Burst",
+  "@themeMotionBurst": {
+    "description": "Name of a motion a theme can use: home icons fly out of the middle of the screen."
+  },
+  "themeMotionCalm": "Calm",
+  "@themeMotionCalm": {
+    "description": "Name of a motion a theme can use: apps open and close slowly."
+  },
+  "themeMotionCurtain": "Curtain",
+  "@themeMotionCurtain": {
+    "description": "Name of a motion a theme can use: the lock screen goes up and home stays behind it."
+  },
+  "themeMotionDeal": "Deal",
+  "@themeMotionDeal": {
+    "description": "Name of a motion a theme can use: home icons are dealt like playing cards."
+  },
+  "themeMotionDown": "Down",
+  "@themeMotionDown": {
+    "description": "Name of a motion a theme can use: the lock screen leaves downwards."
+  },
+  "themeMotionFall": "Fall",
+  "@themeMotionFall": {
+    "description": "Name of a motion a theme can use: the lock screen tips over and drops."
+  },
+  "themeMotionFlip": "Flip",
+  "@themeMotionFlip": {
+    "description": "Name of a motion a theme can use: home icons turn over in their places."
+  },
+  "themeMotionFromBelow": "From below",
+  "@themeMotionFromBelow": {
+    "description": "Name of a motion a theme can use: apps come up from under the screen."
+  },
+  "themeMotionFromMiddle": "From the middle",
+  "@themeMotionFromMiddle": {
+    "description": "Name of a motion a theme can use: apps come forward in the middle of the screen."
+  },
+  "themeMotionGather": "Gather",
+  "@themeMotionGather": {
+    "description": "Name of a motion a theme can use: home icons come together from all over the screen."
+  },
+  "themeMotionGrow": "Grow",
+  "@themeMotionGrow": {
+    "description": "Name of a motion a theme can use: the lock screen fades as it grows."
+  },
+  "themeMotionLeft": "Left",
+  "@themeMotionLeft": {
+    "description": "Name of a motion a theme can use: the lock screen leaves to the left."
+  },
+  "themeMotionPop": "Pop",
+  "@themeMotionPop": {
+    "description": "Name of a motion a theme can use: home icons grow out of their places."
+  },
+  "themeMotionQuick": "Quick",
+  "@themeMotionQuick": {
+    "description": "Name of a motion a theme can use: apps open and close fast."
+  },
+  "themeMotionRain": "Rain",
+  "@themeMotionRain": {
+    "description": "Name of a motion a theme can use: home icons drop from above and bounce."
+  },
+  "themeMotionRight": "Right",
+  "@themeMotionRight": {
+    "description": "Name of a motion a theme can use: the lock screen leaves to the right."
+  },
+  "themeMotionRise": "Rise",
+  "@themeMotionRise": {
+    "description": "Name of a motion a theme can use: home icons come up from below."
+  },
+  "themeMotionShrink": "Shrink",
+  "@themeMotionShrink": {
+    "description": "Name of a motion a theme can use: the lock screen fades as it shrinks."
+  },
+  "themeMotionSides": "From the sides",
+  "@themeMotionSides": {
+    "description": "Name of a motion a theme can use: home icons come in from both sides."
+  },
+  "themeMotionWhirl": "Whirl",
+  "@themeMotionWhirl": {
+    "description": "Name of a motion a theme can use: home icons circle in from outside."
+  },
+  "themeOnHandhelds": "On phones and tablets.",
+  "@themeOnHandhelds": {
+    "description": "Under theme settings that change nothing on a desktop."
   },
   "themeOriginal": "Denial",
   "@themeOriginal": {

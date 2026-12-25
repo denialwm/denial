@@ -10,13 +10,16 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'src/app_icons.dart';
+import 'src/app_motions.dart';
 import 'src/battery.dart';
+import 'src/home_arrivals.dart';
 import 'src/level.dart';
 import 'src/lock_clock.dart';
 import 'src/seek_bar.dart';
+import 'src/unlock_motions.dart';
 
-/// Denial's own theme engine. For each piece of the shell the user picks
-/// Denial's drawing or one of the [ShellComponent]s for it: those that come
+/// Denial's own theme engine. For each part of the shell the user picks
+/// Denial's own or one of the [ShellComponent]s for it: those that come
 /// with Mix, then those of the other plugins.
 @Provides(ShellThemeEngine)
 @Provides(ShellSettingsPage)
@@ -34,40 +37,46 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
     WaveSeekBar(),
     GlowSeekBar(),
     SlimSeekBar(),
+    ...AppMotions.values,
+    ...UnlockMotions.values,
+    ...HomeArrivals.values,
   ];
 
-  /// The choice that keeps Denial's drawing.
+  /// The choice that keeps Denial's own.
   static const String _original = 'denial';
 
-  /// The components for each piece, in the order the pieces first come.
-  Map<ShellPiece, List<ShellComponent>> get _choices {
-    final choices = <ShellPiece, List<ShellComponent>>{};
+  /// The components for each part, in the order the parts first come.
+  Map<ThemePart, List<ShellComponent>> get _choices {
+    final choices = <ThemePart, List<ShellComponent>>{};
     for (final component in [..._own, ...components]) {
-      (choices[component.drawing.piece] ??= []).add(component);
+      (choices[component.change.part] ??= []).add(component);
     }
     return choices;
   }
 
-  static ChoiceOption _option(ShellPiece piece) =>
-      ChoiceOption('denial_mix.${piece.id}', initial: _original);
+  static ChoiceOption _option(ThemePart part) =>
+      ChoiceOption('denial_mix.${part.id}', initial: _original);
 
   @override
   ShellLook look(Ref ref) {
-    final pieces = <ShellPieceDrawing>[];
-    for (final MapEntry(key: piece, value: components) in _choices.entries) {
+    final changes = <ThemePart, ShellChange>{};
+    for (final MapEntry(key: part, value: components) in _choices.entries) {
       final chosen = ref.watch(
-        shellSettingsProvider.select(_option(piece).read),
+        shellSettingsProvider.select(_option(part).read),
       );
-      var drawing = components
+      var change = components
           .where((component) => component.id == chosen)
           .firstOrNull
-          ?.drawing;
-      if (piece == ShellPieces.appIcon) {
-        drawing = AppIcons.drawing(ref, drawing);
-      }
-      if (drawing != null) pieces.add(drawing);
+          ?.change;
+      if (part == ShellPieces.appIcon) change = AppIcons.change(ref, change);
+      if (change != null) changes[part] = change;
     }
-    return ShellLook(pieces: pieces);
+    // Denial's lock screen pulls home up behind it. Home stays where it is when
+    // what is on it comes to its places on its own.
+    if (changes.containsKey(ShellMotions.homeArrival)) {
+      changes[ShellMotions.unlock] ??= UnlockMotions.curtain.change;
+    }
+    return ShellLook(changes: [...changes.values]);
   }
 
   @override
@@ -78,17 +87,23 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
 
   @override
   List<SettingsRow> rows(BuildContext context) => [
-    for (final MapEntry(key: piece, value: components) in _choices.entries) ...[
+    for (final MapEntry(key: part, value: components) in _choices.entries) ...[
       SettingsRow(
-        _option(piece),
-        label: piece.title(context),
+        _option(part),
+        label: part.title(context),
+        description: switch (part) {
+          ShellMotions.apps ||
+          ShellMotions.unlock ||
+          ShellMotions.homeArrival => context.l10n.themeOnHandhelds,
+          _ => '',
+        },
         choices: {
           _original: context.l10n.themeOriginal,
           for (final component in components)
             component.id: component.name(context),
         },
       ),
-      if (piece == ShellPieces.appIcon) ...AppIcons.rows(context),
+      if (part == ShellPieces.appIcon) ...AppIcons.rows(context),
     ],
   ];
 }

@@ -30,6 +30,15 @@ class AppLocalizationsZh extends AppLocalizations {
       '在同一工作区和显示器上交换两个单窗口列时，保留各自的宽度。纵向滚动布局保留高度。拆分列保持原有大小。';
 
   @override
+  String get shellMotionApps => '应用打开和关闭';
+
+  @override
+  String get shellMotionHomeArrival => '解锁后的主屏幕';
+
+  @override
+  String get shellMotionUnlock => '锁屏离开方式';
+
+  @override
   String get shellPieceAppIcons => '应用图标';
 
   @override
@@ -2788,6 +2797,75 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get themeColorsTinted => '着色';
+
+  @override
+  String get themeMotionArc => '弧线';
+
+  @override
+  String get themeMotionBouncy => '弹跳';
+
+  @override
+  String get themeMotionBurst => '迸发';
+
+  @override
+  String get themeMotionCalm => '舒缓';
+
+  @override
+  String get themeMotionCurtain => '幕布';
+
+  @override
+  String get themeMotionDeal => '发牌';
+
+  @override
+  String get themeMotionDown => '向下';
+
+  @override
+  String get themeMotionFall => '掉落';
+
+  @override
+  String get themeMotionFlip => '翻转';
+
+  @override
+  String get themeMotionFromBelow => '从下方';
+
+  @override
+  String get themeMotionFromMiddle => '从中间';
+
+  @override
+  String get themeMotionGather => '聚拢';
+
+  @override
+  String get themeMotionGrow => '放大';
+
+  @override
+  String get themeMotionLeft => '向左';
+
+  @override
+  String get themeMotionPop => '弹出';
+
+  @override
+  String get themeMotionQuick => '快速';
+
+  @override
+  String get themeMotionRain => '雨落';
+
+  @override
+  String get themeMotionRight => '向右';
+
+  @override
+  String get themeMotionRise => '升起';
+
+  @override
+  String get themeMotionShrink => '缩小';
+
+  @override
+  String get themeMotionSides => '从两侧';
+
+  @override
+  String get themeMotionWhirl => '旋涡';
+
+  @override
+  String get themeOnHandhelds => '仅限手机和平板电脑。';
 
   @override
   String get themeOriginal => 'Denial';

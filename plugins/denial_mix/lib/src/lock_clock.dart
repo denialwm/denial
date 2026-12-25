@@ -17,7 +17,7 @@ final class DialClock implements ShellComponent {
   String name(BuildContext context) => context.l10n.themeStyleDial;
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.lockClock.draw(_build);
+  ShellChange get change => ShellPieces.lockClock.draw(_build);
 
   Widget _build(BuildContext context, ShellPieceContext<LockClockFacts> piece) {
     final facts = piece.facts;

@@ -1500,7 +1500,7 @@ class _RecentsDraggedPreviewState extends State<_RecentsDraggedPreview>
     with SingleTickerProviderStateMixin {
   late final motor.SingleMotionController _pickup =
       motor.SingleMotionController(
-        motion: ShellSprings.appOpen,
+        motion: ShellSprings.cardPickup,
         vsync: this,
         initialValue: 0.0,
       );

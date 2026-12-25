@@ -16,7 +16,7 @@ final class SlimLevel implements ShellComponent {
   String name(BuildContext context) => context.l10n.themeStyleSlim;
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.levelOverlay.draw(_build);
+  ShellChange get change => ShellPieces.levelOverlay.draw(_build);
 
   /// The bar's thickness, and the room its back leaves around it.
   static const double _thickness = 8;

@@ -51,7 +51,7 @@ final class ShapedAppIcon implements ShellComponent {
   };
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.appIcon.draw(_build);
+  ShellChange get change => ShellPieces.appIcon.draw(_build);
 
   Widget _build(BuildContext context, ShellPieceContext<AppIconFacts> piece) =>
       _StyledAppIcon(shape: shape, piece: piece);
@@ -73,20 +73,20 @@ abstract final class AppIcons {
       IconColors.values.where((colors) => colors.name == name).firstOrNull;
 
   /// The drawing of an icon when the user picked [shape]; null for Denial's.
-  static ShellPieceDrawing? drawing(Ref ref, ShellPieceDrawing? shape) {
+  static ShellChange? change(Ref ref, ShellChange? shape) {
     final (colors, pack) = ref.watch(
       shellSettingsProvider.select(
         (settings) =>
             (_readColors(_colors.read(settings)), _pack.read(settings)),
       ),
     );
-    final drawing = shape == null && colors != null
+    final change = shape == null && colors != null
         ? ShellPieces.appIcon.draw(_recolored)
-        : shape as ShellPieceDrawing<AppIconFacts>?;
-    if (pack == _own) return drawing;
+        : shape as ShellChange<ShellDrawing<AppIconFacts>>?;
+    if (pack == _own) return change;
     return ShellPieces.appIcon.draw(
       (context, piece) =>
-          _PackedAppIcon(pack: pack, piece: piece, drawing: drawing?.builder),
+          _PackedAppIcon(pack: pack, piece: piece, drawing: change?.to.builder),
     );
   }
 

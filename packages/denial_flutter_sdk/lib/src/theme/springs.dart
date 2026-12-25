@@ -13,20 +13,10 @@ import 'motion.dart' show Motion;
 /// never overshoot. Durations are the spring's perceived duration, as in
 /// SwiftUI: the time to travel most of the way, not to rest.
 abstract final class ShellSprings {
-  /// An app growing out of its icon. The little bounce carries the card
-  /// past the screen's edges, where no one sees it, and lets it arrive
-  /// sooner than a critically damped spring would.
-  /// It starts from a tap, so it follows the user's animation speed.
-  static motor.Motion get appOpen => motor.CupertinoMotion(
+  /// A recents card coming up under the finger that picks it up.
+  static motor.Motion get cardPickup => motor.CupertinoMotion(
     duration: Motion.scaled(const Duration(milliseconds: 400)),
     bounce: 0.06,
-  );
-
-  /// An app returning into its icon: a little slower than opening, with a
-  /// soft landing that the icon visibly absorbs.
-  static const motor.Motion appClose = motor.CupertinoMotion(
-    duration: Duration(milliseconds: 460),
-    bounce: 0.12,
   );
 
   /// Recents settling open around a released card, or closing back into

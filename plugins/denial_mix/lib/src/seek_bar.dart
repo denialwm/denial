@@ -19,7 +19,7 @@ final class WaveSeekBar implements ShellComponent {
   String name(BuildContext context) => context.l10n.themeStyleWave;
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.mediaSeekBar.draw(_build);
+  ShellChange get change => ShellPieces.mediaSeekBar.draw(_build);
 
   Widget _build(
     BuildContext context,
@@ -38,7 +38,7 @@ final class GlowSeekBar implements ShellComponent {
   String name(BuildContext context) => context.l10n.themeStyleGlow;
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.mediaSeekBar.draw(_build);
+  ShellChange get change => ShellPieces.mediaSeekBar.draw(_build);
 
   Widget _build(
     BuildContext context,
@@ -57,7 +57,7 @@ final class SlimSeekBar implements ShellComponent {
   String name(BuildContext context) => context.l10n.themeStyleSlim;
 
   @override
-  ShellPieceDrawing get drawing => ShellPieces.mediaSeekBar.draw(_build);
+  ShellChange get change => ShellPieces.mediaSeekBar.draw(_build);
 
   Widget _build(
     BuildContext context,
