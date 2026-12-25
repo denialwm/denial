@@ -7,7 +7,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 /// A black shape that takes the size of [face] on a spring, and lets the face
-/// before it fade out in it. Without a face it closes and draws nothing.
+/// before it fade out in it. Without a face it closes and draws nothing. A card
+/// in it can be [glass].
 ///
 /// Its own size, and so what it takes touches on, is the face's from the start.
 /// Only the drawing is on its way.
@@ -19,6 +20,8 @@ class IslandShape extends StatefulWidget {
     required this.corner,
     required this.still,
     this.lean = 0,
+    this.glass,
+    this.glazed = false,
   });
 
   /// What is in the shape. Another key makes it another face.
@@ -37,6 +40,12 @@ class IslandShape extends StatefulWidget {
   /// How far to the side the shape comes from.
   final double lean;
 
+  /// What the shape can be made of instead of black. It gets the shape's size.
+  final Widget? glass;
+
+  /// Turns the black into [glass], and back.
+  final bool glazed;
+
   @override
   State<IslandShape> createState() => _IslandShapeState();
 }
@@ -45,6 +54,12 @@ class _IslandShapeState extends State<IslandShape>
     with TickerProviderStateMixin {
   late final _Growth _growth = _Growth(this);
   final List<_Face> _faces = [];
+
+  /// How far the black has given way to the glass.
+  late final AnimationController _glaze = AnimationController(
+    vsync: this,
+    value: widget.glazed ? 1 : 0,
+  );
 
   /// Whether the last of [_faces] is there now rather than on its way out.
   bool get _filled => widget.face != null;
@@ -58,6 +73,16 @@ class _IslandShapeState extends State<IslandShape>
   @override
   void didUpdateWidget(IslandShape oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.still) {
+      _glaze.value = widget.glazed ? 1 : 0;
+    } else if (widget.glazed != oldWidget.glazed) {
+      _glaze.animateTo(
+        widget.glazed ? 1 : 0,
+        duration: Motion.scaled(
+          Duration(milliseconds: widget.glazed ? 260 : 160),
+        ),
+      );
+    }
     final face = widget.face;
     final last = oldWidget.face == null ? null : _faces.lastOrNull;
     if (face != null && last != null && last.child.key == face.key) {
@@ -108,6 +133,7 @@ class _IslandShapeState extends State<IslandShape>
     for (final face in _faces) {
       face.fade.dispose();
     }
+    _glaze.dispose();
     _growth.dispose();
     super.dispose();
   }
@@ -115,12 +141,16 @@ class _IslandShapeState extends State<IslandShape>
   @override
   Widget build(BuildContext context) => _IslandStack(
     growth: _growth,
+    glaze: _glaze,
+    glass: widget.glass != null,
     filled: _filled,
     rest: widget.rest,
     corner: widget.corner,
     still: widget.still,
     lean: widget.lean,
     children: [
+      if (widget.glass case final glass?)
+        KeyedSubtree(key: const ValueKey('glass'), child: glass),
       for (final face in _faces)
         FadeTransition(
           key: face.child.key,
@@ -244,6 +274,8 @@ class _Growth extends ChangeNotifier {
 class _IslandStack extends MultiChildRenderObjectWidget {
   const _IslandStack({
     required this.growth,
+    required this.glaze,
+    required this.glass,
     required this.filled,
     required this.rest,
     required this.corner,
@@ -253,6 +285,10 @@ class _IslandStack extends MultiChildRenderObjectWidget {
   });
 
   final _Growth growth;
+  final Animation<double> glaze;
+
+  /// Whether the first of [children] is the glass.
+  final bool glass;
   final bool filled;
   final double rest;
   final double corner;
@@ -262,6 +298,8 @@ class _IslandStack extends MultiChildRenderObjectWidget {
   @override
   RenderObject createRenderObject(BuildContext context) => _RenderIsland(
     growth,
+    glaze,
+    glass: glass,
     filled: filled,
     rest: rest,
     corner: corner,
@@ -272,6 +310,7 @@ class _IslandStack extends MultiChildRenderObjectWidget {
   @override
   void updateRenderObject(BuildContext context, _RenderIsland renderObject) =>
       renderObject.update(
+        glass: glass,
         filled: filled,
         rest: rest,
         corner: corner,
@@ -287,7 +326,9 @@ class _RenderIsland extends RenderBox
         ContainerRenderObjectMixin<RenderBox, _IslandParentData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _IslandParentData> {
   _RenderIsland(
-    this._growth, {
+    this._growth,
+    this._glaze, {
+    required this._glass,
     required this._filled,
     required this._rest,
     required this._corner,
@@ -295,16 +336,14 @@ class _RenderIsland extends RenderBox
     required this._lean,
   });
 
-  static final Paint _black = Paint()..color = const Color(0xff000000);
-
-  /// Parts the shape from something black behind it.
-  static final Paint _rim = Paint()
-    ..style = PaintingStyle.stroke
-    ..strokeWidth = 1
-    ..color = const Color(0x24ffffff);
+  /// The edge parts the shape from something black behind it.
+  static const Color _black = Color(0xff000000);
+  static const Color _edge = Color(0x24ffffff);
 
   final _Growth _growth;
+  final Animation<double> _glaze;
   final LayerHandle<ClipRRectLayer> _clip = LayerHandle();
+  bool _glass;
   bool _filled;
   double _rest;
   double _corner;
@@ -312,17 +351,22 @@ class _RenderIsland extends RenderBox
   double _lean;
 
   void update({
+    required bool glass,
     required bool filled,
     required double rest,
     required double corner,
     required bool still,
     required double lean,
   }) {
-    if (filled != _filled || rest != _rest || still != _still) {
+    if (glass != _glass ||
+        filled != _filled ||
+        rest != _rest ||
+        still != _still) {
       markNeedsLayout();
     } else if (corner != _corner || lean != _lean) {
       markNeedsPaint();
     }
+    _glass = glass;
     _filled = filled;
     _rest = rest;
     _corner = corner;
@@ -331,6 +375,18 @@ class _RenderIsland extends RenderBox
   }
 
   RenderBox? get _face => _filled ? lastChild : null;
+  RenderBox? get _pane => _glass ? firstChild : null;
+
+  /// The first of the faces.
+  RenderBox? get _first => _glass ? childAfter(firstChild!) : firstChild;
+
+  bool get _seeThrough => _glass && _glaze.value > 0;
+
+  void _moved() {
+    // The glass has the size the shape has now.
+    if (_seeThrough) markNeedsLayout();
+    markNeedsPaint();
+  }
 
   @override
   void setupParentData(RenderBox child) {
@@ -342,12 +398,14 @@ class _RenderIsland extends RenderBox
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
-    _growth.addListener(markNeedsPaint);
+    _growth.addListener(_moved);
+    _glaze.addListener(_moved);
   }
 
   @override
   void detach() {
-    _growth.removeListener(markNeedsPaint);
+    _growth.removeListener(_moved);
+    _glaze.removeListener(_moved);
     super.detach();
   }
 
@@ -360,17 +418,41 @@ class _RenderIsland extends RenderBox
   @override
   void performLayout() {
     final loose = constraints.loosen();
-    for (RenderBox? child = firstChild; child != null;) {
+    for (RenderBox? child = _first; child != null;) {
       child.layout(loose, parentUsesSize: true);
       child = childAfter(child);
     }
     size = constraints.constrain(_face?.size ?? Size.zero);
-    for (RenderBox? child = firstChild; child != null;) {
+    for (RenderBox? child = _first; child != null;) {
       final data = child.parentData! as _IslandParentData;
       data.offset = Offset((size.width - child.size.width) / 2, 0);
       child = data.nextSibling;
     }
     _growth.aim(size, still: _still);
+    if (_pane case final pane?) {
+      pane.layout(BoxConstraints.tight(_growth.size));
+      final data = pane.parentData! as _IslandParentData;
+      data.offset = _place(Offset.zero).topLeft;
+    }
+  }
+
+  /// Where the shape is now, for a box at [origin].
+  Rect _place(Offset origin) {
+    final now = _growth.size;
+    return Rect.fromLTWH(
+      origin.dx + (size.width - now.width) / 2,
+      origin.dy + math.max(0, (_rest - now.height) / 2),
+      now.width,
+      now.height,
+    );
+  }
+
+  void _paintFaces(PaintingContext context, Offset origin) {
+    for (RenderBox? child = _first; child != null;) {
+      final data = child.parentData! as _IslandParentData;
+      context.paintChild(child, data.offset + origin);
+      child = data.nextSibling;
+    }
   }
 
   @override
@@ -385,31 +467,42 @@ class _RenderIsland extends RenderBox
         ? 0.0
         : _lean * (1 - (now.width / _rest).clamp(0.0, 1.0));
     final origin = offset.translate(away, 0);
-    final rect = Rect.fromLTWH(
-      origin.dx + (size.width - now.width) / 2,
-      origin.dy + math.max(0, (_rest - now.height) / 2),
-      now.width,
-      now.height,
-    );
+    final rect = _place(origin);
     final shape = RRect.fromRectAndRadius(
       rect,
       Radius.circular(math.min(rect.shortestSide / 2, _corner)),
     );
-    context.canvas.drawRRect(shape, _black);
-    if (!_growth.moving && childCount == 1) {
+    final clear = _seeThrough ? Curves.easeInOut.transform(_glaze.value) : 0.0;
+    if (clear > 0) context.paintChild(_pane!, rect.topLeft);
+    if (clear < 1) {
+      context.canvas.drawRRect(
+        shape,
+        Paint()..color = _black.withValues(alpha: 1 - clear),
+      );
+    }
+    if (!_growth.moving && _first == lastChild) {
       _clip.layer = null;
-      defaultPaint(context, origin);
+      _paintFaces(context, origin);
     } else {
       _clip.layer = context.pushClipRRect(
         needsCompositing,
         Offset.zero,
         rect,
         shape,
-        (context, _) => defaultPaint(context, origin),
+        (context, _) => _paintFaces(context, origin),
         oldLayer: _clip.layer,
       );
     }
-    context.canvas.drawRRect(shape.deflate(0.5), _rim);
+    // Glass has an edge of its own.
+    if (clear < 1) {
+      context.canvas.drawRRect(
+        shape.deflate(0.5),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1
+          ..color = _edge.withValues(alpha: _edge.a * (1 - clear)),
+      );
+    }
   }
 
   @override

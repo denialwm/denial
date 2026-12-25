@@ -3949,9 +3949,9 @@
   },
   "themeIsland": "Island",
   "@themeIsland": {
-    "description": "Choice for the top of the screen: a black shape around the camera that grows into what is going on."
+    "description": "Name of a black shape around the camera at the top of the screen that grows into what is going on, and of the settings page for it."
   },
-  "themeIslandDown": "Island: position",
+  "themeIslandDown": "Position",
   "@themeIslandDown": {
     "description": "Setting: how far down the island is moved so that it sits around the camera."
   },
@@ -3959,23 +3959,23 @@
   "@themeIslandDownDescription": {
     "description": "Description of the island position setting. A ring shows on the island while the user changes it. It does not apply while the phone is held on its side."
   },
-  "themeIslandMusic": "Island: music",
+  "themeIslandMusic": "Music",
   "@themeIslandMusic": {
     "description": "Setting: whether the island shows the playing media."
   },
-  "themeIslandNotifications": "Island: notifications",
+  "themeIslandNotifications": "Notifications",
   "@themeIslandNotifications": {
     "description": "Setting: whether notifications come up in the island instead of as banners."
   },
-  "themeIslandOngoing": "Island: calls, recording and flashlight",
+  "themeIslandOngoing": "Calls, recording and flashlight",
   "@themeIslandOngoing": {
     "description": "Setting: whether the island shows a running call, a screen recording and the flashlight."
   },
-  "themeIslandPower": "Island: charging and unlocking",
+  "themeIslandPower": "Charging and unlocking",
   "@themeIslandPower": {
     "description": "Setting: whether the island shows for a moment that the phone charges or was unlocked."
   },
-  "themeIslandSize": "Island: size",
+  "themeIslandSize": "Size",
   "@themeIslandSize": {
     "description": "Setting: the size of the island."
   },

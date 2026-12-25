@@ -6,7 +6,6 @@ Settings: Denial's own, or one of the components for that part.
 | Part | What comes with Mix |
 | --- | --- |
 | App icons | Circle, Squircle, Rounded square, Square, Teardrop, Hexagon, Flower, Cookie |
-| Top of the screen | Island |
 | Volume and brightness | Slim |
 | Lock screen clock | Dial |
 | Battery | Ring |
@@ -15,8 +14,8 @@ Settings: Denial's own, or one of the components for that part.
 | Lock screen leaving | Curtain, Down, Left, Right, Shrink, Grow, Fall |
 | Home after unlocking | Pop, Burst, Rise, Rain, From the sides, Deal, Whirl, Gather, Flip |
 
-Everything starts on Denial's own, so turning Mix on changes nothing until the
-user picks something.
+All of these start on Denial's own. The one thing Mix brings from the start is the
+island, on phones and tablets.
 
 App icons have two more choices, which also work with Denial's own shape:
 
@@ -30,21 +29,32 @@ App icons have two more choices, which also work with Denial's own shape:
 Mix draws each icon again once and keeps the result, so showing one costs the
 same as before. No file is written.
 
+## The island
+
 The island is a black shape around the camera of a phone or tablet. It is there
 only while there is something to show: a notification, a call, a screen
 recording, music, the flashlight, a charger, an unlock. A tap makes it a card with
 controls, a swipe up sends it away, and a pull down still opens the shade. While
-two things go on, the second is a small circle beside it. Each kind can be turned
-off. Without its notifications, Denial's banner shows them as before.
+two things go on, the second is a small circle beside it. The pill is always black;
+an opened card is glass when the shell is.
+
+It has a page of its own in Mix's settings, with a switch for the island first and
+one for each kind of thing. Without its notifications, Denial's banner shows them
+as before. When another plugin brings a version of the top of the screen and the
+user picks it, that one shows instead.
 
 Where the camera is differs from phone to phone, and nothing on the phone says
-it, so **Island: position** moves the island down or up. A ring shows on it while
-it moves.
+it, so **Position** moves the island down or up. A ring shows on it while it moves,
+and when the island is turned on.
 
-The last three work on phones and tablets. The lock screen and home can be
-combined freely. Denial's own lock screen pulls home up behind it, so once home
-arrives in a way of its own and the lock screen is still on Denial's, Mix uses
+## Animations
+
+The last three in the table work on phones and tablets. The lock screen and home
+can be combined freely. Denial's own lock screen pulls home up behind it, so once
+home arrives in a way of its own and the lock screen is still on Denial's, Mix uses
 Curtain: the lock screen goes up and home stays in place.
+
+## For plugin writers
 
 Other plugins add more by providing `ShellComponent` from
 `package:denial_flutter_sdk/theme_engine.dart`. When the plugin a choice came

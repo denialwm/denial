@@ -5252,7 +5252,7 @@ abstract class AppLocalizations {
   /// **'Tinted'**
   String get themeColorsTinted;
 
-  /// Choice for the top of the screen: a black shape around the camera that grows into what is going on.
+  /// Name of a black shape around the camera at the top of the screen that grows into what is going on, and of the settings page for it.
   ///
   /// In en, this message translates to:
   /// **'Island'**
@@ -5261,7 +5261,7 @@ abstract class AppLocalizations {
   /// Setting: how far down the island is moved so that it sits around the camera.
   ///
   /// In en, this message translates to:
-  /// **'Island: position'**
+  /// **'Position'**
   String get themeIslandDown;
 
   /// Description of the island position setting. A ring shows on the island while the user changes it. It does not apply while the phone is held on its side.
@@ -5273,31 +5273,31 @@ abstract class AppLocalizations {
   /// Setting: whether the island shows the playing media.
   ///
   /// In en, this message translates to:
-  /// **'Island: music'**
+  /// **'Music'**
   String get themeIslandMusic;
 
   /// Setting: whether notifications come up in the island instead of as banners.
   ///
   /// In en, this message translates to:
-  /// **'Island: notifications'**
+  /// **'Notifications'**
   String get themeIslandNotifications;
 
   /// Setting: whether the island shows a running call, a screen recording and the flashlight.
   ///
   /// In en, this message translates to:
-  /// **'Island: calls, recording and flashlight'**
+  /// **'Calls, recording and flashlight'**
   String get themeIslandOngoing;
 
   /// Setting: whether the island shows for a moment that the phone charges or was unlocked.
   ///
   /// In en, this message translates to:
-  /// **'Island: charging and unlocking'**
+  /// **'Charging and unlocking'**
   String get themeIslandPower;
 
   /// Setting: the size of the island.
   ///
   /// In en, this message translates to:
-  /// **'Island: size'**
+  /// **'Size'**
   String get themeIslandSize;
 
   /// Button on the island that stops the screen recording.

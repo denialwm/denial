@@ -32,7 +32,6 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
 
   static const List<ShellComponent> _own = [
     ...ShapedAppIcon.all,
-    Island(),
     SlimLevel(),
     DialClock(),
     RingBattery(),
@@ -73,6 +72,9 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
       if (part == ShellPieces.appIcon) change = AppIcons.change(ref, change);
       if (change != null) changes[part] = change;
     }
+    if (ref.watch(islandOnProvider)) {
+      changes[ShellPieces.topOverlay] ??= Island.change;
+    }
     // Denial's lock screen pulls home up behind it. Home stays where it is when
     // what is on it comes to its places on its own.
     if (changes.containsKey(ShellMotions.homeArrival)) {
@@ -88,7 +90,8 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
   String title(BuildContext context) => 'Mix';
 
   @override
-  List<SettingsRow> rows(BuildContext context) => [
+  List<SettingsEntry> rows(BuildContext context) => [
+    Island.page(context),
     for (final MapEntry(key: part, value: components) in _choices.entries) ...[
       SettingsRow(
         _option(part),
@@ -101,13 +104,15 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
           _ => '',
         },
         choices: {
-          _original: context.l10n.themeOriginal,
+          // The island has a switch of its own.
+          _original: part == ShellPieces.topOverlay
+              ? title(context)
+              : context.l10n.themeOriginal,
           for (final component in components)
             component.id: component.name(context),
         },
       ),
       if (part == ShellPieces.appIcon) ...AppIcons.rows(context),
-      if (part == ShellPieces.topOverlay) ...Island.rows(context),
     ],
   ];
 }

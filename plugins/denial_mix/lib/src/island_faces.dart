@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/controls.dart' show RangeBar;
+import 'package:denial_flutter_sdk/effects.dart';
+import 'package:denial_flutter_sdk/glass_configuration.dart'
+    show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:flutter/widgets.dart';
@@ -109,7 +112,17 @@ class IslandCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              SizedBox.square(dimension: 48, child: Center(child: symbol)),
+              // Black as the pill it was on, so it shows on any glass.
+              Container(
+                width: 48,
+                height: 48,
+                alignment: Alignment.center,
+                decoration: const BoxDecoration(
+                  color: Color(0xff000000),
+                  shape: BoxShape.circle,
+                ),
+                child: symbol,
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -158,6 +171,53 @@ class IslandCard extends StatelessWidget {
   );
 }
 
+bool islandIsGlass(ShellThemeData theme) =>
+    theme.transparencyMode == ShellTransparencyMode.glass;
+
+/// The fill of a button on a card, as on Denial's notifications.
+Color _control(BuildContext context) {
+  final theme = context.shellTheme;
+  final fill = context.shellColors.surfaceContainerHighest;
+  return islandIsGlass(theme) ? theme.cardColor(fill) : fill;
+}
+
+/// The glass Denial's own cards on a phone are made of, in the space it gets.
+class IslandGlass extends StatelessWidget {
+  const IslandGlass({super.key, required this.corner});
+
+  final double corner;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.shellTheme;
+    final colors = context.shellColors;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Whole numbers: the theme keeps the glass it made for each radius.
+        final radius = BorderRadius.circular(
+          math
+              .min(corner, constraints.biggest.shortestSide / 2)
+              .roundToDouble(),
+        );
+        return ShellBackdropBlur(
+          blur: theme.effectivePanelOpacity < 1,
+          separateChild: true,
+          borderRadius: radius,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: theme.cardGradient(
+                colors.panelBackground,
+                colors.panelBackgroundBottom,
+              ),
+              borderRadius: radius,
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class IslandButton extends StatelessWidget {
   const IslandButton({
     super.key,
@@ -185,9 +245,7 @@ class IslandButton extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 20),
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: ends
-              ? ShellTelemetryColors.danger
-              : context.shellColors.tileOff,
+          color: ends ? ShellTelemetryColors.danger : _control(context),
           borderRadius: BorderRadius.circular(26),
         ),
         child: Text(
@@ -225,7 +283,7 @@ class IslandLevel extends StatelessWidget {
     value: value,
     height: 48,
     activeColor: context.shellTheme.accent,
-    inactiveColor: context.shellColors.tileOff,
+    inactiveColor: _control(context),
     onChanged: onChanged,
     onChangeEnd: onChangeEnd,
   );

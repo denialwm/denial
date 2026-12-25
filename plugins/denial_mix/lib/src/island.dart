@@ -24,9 +24,11 @@ import 'island_shape.dart';
 /// A black shape around the camera that shows what goes on: the music, a call,
 /// a recording, the flashlight, a charger, a notification. A tap makes it a card,
 /// a swipe up sends it away. With nothing to show it is not there.
-final class Island implements ShellComponent {
-  const Island();
-
+///
+/// Mix has it on from the start. Another plugin's version of the top of the
+/// screen comes before it.
+abstract final class Island {
+  static const on = SwitchOption('denial_mix.island.on', initial: true);
   static const music = SwitchOption('denial_mix.island.music', initial: true);
   static const ongoing = SwitchOption(
     'denial_mix.island.ongoing',
@@ -57,34 +59,33 @@ final class Island implements ShellComponent {
     unit: '%',
   );
 
-  @override
-  String get id => 'denial_mix.island';
-
-  @override
-  String name(BuildContext context) => context.l10n.themeIsland;
-
-  @override
-  ShellChange get change => ShellPieces.topOverlay.draw(_build);
+  static ShellChange get change => ShellPieces.topOverlay.draw(_build);
 
   static Widget _build(
     BuildContext context,
     ShellPieceContext<TopOverlayFacts> piece,
   ) => _Island(facts: piece.facts, banner: piece.original);
 
-  static List<SettingsRow> rows(BuildContext context) {
+  static SettingsSubpage page(BuildContext context) {
     final l10n = context.l10n;
-    return [
-      SettingsRow(music, label: l10n.themeIslandMusic),
-      SettingsRow(ongoing, label: l10n.themeIslandOngoing),
-      SettingsRow(power, label: l10n.themeIslandPower),
-      SettingsRow(notifications, label: l10n.themeIslandNotifications),
-      SettingsRow(
-        down,
-        label: l10n.themeIslandDown,
-        description: l10n.themeIslandDownDescription,
-      ),
-      SettingsRow(size, label: l10n.themeIslandSize),
-    ];
+    return SettingsSubpage(
+      'denial_mix.island',
+      label: l10n.themeIsland,
+      description: l10n.themeOnHandhelds,
+      on: on,
+      rows: [
+        SettingsRow(music, label: l10n.themeIslandMusic),
+        SettingsRow(ongoing, label: l10n.themeIslandOngoing),
+        SettingsRow(power, label: l10n.themeIslandPower),
+        SettingsRow(notifications, label: l10n.themeIslandNotifications),
+        SettingsRow(
+          down,
+          label: l10n.themeIslandDown,
+          description: l10n.themeIslandDownDescription,
+        ),
+        SettingsRow(size, label: l10n.themeIslandSize),
+      ],
+    );
   }
 }
 
@@ -109,6 +110,7 @@ class _IslandState extends ConsumerState<_Island> {
   static const double _gap = 6;
   static const double _margin = 12;
   static const double _widest = 600;
+  static const double _corner = 38;
   static const Duration _openFor = Duration(seconds: 8);
   static const Duration _pausedFor = Duration(seconds: 30);
 
@@ -135,9 +137,7 @@ class _IslandState extends ConsumerState<_Island> {
   void initState() {
     super.initState();
     _followMusic();
-    final greeting = ref.read(_greetingProvider);
-    if (!greeting.done) {
-      greeting.done = true;
+    if (ref.read(islandOnProvider.notifier).takeTurnedOn()) {
       _show(_Kind.aligning, const Duration(seconds: 4));
     }
   }
@@ -255,6 +255,10 @@ class _IslandState extends ConsumerState<_Island> {
       _theme = theme;
       _dark = theme.copyWith(colors: ShellColorScheme.dark);
     }
+    // The pill is black whatever the theme is: it is around the camera. A card
+    // is glass in a glass theme.
+    final glass = islandIsGlass(theme);
+    final cardTheme = glass ? theme : _dark!;
     final facts = widget.facts;
     final inside = Island.notifications.watch(ref);
     final banner = inside ? facts.banner : null;
@@ -297,6 +301,7 @@ class _IslandState extends ConsumerState<_Island> {
     if (banner != null) {
       face = _card(
         ValueKey(('banner', banner.notification.id)),
+        cardTheme,
         screen,
         // The card has room of its own above its text.
         upright ? metrics.height - 8 : 0,
@@ -305,6 +310,7 @@ class _IslandState extends ConsumerState<_Island> {
     } else if (opened != null) {
       face = _card(
         ValueKey(('card', opened)),
+        cardTheme,
         screen,
         upright ? metrics.height - 4 : 8,
         _cardOf(opened),
@@ -376,8 +382,15 @@ class _IslandState extends ConsumerState<_Island> {
                 shown: face != null,
                 child: IslandShape(
                   rest: metrics.height,
-                  corner: 38,
+                  corner: _corner,
                   still: still,
+                  glass: glass
+                      ? ShellTheme(
+                          data: theme,
+                          child: const IslandGlass(corner: _corner),
+                        )
+                      : null,
+                  glazed: glass && open,
                   face: face,
                 ),
               ),
@@ -390,7 +403,6 @@ class _IslandState extends ConsumerState<_Island> {
       fit: StackFit.expand,
       children: [
         if (!inside) widget.banner,
-        // The island is black whatever the appearance is.
         ShellTheme(
           data: _dark!,
           child: ShellDefaultTextStyle(child: island),
@@ -596,15 +608,23 @@ class _IslandState extends ConsumerState<_Island> {
     );
   }
 
-  static Widget _card(Key key, Size screen, double top, Widget child) =>
-      SizedBox(
-        key: key,
-        width: math.min(screen.width - 2 * _margin, _widest),
-        child: Padding(
-          padding: EdgeInsets.only(top: top),
-          child: child,
-        ),
-      );
+  static Widget _card(
+    Key key,
+    ShellThemeData theme,
+    Size screen,
+    double top,
+    Widget child,
+  ) => SizedBox(
+    key: key,
+    width: math.min(screen.width - 2 * _margin, _widest),
+    child: Padding(
+      padding: EdgeInsets.only(top: top),
+      child: ShellTheme(
+        data: theme,
+        child: ShellDefaultTextStyle(child: child),
+      ),
+    ),
+  );
 
   Widget _cardOf(_Kind kind) {
     final l10n = context.l10n;
@@ -685,12 +705,29 @@ class _IslandState extends ConsumerState<_Island> {
   }
 }
 
-/// Whether the island has shown itself since the shell started.
-class _Greeting {
-  bool done = false;
-}
+/// Whether the island is on.
+final islandOnProvider = NotifierProvider<IslandSwitch, bool>(IslandSwitch.new);
 
-final _greetingProvider = Provider<_Greeting>((ref) => _Greeting());
+class IslandSwitch extends Notifier<bool> {
+  bool _turnedOn = false;
+
+  @override
+  bool build() {
+    ref.listen(shellSettingsProvider.select(Island.on.read), (_, on) {
+      _turnedOn = on;
+      state = on;
+    });
+    return Island.on.read(ref.read(shellSettingsProvider));
+  }
+
+  /// Whether the user has just turned it on, once: with nothing to show, it
+  /// would seem that nothing happened.
+  bool takeTurnedOn() {
+    final turnedOn = _turnedOn;
+    _turnedOn = false;
+    return turnedOn;
+  }
+}
 
 /// Calls [onSwipe] once a finger has moved up. It leaves a finger that goes
 /// another way to what is below.

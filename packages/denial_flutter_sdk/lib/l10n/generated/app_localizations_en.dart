@@ -2933,26 +2933,26 @@ class AppLocalizationsEn extends AppLocalizations {
   String get themeIsland => 'Island';
 
   @override
-  String get themeIslandDown => 'Island: position';
+  String get themeIslandDown => 'Position';
 
   @override
   String get themeIslandDownDescription =>
       'Move it until the ring sits around the camera. Upright only.';
 
   @override
-  String get themeIslandMusic => 'Island: music';
+  String get themeIslandMusic => 'Music';
 
   @override
-  String get themeIslandNotifications => 'Island: notifications';
+  String get themeIslandNotifications => 'Notifications';
 
   @override
-  String get themeIslandOngoing => 'Island: calls, recording and flashlight';
+  String get themeIslandOngoing => 'Calls, recording and flashlight';
 
   @override
-  String get themeIslandPower => 'Island: charging and unlocking';
+  String get themeIslandPower => 'Charging and unlocking';
 
   @override
-  String get themeIslandSize => 'Island: size';
+  String get themeIslandSize => 'Size';
 
   @override
   String get themeIslandStopRecording => 'Stop';
