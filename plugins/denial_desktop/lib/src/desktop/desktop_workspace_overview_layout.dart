@@ -107,12 +107,16 @@ class DesktopWorkspaceOverviewCard {
       Object.hash(workspaceId, rect, contentRect, sourceRect, viewportRect);
 }
 
+/// How many workspace cards share a row and a column, and the size of a card.
+typedef DesktopWorkspaceOverviewGrid = ({int columns, int rows, Size card});
+
 @immutable
 class DesktopWorkspaceOverviewArrangement {
   const DesktopWorkspaceOverviewArrangement({
     required this.cards,
     required this.shelf,
     required this.frames,
+    this.grid,
     this.landing,
   });
 
@@ -128,6 +132,9 @@ class DesktopWorkspaceOverviewArrangement {
   final Rect shelf;
   final Map<int, Rect> frames;
 
+  /// The grid holding [cards], or null when there are none.
+  final DesktopWorkspaceOverviewGrid? grid;
+
   /// The planned landing rectangle projected into its card, if any.
   final Rect? landing;
 }
@@ -139,6 +146,8 @@ class DesktopWorkspaceOverviewArrangement {
 /// including scrolling columns outside the visible viewport. Cards fill the
 /// largest grid that keeps one common scale; the configured switching
 /// orientation chooses whether workspaces read across rows or down columns.
+/// A kept grid leaves the cards where they are and only fits the common scale
+/// to them.
 /// Minimized windows belong to no workspace and sit on a shelf below.
 abstract final class DesktopWorkspaceOverviewLayout {
   static const double maximumScale = 0.55;
@@ -154,6 +163,7 @@ abstract final class DesktopWorkspaceOverviewLayout {
     required WorkspaceSwitchingOrientation orientation,
     required List<DesktopWorkspaceOverviewItem> items,
     ({int workspaceId, Rect frame})? landing,
+    DesktopWorkspaceOverviewGrid? keptGrid,
   }) {
     if (bounds.isEmpty || viewport.isEmpty) {
       return DesktopWorkspaceOverviewArrangement.empty;
@@ -223,15 +233,17 @@ abstract final class DesktopWorkspaceOverviewLayout {
         .map((rect) => rect.height)
         .reduce(math.max);
     final label = count > 1 ? labelExtent : 0.0;
-    final grid = _bestGrid(
-      count: count,
-      area: area,
-      gap: gap,
-      label: label,
-      sourceWidth: sourceWidth,
-      sourceHeight: sourceHeight,
-      orientation: orientation,
-    );
+    final grid = keptGrid != null && keptGrid.columns * keptGrid.rows >= count
+        ? keptGrid
+        : _bestGrid(
+            count: count,
+            area: area,
+            gap: gap,
+            label: label,
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            orientation: orientation,
+          );
     if (grid == null) {
       return DesktopWorkspaceOverviewArrangement(
         cards: const <DesktopWorkspaceOverviewCard>[],
@@ -240,9 +252,15 @@ abstract final class DesktopWorkspaceOverviewLayout {
       );
     }
 
-    final scale = grid.scale;
-    final cardWidth = sourceWidth * scale + cardInset * 2.0;
-    final cardHeight = sourceHeight * scale + cardInset * 2.0;
+    final cardWidth = grid.card.width;
+    final cardHeight = grid.card.height;
+    final scale = math.min(
+      maximumScale,
+      math.min(
+        (cardWidth - cardInset * 2.0) / sourceWidth,
+        (cardHeight - cardInset * 2.0) / sourceHeight,
+      ),
+    );
     final cellHeight = cardHeight + label;
     final gridWidth = grid.columns * cardWidth + gap * (grid.columns - 1);
     final gridHeight = grid.rows * cellHeight + gap * (grid.rows - 1);
@@ -307,6 +325,7 @@ abstract final class DesktopWorkspaceOverviewLayout {
       cards: List<DesktopWorkspaceOverviewCard>.unmodifiable(cards),
       shelf: shelf,
       frames: frames,
+      grid: grid,
       landing: landing == null
           ? null
           : cardsByWorkspace[landing.workspaceId]?.project(landing.frame),
@@ -353,7 +372,7 @@ abstract final class DesktopWorkspaceOverviewLayout {
     return shelf;
   }
 
-  static ({int columns, int rows, double scale})? _bestGrid({
+  static DesktopWorkspaceOverviewGrid? _bestGrid({
     required int count,
     required Rect area,
     required double gap,
@@ -396,6 +415,15 @@ abstract final class DesktopWorkspaceOverviewLayout {
         bestEmptySlots = emptySlots;
       }
     }
-    return best;
+    return best == null
+        ? null
+        : (
+            columns: best.columns,
+            rows: best.rows,
+            card: Size(
+              sourceWidth * best.scale + cardInset * 2.0,
+              sourceHeight * best.scale + cardInset * 2.0,
+            ),
+          );
   }
 }
