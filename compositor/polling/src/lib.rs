@@ -666,6 +666,23 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_timeout_does_not_end_at_once() {
+        for backend in BACKENDS {
+            let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
+            let waker = Arc::clone(&poller);
+            let start = Instant::now();
+            let thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                waker.notify().unwrap();
+            });
+            let mut events = Events::new();
+            poller.wait(&mut events, Some(Duration::MAX)).unwrap();
+            assert!(start.elapsed() >= Duration::from_millis(50), "{backend:?}");
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
     fn epoll_pwait_fallback_rounds_up() {
         let mut poller = EpollPoller::new().unwrap();
         assert!(poller.pwait2, "kernel without epoll_pwait2");
