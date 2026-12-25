@@ -96,6 +96,10 @@ const SNAPSHOT_IDLE: Duration = Duration::from_secs(2);
 /// belongs to a stream. Streams take the frames as they come: holding the
 /// cursor back for each of them would hide it from the screen.
 const CURSOR_FREE_STREAM_GAP: Duration = Duration::from_millis(250);
+/// A recorder asks for its next frame only once it has handled the last one.
+/// Frames stay composed this long after an output capture, or the ones in
+/// between go to the screen directly, where the next capture cannot read them.
+const CAPTURE_STREAM_GAP: Duration = Duration::from_millis(250);
 
 pub(crate) struct OutputCompositeSource {
     pub(crate) dmabuf: Dmabuf,
@@ -670,6 +674,8 @@ pub(super) struct ScreencopyManager {
     output_revisions: HashMap<OutputId, u64>,
     /// When each output last served a capture without cursor.
     cursor_free_served: HashMap<OutputId, Instant>,
+    /// When any output last served a capture.
+    output_served: Option<Instant>,
 }
 
 /// A capture source's snapshot textures, reused from capture to capture.
@@ -714,6 +720,7 @@ impl ScreencopyManager {
             snapshots: HashMap::new(),
             output_revisions: HashMap::new(),
             cursor_free_served: HashMap::new(),
+            output_served: None,
         }
     }
 }
@@ -1790,6 +1797,16 @@ impl WaylandFrontend {
         !self.screencopy.pending.is_empty()
     }
 
+    /// Whether new frames must be composed for captures: one waits, or an
+    /// output served one so recently that the next is likely on its way.
+    pub(crate) fn captures_hold_composition(&self) -> bool {
+        self.has_pending_screencopies()
+            || self
+                .screencopy
+                .output_served
+                .is_some_and(|served| served.elapsed() < CAPTURE_STREAM_GAP)
+    }
+
     /// Adds what the waiting output captures need from the cursor.
     pub(crate) fn screencopy_cursor_demand(&self, demand: &mut CaptureCursorDemand) {
         if self.screencopy.pending.is_empty() {
@@ -2274,6 +2291,7 @@ impl WaylandFrontend {
             })();
             match result {
                 Ok(Some((texture, ready))) => {
+                    self.screencopy.output_served = Some(now);
                     if !wants_cursor {
                         self.screencopy.cursor_free_served.insert(output, now);
                     }

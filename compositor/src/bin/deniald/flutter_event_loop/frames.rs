@@ -756,14 +756,14 @@ impl Session<'_, '_> {
             let screenshot_waiting = screenshot_manager
                 .as_ref()
                 .is_some_and(|manager| manager.waiting_since().is_some());
-            let has_pending_screencopies = events.frontend().has_pending_screencopies();
+            let captures_hold = events.frontend().captures_hold_composition();
             let metadata_pending = events.scene_sync.pending_metadata_revision().is_some();
             let metadata_revision = events.scene_sync.metadata_revision();
             let global_bypass_allowed = flutter_output.is_none()
                 && !flutter_requested
                 && !rotation_active
                 && !screenshot_waiting
-                && !has_pending_screencopies
+                && !captures_hold
                 && !metadata_pending;
 
             let (planned_requests, planned_textures) = {
@@ -983,7 +983,7 @@ impl Session<'_, '_> {
         let can_try_bypass = !self.flutter.has_pending_vsync()
             && !self.flutter.output_rotation_animation_active()
             && !screenshot_waiting
-            && !self.events.frontend().has_pending_screencopies()
+            && !self.events.frontend().captures_hold_composition()
             && self.events.scene_sync.pending_metadata_revision().is_none()
             && !self.events.fingerprint.strict_epoch_for(output)
             && !self.events.fingerprint.exclusive_for(output);

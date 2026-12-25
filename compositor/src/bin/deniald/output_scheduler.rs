@@ -3272,13 +3272,14 @@ impl OutputScheduler {
         );
         let mut directly_submitted = Vec::new();
         // A capture reads the output buffer, and a wake commits it: frames
-        // drawn meanwhile are composed whole.
+        // drawn meanwhile, and between a recording's captures, are composed
+        // whole.
         plane_candidates::block(
             plane_candidates::Block::Output,
             events
                 .wayland
                 .as_ref()
-                .is_some_and(|frontend| frontend.has_pending_screencopies())
+                .is_some_and(|frontend| frontend.captures_hold_composition())
                 || pipelines
                     .iter()
                     .any(|pipeline| pipeline.wake_modeset.is_some() || pipeline.wake_frame_pending),

@@ -763,8 +763,8 @@ pub fn forget(view_id: i64) {
 /// What wants composed frames for a while.
 #[derive(Clone, Copy, Debug)]
 pub enum Block {
-    /// A Wayland capture waits, or an output wakes: they read or commit
-    /// the output buffer.
+    /// A Wayland capture waits or just ran, or an output wakes: they read or
+    /// commit the output buffer.
     Output = 1,
     /// Denial's screenshot waits for its frame.
     Screenshot = 2,
