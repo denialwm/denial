@@ -6466,14 +6466,26 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
     let now = Instant::now();
     let mut sampler = Sampler::default();
     sampler.set(
-        &[BackdropSampleRequest {
-            id: 4,
-            view_id: -1,
-            rect: [64.0, 8.0, 192.0, 40.0],
-            columns: 2,
-            rows: 1,
-            interval: Duration::from_millis(200),
-        }],
+        &[
+            BackdropSampleRequest {
+                id: 4,
+                view_id: -1,
+                rect: [64.0, 8.0, 192.0, 40.0],
+                columns: 2,
+                rows: 1,
+                interval: Duration::from_millis(200),
+            },
+            // The whole target in one cell: more texels than a cell reads,
+            // so it reads a grid of them.
+            BackdropSampleRequest {
+                id: 5,
+                view_id: -1,
+                rect: [0.0, 0.0, W as f32, H as f32],
+                columns: 1,
+                rows: 1,
+                interval: Duration::from_millis(200),
+            },
+        ],
         now,
     );
     let jobs = sampler.jobs(now, &Matrix3::IDENTITY, (W, H), true, || {
@@ -6488,7 +6500,7 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
             },
         ]
     });
-    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs.len(), 2);
     let mut frame = Frame::new(&rig.gpu).expect("frame");
     let done = frame
         .submit_with_shapes(
@@ -6524,7 +6536,7 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
     assert!(frame.idle());
     sampler.finished(frame.sampled.drain(..), now);
     let samples = sampler.take();
-    assert_eq!(samples.len(), 1);
+    assert_eq!(samples.len(), 2);
     let [left, right] = samples[0].cells[..] else {
         panic!("two cells: {:?}", samples[0].cells);
     };
@@ -6539,6 +6551,15 @@ fn backdrop_sample_redraws_what_lies_below_a_surface() {
     );
     assert_eq!(left[3], 1.0);
     assert_eq!(right[3], 1.0);
+    let [all] = samples[1].cells[..] else {
+        panic!("one cell: {:?}", samples[1].cells);
+    };
+    eprintln!("all {all:?}");
+    assert!(
+        all[..3].iter().all(|mean| (mean - 0.5).abs() < 0.02),
+        "a quarter each of red, blue, yellow and cyan: {all:?}"
+    );
+    assert_eq!(all[3], 1.0);
     // Memory rows count down from the top: target y 16 to 32 are rows 96
     // to 112.
     let pixels = read_target(&rig);
