@@ -940,7 +940,8 @@ impl FlutterRuntime {
             &mut self.changed_texture_scratch,
         );
         self.stage_changed_textures();
-        self.handler.try_replay_retained(output, request)
+        self.handler
+            .try_replay_retained(output, request, dirty_textures)
     }
 
     /// Audit-only diagnostic explaining why `try_replay_retained_scene` declined.

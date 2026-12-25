@@ -10262,6 +10262,7 @@ fn hardware_underlay_retained_replay_bakes_replays_and_invalidates() {
     staged.tracked_clients.push(TrackedClientSpec {
         scene_texture_id: client_tex_id,
         bounds: client_bounds,
+        scene_from_texture: Matrix3::IDENTITY,
         target_bounds: client_target_bounds,
         draw_index: 0,
         size: (64, 64),

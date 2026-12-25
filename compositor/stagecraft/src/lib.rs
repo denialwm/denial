@@ -419,6 +419,7 @@ enum TrackedClientKind {
 struct TrackedClientSpec {
     scene_texture_id: i64,
     bounds: Rect,
+    scene_from_texture: Matrix3,
     target_bounds: [i32; 4],
     draw_index: u32,
     size: (u32, u32),
@@ -466,6 +467,7 @@ enum RetainedClientKind {
 struct RetainedClient {
     scene_texture_id: i64,
     bounds: Rect,
+    scene_from_texture: Matrix3,
     target_bounds: [i32; 4],
     visible: bool,
     size: (u32, u32),
@@ -807,6 +809,79 @@ fn scene_rect(output_from_scene: &Matrix3, rect: [i32; 4]) -> Option<sys::Flutte
         right,
         bottom,
     })
+}
+
+/// Appends scene-space damage rectangles for a changed retained client.
+/// When the resolver provides Wayland sub-surface `unit_damage` rectangles
+/// (`[u, v, w, h]` in `[0, 1]` of `client.bounds`), maps each through
+/// `client.scene_from_texture`, expands by 2 scene pixels (matching Flutter's
+/// `DiffContext::AddUnitDamage`), and clamps to `client.target_bounds` so
+/// retained replays only redraw the changed sub-region instead of the full
+/// client window. Falls back to the full `client.target_bounds` whenever
+/// `unit_damage` is `None` or the transform/bounds are degenerate.
+fn push_replay_client_damage(
+    output_from_scene: &Matrix3,
+    client: &RetainedClient,
+    unit_damage: Option<&[[f64; 4]]>,
+    out: &mut Vec<sys::FlutterRect>,
+) -> bool {
+    let Some(full_rect) = scene_rect(output_from_scene, client.target_bounds) else {
+        return false;
+    };
+    let Some(rects) = unit_damage else {
+        out.push(full_rect);
+        return true;
+    };
+    if rects.is_empty() {
+        return true;
+    }
+    let bw = f64::from(client.bounds.right - client.bounds.left);
+    let bh = f64::from(client.bounds.bottom - client.bounds.top);
+    if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 {
+        out.push(full_rect);
+        return true;
+    }
+    for &[u0, v0, uw, vh] in rects {
+        if !u0.is_finite()
+            || !v0.is_finite()
+            || !uw.is_finite()
+            || !vh.is_finite()
+            || uw <= 0.0
+            || vh <= 0.0
+        {
+            continue;
+        }
+        let u_start = u0.clamp(0.0, 1.0);
+        let v_start = v0.clamp(0.0, 1.0);
+        let u_end = (u0 + uw).clamp(0.0, 1.0);
+        let v_end = (v0 + vh).clamp(0.0, 1.0);
+        if u_end <= u_start || v_end <= v_start {
+            continue;
+        }
+        let local_rect = [
+            f64::from(client.bounds.left) + u_start * bw,
+            f64::from(client.bounds.top) + v_start * bh,
+            f64::from(client.bounds.left) + u_end * bw,
+            f64::from(client.bounds.top) + v_end * bh,
+        ];
+        let Some([l, t, r, b]) = record::map_bounds(&client.scene_from_texture, local_rect) else {
+            out.push(full_rect);
+            return true;
+        };
+        let left = (l - 2.0).max(full_rect.left);
+        let top = (t - 2.0).max(full_rect.top);
+        let right = (r + 2.0).min(full_rect.right);
+        let bottom = (b + 2.0).min(full_rect.bottom);
+        if right > left && bottom > top {
+            out.push(sys::FlutterRect {
+                left,
+                top,
+                right,
+                bottom,
+            });
+        }
+    }
+    true
 }
 
 /// What the engine reports changed in an output frame, in scene pixels.
@@ -3151,6 +3226,7 @@ impl SceneComposer {
                 retained.clients.push(RetainedClient {
                     scene_texture_id: spec.scene_texture_id,
                     bounds: spec.bounds,
+                    scene_from_texture: spec.scene_from_texture,
                     target_bounds: spec.target_bounds,
                     visible,
                     size: spec.size,
@@ -3860,16 +3936,18 @@ impl SceneComposer {
                             break;
                         }
                         if entry.changed && client.visible {
-                            let Some(rect) =
-                                scene_rect(&staged.output_from_scene, client.target_bounds)
-                            else {
-                                fallback = true;
-                                break;
-                            };
                             if replay_scratch.frame_damage.is_empty() {
                                 replay_scratch.frame_damage.reserve(retained.clients.len() + 1);
                             }
-                            replay_scratch.frame_damage.push(rect);
+                            if !push_replay_client_damage(
+                                &staged.output_from_scene,
+                                client,
+                                resolve.unit_damage(client.scene_texture_id),
+                                &mut replay_scratch.frame_damage,
+                            ) {
+                                fallback = true;
+                                break;
+                            }
                         }
                         let mut unseen_textures = Vec::with_capacity(entry.unseen.len());
                         let mut unseen_ok = true;
@@ -3968,16 +4046,18 @@ impl SceneComposer {
                             break;
                         }
                         if entry.changed && client.visible {
-                            let Some(rect) =
-                                scene_rect(&staged.output_from_scene, client.target_bounds)
-                            else {
-                                fallback = true;
-                                break;
-                            };
                             if replay_scratch.frame_damage.is_empty() {
                                 replay_scratch.frame_damage.reserve(retained.clients.len() + 1);
                             }
-                            replay_scratch.frame_damage.push(rect);
+                            if !push_replay_client_damage(
+                                &staged.output_from_scene,
+                                client,
+                                resolve.unit_damage(client.scene_texture_id),
+                                &mut replay_scratch.frame_damage,
+                            ) {
+                                fallback = true;
+                                break;
+                            }
                         }
                         let mut iter = imported_layers.into_iter();
                         let lowest = iter.next().expect("non-empty layers");
@@ -7006,6 +7086,12 @@ pub trait Resolve {
     /// buffer the composer could not import or upload; None when GLES
     /// cannot read it either, so the GLES pass leaves it out too.
     fn copy(&mut self, sampled: &SampledClient) -> Result<Option<Arc<Image>>, Decline>;
+    /// Optional sub-surface unit damage rects (`[u, v, w, h]` in `[0, 1]`)
+    /// for `texture_id` during retained replay. Returning `None` damages the
+    /// client's full target bounds.
+    fn unit_damage(&self, _texture_id: i64) -> Option<&[[f64; 4]]> {
+        None
+    }
 }
 
 fn merged_layer_content(layer: &MergedLayer) -> u64 {
@@ -8293,6 +8379,7 @@ impl SceneComposer {
                                 staged.tracked_clients.push(TrackedClientSpec {
                                     scene_texture_id: texture_id,
                                     bounds: *bounds,
+                                    scene_from_texture: local.scene_from_local,
                                     target_bounds: draw.bounds((width, height)),
                                     draw_index: index,
                                     size: client_size,
@@ -8309,6 +8396,7 @@ impl SceneComposer {
                                 staged.tracked_clients.push(TrackedClientSpec {
                                     scene_texture_id: texture_id,
                                     bounds: *bounds,
+                                    scene_from_texture: local.scene_from_local,
                                     target_bounds: draw.bounds((width, height)),
                                     draw_index: index,
                                     size: client_size,
@@ -8543,6 +8631,7 @@ impl SceneComposer {
                                     staged.tracked_clients.push(TrackedClientSpec {
                                         scene_texture_id: texture_id,
                                         bounds: *texture_bounds,
+                                        scene_from_texture: local.scene_from_local.then(texture_transform),
                                         target_bounds: draw.bounds((width, height)),
                                         draw_index,
                                         size,
@@ -8559,6 +8648,7 @@ impl SceneComposer {
                                     staged.tracked_clients.push(TrackedClientSpec {
                                         scene_texture_id: texture_id,
                                         bounds: *texture_bounds,
+                                        scene_from_texture: local.scene_from_local.then(texture_transform),
                                         target_bounds: draw.bounds((width, height)),
                                         draw_index,
                                         size,
@@ -11785,6 +11875,7 @@ mod retained_scene_tests {
         staged.tracked_clients.push(TrackedClientSpec {
             scene_texture_id: 42,
             bounds,
+            scene_from_texture: Matrix3::IDENTITY,
             target_bounds: [0, 0, 400, 300],
             draw_index: 0,
             size: (2, 2),
@@ -12166,6 +12257,7 @@ mod retained_scene_tests {
         let client = RetainedClient {
             scene_texture_id: merged_id,
             bounds,
+            scene_from_texture: Matrix3::IDENTITY,
             target_bounds: [10, 20, 210, 120],
             visible: true,
             size: (2, 2),
@@ -12232,6 +12324,7 @@ mod retained_scene_tests {
         let layered_client = RetainedClient {
             scene_texture_id: merged_id,
             bounds,
+            scene_from_texture: Matrix3::IDENTITY,
             target_bounds: [10, 20, 210, 120],
             visible: true,
             size: (2, 2),
@@ -12380,6 +12473,7 @@ mod retained_scene_tests {
         let client = RetainedClient {
             scene_texture_id: texture_id,
             bounds,
+            scene_from_texture: Matrix3::IDENTITY,
             target_bounds: [10, 20, 210, 120],
             visible: true,
             size: (2, 2),
@@ -13342,6 +13436,74 @@ mod retained_scene_tests {
                 "child tile must chain from sheet after background RRect fold at offset_y={offset_y}"
             );
         }
+    }
+
+    #[test]
+    fn push_replay_client_damage_maps_subrects_and_falls_back_cleanly() {
+        let bounds = Rect {
+            left: 0.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 600.0,
+        };
+        let scene_from_texture = Matrix3([1.0, 0.0, 100.0, 0.0, 1.0, 50.0, 0.0, 0.0, 1.0]);
+        let client = RetainedClient {
+            scene_texture_id: 7,
+            bounds,
+            scene_from_texture,
+            target_bounds: [100, 50, 900, 650],
+            visible: true,
+            size: (800, 600),
+            placement: Placement::new(bounds, (800, 600), None).expect("placement"),
+            grade: record::ClientGrade::None,
+            look: None,
+            unseen_textures: Vec::new(),
+            kind: RetainedClientKind::Single {
+                sampled_texture_id: 7,
+                opaque: true,
+                ycbcr: false,
+                last_generation: 1,
+                last_backing: Backing::of(&sample_shm_client(7, 1).source),
+            },
+        };
+
+        // Sub-surface damage maps into scene coords, expands by 2 px, and clamps to target_bounds.
+        let mut out = Vec::new();
+        assert!(push_replay_client_damage(
+            &Matrix3::IDENTITY,
+            &client,
+            Some(&[[0.0, 0.25, 0.5, 0.25]]),
+            &mut out,
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].left, 100.0);
+        assert_eq!(out[0].top, 198.0);
+        assert_eq!(out[0].right, 502.0);
+        assert_eq!(out[0].bottom, 352.0);
+
+        // None (whole surface changed) damages full target_bounds.
+        out.clear();
+        assert!(push_replay_client_damage(
+            &Matrix3::IDENTITY,
+            &client,
+            None,
+            &mut out,
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].left, out[0].top, out[0].right, out[0].bottom),
+            (100.0, 50.0, 900.0, 650.0)
+        );
+
+        // Empty unit damage emits zero rects.
+        out.clear();
+        assert!(push_replay_client_damage(
+            &Matrix3::IDENTITY,
+            &client,
+            Some(&[]),
+            &mut out,
+        ));
+        assert!(out.is_empty());
     }
 }
 

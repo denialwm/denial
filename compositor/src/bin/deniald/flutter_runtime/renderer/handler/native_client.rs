@@ -674,10 +674,13 @@ impl FlutterGlHandler {
     }
     /// The plans of the native windows among `texture_ids`: None for one
     /// whose plan changed since its damage was last given, which changed
-    /// whole.
+    /// whole. When `consume` is false, `damage_revisions` is inspected without
+    /// advancing it so a declined retained replay leaves state intact for the
+    /// immediate Flutter fallback.
     pub(super) fn native_window_plans(
         &self,
         texture_ids: &[i64],
+        consume: bool,
     ) -> Vec<(i64, Option<Arc<VersionedWindowPlan>>)> {
         if !texture_ids.iter().any(|&id| id >= (1_i64 << 62)) {
             return Vec::new();
@@ -688,7 +691,11 @@ impl FlutterGlHandler {
             .iter()
             .filter_map(|texture_id| {
                 let plan = state.registry.get(*texture_id)?;
-                let previous = state.damage_revisions.insert(*texture_id, plan.revision);
+                let previous = if consume {
+                    state.damage_revisions.insert(*texture_id, plan.revision)
+                } else {
+                    state.damage_revisions.get(texture_id).copied()
+                };
                 Some((
                     *texture_id,
                     (previous == Some(plan.revision)).then_some(plan),

@@ -1042,6 +1042,7 @@ impl FlutterGlHandler {
         &self,
         output: OutputId,
         request: OutputFrameRequest,
+        dirty_textures: &[i64],
     ) -> Option<crate::flutter_runtime::RetainedReplayResult> {
         let composer = self.scene_composer.as_ref()?;
         let (view_id, framebuffer, existing_damage) =
@@ -1054,9 +1055,13 @@ impl FlutterGlHandler {
             lock(&self.broker).cancel_replay(view_id, framebuffer);
             return None;
         }
+        let mut damage_textures = dirty_textures.to_vec();
+        self.expand_native_texture_changes(&mut damage_textures);
+        let unit_damage = self.peek_external_texture_damage(&damage_textures);
         let mut resolver = ReplayResolver {
             handler: self,
             slots: HashMap::default(),
+            unit_damage: &unit_damage,
         };
         let outcome = composer.replay_retained(
             view_id,
@@ -1162,6 +1167,7 @@ impl FlutterGlHandler {
                     self.invalidate_retained_scenes(Some(view_id));
                     return None;
                 };
+                let _ = self.take_external_texture_damage(&damage_textures);
                 Some(crate::flutter_runtime::RetainedReplayResult::Ready(ready))
             }
             Ok(ReplayOutcome::Unchanged { clients, credits }) => {
@@ -1179,6 +1185,7 @@ impl FlutterGlHandler {
                 if !sampled_queued.is_empty() {
                     self.note_sampled_queued_textures(sampled_queued);
                 }
+                let _ = self.take_external_texture_damage(&damage_textures);
                 lock(&self.broker).cancel_replay(view_id, framebuffer);
                 Some(crate::flutter_runtime::RetainedReplayResult::Unchanged)
             }
@@ -1205,6 +1212,7 @@ impl FlutterGlHandler {
 struct ReplayResolver<'a> {
     handler: &'a FlutterGlHandler,
     slots: HashMap<i64, Option<SlotView>>,
+    unit_damage: &'a [(i64, Vec<[f64; 4]>)],
 }
 
 impl Resolve for ReplayResolver<'_> {
@@ -1215,6 +1223,13 @@ impl Resolve for ReplayResolver<'_> {
 
     fn copy(&mut self, _sampled: &SampledClient) -> Result<Option<Arc<Image>>, Decline> {
         Err("retained scene replay forbids GLES copy")
+    }
+
+    fn unit_damage(&self, texture_id: i64) -> Option<&[[f64; 4]]> {
+        self.unit_damage
+            .iter()
+            .find(|(id, _)| *id == texture_id)
+            .map(|(_, rects)| rects.as_slice())
     }
 }
 
