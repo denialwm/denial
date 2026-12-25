@@ -225,9 +225,11 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
           ref.watch(weatherProvider).value ?? ShellWeatherSnapshot.unavailable,
       temperatureUnit: temperatureUnit,
     );
-    final showStatus = ref.watch(
+    final showBattery = ref.watch(
       shellSettingsProvider.select(
-        (settings) => settings.lockScreen.showSystemStatus,
+        (settings) =>
+            settings.lockScreen.showSystemStatus &&
+            settings.lockScreen.showClockBattery,
       ),
     );
     final (notifications, _) = face.notifications(
@@ -245,7 +247,7 @@ class _LockScreenEditorLayerState extends ConsumerState<LockScreenEditorLayer> {
       style: clockStyle,
       scale: face.scale,
       scaleAlignment: face.scaleAlignment,
-      showSystemStatus: showStatus,
+      showBattery: showBattery,
       block: face.clock,
       parts: parts,
     );

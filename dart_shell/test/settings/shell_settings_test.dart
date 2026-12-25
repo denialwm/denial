@@ -87,6 +87,7 @@ void main() {
         clockStyle: LockClockStyle.editorial,
         clockScale: 1.15,
         showSystemStatus: false,
+        showClockBattery: false,
       ),
       power: ShellPowerSettings(
         powerButtonAction: PowerButtonAction.hibernate,

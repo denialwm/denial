@@ -504,6 +504,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     LockClockStyle? clockStyle,
     double? clockScale,
     bool? showSystemStatus,
+    bool? showClockBattery,
   }) {
     _update(
       state.copyWith(
@@ -516,6 +517,7 @@ class ShellSettingsController extends Notifier<ShellSettings> {
           clockStyle: clockStyle,
           clockScale: clockScale?.clamp(0.65, 1.4).toDouble(),
           showSystemStatus: showSystemStatus,
+          showClockBattery: showClockBattery,
         ),
       ),
     );

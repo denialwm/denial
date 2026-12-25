@@ -1106,6 +1106,7 @@ class ShellLockScreenSettings {
     this.clockStyle = LockClockStyle.classic,
     this.clockScale = 1,
     this.showSystemStatus = true,
+    this.showClockBattery = true,
     this.fingerprintUnlock = true,
     this.callsApp = defaultCallsApp,
     this.clockApp = defaultClockApp,
@@ -1152,6 +1153,9 @@ class ShellLockScreenSettings {
   final double clockScale;
   final bool showSystemStatus;
 
+  /// The battery line with the clock; off with [showSystemStatus] too.
+  final bool showClockBattery;
+
   /// The lock screen offers the fingerprint reader; Denial reads this
   /// itself and keeps the reader unarmed when it is off.
   final bool fingerprintUnlock;
@@ -1196,6 +1200,7 @@ class ShellLockScreenSettings {
     LockClockStyle? clockStyle,
     double? clockScale,
     bool? showSystemStatus,
+    bool? showClockBattery,
     bool? fingerprintUnlock,
     String? callsApp,
     String? clockApp,
@@ -1218,6 +1223,7 @@ class ShellLockScreenSettings {
       clockStyle: clockStyle ?? this.clockStyle,
       clockScale: clockScale ?? this.clockScale,
       showSystemStatus: showSystemStatus ?? this.showSystemStatus,
+      showClockBattery: showClockBattery ?? this.showClockBattery,
       fingerprintUnlock: fingerprintUnlock ?? this.fingerprintUnlock,
       callsApp: callsApp ?? this.callsApp,
       clockApp: clockApp ?? this.clockApp,
@@ -1243,6 +1249,7 @@ class ShellLockScreenSettings {
       'clockStyle': clockStyle.name,
       'clockScale': clockScale,
       'showSystemStatus': showSystemStatus,
+      'showClockBattery': showClockBattery,
       'fingerprintUnlock': fingerprintUnlock,
       'callsApp': callsApp,
       'clockApp': clockApp,
@@ -1269,6 +1276,7 @@ class ShellLockScreenSettings {
         other.clockStyle == clockStyle &&
         other.clockScale == clockScale &&
         other.showSystemStatus == showSystemStatus &&
+        other.showClockBattery == showClockBattery &&
         other.fingerprintUnlock == fingerprintUnlock &&
         other.callsApp == callsApp &&
         other.clockApp == clockApp &&
@@ -1292,7 +1300,7 @@ class ShellLockScreenSettings {
     blurRadius,
     clockStyle,
     clockScale,
-    showSystemStatus,
+    Object.hash(showSystemStatus, showClockBattery),
     fingerprintUnlock,
     callsApp,
     clockApp,
@@ -2803,6 +2811,9 @@ class ShellSettings {
         showSystemStatus: lockJson['showSystemStatus'] is bool
             ? lockJson['showSystemStatus'] as bool
             : defaults.lockScreen.showSystemStatus,
+        showClockBattery: lockJson['showClockBattery'] is bool
+            ? lockJson['showClockBattery'] as bool
+            : defaults.lockScreen.showClockBattery,
         fingerprintUnlock: lockJson['fingerprintUnlock'] is bool
             ? lockJson['fingerprintUnlock'] as bool
             : defaults.lockScreen.fingerprintUnlock,

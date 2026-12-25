@@ -365,6 +365,8 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     final lockSettings = ref.watch(
       shellSettingsProvider.select((settings) => settings.lockScreen),
     );
+    final showClockBattery =
+        lockSettings.showSystemStatus && lockSettings.showClockBattery;
     final swipePillHidden = ref.watch(
       shellSettingsProvider.select(
         (settings) => settings.appearance.hideGesturePills,
@@ -458,7 +460,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                             ? lockSettings.clockScale
                             : face.scale,
                         scaleAlignment: face.scaleAlignment,
-                        showSystemStatus: lockSettings.showSystemStatus,
+                        showBattery: showClockBattery,
                         block: widget.desktop ? null : face.clock,
                         parts: widget.desktop
                             ? const {
@@ -535,7 +537,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                           style: lockSettings.clockStyle,
                           scale: face.scale,
                           scaleAlignment: face.scaleAlignment,
-                          showSystemStatus: lockSettings.showSystemStatus,
+                          showBattery: showClockBattery,
                           block: face.clock,
                           // The phone is dark but the desk keeps the session.
                           caption: widget.ambientOnly
@@ -552,7 +554,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                           style: lockSettings.clockStyle,
                           scale: face.scale,
                           scaleAlignment: face.scaleAlignment,
-                          showSystemStatus: lockSettings.showSystemStatus,
+                          showBattery: showClockBattery,
                           block: face.clock,
                           parts: const {HomeClockPart.status},
                         ),
@@ -856,7 +858,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
     required this.style,
     required this.scale,
     this.scaleAlignment = Alignment.center,
-    required this.showSystemStatus,
+    required this.showBattery,
     this.caption,
     this.block,
     this.parts = const {
@@ -873,7 +875,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
   final LockClockStyle style;
   final double scale;
   final Alignment scaleAlignment;
-  final bool showSystemStatus;
+  final bool showBattery;
   final String? caption;
   final Rect? block;
   final Set<HomeClockPart> parts;
@@ -887,7 +889,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
     // separate time, date and status layers so none of them shift relative to
     // another.
     final needsStatus =
-        showSystemStatus &&
+        showBattery &&
         (parts.contains(HomeClockPart.status) ||
             style != LockClockStyle.classic);
     final needsWeather =
@@ -924,7 +926,7 @@ class _LiveLockClockBlock extends ConsumerWidget {
       style: style,
       scale: scale,
       scaleAlignment: scaleAlignment,
-      showSystemStatus: showSystemStatus,
+      showBattery: showBattery,
       caption: caption,
       block: block,
       parts: parts,

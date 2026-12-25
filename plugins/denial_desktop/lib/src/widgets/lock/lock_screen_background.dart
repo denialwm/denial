@@ -552,7 +552,7 @@ class _LockClockBlock extends StatelessWidget {
     this.style = LockClockStyle.classic,
     required this.scale,
     this.scaleAlignment = Alignment.center,
-    required this.showSystemStatus,
+    required this.showBattery,
     this.caption,
     this.block,
     this.parts = const {
@@ -568,7 +568,7 @@ class _LockClockBlock extends StatelessWidget {
   final LockClockStyle style;
   final double scale;
   final Alignment scaleAlignment;
-  final bool showSystemStatus;
+  final bool showBattery;
 
   /// A line over the date.
   final String? caption;
@@ -637,7 +637,7 @@ class _LockClockBlock extends StatelessWidget {
             child: HomeClockWidget(
               clock: clock,
               style: style,
-              showStatus: showSystemStatus,
+              showStatus: showBattery,
               timeStretch: desktop ? 1.0 : 2.0,
               detailsAbove: !desktop,
               leftAligned: desktop,
