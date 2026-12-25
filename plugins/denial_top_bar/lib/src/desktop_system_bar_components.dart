@@ -431,7 +431,9 @@ class _SystemBarEntranceState extends State<_SystemBarEntrance>
 
 /// Paints the CPU load history as an accent polyline over a gradient fill.
 /// The newest sample hugs the trailing edge and the line slides left as the
-/// window fills. Plain path drawing only — no mask filters, no save layers.
+/// window fills. Uses only direct-draw-safe primitives (path clip with a
+/// linear-gradient rect, plus a solid filled ribbon path) so telemetry updates
+/// stay off Impeller's MSAA fallback path.
 class _SparklinePainter extends CustomPainter {
   const _SparklinePainter({required this.history, required this.accent});
 
@@ -440,39 +442,7 @@ class _SparklinePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final points = sparklinePoints(history, size);
-    if (points.length < 2) {
-      return;
-    }
-    final line = Path()..moveTo(points.first.dx, points.first.dy);
-    for (final point in points.skip(1)) {
-      line.lineTo(point.dx, point.dy);
-    }
-    final fill = Path.from(line)
-      ..lineTo(points.last.dx, size.height)
-      ..lineTo(points.first.dx, size.height)
-      ..close();
-    canvas.drawPath(
-      fill,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            accent.withValues(alpha: 0.35),
-            accent.withValues(alpha: 0.0),
-          ],
-        ).createShader(Offset.zero & size),
-    );
-    canvas.drawPath(
-      line,
-      Paint()
-        ..color = accent
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round,
-    );
+    paintSparkline(canvas, size, history: history, accent: accent);
   }
 
   @override
@@ -573,15 +543,75 @@ class _BatteryLevelPainter extends CustomPainter {
 /// the left side empty so the line grows leftward as samples arrive.
 @visibleForTesting
 List<Offset> sparklinePoints(List<double> history, Size size) {
-  if (history.isEmpty || size.isEmpty) {
-    return const <Offset>[];
+  final coords = sparklinePointCoords(
+    history,
+    size.width,
+    size.height,
+    capacity: LoadSeries.capacity,
+  );
+  return List<Offset>.generate(
+    coords.length,
+    (index) => Offset(coords[index].x, coords[index].y),
+    growable: false,
+  );
+}
+
+/// Paints a direct-draw-safe sparkline using a path-clipped linear-gradient
+/// fill rect and a solid-filled stroke ribbon path.
+@visibleForTesting
+void paintSparkline(
+  Canvas canvas,
+  Size size, {
+  required List<double> history,
+  required Color accent,
+}) {
+  final coords = sparklinePointCoords(
+    history,
+    size.width,
+    size.height,
+    capacity: LoadSeries.capacity,
+  );
+  if (coords.length < 2) {
+    return;
   }
-  final step = size.width / (LoadSeries.capacity - 1);
-  return List<Offset>.generate(history.length, (index) {
-    final fromEnd = history.length - 1 - index;
-    return Offset(
-      size.width - fromEnd * step,
-      size.height * (1.0 - history[index].clamp(0.0, 1.0)),
+  final fillVertices = sparklineFillPolygon(coords, size.height);
+  if (fillVertices != null) {
+    canvas
+      ..save()
+      ..clipPath(_polygonToPath(fillVertices))
+      ..drawRect(
+        Rect.fromLTRB(coords.first.x, 0.0, coords.last.x, size.height),
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              accent.withValues(alpha: 0.35),
+              accent.withValues(alpha: 0.0),
+            ],
+          ).createShader(Offset.zero & size),
+      )
+      ..restore();
+  }
+  final strokeVertices = sparklineStrokePolygon(
+    coords,
+    strokeWidth: defaultSparklineStrokeWidth,
+  );
+  if (strokeVertices.length >= 3) {
+    canvas.drawPath(
+      _polygonToPath(strokeVertices),
+      Paint()
+        ..color = accent
+        ..isAntiAlias = true,
     );
-  }, growable: false);
+  }
+}
+
+Path _polygonToPath(List<SparklinePoint> vertices) {
+  final path = Path()..moveTo(vertices.first.x, vertices.first.y);
+  for (var i = 1; i < vertices.length; i += 1) {
+    path.lineTo(vertices[i].x, vertices[i].y);
+  }
+  path.close();
+  return path;
 }
