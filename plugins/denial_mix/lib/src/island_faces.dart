@@ -45,6 +45,7 @@ class IslandPill extends StatelessWidget {
     required this.side,
     required this.leading,
     required this.trailing,
+    this.words = false,
   });
 
   final IslandMetrics metrics;
@@ -54,23 +55,40 @@ class IslandPill extends StatelessWidget {
   final Widget leading;
   final Widget trailing;
 
+  /// Whether [trailing] is text. A symbol is in the middle of the pill's round
+  /// end, but text can be wider than that and has to keep off the edge.
+  final bool words;
+
   @override
   Widget build(BuildContext context) {
     final height = metrics.height;
-    Widget end(AlignmentGeometry alignment, Widget child) => SizedBox(
-      width: side,
-      height: height,
-      child: Align(
-        alignment: alignment,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(minWidth: height, maxHeight: height),
-          child: Center(
-            widthFactor: 1,
-            child: FittedBox(fit: BoxFit.scaleDown, child: child),
-          ),
+    Widget end(
+      AlignmentGeometry alignment,
+      Widget child, {
+      bool words = false,
+    }) {
+      final fitted = FittedBox(fit: BoxFit.scaleDown, child: child);
+      return SizedBox(
+        width: side,
+        height: height,
+        child: Align(
+          alignment: alignment,
+          child: words
+              ? Padding(
+                  padding: EdgeInsetsDirectional.only(end: side * 0.18),
+                  child: fitted,
+                )
+              : ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minWidth: height,
+                    maxHeight: height,
+                  ),
+                  child: Center(widthFactor: 1, child: fitted),
+                ),
         ),
-      ),
-    );
+      );
+    }
+
     return SizedBox(
       width: metrics.width(side),
       height: height,
@@ -78,7 +96,7 @@ class IslandPill extends StatelessWidget {
         children: [
           end(AlignmentDirectional.centerStart, leading),
           SizedBox(width: metrics.camera),
-          end(AlignmentDirectional.centerEnd, trailing),
+          end(AlignmentDirectional.centerEnd, trailing, words: words),
         ],
       ),
     );

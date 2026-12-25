@@ -605,6 +605,11 @@ class _IslandState extends ConsumerState<_Island> {
       side: side,
       leading: _symbol(kind, metrics),
       trailing: trailing,
+      words: switch (kind) {
+        _Kind.call || _Kind.flashlight || _Kind.charging => true,
+        _Kind.recording => _recordingSince != null,
+        _ => false,
+      },
     );
   }
 
