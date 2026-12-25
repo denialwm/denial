@@ -13,11 +13,14 @@ import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart'
     show
+        Drag,
         GestureDisposition,
         LongPressGestureRecognizer,
+        PointerDeviceKind,
         PointerEvent,
         PointerUpEvent,
-        TapGestureRecognizer;
+        TapGestureRecognizer,
+        VerticalDragGestureRecognizer;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';

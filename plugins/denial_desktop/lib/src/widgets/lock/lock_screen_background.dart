@@ -1131,20 +1131,24 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
   }
 }
 
-/// The playing media and the phone's notifications under the clock, as many
-/// as fit, newest first. Settings that hide notification content leave the
-/// media card with its player's name and controls only. They slide with the
-/// face and let drags through to the swipe; a tap asks for the PIN, then
-/// opens. The media card's controls work while locked.
+/// The playing media and the phone's notifications under the clock, newest
+/// first; those that do not fit scroll. Settings that hide notification
+/// content leave the media card with its player's name and controls only. They
+/// slide with the face and let other drags through to the swipe; a tap asks
+/// for the PIN, then opens. The media card's controls work while locked.
 class _LockNotifications extends ConsumerWidget {
   const _LockNotifications({
     required this.face,
+    required this.scroll,
     required this.fade,
     required this.onOpen,
   });
 
   /// Where they go: [_MobileFace.notifications].
   final _MobileFace face;
+
+  /// At rest it shows the card next to the clock.
+  final ScrollController scroll;
 
   /// Out as the always-on picture comes, back as the screen lights.
   final Animation<double> fade;
@@ -1178,76 +1182,147 @@ class _LockNotifications extends ConsumerWidget {
       gap: metrics.visual(24),
       padding: MediaQuery.viewPaddingOf(context),
     );
+    final margin = metrics.visual(MobileNotificationCard.horizontalMargin);
     return Positioned.fromRect(
       rect: rect,
-      child: ClipRect(
-        child: SingleChildScrollView(
-          physics: const NeverScrollableScrollPhysics(),
-          // Above the clock, the newest card sits next to it.
-          reverse: above,
-          child: BackdropGroup(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // The media card sits next to the clock.
-                if (media && !above)
-                  _LockMediaCard(
-                    showDetails: !hidden,
-                    fade: fade,
-                    onOpen: () => onOpen(mediaPlayerOpenKey),
-                  ),
-                for (final group in above ? groups.reversed : groups)
-                  Padding(
-                    key: ValueKey(group.key),
-                    padding: EdgeInsets.fromLTRB(
-                      metrics.visual(MobileNotificationCard.horizontalMargin),
-                      0,
-                      metrics.visual(MobileNotificationCard.horizontalMargin),
-                      metrics.visual(MobileNotificationMetrics.rowSpacing),
-                    ),
-                    // Swiped aside, it leaves the history; a swipe up still
-                    // opens the phone.
-                    child: Dismissible(
-                      key: ValueKey(group.key),
-                      direction: group.clearable
-                          ? MobileUiMetrics.notificationDismissDirection(
-                              context,
-                            )
-                          : DismissDirection.none,
-                      confirmDismiss: (_) async {
-                        // The controller drops the rows when it can.
-                        notifications.dismissGroupFromHistory(group.key);
-                        return false;
-                      },
-                      child: _LockNotificationPress(
-                        onTap: () {
-                          ref.read(hapticsServiceProvider).pulse();
-                          onOpen(group.key);
-                        },
-                        child: MobileNotificationCard(
-                          notification: group.newest.notification,
-                          group: group,
-                          interactive: false,
-                          previewMode: state.lockPreview,
-                          groupedBackdrop: true,
-                          fade: fade,
+      child: RawGestureDetector(
+        gestures: {
+          _LockCardsDragRecognizer:
+              GestureRecognizerFactoryWithHandlers<_LockCardsDragRecognizer>(
+                () => _LockCardsDragRecognizer(scroll),
+                (recognizer) => recognizer
+                  ..gestureSettings = MediaQuery.maybeGestureSettingsOf(context)
+                  ..left = margin
+                  ..right = rect.width - margin,
+              ),
+        },
+        child: ClipRect(
+          // A scrollbar's thumb would take the swipe to the PIN.
+          child: ScrollConfiguration(
+            behavior: ScrollConfiguration.of(context)
+                .copyWith(scrollbars: false),
+            child: SingleChildScrollView(
+              controller: scroll,
+              // The recognizer drives it.
+              physics: const NeverScrollableScrollPhysics(
+                parent: ClampingScrollPhysics(),
+              ),
+              // Above the clock, the newest card sits next to it.
+              reverse: above,
+              child: BackdropGroup(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // The media card sits next to the clock.
+                    if (media && !above)
+                      _LockMediaCard(
+                        showDetails: !hidden,
+                        fade: fade,
+                        onOpen: () => onOpen(mediaPlayerOpenKey),
+                      ),
+                    for (final group in above ? groups.reversed : groups)
+                      Padding(
+                        key: ValueKey(group.key),
+                        padding: EdgeInsets.fromLTRB(
+                          margin,
+                          0,
+                          margin,
+                          metrics.visual(MobileNotificationMetrics.rowSpacing),
+                        ),
+                        // Swiped aside, it leaves the history; a swipe up still
+                        // opens the phone.
+                        child: Dismissible(
+                          key: ValueKey(group.key),
+                          direction: group.clearable
+                              ? MobileUiMetrics.notificationDismissDirection(
+                                  context,
+                                )
+                              : DismissDirection.none,
+                          confirmDismiss: (_) async {
+                            // The controller drops the rows when it can.
+                            notifications.dismissGroupFromHistory(group.key);
+                            return false;
+                          },
+                          child: _LockNotificationPress(
+                            onTap: () {
+                              ref.read(hapticsServiceProvider).pulse();
+                              onOpen(group.key);
+                            },
+                            child: MobileNotificationCard(
+                              notification: group.newest.notification,
+                              group: group,
+                              interactive: false,
+                              previewMode: state.lockPreview,
+                              groupedBackdrop: true,
+                              fade: fade,
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                if (media && above)
-                  _LockMediaCard(
-                    showDetails: !hidden,
-                    fade: fade,
-                    onOpen: () => onOpen(mediaPlayerOpenKey),
-                  ),
-              ],
+                    if (media && above)
+                      _LockMediaCard(
+                        showDetails: !hidden,
+                        fade: fade,
+                        onOpen: () => onOpen(mediaPlayerOpenKey),
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
       ),
     );
+  }
+}
+
+/// Scrolls the lock screen's cards. It takes a drag only while there is more to
+/// show that way: any other drag is the face's, and opens the PIN. One it took
+/// stays a scroll to its end.
+class _LockCardsDragRecognizer extends VerticalDragGestureRecognizer {
+  _LockCardsDragRecognizer(this._scroll) {
+    onDown = (_) => _hold = _scroll.position.hold(() => _hold = null);
+    onStart = (details) =>
+        _drag = _scroll.position.drag(details, () => _drag = null);
+    onUpdate = (details) => _drag?.update(details);
+    onEnd = (details) => _drag?.end(details);
+    onCancel = () {
+      _hold?.cancel();
+      _drag?.cancel();
+    };
+  }
+
+  final ScrollController _scroll;
+  ScrollHoldController? _hold;
+  Drag? _drag;
+
+  /// The cards' sides: a drag that starts beside them is the face's.
+  double left = 0.0;
+  double right = 0.0;
+
+  @override
+  bool isPointerAllowed(PointerEvent event) =>
+      _scroll.position.maxScrollExtent > 0.0 &&
+      event.localPosition.dx >= left &&
+      event.localPosition.dx <= right &&
+      super.isPointerAllowed(event);
+
+  @override
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind pointerDeviceKind,
+    double? deviceTouchSlop,
+  ) {
+    final position = _scroll.position;
+    final forward = axisDirectionIsReversed(position.axisDirection)
+        ? globalDistanceMoved > 0.0
+        : globalDistanceMoved < 0.0;
+    // Less than a pixel left is the end.
+    return (forward ? position.extentAfter : position.extentBefore) >= 1.0 &&
+        super.hasSufficientGlobalDistanceToAccept(
+          pointerDeviceKind,
+          deviceTouchSlop,
+        );
   }
 }
 

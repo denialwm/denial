@@ -107,6 +107,9 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
   Curve _motionCurve = Curves.linear;
   double _height = 0.0;
   bool _dragging = false;
+
+  /// Mobile: the cards that do not fit scroll under the finger.
+  final ScrollController _cards = ScrollController(keepScrollOffset: false);
   final TextEditingController _responseController = TextEditingController();
   final FocusNode _responseFocus = FocusNode(
     debugLabel: 'lock-authentication-response',
@@ -178,11 +181,19 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
   }
 
   /// The always-on picture shows the face at home: an open PIN pad or
-  /// password panel closes as it starts.
+  /// password panel closes as it starts, and scrolled cards go back once they
+  /// have faded out.
   void _ambientStatusChanged(AnimationStatus status) {
     if (status == AnimationStatus.forward && _authenticationVisible) {
       _cancelAuthentication();
     }
+    if (status == AnimationStatus.completed) {
+      _resetCards();
+    }
+  }
+
+  void _resetCards() {
+    if (_cards.hasClients) _cards.jumpTo(0.0);
   }
 
   @override
@@ -193,6 +204,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     widget.ambient.removeStatusListener(_ambientStatusChanged);
     _motion.dispose();
     _face.dispose();
+    _cards.dispose();
     _credentialReveal.dispose();
     super.dispose();
   }
@@ -292,6 +304,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         // this change causes tells it again what the pane shows.
         if (next.locked && !(previous?.locked ?? false)) {
           _fingerprintOffered = null;
+          _resetCards();
         }
         // After too many wrong fingers a touch opens the PIN entry.
         if (previous != null &&
@@ -550,6 +563,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       // snapshot their blur would have nothing behind it.
                       _LockNotifications(
                         face: face,
+                        scroll: _cards,
                         fade: _ambientHidden,
                         onOpen: _openAfterUnlock,
                       ),
