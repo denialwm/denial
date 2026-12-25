@@ -8,6 +8,7 @@ import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import '../../launcher/home_icon_locator.dart' show launcherAppIdentity;
+import '../../launcher/widgets/app_icon_slot.dart';
 
 /// The application identity shown above a recents card.
 typedef _CardApplication = ({String? name, String? iconPath, IconData? icon});
@@ -112,6 +113,7 @@ class OverviewCardLabel extends ConsumerWidget {
           items: items,
           overflowLabel: overflowLabel,
           textColor: textColor,
+          symbolColor: baseColor,
           effectiveOpacity: effectiveOpacity,
         );
       }
@@ -122,9 +124,7 @@ class OverviewCardLabel extends ConsumerWidget {
           children: [
             SizedBox.square(
               dimension: iconSize,
-              child: item.icon != null
-                  ? FittedBox(child: Icon(item.icon, color: textColor))
-                  : _fadedIconImage(item.iconPath, effectiveOpacity),
+              child: _icon(item, baseColor, effectiveOpacity),
             ),
             const SizedBox(width: 12),
             Flexible(
@@ -168,12 +168,23 @@ class OverviewCardLabel extends ConsumerWidget {
     icon: application.icon,
   );
 
-  Widget _fadedIconImage(String? iconPath, double effectiveOpacity) {
-    final image = AppIconImage(iconPath: iconPath);
+  /// The fade goes around the slot, so a theme's icon fades like Denial's.
+  Widget _icon(
+    ({String title, String? iconPath, IconData? icon}) item,
+    Color symbolColor,
+    double effectiveOpacity,
+  ) {
+    final image = AppIconSlot(
+      path: item.iconPath,
+      symbol: item.icon,
+      original: item.icon != null
+          ? FittedBox(child: Icon(item.icon, color: symbolColor))
+          : AppIconImage(iconPath: item.iconPath),
+    );
     if (effectiveOpacity >= 1.0) {
       return image;
     }
-    // Each AppIconImage paints a single raster drawImageRect, so per-icon
+    // Each icon paints a single raster drawImageRect or glyph, so per-icon
     // Opacity stays on Stagecraft direct-draw alpha pushdown even when split
     // icons overlap in a Stack.
     return Opacity(opacity: effectiveOpacity, child: image);
@@ -183,6 +194,7 @@ class OverviewCardLabel extends ConsumerWidget {
     required List<({String title, String? iconPath, IconData? icon})> items,
     required String? overflowLabel,
     required Color textColor,
+    required Color symbolColor,
     required double effectiveOpacity,
   }) {
     const compactIcon = 30.0;
@@ -195,9 +207,7 @@ class OverviewCardLabel extends ConsumerWidget {
       for (final item in items)
         SizedBox.square(
           dimension: compactIcon,
-          child: item.icon != null
-              ? FittedBox(child: Icon(item.icon, color: textColor))
-              : _fadedIconImage(item.iconPath, effectiveOpacity),
+          child: _icon(item, symbolColor, effectiveOpacity),
         ),
     ];
     final iconClusterWidth =

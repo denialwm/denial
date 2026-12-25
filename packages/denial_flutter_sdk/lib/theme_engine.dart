@@ -16,13 +16,13 @@ import 'package:denial_sdk/system.dart' show BatteryStatus;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart' show Ref;
 
-import 'applications.dart' show HomeClockInfo, HomeClockPart;
+import 'applications.dart' show DesktopApp, HomeClockInfo, HomeClockPart;
 import 'localization.dart';
 import 'settings.dart' show LockClockStyle;
 
 export 'package:denial_sdk/system.dart' show BatteryStatus;
 
-export 'applications.dart' show HomeClockInfo, HomeClockPart;
+export 'applications.dart' show DesktopApp, HomeClockInfo, HomeClockPart;
 export 'settings.dart' show LockClockStyle;
 export 'src/widgets/shell_piece_slot.dart'
     show ShellPieceSlot, shellLookProvider, shellThemeEngineProvider;
@@ -129,6 +129,19 @@ abstract interface class ShellComponent {
 
 /// The pieces of Denial's own shell.
 abstract final class ShellPieces {
+  /// An application's icon, wherever the shell shows one: on home and in the
+  /// app drawer, in folders, over the overview's cards, on the lock screen, in
+  /// notifications, in the desktop's launcher and title bars, and on its way
+  /// between them. The drawing fills the square it gets, from 10 to 100 pixels,
+  /// and gets no input.
+  ///
+  /// Many show at once and they move and fade: draw one image that is made
+  /// once, as Mix does, not layers, clips or filters.
+  static const appIcon = ShellPiece<AppIconFacts>(
+    'denial.appIcon',
+    title: _appIconTitle,
+  );
+
   /// The position of the playing track, on the media card in the shade and on
   /// the lock screen. The shell takes the touches and seeks: the drawing has
   /// the bar's width and height and gets none.
@@ -159,6 +172,8 @@ abstract final class ShellPieces {
     title: _lockClockTitle,
   );
 
+  static String _appIconTitle(BuildContext context) =>
+      context.l10n.shellPieceAppIcons;
   static String _mediaSeekBarTitle(BuildContext context) =>
       context.l10n.shellPieceMediaSeekBar;
   static String _levelOverlayTitle(BuildContext context) =>
@@ -167,6 +182,23 @@ abstract final class ShellPieces {
       context.l10n.batteryTitle;
   static String _lockClockTitle(BuildContext context) =>
       context.l10n.shellPieceLockClock;
+}
+
+/// What [ShellPieces.appIcon] shows.
+@immutable
+final class AppIconFacts {
+  const AppIconFacts({this.app, this.path, this.symbol});
+
+  /// The application: use it to give one a different picture. Null when it is
+  /// part of the shell or its desktop entry is not known.
+  final DesktopApp? app;
+
+  /// The icon's file, an SVG or a bitmap. Null when there is none: Denial then
+  /// draws [symbol], or a stand-in.
+  final String? path;
+
+  /// The symbol of an application that is part of the shell.
+  final IconData? symbol;
 }
 
 /// What [ShellPieces.mediaSeekBar] shows.

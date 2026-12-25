@@ -30,6 +30,9 @@ class AppLocalizationsZh extends AppLocalizations {
       '在同一工作区和显示器上交换两个单窗口列时，保留各自的宽度。纵向滚动布局保留高度。拆分列保持原有大小。';
 
   @override
+  String get shellPieceAppIcons => '应用图标';
+
+  @override
   String get shellPieceLevelOverlay => '音量和亮度';
 
   @override
@@ -2766,7 +2769,52 @@ class AppLocalizationsZh extends AppLocalizations {
   String get settingsWorkspaceSwitchingVertical => '垂直';
 
   @override
+  String get themeAppIconColors => '应用图标颜色';
+
+  @override
+  String get themeAppIconPack => '应用图标包';
+
+  @override
+  String get themeColorsAccent => '强调色';
+
+  @override
+  String get themeColorsGlass => '玻璃';
+
+  @override
+  String get themeColorsGray => '灰色';
+
+  @override
+  String get themeColorsOriginal => '原始';
+
+  @override
+  String get themeColorsTinted => '着色';
+
+  @override
   String get themeOriginal => 'Denial';
+
+  @override
+  String get themeShapeCircle => '圆形';
+
+  @override
+  String get themeShapeCookie => '曲奇';
+
+  @override
+  String get themeShapeFlower => '花朵';
+
+  @override
+  String get themeShapeHexagon => '六边形';
+
+  @override
+  String get themeShapeRounded => '圆角方形';
+
+  @override
+  String get themeShapeSquare => '方形';
+
+  @override
+  String get themeShapeSquircle => '方圆形';
+
+  @override
+  String get themeShapeTeardrop => '水滴';
 
   @override
   String get themeStyleDial => '表盘';

@@ -131,6 +131,12 @@ abstract class AppLocalizations {
   /// **'Keep each window’s width when swapping single-window columns on the same workspace and display. On vertical strips, keep height instead. Split columns keep their existing sizes.'**
   String get settingsScrollingLayoutPreserveSwapSizesDescription;
 
+  /// Part of the shell a theme can draw: the icons of applications.
+  ///
+  /// In en, this message translates to:
+  /// **'App icons'**
+  String get shellPieceAppIcons;
+
   /// Part of the shell a theme can draw: the overlay a volume or brightness key shows.
   ///
   /// In en, this message translates to:
@@ -5180,11 +5186,101 @@ abstract class AppLocalizations {
   /// **'Vertical'**
   String get settingsWorkspaceSwitchingVertical;
 
+  /// Setting for the colors of application icons.
+  ///
+  /// In en, this message translates to:
+  /// **'App icon colors'**
+  String get themeAppIconColors;
+
+  /// Setting for the icon theme application icons come from.
+  ///
+  /// In en, this message translates to:
+  /// **'App icon pack'**
+  String get themeAppIconPack;
+
+  /// Choice for the colors of application icons: a symbol and its plate in the accent color.
+  ///
+  /// In en, this message translates to:
+  /// **'Accent'**
+  String get themeColorsAccent;
+
+  /// Choice for the colors of application icons: a white symbol on a see-through plate.
+  ///
+  /// In en, this message translates to:
+  /// **'Glass'**
+  String get themeColorsGlass;
+
+  /// Choice for the colors of application icons: shades of gray.
+  ///
+  /// In en, this message translates to:
+  /// **'Gray'**
+  String get themeColorsGray;
+
+  /// Choice for the colors and the pack of application icons that keeps the icons as their applications made them.
+  ///
+  /// In en, this message translates to:
+  /// **'Original'**
+  String get themeColorsOriginal;
+
+  /// Choice for the colors of application icons: shades of the accent color.
+  ///
+  /// In en, this message translates to:
+  /// **'Tinted'**
+  String get themeColorsTinted;
+
   /// Choice in Settings that keeps the drawing Denial comes with for a part of the shell.
   ///
   /// In en, this message translates to:
   /// **'Denial'**
   String get themeOriginal;
+
+  /// Choice for the shape of application icons.
+  ///
+  /// In en, this message translates to:
+  /// **'Circle'**
+  String get themeShapeCircle;
+
+  /// Choice for the shape of application icons: a circle with a wavy edge.
+  ///
+  /// In en, this message translates to:
+  /// **'Cookie'**
+  String get themeShapeCookie;
+
+  /// Choice for the shape of application icons: eight round petals.
+  ///
+  /// In en, this message translates to:
+  /// **'Flower'**
+  String get themeShapeFlower;
+
+  /// Choice for the shape of application icons.
+  ///
+  /// In en, this message translates to:
+  /// **'Hexagon'**
+  String get themeShapeHexagon;
+
+  /// Choice for the shape of application icons.
+  ///
+  /// In en, this message translates to:
+  /// **'Rounded square'**
+  String get themeShapeRounded;
+
+  /// Choice for the shape of application icons.
+  ///
+  /// In en, this message translates to:
+  /// **'Square'**
+  String get themeShapeSquare;
+
+  /// Choice for the shape of application icons: between a square and a circle.
+  ///
+  /// In en, this message translates to:
+  /// **'Squircle'**
+  String get themeShapeSquircle;
+
+  /// Choice for the shape of application icons: a circle with one corner.
+  ///
+  /// In en, this message translates to:
+  /// **'Teardrop'**
+  String get themeShapeTeardrop;
 
   /// Name of a drawing the user can pick for a part of the shell: a lock screen clock with hands.
   ///

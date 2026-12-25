@@ -10,6 +10,9 @@ import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/rendering.dart';
+import 'package:denial_flutter_sdk/theme_engine.dart';
+
+import '../launcher/widgets/app_icon_slot.dart';
 
 @immutable
 class NotificationIconRequest {
@@ -104,7 +107,15 @@ class NotificationAppIcon extends ConsumerWidget {
         ),
       ),
     );
-    return AppIconImage(iconPath: resolved.value);
+    final path = resolved.value;
+    final image = AppIconImage(iconPath: path);
+    // A notification may show a symbol of its own in place of its app's icon.
+    final app = path != null && ShellPieceSlot.drawn(ref, ShellPieces.appIcon)
+        ? ref.watch(appsByIconProvider.select((apps) => apps[path]))
+        : null;
+    return app == null
+        ? image
+        : AppIconSlot(app: app, path: path, original: image);
   }
 }
 

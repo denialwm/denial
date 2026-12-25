@@ -24,6 +24,10 @@
     "description": "Scrolling layout swap setting."
   },
   "@@locale": "en",
+  "shellPieceAppIcons": "App icons",
+  "@shellPieceAppIcons": {
+    "description": "Part of the shell a theme can draw: the icons of applications."
+  },
   "shellPieceLevelOverlay": "Volume and brightness",
   "@shellPieceLevelOverlay": {
     "description": "Part of the shell a theme can draw: the overlay a volume or brightness key shows."
@@ -3899,9 +3903,69 @@
   "@settingsWorkspaceSwitchingVertical": {
     "description": "Label for vertical workspace transition motion."
   },
+  "themeAppIconColors": "App icon colors",
+  "@themeAppIconColors": {
+    "description": "Setting for the colors of application icons."
+  },
+  "themeAppIconPack": "App icon pack",
+  "@themeAppIconPack": {
+    "description": "Setting for the icon theme application icons come from."
+  },
+  "themeColorsAccent": "Accent",
+  "@themeColorsAccent": {
+    "description": "Choice for the colors of application icons: a symbol and its plate in the accent color."
+  },
+  "themeColorsGlass": "Glass",
+  "@themeColorsGlass": {
+    "description": "Choice for the colors of application icons: a white symbol on a see-through plate."
+  },
+  "themeColorsGray": "Gray",
+  "@themeColorsGray": {
+    "description": "Choice for the colors of application icons: shades of gray."
+  },
+  "themeColorsOriginal": "Original",
+  "@themeColorsOriginal": {
+    "description": "Choice for the colors and the pack of application icons that keeps the icons as their applications made them."
+  },
+  "themeColorsTinted": "Tinted",
+  "@themeColorsTinted": {
+    "description": "Choice for the colors of application icons: shades of the accent color."
+  },
   "themeOriginal": "Denial",
   "@themeOriginal": {
     "description": "Choice in Settings that keeps the drawing Denial comes with for a part of the shell."
+  },
+  "themeShapeCircle": "Circle",
+  "@themeShapeCircle": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeCookie": "Cookie",
+  "@themeShapeCookie": {
+    "description": "Choice for the shape of application icons: a circle with a wavy edge."
+  },
+  "themeShapeFlower": "Flower",
+  "@themeShapeFlower": {
+    "description": "Choice for the shape of application icons: eight round petals."
+  },
+  "themeShapeHexagon": "Hexagon",
+  "@themeShapeHexagon": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeRounded": "Rounded square",
+  "@themeShapeRounded": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeSquare": "Square",
+  "@themeShapeSquare": {
+    "description": "Choice for the shape of application icons."
+  },
+  "themeShapeSquircle": "Squircle",
+  "@themeShapeSquircle": {
+    "description": "Choice for the shape of application icons: between a square and a circle."
+  },
+  "themeShapeTeardrop": "Teardrop",
+  "@themeShapeTeardrop": {
+    "description": "Choice for the shape of application icons: a circle with one corner."
   },
   "themeStyleDial": "Dial",
   "@themeStyleDial": {

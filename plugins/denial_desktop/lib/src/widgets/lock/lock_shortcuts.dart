@@ -139,7 +139,11 @@ class _LockShortcutsState extends ConsumerState<_LockShortcuts> {
       onStart: () => widget.onOpenApp(entry),
       child: SizedBox.square(
         dimension: 48,
-        child: AppIconImage(iconPath: app.iconPath),
+        child: AppIconSlot(
+          app: app,
+          path: app.iconPath,
+          original: AppIconImage(iconPath: app.iconPath),
+        ),
       ),
     );
   }

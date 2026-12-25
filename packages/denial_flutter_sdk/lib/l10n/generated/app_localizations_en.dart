@@ -32,6 +32,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'Keep each window’s width when swapping single-window columns on the same workspace and display. On vertical strips, keep height instead. Split columns keep their existing sizes.';
 
   @override
+  String get shellPieceAppIcons => 'App icons';
+
+  @override
   String get shellPieceLevelOverlay => 'Volume and brightness';
 
   @override
@@ -2894,7 +2897,52 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsWorkspaceSwitchingVertical => 'Vertical';
 
   @override
+  String get themeAppIconColors => 'App icon colors';
+
+  @override
+  String get themeAppIconPack => 'App icon pack';
+
+  @override
+  String get themeColorsAccent => 'Accent';
+
+  @override
+  String get themeColorsGlass => 'Glass';
+
+  @override
+  String get themeColorsGray => 'Gray';
+
+  @override
+  String get themeColorsOriginal => 'Original';
+
+  @override
+  String get themeColorsTinted => 'Tinted';
+
+  @override
   String get themeOriginal => 'Denial';
+
+  @override
+  String get themeShapeCircle => 'Circle';
+
+  @override
+  String get themeShapeCookie => 'Cookie';
+
+  @override
+  String get themeShapeFlower => 'Flower';
+
+  @override
+  String get themeShapeHexagon => 'Hexagon';
+
+  @override
+  String get themeShapeRounded => 'Rounded square';
+
+  @override
+  String get themeShapeSquare => 'Square';
+
+  @override
+  String get themeShapeSquircle => 'Squircle';
+
+  @override
+  String get themeShapeTeardrop => 'Teardrop';
 
   @override
   String get themeStyleDial => 'Dial';

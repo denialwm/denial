@@ -9,6 +9,7 @@ import 'package:denial_sdk/composition.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'src/app_icons.dart';
 import 'src/battery.dart';
 import 'src/level.dart';
 import 'src/lock_clock.dart';
@@ -26,6 +27,7 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
   final List<ShellComponent> components;
 
   static const List<ShellComponent> _own = [
+    ...ShapedAppIcon.all,
     SlimLevel(),
     DialClock(),
     RingBattery(),
@@ -56,12 +58,14 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
       final chosen = ref.watch(
         shellSettingsProvider.select(_option(piece).read),
       );
-      for (final component in components) {
-        if (component.id == chosen) {
-          pieces.add(component.drawing);
-          break;
-        }
+      var drawing = components
+          .where((component) => component.id == chosen)
+          .firstOrNull
+          ?.drawing;
+      if (piece == ShellPieces.appIcon) {
+        drawing = AppIcons.drawing(ref, drawing);
       }
+      if (drawing != null) pieces.add(drawing);
     }
     return ShellLook(pieces: pieces);
   }
@@ -74,7 +78,7 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
 
   @override
   List<SettingsRow> rows(BuildContext context) => [
-    for (final MapEntry(key: piece, value: components) in _choices.entries)
+    for (final MapEntry(key: piece, value: components) in _choices.entries) ...[
       SettingsRow(
         _option(piece),
         label: piece.title(context),
@@ -84,5 +88,7 @@ final class Mix extends ShellThemeEngine implements ShellSettingsPage {
             component.id: component.name(context),
         },
       ),
+      if (piece == ShellPieces.appIcon) ...AppIcons.rows(context),
+    ],
   ];
 }

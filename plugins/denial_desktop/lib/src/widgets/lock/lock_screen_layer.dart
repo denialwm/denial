@@ -79,6 +79,7 @@ import '../shade/status_glyphs.dart';
 import 'lock_card_edges.dart';
 import 'sim_pin_lock.dart';
 import '../../features/mobile/mobile_wallpaper_client.dart';
+import '../../launcher/widgets/app_icon_slot.dart';
 import '../../state/phone_desk.dart';
 import '../../state/reference_shell_controller.dart';
 

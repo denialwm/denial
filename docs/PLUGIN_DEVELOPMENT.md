@@ -886,8 +886,8 @@ restyle them without replacing the shell. `theme_engine.dart` has the three
 things involved:
 
 - A **piece** is a named part of the shell with a drawing of Denial's own.
-  `ShellPieces` lists them: `mediaSeekBar`, `levelOverlay` (volume and
-  brightness), `battery` and `lockClock`.
+  `ShellPieces` lists them: `appIcon`, `mediaSeekBar`, `levelOverlay` (volume
+  and brightness), `battery` and `lockClock`.
 - A **component** is another drawing of one piece, under a name the user can
   pick.
 - The **theme engine** decides which drawing each piece gets. One can be
@@ -936,6 +936,11 @@ provide as many as it likes.
 - Animate only while something moves, and not when `liquidMotionReducedOf`
   says so. The lock clock is also the always-on picture: use light colors, few
   lit pixels and no animation.
+
+- `appIcon` shows many times at once, and moves and fades: draw one image that
+  is made once, never layers, clips or filters. `facts.app` says whose icon it
+  is, so a component can give a single application a picture of its own, and
+  `AppIconImage(iconPath: ...)` shows another file the way Denial does.
 
 `plugins/denial_mix/lib/src` has a component for each piece.
 

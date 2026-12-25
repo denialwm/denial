@@ -16,6 +16,7 @@ import '../home_drag_controller.dart';
 import '../home_grid_geometry.dart';
 import '../home_interactions.dart';
 import 'home_frost.dart';
+import 'launcher_icon.dart';
 
 /// What a hold on an app's icon shows: the app's own shortcuts, then App
 /// info and a way off home or out of its folder, in a glass island that
@@ -369,11 +370,11 @@ class _HomeAppMenuLayerState extends ConsumerState<HomeAppMenuLayer>
                                 for (final action in actions)
                                   _MenuRow(
                                     label: action.name,
-                                    icon: AppIconImage(
-                                      iconPath:
-                                          action.iconPath ??
-                                          shown.item.app?.iconPath,
-                                    ),
+                                    icon: action.iconPath == null
+                                        ? LauncherIcon.of(shown.item)
+                                        : AppIconImage(
+                                            iconPath: action.iconPath,
+                                          ),
                                     height: _rowHeight,
                                     onTap: () => _run(action),
                                   ),
