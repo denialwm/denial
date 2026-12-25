@@ -276,7 +276,7 @@ Flutter source revision:     493b58a7f990b9f69491a0116208c713946ece77
 Engine artifact revision:    95122026668d749d712dbdb069255e7385e5029f
 Dart version and revision:   3.14.3, a1c36d80a694895d4174b7229251261d7d524d2d
 Skia upstream revision:      0e5d8d1be81b22f5529a41cf4810dd89b63527ba
-Flutter fork revision:       622d73da5f8b0e548fcc28b2e2a79ca3e86ccd8c
+Flutter fork revision:       9fa14eed9217c8e6afa558b329158124e6fcd741
 Source lock:                 prebuilt/flutter-engine/SOURCE_LOCK.json
 Embedder header checksum:    recorded in packaging/flutter-engine-abi.json
 ```
