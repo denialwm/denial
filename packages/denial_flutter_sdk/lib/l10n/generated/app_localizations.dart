@@ -10351,6 +10351,12 @@ abstract class AppLocalizations {
   /// **'I wrote it down'**
   String get setupRecoveryDone;
 
+  /// First-boot setup: button under the recovery key while the screen has not shown all its digits; scrolls to the others.
+  ///
+  /// In en, this message translates to:
+  /// **'Show the rest'**
+  String get setupRecoveryRest;
+
   /// First-boot setup: under the encryption question; reason is the helper's message.
   ///
   /// In en, this message translates to:

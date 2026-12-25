@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart'
     show CircularProgressIndicator, Icons;
@@ -149,6 +150,14 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
   /// The recovery key made at its step, shown until the person goes on.
   String? _recoveryKey;
 
+  /// Scrolls the recovery key's page where the screen is too short for it.
+  final _recoveryScroll = ScrollController();
+
+  /// The end of the recovery key has been on the screen; null until its page
+  /// is laid out. The key shows only once, so the step holds the person until
+  /// every digit has shown.
+  bool? _recoveryKeySeen;
+
   /// The fingerprint step's session, opened by the PIN set a step before,
   /// which stays here to open it again when it expires.
   FingerprintSettingsSession? _fingerprints;
@@ -205,6 +214,7 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
     ]) {
       field.dispose();
     }
+    _recoveryScroll.dispose();
     _fingerprints?.dispose();
     super.dispose();
   }
@@ -368,7 +378,7 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
         );
         return;
       case _Step.recovery:
-        unawaited(_recoveryKey == null ? _makeRecoveryKey() : _goOn());
+        unawaited(_recoveryKey == null ? _makeRecoveryKey() : _keyWritten());
         return;
       case _Step.fingerprint:
         unawaited(_start());
@@ -517,10 +527,43 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
     setState(() {
       _busy = false;
       _recoveryKey = made.key;
+      _recoveryKeySeen = null;
       if (made.key == null) {
         _error = context.l10n.setupRecoveryFailed(made.message);
       }
     });
+  }
+
+  /// Follows the recovery key's page. Once its end has shown, every digit
+  /// has: a later turn of the screen asks for nothing again.
+  bool _recoveryScrolled(ScrollMetrics metrics) {
+    if (_recoveryKeySeen != true) {
+      final seen = metrics.extentAfter < 1;
+      if (seen != _recoveryKeySeen) setState(() => _recoveryKeySeen = seen);
+    }
+    return false;
+  }
+
+  /// The button under the shown recovery key: goes on once all of it has
+  /// been on the screen, and until then brings up the rest.
+  Future<void> _keyWritten() async {
+    if (_recoveryKeySeen ?? false) return _goOn();
+    if (!_recoveryScroll.hasClients) return;
+    final position = _recoveryScroll.position;
+    // Less than a screenful: a line cut at the bottom shows whole at the top.
+    final next = math.min(
+      position.pixels + math.max(position.viewportDimension * 0.7, 1),
+      position.maxScrollExtent,
+    );
+    if (MediaQuery.disableAnimationsOf(context)) {
+      position.jumpTo(next);
+    } else {
+      await position.animateTo(
+        next,
+        duration: _pageMotion,
+        curve: Curves.easeOutCubic,
+      );
+    }
   }
 
   /// After the folders and their recovery key: the fingerprint where it is
@@ -771,7 +814,10 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
       ),
     };
     final welcome = _step == _Step.language;
-    return Column(
+    // The recovery key shows only once, so its page scrolls whole where the
+    // screen is too short for it, instead of cutting its digits off.
+    final keyShown = _step == _Step.recovery && _recoveryKey != null;
+    final page = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (welcome)
@@ -811,8 +857,17 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
           ),
         ],
         const SizedBox(height: 28),
-        Expanded(child: _content(context)),
+        if (keyShown) _content(context) else Expanded(child: _content(context)),
       ],
+    );
+    if (!keyShown) return page;
+    return NotificationListener<ScrollMetricsNotification>(
+      onNotification: (notification) => _recoveryScrolled(notification.metrics),
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) =>
+            _recoveryScrolled(notification.metrics),
+        child: SingleChildScrollView(controller: _recoveryScroll, child: page),
+      ),
     );
   }
 
@@ -845,10 +900,12 @@ class _FirstUserSetupState extends ConsumerState<_FirstUserSetup> {
         );
       case _Step.recovery:
         return _SetupButton(
-          label: l10n.setupRecoveryDone,
+          label: _recoveryKeySeen ?? true
+              ? l10n.setupRecoveryDone
+              : l10n.setupRecoveryRest,
           primary: true,
           busy: _busy,
-          onPressed: _busy ? null : _goOn,
+          onPressed: _busy || _recoveryKeySeen == null ? null : _keyWritten,
         );
       default:
     }
@@ -1504,7 +1561,8 @@ class _Notice extends StatelessWidget {
 }
 
 /// The recovery key's eight groups of six digits, two to a line, on an
-/// island; never selectable, so no copy of it stays on the device.
+/// island; never selectable, so no copy of it stays on the device. As tall as
+/// its digits: the page around it scrolls.
 class _RecoveryKey extends StatelessWidget {
   const _RecoveryKey(this.digits);
 
@@ -1526,24 +1584,31 @@ class _RecoveryKey extends StatelessWidget {
       child: _Island(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var line = 0; line < groups.length; line += 2)
-                Padding(
-                  padding: EdgeInsets.only(top: line == 0 ? 0 : 10),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(groups[line], style: style),
-                      if (line + 1 < groups.length) ...[
-                        const SizedBox(width: 24),
-                        Text(groups[line + 1], style: style),
-                      ],
-                    ],
-                  ),
-                ),
-            ],
+          // Never wider than the island: large text shrinks instead of losing
+          // a digit.
+          child: SizedBox(
+            width: double.infinity,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(
+                children: [
+                  for (var line = 0; line < groups.length; line += 2)
+                    Padding(
+                      padding: EdgeInsets.only(top: line == 0 ? 0 : 10),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(groups[line], style: style),
+                          if (line + 1 < groups.length) ...[
+                            const SizedBox(width: 24),
+                            Text(groups[line + 1], style: style),
+                          ],
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
       ),

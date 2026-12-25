@@ -1736,6 +1736,7 @@
   "setupRecoverySkip": "不要恢复密钥",
   "setupRecoveryCreate": "生成",
   "setupRecoveryDone": "我已写下",
+  "setupRecoveryRest": "显示其余部分",
   "setupEncryptionReason": "出错原因：{reason}",
   "setupRecoveryFailed": "未能生成恢复密钥：{reason}",
   "userVerificationTitle": "确认是你本人",
