@@ -43,6 +43,7 @@ class AppDeckLayer extends StatefulWidget {
     required this.cards,
     this.windowsOver = const <int, List<DenialWindow>>{},
     this.sceneOrigin = Offset.zero,
+    required this.homeIconSize,
     required this.recents,
     this.backdrop,
     required this.onPresentationChanged,
@@ -74,6 +75,9 @@ class AppDeckLayer extends StatefulWidget {
 
   /// Phone scene origin in compositor atlas coordinates (zero unless beside a desk).
   final Offset sceneOrigin;
+
+  /// The size of the home icons the cards grow from.
+  final double homeIconSize;
 
   /// Recents is open or opening, and takes touches.
   final bool recents;
@@ -210,6 +214,10 @@ class _AppDeckLayerState extends State<AppDeckLayer>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _syncGeometry();
+  }
+
+  void _syncGeometry() {
     final theme = context.shellTheme;
     final geometry = DeckGeometry(
       size: MediaQuery.sizeOf(context),
@@ -217,6 +225,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       windowRadius: theme.windowRadius,
       switchRadius: theme.scaledRadius(18),
       ltr: Directionality.of(context) == TextDirection.ltr,
+      homeIconSize: widget.homeIconSize,
     );
     if (geometry != widget.deck.geometry) {
       final sizeChanged = geometry.size != widget.deck.geometry.size;
@@ -237,6 +246,7 @@ class _AppDeckLayerState extends State<AppDeckLayer>
       oldWidget.deck.removeListener(_update);
       widget.deck.addListener(_update);
     }
+    if (widget.homeIconSize != oldWidget.homeIconSize) _syncGeometry();
     final cardsChanged = !identical(widget.cards, oldWidget.cards);
     if (cardsChanged) _indexCards();
     if (!widget.recents) {

@@ -86,6 +86,9 @@ abstract interface class HomeGridHost {
   /// The pager's layout, null before its first.
   HomeGridGeometry? get geometry;
 
+  /// The size icons draw at.
+  double get iconSize;
+
   Offset globalToGrid(Offset global);
   Rect gridToGlobal(Rect rect);
 

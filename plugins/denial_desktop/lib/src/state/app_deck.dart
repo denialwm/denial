@@ -618,6 +618,7 @@ class DeckGeometry {
     required this.windowRadius,
     required this.switchRadius,
     required this.ltr,
+    required this.homeIconSize,
   }) : card = centerPreviewRectFor(
          size,
          cardSizeFor(
@@ -633,6 +634,7 @@ class DeckGeometry {
     windowRadius: 0,
     switchRadius: 0,
     ltr: true,
+    homeIconSize: HomeTileMetrics.icon,
   );
 
   final Size size;
@@ -645,13 +647,16 @@ class DeckGeometry {
   final double switchRadius;
   final bool ltr;
 
+  /// The size of the home icons the cards grow from.
+  final double homeIconSize;
+
   /// The portrait recents card in the screen's centre.
   final Rect card;
 
   /// How far a recents card has grown from a home icon to the screen.
   late final double cardGrown = cardGrowth(
     card.width,
-    from: HomeTileMetrics.icon,
+    from: homeIconSize,
     full: size.width,
   );
 
@@ -754,9 +759,10 @@ class DeckGeometry {
       other.padding == padding &&
       other.windowRadius == windowRadius &&
       other.switchRadius == switchRadius &&
-      other.ltr == ltr;
+      other.ltr == ltr &&
+      other.homeIconSize == homeIconSize;
 
   @override
   int get hashCode =>
-      Object.hash(size, padding, windowRadius, switchRadius, ltr);
+      Object.hash(size, padding, windowRadius, switchRadius, ltr, homeIconSize);
 }

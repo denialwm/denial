@@ -709,6 +709,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     );
     final sceneOrigin =
         ref.watch(phoneDeskProvider)?.phoneRect.topLeft ?? Offset.zero;
+    final homeIconSize = ref.watch(homeIconSizeProvider);
     if (_flights.isEmpty) return const SizedBox.expand();
     final glass = WindowBackdropCache.maybeOf(context);
     final shading = ShellTheme.of(context).windowGlassShading;
@@ -734,6 +735,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
                   windowsOver: riding,
                   sceneOrigin: sceneOrigin,
                   viewSize: _size,
+                  homeIconSize: homeIconSize,
                   over:
                       riding[flight.window?.objectId] ?? const <DenialWindow>[],
                   glass: glass == null
@@ -783,6 +785,7 @@ class _FlightView extends StatelessWidget {
     required this.windowsOver,
     required this.sceneOrigin,
     required this.viewSize,
+    required this.homeIconSize,
     required this.over,
     required this.glass,
   });
@@ -792,6 +795,7 @@ class _FlightView extends StatelessWidget {
   final Map<int, List<DenialWindow>> windowsOver;
   final Offset sceneOrigin;
   final Size viewSize;
+  final double homeIconSize;
 
   /// Windows riding on the flying app's card, such as its dialog.
   final List<DenialWindow> over;
@@ -853,7 +857,7 @@ class _FlightView extends StatelessWidget {
             // decoded image and shows on the flight's first frame.
             size: Size.square(
               flight.hasIcon
-                  ? HomeTileMetrics.icon
+                  ? homeIconSize
                   : _AppFlightLayerState._placeholderIcon,
             ),
             child: FadeTransition(opacity: flight.iconFade, child: icon),

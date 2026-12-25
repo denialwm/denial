@@ -229,6 +229,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   @override
   HomeGridGeometry? get geometry => _geometry;
 
+  @override
+  double get iconSize => ref.read(homeIconSizeProvider);
+
   RenderBox? _boxOf(GlobalKey key) {
     final box = key.currentContext?.findRenderObject();
     return box is RenderBox && box.hasSize ? box : null;
@@ -1191,7 +1194,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       if (position >= 0) {
         return HomeIconTarget(
           item: apps[position],
-          rect: HomeTileMetrics.iconRectIn(layout.tileRect(position)),
+          rect: HomeTileMetrics.iconRectIn(layout.tileRect(position), iconSize),
         );
       }
     }
@@ -1204,7 +1207,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         return HomeIconTarget(
           item: item,
           rect: gridToGlobal(
-            HomeTileMetrics.iconRectIn(geometry.rectAt(index)),
+            HomeTileMetrics.iconRectIn(geometry.rectAt(index), iconSize),
           ),
         );
       }

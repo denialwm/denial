@@ -358,6 +358,7 @@ class ShellAppearanceSettings {
     this.liveWallpaperOn = LiveWallpaperPlaces.both,
     this.windowTransparencyAccepted = false,
     this.homeLabelSize = defaultHomeLabelSize,
+    this.homeIconScale = 1,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowBorderWidth = defaultFocusedWindowBorderWidth,
     this.focusedWindowOpacity = 1,
@@ -419,6 +420,11 @@ class ShellAppearanceSettings {
   final double homeLabelSize;
 
   static const double defaultHomeLabelSize = 13;
+
+  /// The size of the icons on a phone's home screen and drawer, relative to
+  /// their full size (`appearance.homeIconScale`). The grid and the names
+  /// stay as they are.
+  final double homeIconScale;
   final bool focusedWindowBorderEnabled;
 
   /// How wide the focused window's border is, in logical pixels. The desktop
@@ -459,6 +465,7 @@ class ShellAppearanceSettings {
     LiveWallpaperPlaces? liveWallpaperOn,
     bool? windowTransparencyAccepted,
     double? homeLabelSize,
+    double? homeIconScale,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
@@ -494,6 +501,7 @@ class ShellAppearanceSettings {
       windowTransparencyAccepted:
           windowTransparencyAccepted ?? this.windowTransparencyAccepted,
       homeLabelSize: homeLabelSize ?? this.homeLabelSize,
+      homeIconScale: homeIconScale ?? this.homeIconScale,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowBorderWidth:
@@ -531,6 +539,7 @@ class ShellAppearanceSettings {
       'liveWallpaperOn': liveWallpaperOn.name,
       'windowTransparencyAccepted': windowTransparencyAccepted,
       'homeLabelSize': homeLabelSize,
+      'homeIconScale': homeIconScale,
       'focusedWindowBorderEnabled': focusedWindowBorderEnabled,
       'focusedWindowBorderWidth': focusedWindowBorderWidth,
       'focusedWindowOpacity': focusedWindowOpacity,
@@ -564,6 +573,7 @@ class ShellAppearanceSettings {
         other.liveWallpaperOn == liveWallpaperOn &&
         other.windowTransparencyAccepted == windowTransparencyAccepted &&
         other.homeLabelSize == homeLabelSize &&
+        other.homeIconScale == homeIconScale &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowBorderWidth == focusedWindowBorderWidth &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
@@ -596,6 +606,7 @@ class ShellAppearanceSettings {
       liveWallpaperOn,
       windowTransparencyAccepted,
       homeLabelSize,
+      homeIconScale,
     ),
     Object.hash(focusedWindowBorderEnabled, focusedWindowBorderWidth),
     focusedWindowOpacity,
@@ -2590,6 +2601,12 @@ class ShellSettings {
           defaults.appearance.homeLabelSize,
           11,
           18,
+        ),
+        homeIconScale: _number(
+          appearanceJson['homeIconScale'],
+          defaults.appearance.homeIconScale,
+          0.7,
+          1,
         ),
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool

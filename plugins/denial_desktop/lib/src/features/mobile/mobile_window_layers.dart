@@ -9,6 +9,7 @@ import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
+import '../../launcher/home_grid_geometry.dart' show homeIconSizeProvider;
 import '../../widgets/overview/app_deck_layer.dart';
 import '../../widgets/shade/shade_progress.dart';
 
@@ -177,6 +178,7 @@ class MobileAppDeckLayer extends ConsumerWidget {
       cards: deckState.cards,
       windowsOver: deckState.windowsOver,
       sceneOrigin: sceneOrigin,
+      homeIconSize: ref.watch(homeIconSizeProvider),
       recents: recents,
       showSystemStats: !locked,
       statsOccluded: ref.watch(shadeCoversProvider),
