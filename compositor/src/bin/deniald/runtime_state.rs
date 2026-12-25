@@ -154,6 +154,10 @@ pub(super) struct RuntimeState {
     /// The PIN unlocked the encrypted home that was locked when Denial
     /// started: its files are read at the next Flutter event batch.
     pub(super) home_unlock_pending: bool,
+    /// The plugins chosen in the home just unlocked wait for the main loop.
+    pub(super) unlocked_plugins_pending: bool,
+    /// So do its displays, and the file that keeps changes to them.
+    pub(super) unlocked_outputs: Option<(PathBuf, RuntimeOutputConfiguration)>,
     pub(super) window_events: WindowEventState,
     pub(super) pending_shell_actions: VecDeque<PendingShellAction>,
     pub(super) plugin_actions: plugin_actions::ActionCatalog,

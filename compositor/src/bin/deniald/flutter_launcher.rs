@@ -61,8 +61,38 @@ pub(super) struct FlutterLaunchConfiguration<'a> {
 }
 
 impl FlutterLauncher {
-    pub(super) fn plugin_rebuild_needed(&self) -> bool {
-        self.ui_development.plugin_rebuild_needed()
+    /// Denial was updated under a confirmed plugin composition. The plugin
+    /// manager rebuilds it in the background, keeps the user informed and
+    /// applies it at a quiet moment; the packaged shell runs meanwhile.
+    pub(super) fn start_plugin_rebuild(&self, runtime: &flutter_runtime::FlutterRuntime) {
+        if !self.ui_development.plugin_rebuild_needed() {
+            return;
+        }
+        let Some(arguments) = plugin_bundle::resume_arguments() else {
+            info!(
+                "plugins need a rebuild for this Denial version; the plugin manager is not installed"
+            );
+            return;
+        };
+        if let Err(error) =
+            runtime.start_startup_application(arguments, "org.denialwm.Settings.desktop")
+        {
+            warn!(%error, "could not start the plugin rebuild after a Denial update");
+        }
+    }
+
+    /// Takes the plugins chosen in the home the PIN just unlocked. True asks
+    /// for the shell to be loaded again with them.
+    pub(super) fn read_unlocked_home(
+        &mut self,
+        runtime: &mut flutter_runtime::FlutterRuntime,
+    ) -> bool {
+        let effect = self.ui_development.read_unlocked_home();
+        self.start_plugin_rebuild(runtime);
+        if let Err(error) = self.publish_ui_development_state(runtime) {
+            warn!(%error, "could not publish the unlocked home's plugins to Flutter");
+        }
+        matches!(effect, ui_development::UiDevelopmentEffect::Reload(_))
     }
 
     pub(super) fn ui_development_deadline(&self, now: Instant) -> Option<Instant> {

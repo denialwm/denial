@@ -39,7 +39,8 @@ pub(super) fn synchronize_fingerprint_display_wake(
 
 /// The encrypted home the PIN just unlocked: the person's settings reload as
 /// a live edit does, the session's programs start, their shortcuts and
-/// window placements are read, and Welcome starts if it never ran.
+/// window placements are read, and Welcome starts if it never ran. The main
+/// loop then takes their plugins and displays (`adopt_unlocked_home`).
 pub(super) fn read_unlocked_home(
     runtime: &flutter_runtime::FlutterRuntime,
     events: &mut RuntimeState,
@@ -47,6 +48,7 @@ pub(super) fn read_unlocked_home(
     events.home_unlock_pending = false;
     info!("the encrypted home is unlocked; reading the person's files");
     events.settings_external_change_pending = true;
+    events.unlocked_plugins_pending = true;
     super::session_activation::start_unlocked_session();
     if let Some(mut engine) = events.frontend_mut().read_unlocked_home() {
         engine.set_plugin_actions(&events.plugin_actions);

@@ -944,28 +944,13 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         {
             warn!(%error, "could not start Welcome");
         }
-        // Denial was updated under a confirmed plugin composition. The plugin
-        // manager rebuilds it in the background, keeps the user informed and
-        // applies it at a quiet moment; the packaged shell runs meanwhile.
         if runtime_limit == RuntimeLimit::UntilLogout
             && wayland.is_some()
             && !crate::authentication::home_key::locked()
-            && flutter_launcher
-                .as_ref()
-                .is_some_and(FlutterLauncher::plugin_rebuild_needed)
-            && let Some(runtime) = flutter.as_mut()
+            && let Some(launcher) = flutter_launcher.as_ref()
+            && let Some(runtime) = flutter.as_ref()
         {
-            if let Some(arguments) = plugin_bundle::resume_arguments() {
-                if let Err(error) =
-                    runtime.start_startup_application(arguments, "org.denialwm.Settings.desktop")
-                {
-                    warn!(%error, "could not start the plugin rebuild after a Denial update");
-                }
-            } else {
-                info!(
-                    "plugins need a rebuild for this Denial version; the plugin manager is not installed"
-                );
-            }
+            launcher.start_plugin_rebuild(runtime);
         }
         let (duration, frame_limit) = match runtime_limit {
             RuntimeLimit::Frames(frame_count) => (None, Some(frame_count)),

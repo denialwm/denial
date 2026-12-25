@@ -832,6 +832,29 @@ impl Session<'_, '_> {
         events.topology_dirty = true;
     }
 
+    /// The plugins and displays of the home the PIN just unlocked, which
+    /// Denial could not read when it started. Later display changes are
+    /// saved in the file these came from.
+    pub(super) fn adopt_unlocked_home(&mut self) {
+        if std::mem::take(&mut self.events.unlocked_plugins_pending)
+            && self.flutter_launcher.read_unlocked_home(self.flutter)
+        {
+            self.events.flutter_reload_requested = true;
+        }
+        // A change that waits for its answer would roll back over them.
+        if self.active_output_confirmation.is_some() {
+            return;
+        }
+        let Some((path, configuration)) = self.events.unlocked_outputs.take() else {
+            return;
+        };
+        info!(path = %path.display(), "using the unlocked home's display configuration");
+        self.output_config = Some(path);
+        self.output_configuration.roll_back_to(configuration);
+        self.events.resident_geometry_reconfigure_requested = true;
+        self.events.output_control_dirty = true;
+    }
+
     pub(super) fn expire_output_confirmation(&mut self, now: Instant) {
         let Self {
             active_output_confirmation: active_confirmation,

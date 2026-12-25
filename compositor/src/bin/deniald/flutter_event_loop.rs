@@ -645,6 +645,7 @@ impl Session<'_, '_> {
             self.synchronize_sensors();
             self.apply_pending_lid_position();
             self.apply_phone_screen_setting();
+            self.adopt_unlocked_home();
             self.expire_output_confirmation(iteration_now);
             let current_output_snapshot = self.publish_output_control_updates()?;
             if let Some(reason) = self.events.lifecycle.shutdown_reason() {

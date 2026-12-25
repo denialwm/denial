@@ -243,6 +243,24 @@ impl Options {
         }
     }
 
+    /// The displays `path` describes, and nothing else.
+    pub(super) fn from_output_config(path: PathBuf) -> Result<Self, Box<dyn Error>> {
+        let configured = load_output_config(&path)?;
+        Ok(Self {
+            output_config: Some(path),
+            primary_output: configured.primary_output,
+            positions: configured.positions,
+            mode_sizes: configured.mode_sizes,
+            refresh_millihz: configured.refresh_millihz,
+            scales_120: configured.scales_120,
+            transforms: configured.transforms,
+            scrolling_layout_axes: configured.scrolling_layout_axes,
+            vrr_outputs: configured.vrr_outputs,
+            disabled_outputs: configured.disabled_outputs,
+            ..Self::terminal()
+        })
+    }
+
     pub(super) fn parse() -> Result<Self, Box<dyn Error>> {
         Self::parse_from(std::env::args().skip(1))
     }
