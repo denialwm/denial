@@ -203,6 +203,72 @@ fn next_achievable_submit_target(
     last_edge + Duration::from_nanos(u64::try_from(step_ns).unwrap_or(u64::MAX))
 }
 
+/// Minimum idle gap (in refresh periods since the last presentation) before a
+/// fixed-refresh output treats the next frame as waking from idle and submits
+/// immediately to KMS instead of waiting for a stale pre-idle vblank phase.
+///
+/// PSR and DRRS panels can shift their physical vblank phase across idle gaps
+/// (and take extra time to exit PSR/DRRS), so sleeping until an extrapolated
+/// pre-idle edge misses the real hardware vblank.
+const WAKE_FROM_IDLE_PERIODS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SubmitSchedule {
+    submit_target: Instant,
+    submit_lead: Duration,
+    wake_from_idle: bool,
+}
+
+/// Resolves the KMS submission target and lead for a ready frame when no flip
+/// is in flight on the output.
+///
+/// On fixed-refresh outputs waking from idle (no presentation for at least
+/// `WAKE_FROM_IDLE_PERIODS` refresh periods, or no presentation observed yet),
+/// bypasses the stale pre-idle vblank phase wait so KMS latches the very next
+/// physical edge and re-anchors the output clock from its page-flip feedback.
+/// Steady-state fixed-refresh streams, seamless `MODE_ID` refresh switches,
+/// and VRR outputs keep their normal submission schedule.
+fn resolve_submit_schedule(
+    vrr: bool,
+    switching: bool,
+    presentation_target: Instant,
+    last_presented_edge: Option<Instant>,
+    effective_interval: Duration,
+    submit_lead: Duration,
+    now: Instant,
+) -> SubmitSchedule {
+    if vrr {
+        return SubmitSchedule {
+            submit_target: presentation_target,
+            submit_lead,
+            wake_from_idle: false,
+        };
+    }
+    let step = effective_interval.max(Duration::from_millis(1));
+    let wake_from_idle = !switching
+        && last_presented_edge.is_none_or(|last_edge| {
+            now.saturating_duration_since(last_edge) >= step.saturating_mul(WAKE_FROM_IDLE_PERIODS)
+        });
+    if wake_from_idle {
+        SubmitSchedule {
+            submit_target: now,
+            submit_lead: Duration::ZERO,
+            wake_from_idle: true,
+        }
+    } else {
+        SubmitSchedule {
+            submit_target: next_achievable_submit_target(
+                presentation_target,
+                last_presented_edge,
+                effective_interval,
+                now,
+            ),
+            submit_lead,
+            wake_from_idle: false,
+        }
+    }
+}
+
 fn next_ready_fence_token() -> u64 {
     loop {
         let token = NEXT_READY_FENCE_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -229,10 +295,13 @@ struct OutputFrame {
     /// the atomic ioctl entered KMS (or the commit carried none).
     in_fences_ready: bool,
     /// Submit lead requested from Volition for this commit (zero for DPMS wake
-    /// modesets).
+    /// modesets and immediate wake-from-idle submissions).
     used_submit_lead: Duration,
     /// True when this commit carried a seamless `MODE_ID` refresh switch.
     switched_mode: bool,
+    /// True when this commit woke an idle fixed-refresh output and bypassed the
+    /// stale pre-idle vblank phase wait to re-anchor on the hardware edge.
+    wake_from_idle: bool,
     feedback: Vec<crate::surface_feedback::SurfaceFeedback>,
     /// A direct frame: the cover on the primary plane, the output buffer's
     /// region above it on an overlay plane.
@@ -381,6 +450,7 @@ fn scheduled_supersedable(
     if vrr
         || waking
         || scheduled.frame.switched_mode
+        || scheduled.frame.wake_from_idle
         || scheduled.frame.direct.is_some()
         || ready.direct.is_some()
         || scheduled.frame.index == ready.index
@@ -476,6 +546,7 @@ impl OutputPipelineFrames {
         render_fence: Option<Arc<OwnedFd>>,
         used_submit_lead: Duration,
         switched_mode: bool,
+        wake_from_idle: bool,
     ) -> Result<(), &'static str> {
         if self.in_flight.is_some() {
             return Err("an output generation is already in Volition or KMS");
@@ -490,6 +561,7 @@ impl OutputPipelineFrames {
         frame.render_fence = render_fence;
         frame.used_submit_lead = used_submit_lead;
         frame.switched_mode = switched_mode;
+        frame.wake_from_idle = wake_from_idle;
         let scheduled_at = queued_at.unwrap_or_else(Instant::now);
         self.in_flight = Some(InFlightFrame::Scheduled(ScheduledFrame {
             commit,
@@ -518,6 +590,7 @@ impl OutputPipelineFrames {
         replacement.render_fence = None;
         replacement.used_submit_lead = scheduled.frame.used_submit_lead;
         replacement.switched_mode = scheduled.frame.switched_mode;
+        replacement.wake_from_idle = scheduled.frame.wake_from_idle;
         scheduled.commit = commit;
         scheduled.scheduled_at = queued_at.unwrap_or_else(Instant::now);
         let replaced = std::mem::replace(&mut scheduled.frame, replacement);
@@ -1555,6 +1628,7 @@ impl OutputSchedulerAudit {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_presentation(
         &mut self,
         output_index: usize,
@@ -1563,6 +1637,7 @@ impl OutputSchedulerAudit {
         tick: &FrameTick,
         sequence: Option<u64>,
         physical_timestamp: bool,
+        wake_from_idle: bool,
     ) {
         let render_deadline = tick.render_deadline;
         let presentation_target = tick.presentation_target;
@@ -1576,7 +1651,9 @@ impl OutputSchedulerAudit {
             }
         }
         if physical_timestamp {
-            self.record_lateness(output_index, buffer_index, observed_at, tick);
+            if !wake_from_idle {
+                self.record_lateness(output_index, buffer_index, observed_at, tick);
+            }
             self.physical_presentations += 1;
             self.presentation_delivery
                 .record(delivered_at.saturating_duration_since(observed_at));
@@ -2681,6 +2758,7 @@ impl OutputScheduler {
                     in_fences_ready: false,
                     used_submit_lead: Duration::ZERO,
                     switched_mode: false,
+                    wake_from_idle: false,
                     feedback,
                     direct: direct.map(|direct| DirectHold {
                         direct,
@@ -2910,6 +2988,7 @@ impl OutputScheduler {
                 in_fences_ready: false,
                 used_submit_lead: Duration::ZERO,
                 switched_mode: false,
+                wake_from_idle: false,
                 feedback,
                 direct: Some(DirectHold {
                     direct,
@@ -3697,6 +3776,7 @@ impl OutputScheduler {
                     None,
                     Duration::ZERO,
                     false,
+                    !pipeline.vrr,
                 )?;
                 let submitted_frame = pipeline
                     .frames
@@ -3865,22 +3945,21 @@ impl OutputScheduler {
                         .with_in_fence(Arc::clone(fence)),
                 );
             }
-            let submit_target = if pipeline.vrr {
-                presentation_target
-            } else {
-                next_achievable_submit_target(
-                    presentation_target,
-                    pipeline.last_presented_edge,
-                    period,
-                    Instant::now(),
-                )
-            };
+            let schedule = resolve_submit_schedule(
+                pipeline.vrr,
+                switching,
+                presentation_target,
+                pipeline.last_presented_edge,
+                period,
+                submit_lead,
+                Instant::now(),
+            );
             let submission = presentation.submit_for_target_with_lead(
                 commit,
                 request.as_ref().unwrap_or(&base),
                 direct.as_ref().map_or(framebuffer, |direct| direct.client),
-                submit_target,
-                submit_lead,
+                schedule.submit_target,
+                schedule.submit_lead,
             );
             drop(request);
             let submission = match submission {
@@ -3919,10 +3998,11 @@ impl OutputScheduler {
                 pipeline.frames.schedule_ready(
                     commit,
                     queued_at,
-                    submit_target,
+                    schedule.submit_target,
                     composed_render_fence,
-                    submit_lead,
+                    schedule.submit_lead,
                     switching,
+                    schedule.wake_from_idle,
                 )?;
                 if owns_output_slot {
                     ready_fence.release_user()?;
@@ -4154,6 +4234,7 @@ impl OutputScheduler {
                 pipeline.latch_lead.reset();
             } else if !pipeline.vrr
                 && !presented.switched_mode
+                && !presented.wake_from_idle
                 && completion.presented_at.is_some()
                 && presented.in_fences_ready
                 && presented.used_submit_lead > Duration::ZERO
@@ -4243,7 +4324,10 @@ impl OutputScheduler {
             events
                 .fingerprint
                 .presented(pipeline.output_id, presented.request.fingerprint_epoch);
-            let budget = (presented.used_submit_lead > Duration::ZERO && !pipeline.vrr).then(|| {
+            let budget = (!presented.wake_from_idle
+                && presented.used_submit_lead > Duration::ZERO
+                && !pipeline.vrr)
+                .then(|| {
                 let period = presented.request.tick.effective_interval;
                 let deadline = presented.request.tick.render_deadline;
                 let cpu_work = presented.published_at.saturating_duration_since(deadline);
@@ -4275,6 +4359,7 @@ impl OutputScheduler {
                 sequence: completion.sequence,
                 timeline_target: presented.request.tick.presentation_target,
                 budget,
+                wake_from_idle: presented.wake_from_idle,
             };
             if let Some(audit) = self.audit.as_mut() {
                 let buffer_index = self
@@ -4289,6 +4374,7 @@ impl OutputScheduler {
                     &presented.request.tick,
                     completion.sequence,
                     completion.presented_at.is_some(),
+                    presented.wake_from_idle,
                 );
             }
             feedback_delivered |= events
@@ -4847,11 +4933,12 @@ mod feedback_audit_tests {
             &tick(now - Duration::from_millis(5), now),
             Some(42),
             true,
+            false,
         );
         assert_eq!(audit.physical_presentations, 1);
         assert_eq!(audit.submit_to_presentation.samples, 1);
         audit.submitted_at[0] = Some(now);
-        audit.record_presentation(0, None, now, &tick(now, now), None, false);
+        audit.record_presentation(0, None, now, &tick(now, now), None, false, false);
         assert_eq!(audit.estimated_presentations, 1);
         assert_eq!(audit.physical_presentations, 1);
         assert_eq!(audit.submit_to_presentation.samples, 1);
@@ -4866,6 +4953,7 @@ mod feedback_audit_tests {
             &tick(now, now),
             Some(1000),
             true,
+            false,
         );
         assert_eq!(audit.sequence_samples, 0);
         // Two refreshes after its own target, not a gap bridged from the
@@ -4879,10 +4967,10 @@ mod feedback_audit_tests {
     fn idle_refreshes_between_frames_are_not_missed() {
         let start = Instant::now();
         let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
-        audit.record_presentation(0, None, start, &tick(start, start), Some(10), true);
+        audit.record_presentation(0, None, start, &tick(start, start), Some(10), true, false);
         // Two seconds of a still screen at 4 ms, then a frame on its target.
         let later = start + Duration::from_secs(2);
-        audit.record_presentation(0, None, later, &tick(later, later), Some(510), true);
+        audit.record_presentation(0, None, later, &tick(later, later), Some(510), true, false);
         assert_eq!(audit.sequence_delta_max, 500);
         assert_eq!(audit.missed_vblanks, 0);
         // A frame two refreshes after its target missed two.
@@ -4894,6 +4982,7 @@ mod feedback_audit_tests {
             &tick(target, target),
             Some(513),
             true,
+            false,
         );
         assert_eq!(audit.missed_vblanks, 2);
         assert_eq!(audit.missed_vblanks_by_output[0], 2);
@@ -4906,7 +4995,15 @@ mod feedback_audit_tests {
         let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
 
         // On time: no record.
-        audit.record_presentation(0, Some(1), target, &tick(deadline, target), Some(1), true);
+        audit.record_presentation(
+            0,
+            Some(1),
+            target,
+            &tick(deadline, target),
+            Some(1),
+            true,
+            false,
+        );
         assert_eq!(audit.late_frames_by_output[0], 0);
 
         // Flutter handed the frame over after its render deadline.
@@ -4920,6 +5017,7 @@ mod feedback_audit_tests {
             &tick(deadline, target),
             Some(2),
             true,
+            false,
         );
         let worst = audit.worst_late_frame_by_output[0].expect("late frame recorded");
         assert_eq!(audit.late_frames_by_output[0], 1);
@@ -4941,6 +5039,56 @@ mod feedback_audit_tests {
             ..frame
         };
         assert_eq!(frame.slow_stage(), "gpu");
+    }
+
+    #[test]
+    fn wake_from_idle_reanchoring_flip_does_not_count_as_missed_vblank() {
+        let interval = Duration::from_micros(16_658);
+        let stale_deadline = Instant::now();
+        let stale_target = stale_deadline + interval;
+        let wake_tick = FrameTick {
+            output: OutputId(1),
+            sequence: 120,
+            nominal_interval: interval,
+            effective_interval: interval,
+            interval,
+            render_deadline: stale_deadline,
+            presentation_target: stale_target,
+        };
+        let mut audit = OutputSchedulerAudit::new(3, vec![OutputId(1)]);
+        audit.submitted_at[0] = Some(stale_deadline + Duration::from_millis(1));
+
+        // Even if the panel exits PSR/DRRS past the stale pre-idle target, the
+        // re-anchoring wake flip must not count as a bogus missed vblank.
+        let wake_edge = stale_target + Duration::from_millis(10);
+        audit.record_presentation(0, Some(0), wake_edge, &wake_tick, Some(200), true, true);
+        assert_eq!(audit.physical_presentations, 1);
+        assert_eq!(audit.missed_vblanks, 0);
+        assert_eq!(audit.missed_vblanks_by_output[0], 0);
+        assert_eq!(audit.late_frames_by_output[0], 0);
+        assert_eq!(audit.submit_to_presentation.samples, 1);
+        assert_eq!(audit.last_presented_at[0], Some(wake_edge));
+        assert_eq!(audit.last_sequences[0], Some(200));
+
+        // Frame 2 (steady-state) is judged normally against its re-anchored target.
+        let frame2_target = wake_edge + interval;
+        let frame2_tick = FrameTick {
+            sequence: 121,
+            render_deadline: wake_edge,
+            presentation_target: frame2_target,
+            ..wake_tick
+        };
+        audit.record_presentation(
+            0,
+            Some(1),
+            frame2_target + interval,
+            &frame2_tick,
+            Some(202),
+            true,
+            false,
+        );
+        assert_eq!(audit.missed_vblanks, 1);
+        assert_eq!(audit.late_frames_by_output[0], 1);
     }
 }
 
@@ -4976,6 +5124,7 @@ mod submit_lead_tests {
             in_fences_ready: false,
             used_submit_lead: Duration::ZERO,
             switched_mode: false,
+            wake_from_idle: false,
             feedback: Vec::new(),
             direct: None,
             render_fence: None,
@@ -5080,6 +5229,163 @@ mod submit_lead_tests {
     }
 
     #[test]
+    fn wake_from_idle_submits_immediately_and_preserves_steady_state_vrr_and_switches() {
+        let period_60 = Duration::from_micros(16_658);
+        let lead_60 = kms_submit_lead(Duration::from_micros(500), period_60);
+        let t0 = Instant::now();
+
+        // First flip with no anchored edge yet submits immediately.
+        let target = t0 + period_60;
+        assert_eq!(
+            resolve_submit_schedule(false, false, target, None, period_60, lead_60, t0),
+            SubmitSchedule {
+                submit_target: t0,
+                submit_lead: Duration::ZERO,
+                wake_from_idle: true,
+            }
+        );
+
+        // Idle gap of 2 seconds (~120 periods on PSR/DRRS 60.033 Hz eDP-1)
+        // bypasses the stale pre-idle target and submits immediately.
+        let wake_2s = t0 + Duration::from_secs(2);
+        let stale_target = wake_2s + Duration::from_millis(12);
+        assert_eq!(
+            resolve_submit_schedule(
+                false,
+                false,
+                stale_target,
+                Some(t0),
+                period_60,
+                lead_60,
+                wake_2s,
+            ),
+            SubmitSchedule {
+                submit_target: wake_2s,
+                submit_lead: Duration::ZERO,
+                wake_from_idle: true,
+            }
+        );
+
+        // Exact 3-period boundary triggers wake-from-idle immediate submission.
+        let at_threshold = t0 + period_60 * WAKE_FROM_IDLE_PERIODS;
+        let threshold_target = at_threshold + Duration::from_millis(10);
+        assert_eq!(
+            resolve_submit_schedule(
+                false,
+                false,
+                threshold_target,
+                Some(t0),
+                period_60,
+                lead_60,
+                at_threshold,
+            ),
+            SubmitSchedule {
+                submit_target: at_threshold,
+                submit_lead: Duration::ZERO,
+                wake_from_idle: true,
+            }
+        );
+
+        // Just below 3 periods (including steady-state 60 Hz, 30 fps, and
+        // 24 fps 3:2 pulldown where submission occurs ~2.x periods after t0)
+        // preserves normal pre-vblank pacing.
+        for elapsed in [
+            Duration::from_millis(2),
+            period_60 + Duration::from_millis(2),
+            period_60 * 2 + Duration::from_millis(5),
+            period_60 * WAKE_FROM_IDLE_PERIODS - Duration::from_micros(1),
+        ] {
+            let now = t0 + elapsed;
+            let future_target = now + Duration::from_millis(10);
+            assert_eq!(
+                resolve_submit_schedule(
+                    false,
+                    false,
+                    future_target,
+                    Some(t0),
+                    period_60,
+                    lead_60,
+                    now,
+                ),
+                SubmitSchedule {
+                    submit_target: future_target,
+                    submit_lead: lead_60,
+                    wake_from_idle: false,
+                }
+            );
+        }
+
+        // Steady-state 120 Hz one-frame-behind catch-up still anchors to the
+        // next achievable edge instead of submitting immediately after last_edge.
+        let period_120 = Duration::from_nanos(8_333_333);
+        let lead_120 = kms_submit_lead(Duration::from_micros(300), period_120);
+        let t1 = t0 + period_120;
+        let catchup_now = t1 + Duration::from_micros(250);
+        assert_eq!(
+            resolve_submit_schedule(
+                false,
+                false,
+                t1,
+                Some(t1),
+                period_120,
+                lead_120,
+                catchup_now,
+            ),
+            SubmitSchedule {
+                submit_target: t1 + period_120,
+                submit_lead: lead_120,
+                wake_from_idle: false,
+            }
+        );
+
+        // Seamless MODE_ID refresh switch keeps its half-period submit lead
+        // even after an idle pause.
+        let switch_lead = switch_submit_lead(period_120);
+        assert_eq!(
+            resolve_submit_schedule(
+                false,
+                true,
+                stale_target,
+                Some(t0),
+                period_120,
+                switch_lead,
+                wake_2s,
+            ),
+            SubmitSchedule {
+                submit_target: stale_target,
+                submit_lead: switch_lead,
+                wake_from_idle: false,
+            }
+        );
+
+        // VRR outputs never take the fixed-refresh wake-from-idle bypass.
+        assert_eq!(
+            resolve_submit_schedule(
+                true,
+                false,
+                stale_target,
+                Some(t0),
+                period_60,
+                lead_60,
+                wake_2s,
+            ),
+            SubmitSchedule {
+                submit_target: stale_target,
+                submit_lead: lead_60,
+                wake_from_idle: false,
+            }
+        );
+        assert_eq!(
+            resolve_submit_schedule(true, false, target, None, period_60, lead_60, t0),
+            SubmitSchedule {
+                submit_target: target,
+                submit_lead: lead_60,
+                wake_from_idle: false,
+            }
+        );
+    }
+
+    #[test]
     fn adaptive_submit_lead_widens_only_after_repeated_gpu_ready_latch_misses() {
         let period = Duration::from_nanos(8_118_400);
         let blanking = Duration::from_micros(109);
@@ -5168,6 +5474,7 @@ mod submit_lead_tests {
                 t0 + interval,
                 None,
                 Duration::from_millis(1),
+                false,
                 false,
             )
             .expect("schedule ready");
@@ -5499,6 +5806,7 @@ mod direct_bypass_tests {
                 in_fences_ready: false,
                 used_submit_lead: Duration::ZERO,
                 switched_mode: false,
+                wake_from_idle: false,
                 feedback: Vec::new(),
                 direct: None,
                 render_fence: None,
@@ -5512,6 +5820,7 @@ mod direct_bypass_tests {
                 now + Duration::from_millis(8),
                 None,
                 Duration::from_millis(1),
+                false,
                 false,
             )
             .unwrap();
@@ -5648,6 +5957,7 @@ mod direct_bypass_tests {
             in_fences_ready: false,
             used_submit_lead: Duration::ZERO,
             switched_mode: false,
+            wake_from_idle: false,
             feedback: Vec::new(),
             direct,
             render_fence: None,
@@ -5924,6 +6234,7 @@ mod switch_submit_lead_tests {
             in_fences_ready: false,
             used_submit_lead: Duration::from_millis(1),
             switched_mode: false,
+            wake_from_idle: false,
             feedback: Vec::new(),
             direct: None,
             render_fence: None,
@@ -5947,9 +6258,23 @@ mod switch_submit_lead_tests {
             frame: make_frame(0, t0 + period),
         };
         assert!(scheduled_supersedable(false, false, false, &late, &next));
-        // VRR, wake modeset, or mode switch refuse superseding.
+        // VRR, wake modeset, wake-from-idle, or mode switch refuse superseding.
         assert!(!scheduled_supersedable(true, false, false, &late, &next));
         assert!(!scheduled_supersedable(false, true, false, &late, &next));
+        let mut waking_idle = ScheduledFrame {
+            commit: CommitId { stream: 0, frame: 0 },
+            scheduled_at: t0,
+            submit_target: t0 + period * 2,
+            frame: make_frame(0, t0 + period),
+        };
+        waking_idle.frame.wake_from_idle = true;
+        assert!(!scheduled_supersedable(
+            false,
+            false,
+            false,
+            &waking_idle,
+            &next
+        ));
         let mut switching = late;
         switching.frame.switched_mode = true;
         assert!(!scheduled_supersedable(false, false, false, &switching, &next));
@@ -5964,6 +6289,7 @@ mod switch_submit_lead_tests {
                 t0 + period * 2,
                 None,
                 Duration::from_millis(1),
+                false,
                 false,
             )
             .unwrap();

@@ -66,6 +66,9 @@ pub(super) struct PresentedOutput {
     pub(super) sequence: Option<u64>,
     pub(super) timeline_target: Instant,
     pub(super) budget: Option<PresentationBudget>,
+    /// True when this flip woke an idle fixed-refresh output and bypassed the
+    /// stale pre-idle vblank phase wait to re-anchor on the hardware edge.
+    pub(super) wake_from_idle: bool,
 }
 
 pub(super) fn monotonic_now() -> Option<Duration> {

@@ -539,6 +539,7 @@ impl Session<'_, '_> {
                 presented.observed_at,
                 presented.sequence,
                 !scheduler.output_is_vrr(presented.id),
+                presented.wake_from_idle,
             );
             if let Some(budget) = presented.budget {
                 frame_scheduler.observe_presentation_budget(presented.id, budget);
