@@ -56,7 +56,7 @@ void main() {
       final l10n = AppLocalizationsEn();
       final metrics = StatusRowMetrics(scale);
       final withSignal =
-          metrics.signalWidth + metrics.groupGap + metrics.wifiWidth;
+          metrics.signalWidth + metrics.wifiWidth + metrics.groupGap * 2;
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
@@ -112,7 +112,7 @@ void main() {
         expect(find.bySemanticsLabel(l10n.mobileUnavailable), findsNothing);
         expect(
           tester.getSize(find.byType(MobileConnectivityMarks)).width,
-          closeTo(metrics.wifiWidth, 0.001),
+          closeTo(metrics.wifiWidth + metrics.groupGap, 0.001),
         ); // No cellular gap remains.
         expect(find.byType(WifiGlyph), findsOneWidget);
       }
