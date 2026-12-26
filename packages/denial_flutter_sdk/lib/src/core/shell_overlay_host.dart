@@ -31,10 +31,9 @@ class _ShellOverlayHostState extends State<ShellOverlayHost> {
 
   @override
   void dispose() {
-    if (_sceneEntry.mounted) {
-      _sceneEntry.remove();
-    }
-    _sceneEntry.dispose();
+    _sceneEntry
+      ..remove()
+      ..dispose();
     super.dispose();
   }
 

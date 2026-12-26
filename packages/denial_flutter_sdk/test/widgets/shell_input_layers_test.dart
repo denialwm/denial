@@ -1,4 +1,6 @@
 import 'package:denial_flutter_sdk/input.dart';
+import 'package:denial_flutter_sdk/surface_hosting.dart';
+import 'package:denial_flutter_sdk/surfaces.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -83,6 +85,57 @@ void main() {
     ]);
   });
 
+  testWidgets('a scaled shell keeps the bar below windows and its menu above', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final pressed = <String>[];
+    await tester.pumpWidget(
+      _Host(
+        container: container,
+        child: MediaQuery(
+          data: const MediaQueryData(size: Size(800, 600)),
+          child: Stack(
+            children: [
+              ShellSurfacePlane(
+                layer: ShellSurfaceLayer.desktopControls,
+                services: _NoServices(),
+                entries: resolveShellSurfaces(
+                  [_Bar(pressed.add)],
+                  [ShellSurfaceEnvironment.scaled(_environment, 1.25)],
+                ),
+              ),
+              // A window over the right of the bar and over the whole menu.
+              Positioned(
+                left: 100,
+                top: 0,
+                child: Listener(
+                  onPointerDown: (_) => pressed.add('window'),
+                  child: const _Box(width: 700, height: 600),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final snapshot = container.read(shellInteractionRegistryProvider);
+    expect(snapshot.childRegionsBelowWindows, <Rect>[
+      const Rect.fromLTWH(0, 0, 800, 30),
+    ]);
+    expect(snapshot.childRegionsAboveWindows, <Rect>[
+      const Rect.fromLTWH(250, 50, 125, 100),
+    ]);
+
+    await tester.tapAt(const Offset(50, 15));
+    await tester.tapAt(const Offset(300, 15));
+    await tester.tapAt(const Offset(300, 100));
+    expect(pressed, <String>['bar', 'window', 'menu']);
+  });
+
   testWidgets('presses outside close the scope; presses inside do not', (
     tester,
   ) async {
@@ -148,6 +201,77 @@ void main() {
     await tester.pump();
     expect(outside, 2);
   });
+}
+
+const _environment = ShellSurfaceEnvironment(
+  output: DisplayOutput(
+    monitorId: 1,
+    name: 'DSI-1',
+    logicalRect: Rect.fromLTWH(0, 0, 800, 600),
+    pixelSize: Size(800, 600),
+    scale: 1,
+    refreshRate: 60,
+  ),
+  workArea: Rect.fromLTWH(0, 0, 800, 600),
+  isMainOutput: true,
+  workspaceId: 1,
+  fullscreen: false,
+  overview: false,
+  desktopVisible: false,
+  wallpaperSelectorVisible: false,
+  locked: false,
+  settings: ShellSettings(),
+  defaultOutputSelected: true,
+);
+
+/// A bar across the top of the output with a menu open under it.
+class _Bar implements ShellSurface {
+  _Bar(this.onPressed);
+
+  final ValueChanged<String> onPressed;
+  final _menu = OverlayPortalController()..show();
+
+  @override
+  String get id => 'bar';
+
+  @override
+  ShellSurfaceLayer get layer => ShellSurfaceLayer.desktopControls;
+
+  @override
+  ShellSurfacePlacement place(ShellSurfaceEnvironment environment) =>
+      ShellSurfacePlacement(
+        bounds: Rect.fromLTWH(0, 0, environment.output.logicalRect.width, 24),
+      );
+
+  @override
+  Widget build(BuildContext context, {required ShellSurfaceContext surface}) =>
+      OverlayPortal(
+        controller: _menu,
+        overlayChildBuilder: (_) => Positioned(
+          left: 200,
+          top: 40,
+          child: ShellInputRegion(
+            debugLabel: 'menu',
+            child: Listener(
+              onPointerDown: (_) => onPressed('menu'),
+              child: const _Box(width: 100, height: 80),
+            ),
+          ),
+        ),
+        child: ShellInputRegion(
+          debugLabel: 'bar',
+          child: Listener(
+            onPointerDown: (_) => onPressed('bar'),
+            child: const _Box(width: double.infinity, height: 24),
+          ),
+        ),
+      );
+}
+
+class _NoServices implements ShellServices {
+  @override
+  Object? noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
 }
 
 /// Takes presses, as a button or a menu entry does.
