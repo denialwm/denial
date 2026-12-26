@@ -21,6 +21,7 @@ import 'package:flutter/gestures.dart'
         PointerUpEvent,
         TapGestureRecognizer,
         VerticalDragGestureRecognizer;
+import 'package:flutter/rendering.dart' show RenderImage, RenderRepaintBoundary;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
