@@ -398,8 +398,9 @@ class ShellAppearanceSettings {
   /// Whether a phone hides the pills that mark its gesture areas: the home
   /// pill, the keyboard's swipe pill beside it, the open keyboard's pill
   /// that swipes it closed and the lock screen's swipe pill
-  /// (`appearance.hideGesturePills`). The gestures stay where they are. Off
-  /// by default.
+  /// (`appearance.hideGesturePills`). The desktop hides the keyboard's swipe
+  /// pill, which it shows on a touch screen. The gestures stay where they
+  /// are. Off by default.
   final bool hideGesturePills;
 
   /// Whether translucent apps on a phone, in front and in recents, show

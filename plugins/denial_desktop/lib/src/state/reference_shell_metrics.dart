@@ -86,7 +86,10 @@ class ReferenceShellMetrics {
   /// over the home swipe's area: on a narrow view (a phone at a large scale)
   /// the two would overlap, and a swipe meant for the app switcher would
   /// open the keyboard. A swipe beside the pill stays with the app.
-  static Rect edgePanelGestureRect(Size viewSize) {
+  ///
+  /// Over a [bar] that high along the bottom edge the pill sits above it, and
+  /// the swipe starts anywhere from there down to the edge.
+  static Rect edgePanelGestureRect(Size viewSize, {double bar = 0}) {
     final width = edgePanelGestureWidth.clamp(0.0, viewSize.width);
     final left = math.max(viewSize.width - width, gestureRect(viewSize).right);
     final centre = (left + viewSize.width) / 2.0;
@@ -94,7 +97,7 @@ class ReferenceShellMetrics {
     final top = viewSize.height - edgePanelGestureHeight - gestureBottomInset;
     return Rect.fromLTRB(
       centre - pill / 2.0,
-      top,
+      top - bar,
       centre + pill / 2.0,
       top + edgePanelGestureHeight,
     );
@@ -214,6 +217,7 @@ class ReferenceShellMetrics {
     required bool scrollStripVisible,
     required bool shortcuts,
     required OskShape shape,
+    double bar = 0,
   }) {
     final panel = edgePanelRect(
       viewSize,
@@ -225,7 +229,10 @@ class ReferenceShellMetrics {
       // The opening swipe belongs to the keyboard too: keep the current
       // editor focused before any part of the keyboard is on screen.
       if (!scrollStripVisible)
-        edgePanelGestureRect(viewSize).intersect(Offset.zero & viewSize),
+        edgePanelGestureRect(
+          viewSize,
+          bar: bar,
+        ).intersect(Offset.zero & viewSize),
       if (panel.height > 0.0) panel,
       if (scrollStripVisible)
         edgePanelScrollStripRect(viewSize, shortcuts: shortcuts, shape: shape),
