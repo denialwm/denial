@@ -65,7 +65,8 @@ pub(crate) enum FramePolicy {
 pub(crate) struct IdleInhibitorReport {
     /// `wayland` for a surface's idle inhibitor, `dbus` for an app that
     /// asked through the inhibit portal, `motion` for the focused
-    /// full-screen window while what it shows moves.
+    /// full-screen window while what it shows moves, `user` for the "stay
+    /// awake" quick tile.
     pub(crate) why: &'static str,
     pub(crate) pid: Option<i32>,
     pub(crate) window: Option<String>,

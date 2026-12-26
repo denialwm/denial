@@ -95,10 +95,11 @@ impl WaylandFrontend {
         })
     }
 
-    /// Whether a mapped, visible client surface, or an app through D-Bus,
-    /// currently asks Denial to keep the displays awake, or a full-screen
-    /// window in focus shows something that moves. Hidden/minimized videos
-    /// do not inhibit DPMS; D-Bus inhibitors name no window.
+    /// Whether a mapped, visible client surface, an app through D-Bus, or
+    /// the user with the "stay awake" tile currently asks Denial to keep the
+    /// displays awake, or a full-screen window in focus shows something that
+    /// moves. Hidden/minimized videos do not inhibit DPMS; D-Bus inhibitors
+    /// name no window.
     pub(crate) fn idle_inhibited(&mut self) -> bool {
         let inhibited =
             self.requested_idle_inhibition() || self.shown_motion(Instant::now()).is_some();
@@ -114,7 +115,8 @@ impl WaylandFrontend {
             return self.idle_inhibition_cached;
         }
         self.idle_inhibitors.prune();
-        let inhibited = self.portal_idle_inhibit
+        let inhibited = self.stay_awake
+            || self.portal_idle_inhibit
             || self.idle_inhibitors.surfaces.values().any(|entry| {
                 let Some(root) = self.owning_toplevel_surface(&entry.surface) else {
                     return false;
@@ -143,7 +145,7 @@ impl WaylandFrontend {
     }
 
     /// Every idle inhibitor: each surface that asks, by its window and
-    /// process, and the apps that asked through D-Bus.
+    /// process, the apps that asked through D-Bus, and the user.
     pub(super) fn idle_inhibitor_report(&self) -> Vec<super::window_report::IdleInhibitorReport> {
         let mut report = self
             .idle_inhibitors
@@ -191,6 +193,14 @@ impl WaylandFrontend {
                 active: true,
             });
         }
+        if self.stay_awake {
+            report.push(super::window_report::IdleInhibitorReport {
+                why: "user",
+                pid: None,
+                window: None,
+                active: true,
+            });
+        }
         report
     }
 
@@ -201,11 +211,25 @@ impl WaylandFrontend {
         }
     }
 
-    /// Whether a visible window on the phone, or an app through D-Bus,
-    /// holds idling off.
+    /// Hold idling off for the user, or stop. Returns whether that changed.
+    pub(crate) fn set_stay_awake(&mut self, hold: bool) -> bool {
+        let changed = std::mem::replace(&mut self.stay_awake, hold) != hold;
+        if changed {
+            self.invalidate_idle_inhibition();
+        }
+        changed
+    }
+
+    pub(crate) fn stay_awake(&self) -> bool {
+        self.stay_awake
+    }
+
+    /// Whether a visible window on the phone, an app through D-Bus, or the
+    /// user holds idling off.
     pub(crate) fn phone_idle_inhibited(&mut self) -> bool {
         self.idle_inhibitors.prune();
-        self.portal_idle_inhibit
+        self.stay_awake
+            || self.portal_idle_inhibit
             || self
                 .shown_motion(Instant::now())
                 .is_some_and(|(root, _)| self.root_on_phone(&root.id()))

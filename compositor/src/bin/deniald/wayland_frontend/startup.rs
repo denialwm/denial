@@ -444,6 +444,7 @@ impl WaylandFrontend {
             idle_inhibition_cached: false,
             idle_notified: false,
             portal_idle_inhibit: false,
+            stay_awake: false,
             idle_notifier,
             output_power,
             shortcuts_inhibit,

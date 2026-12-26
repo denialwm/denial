@@ -306,6 +306,15 @@ fn toggle_screen(scanouts: &[Scanout], events: &mut RuntimeState) {
             warn!("could not lock on power button: authentication is unavailable");
         }
     }
+    // Beside a desk only the phone's panel goes dark, and the desk goes on.
+    if events.idle_policy.phone_output().is_none()
+        && actions
+            .power_requests
+            .iter()
+            .any(|request| !request.powered)
+    {
+        events.end_stay_awake();
+    }
     events.queue_idle_power_requests(actions.power_requests);
 }
 

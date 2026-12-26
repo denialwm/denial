@@ -201,6 +201,15 @@ fn held_power_button_is_a_long_press_only_while_its_toggle_waits() {
 }
 
 #[test]
+fn stay_awake_packet_is_one_known_byte() {
+    assert_eq!(decode_stay_awake(&[0]), Some(false));
+    assert_eq!(decode_stay_awake(&[1]), Some(true));
+    for packet in [&[][..], &[2], &[1, 0]] {
+        assert_eq!(decode_stay_awake(packet), None);
+    }
+}
+
+#[test]
 fn display_power_packet_is_one_known_byte() {
     assert_eq!(decode_display_power(&[1]), Ok(DisplayPowerRequest::Off));
     assert_eq!(decode_display_power(&[2]), Ok(DisplayPowerRequest::On));
@@ -392,6 +401,26 @@ fn idle_inhibitor_cannot_undo_a_power_button_blank() {
             powered: true,
         }]
     );
+}
+
+#[test]
+fn a_hold_that_ends_on_a_dark_screen_still_lets_the_system_sleep() {
+    let now = Instant::now();
+    let timeout = Duration::from_secs(300);
+    let mut policy = IdlePolicy::default();
+    policy.configure(configuration(None, None, Some(timeout)), now);
+    policy.evaluate(now, true, [(output(1), true)]);
+    policy.toggle_now([(output(1), true)], now);
+    assert_eq!(policy.next_deadline(), None);
+
+    policy.note_inhibition_ended(now);
+    let due = now + timeout;
+    assert_eq!(policy.next_deadline(), Some(due));
+    // An app that still inhibits is asked when the sleep is due.
+    assert!(!policy.evaluate(due, true, [(output(1), false)]).suspend);
+    policy.note_inhibition_ended(due);
+    let due = due + timeout;
+    assert!(policy.evaluate(due, false, [(output(1), false)]).suspend);
 }
 
 #[test]

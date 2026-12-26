@@ -1398,6 +1398,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsNightLightSun => '日落到日出';
 
   @override
+  String get quickSettingsStayAwake => '保持唤醒';
+
+  @override
+  String get quickSettingsStayAwakeOn => '直到锁定';
+
+  @override
   String get quickSettingsSilent => '静音';
 
   @override

@@ -2043,6 +2043,14 @@
   "@quickSettingsNightLightSun": {
     "description": "Night light tile subtitle while it is on and follows sunset and sunrise."
   },
+  "quickSettingsStayAwake": "Stay awake",
+  "@quickSettingsStayAwake": {
+    "description": "Title of the quick settings tile that keeps the screen on until it is tapped again or the device locks."
+  },
+  "quickSettingsStayAwakeOn": "Until locked",
+  "@quickSettingsStayAwakeOn": {
+    "description": "Stay awake tile subtitle while it keeps the screen on: it ends when the device locks."
+  },
   "quickSettingsSilent": "Silent",
   "@quickSettingsSilent": {
     "description": "English UI text for quickSettingsSilent."

@@ -15,6 +15,9 @@ use denial_core::topology::OutputId;
 
 pub const CHANNEL: &CStr = c"denial/idle_policy";
 pub const DISPLAY_POWER_CHANNEL: &CStr = c"denial/display_power";
+/// The "stay awake" quick tile, one byte both ways: the shell asks for the
+/// hold (1) or drops it (0), and deniald says whether it holds now.
+pub const STAY_AWAKE_CHANNEL: &CStr = c"denial/stay_awake";
 
 const LEGACY_PACKET_BYTES: usize = size_of::<u64>();
 const PACKET_BYTES: usize = 32;
@@ -317,6 +320,14 @@ pub fn decode_display_power(packet: &[u8]) -> Result<DisplayPowerRequest, Displa
         [DISPLAY_POWER_OFF] => Ok(DisplayPowerRequest::Off),
         [DISPLAY_POWER_ON] => Ok(DisplayPowerRequest::On),
         _ => Err(DisplayPowerPacketError::InvalidPacket),
+    }
+}
+
+pub fn decode_stay_awake(packet: &[u8]) -> Option<bool> {
+    match packet {
+        [0] => Some(false),
+        [1] => Some(true),
+        _ => None,
     }
 }
 
@@ -865,6 +876,15 @@ impl IdlePolicy {
 
     pub fn set_suspend_inhibited(&mut self, inhibited: bool) {
         self.suspend_inhibited = inhibited;
+    }
+
+    /// The user's own hold ended, maybe with the screen already dark and
+    /// nothing left to wake the event loop: the timeouts count from now.
+    /// Whatever else still inhibits is seen when the first of them is due.
+    pub fn note_inhibition_ended(&mut self, now: Instant) {
+        if std::mem::replace(&mut self.inhibited, false) {
+            self.reset_idle_interval(now);
+        }
     }
 
     pub fn note_activity(&mut self, now: Instant) -> Vec<IdlePowerRequest> {

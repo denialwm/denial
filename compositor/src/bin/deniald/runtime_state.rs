@@ -742,6 +742,30 @@ impl RuntimeState {
         info!(idle, suspend, "apps changed what they hold off");
     }
 
+    /// The "stay awake" tile keeps the screen on, unlocked and the system
+    /// awake, or stops. Never saved: a locked session takes no hold.
+    pub(super) fn request_stay_awake(&mut self, hold: bool) {
+        self.set_stay_awake(hold && !self.secure_session_locked());
+    }
+
+    /// The session locked, or the user turned the screen off: what the user
+    /// kept the screen on for is over. Without this a dark screen that does
+    /// not lock would hold off sleep until the battery is empty.
+    pub(super) fn end_stay_awake(&mut self) {
+        self.set_stay_awake(false);
+    }
+
+    fn set_stay_awake(&mut self, hold: bool) {
+        if let Some(frontend) = self.wayland.as_mut()
+            && frontend.set_stay_awake(hold)
+        {
+            if !hold {
+                self.idle_policy.note_inhibition_ended(Instant::now());
+            }
+            info!(hold, "the user's stay awake changed");
+        }
+    }
+
     /// An app said the user is active (`SimulateUserActivity`): the idle
     /// timers start again and idle-dark screens wake, as with input.
     pub(super) fn note_portal_user_activity(&mut self) {

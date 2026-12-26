@@ -937,6 +937,22 @@ impl FlutterRuntime {
         Ok(())
     }
 
+    pub(crate) fn take_stay_awake_request(&mut self) -> Option<bool> {
+        self.pending_stay_awake.take()
+    }
+
+    /// Tells the shell whether the user's "stay awake" holds, when it
+    /// changed. The shell counts from off.
+    pub(crate) fn publish_stay_awake(&mut self, holds: bool) -> Result<(), Box<dyn Error>> {
+        if holds != self.published_stay_awake {
+            self.host()
+                .engine()
+                .send_platform_message(idle_policy::STAY_AWAKE_CHANNEL, &[u8::from(holds)])?;
+            self.published_stay_awake = holds;
+        }
+        Ok(())
+    }
+
     pub(crate) fn publish_weather(
         &mut self,
         revision: u64,

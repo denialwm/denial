@@ -1307,6 +1307,13 @@ class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
     );
     addItem(
       const QuickSettingsGridItem(
+        id: MobileQuickTileIds.stayAwake,
+        span: QuickTileSpan.square,
+        child: _StayAwakeQuickTile(),
+      ),
+    );
+    addItem(
+      const QuickSettingsGridItem(
         id: MobileQuickTileIds.airplaneMode,
         span: QuickTileSpan.square,
         child: _AirplaneModeQuickTile(),
@@ -1595,6 +1602,30 @@ class _NightLightQuickTile extends LiveGatedConsumerWidget {
           .read(shellSettingsProvider.notifier)
           .setNightLight(!nightLight.enabled),
       onLongPress: () => openDenialSettingsPage(ref, 'display'),
+    );
+  }
+}
+
+/// Keeps the screen on, unlocked and the system awake until tapped again or
+/// the session locks. deniald holds it; the tile shows what deniald says. A
+/// locked session takes no hold.
+class _StayAwakeQuickTile extends LiveGatedConsumerWidget {
+  const _StayAwakeQuickTile();
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
+    final awake = ref.watch(stayAwakeProvider);
+    final locked = ref.watch(
+      referenceShellProvider.select((state) => state.lockLayerVisible),
+    );
+    final l10n = context.l10n;
+    return QuickTile(
+      icon: awake ? Icons.coffee_rounded : Icons.coffee_outlined,
+      title: l10n.quickSettingsStayAwake,
+      subtitle: awake ? l10n.quickSettingsStayAwakeOn : l10n.commonOff,
+      active: awake,
+      enabled: !locked,
+      onTap: () => ref.read(stayAwakeProvider.notifier).toggle(),
     );
   }
 }

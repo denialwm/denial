@@ -540,9 +540,10 @@ windows, built when asked: nothing is kept or counted per frame for it.
   and keeps it suspended.
 - `idle_inhibitors` lists every idle inhibitor: `why` is `wayland` for a
   surface's inhibitor, with its window and process, and `dbus` for apps that
-  asked through the inhibit portal, which names neither, and `motion` for the
-  focused full-screen window while what it shows moves. A Wayland inhibitor
-  is `active` only while its window is shown and not minimized.
+  asked through the inhibit portal, which names neither, `motion` for the
+  focused full-screen window while what it shows moves, and `user` while the
+  user holds the screen on with the "Stay awake" quick tile. A Wayland
+  inhibitor is `active` only while its window is shown and not minimized.
 - `sleep_holds` lists what keeps the system awake while the screen still goes
   dark and locks: `sound` for each stream that plays to the user, `recording`
   for each that records from a microphone, with its app and process, `dbus`

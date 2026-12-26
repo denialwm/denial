@@ -1443,6 +1443,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get quickSettingsNightLightSun => 'Sunset to sunrise';
 
   @override
+  String get quickSettingsStayAwake => 'Stay awake';
+
+  @override
+  String get quickSettingsStayAwakeOn => 'Until locked';
+
+  @override
   String get quickSettingsSilent => 'Silent';
 
   @override

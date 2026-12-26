@@ -755,6 +755,8 @@ pub(super) struct WaylandFrontend {
     /// An app holds idling off through the ScreenSaver or Inhibit portal
     /// interfaces, which name no window.
     portal_idle_inhibit: bool,
+    /// The user holds idling off with the "stay awake" quick tile.
+    stay_awake: bool,
     idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<RuntimeState>,
     output_power: OutputPowerManager,
     shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibit,

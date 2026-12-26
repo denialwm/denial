@@ -2589,6 +2589,18 @@ abstract class AppLocalizations {
   /// **'Sunset to sunrise'**
   String get quickSettingsNightLightSun;
 
+  /// Title of the quick settings tile that keeps the screen on until it is tapped again or the device locks.
+  ///
+  /// In en, this message translates to:
+  /// **'Stay awake'**
+  String get quickSettingsStayAwake;
+
+  /// Stay awake tile subtitle while it keeps the screen on: it ends when the device locks.
+  ///
+  /// In en, this message translates to:
+  /// **'Until locked'**
+  String get quickSettingsStayAwakeOn;
+
   /// English UI text for quickSettingsSilent.
   ///
   /// In en, this message translates to:

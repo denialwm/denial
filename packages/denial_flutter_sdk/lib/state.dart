@@ -123,6 +123,7 @@ export 'src/state/shortcut_configuration.dart'
         ShortcutConfigurationController,
         ShortcutConfigurationState,
         shortcutConfigurationProvider;
+export 'src/state/stay_awake.dart' show StayAwakeController, stayAwakeProvider;
 export 'src/state/suspend_modes.dart' show suspendModeCapabilitiesProvider;
 export 'src/state/power_source.dart'
     show PowerSource, PowerSourceController, powerSourceProvider;

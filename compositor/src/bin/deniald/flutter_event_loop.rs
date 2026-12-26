@@ -222,6 +222,10 @@ fn process_flutter_event_batch(
     if events.home_unlock_pending {
         read_unlocked_home(runtime, events);
     }
+    if let Some(hold) = runtime.take_stay_awake_request() {
+        events.request_stay_awake(hold);
+    }
+    runtime.publish_stay_awake(events.frontend().stay_awake())?;
     if let Some(request) = runtime.take_lock_camera_request() {
         serve_lock_camera_request(runtime, events, request);
     }

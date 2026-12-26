@@ -124,6 +124,7 @@ class DenialBridge {
       denialUiDevelopmentStateChannel: _session.handleDevelopmentState,
       BridgeSessionClient.ambientDisplayChannel: _session.handleAmbientDisplay,
       BridgeSessionClient.displayPowerChannel: _session.handleDisplayPower,
+      BridgeSessionClient.stayAwakeChannel: _session.handleStayAwake,
       BridgeUserVerificationClient.channel: _userVerification.handleMessage,
     });
   }
@@ -831,6 +832,13 @@ class DenialBridge {
 
   /// The power button was held: deniald asks the shell for its power menu.
   Stream<void> get powerMenuRequests => _session.powerMenuRequests;
+
+  /// Whether the user keeps the screen on, as Denial last said.
+  bool get stayAwake => _session.stayAwake;
+  Stream<bool> get stayAwakeChanges => _session.stayAwakeChanges;
+
+  /// Asks Denial to keep the screen on until the session locks, or to stop.
+  void requestStayAwake(bool hold) => _session.requestStayAwake(hold);
 
   /// The session is ending (logout, poweroff or reboot): deniald gives the
   /// apps a few seconds to quit, then exits. The shell covers every output.
