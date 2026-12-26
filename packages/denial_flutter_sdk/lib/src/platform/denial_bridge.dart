@@ -887,6 +887,9 @@ class DenialBridge {
   int setUiDevelopmentAutoReload(bool enabled) =>
       _session.setUiDevelopmentAutoReload(enabled);
 
+  /// Starts a program with the environment applications get, displays
+  /// included, which `Process.start` does not give it. False when the command
+  /// could not be sent.
   bool launchApplication(List<String> argv, {int? launchRequestId}) =>
       _session.launchApplication(argv, launchRequestId: launchRequestId);
 

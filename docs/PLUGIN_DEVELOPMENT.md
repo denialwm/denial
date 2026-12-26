@@ -548,6 +548,28 @@ for the details.
   layer instead of the scene behind it. A plain `Transform.scale` or
   translation keeps them live; fade those leaves individually.
 
+## Start a program
+
+Start anything that opens a window through the compositor, not with
+`Process.start`:
+
+```dart
+import 'package:denial_flutter_sdk/state.dart';
+
+ref.read(denialBridgeProvider).launchApplication(['gnome-network-displays']);
+```
+
+The program then gets the environment an application started from the launcher
+gets: the Wayland and X11 displays, the cursor size and the variables the user
+set for applications. It outlives the plugin. The call returns false when the
+command could not be sent; a program that does not exist is reported in
+Denial's log. For an application in the catalog use
+`services.launchApplication(id)`, described above.
+
+The shell runs inside the compositor, so `Process.start` hands a program the
+compositor's own environment, which names no display. Keep it for helpers that
+open no window and whose output the plugin reads.
+
 ## Access lower-level platform capabilities
 
 The SDK is the only Denial platform API. Do not depend on `denial_dart_shell`,
