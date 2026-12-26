@@ -296,6 +296,9 @@ class _FullScreenShade extends StatefulWidget {
 
 class _FullScreenShadeState extends State<_FullScreenShade> {
   final _offset = ValueNotifier(Offset.zero);
+  late final _settled = ValueNotifier<bool>(
+    widget.slide == null || widget.slide!.value >= 1.0,
+  );
   double _height = 0;
 
   @override
@@ -318,11 +321,16 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
   void dispose() {
     widget.slide?.removeListener(_slid);
     _offset.dispose();
+    _settled.dispose();
     super.dispose();
   }
 
   void _slid() {
     final slide = widget.slide;
+    final settled = slide == null || slide.value >= 1.0;
+    if (_settled.value != settled) {
+      _settled.value = settled;
+    }
     _offset.value = slide == null
         ? Offset.zero
         : Offset(0, -(1 - unit(slide.value)) * _height);
@@ -386,14 +394,15 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
     // RepaintBoundary in FadeTransition: avoids pushing a 1080x2400
     // OpacityLayer slice fallback during shade motion and lets Stagecraft fold
     // the solid glass backing directly into Glass.overlay / glass_flat.frag.
+    final radiusListenable = offset != null
+        ? Listenable.merge([progress, _settled])
+        : progress;
     final background = AnimatedBuilder(
-      animation: progress,
+      animation: radiusListenable,
       builder: (context, _) {
         final opacity = ColorOsShadeMotion.blurFraction(progress.value);
         if (opacity <= 0) return const SizedBox.shrink();
-        final activeRadius = progress.value >= 1.0
-            ? BorderRadius.zero
-            : sheetRadius;
+        final activeRadius = _settled.value ? BorderRadius.zero : sheetRadius;
         return DecoratedBox(
           decoration: BoxDecoration(
             borderRadius: activeRadius == BorderRadius.zero
@@ -475,11 +484,11 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
       );
     }
     Widget glass(Widget composedShade, BorderRadius radius) => AnimatedBuilder(
-      animation: progress,
+      animation: radius == BorderRadius.zero ? progress : radiusListenable,
       child: composedShade,
       builder: (context, composedShade) {
         final blur = ColorOsShadeMotion.blurFraction(progress.value);
-        final activeRadius = progress.value >= 1.0 ? BorderRadius.zero : radius;
+        final activeRadius = _settled.value ? BorderRadius.zero : radius;
         return ShellBackdropBlur(
           grouped: true,
           blur:
@@ -506,10 +515,15 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                ShadeBackdropRegion(
-                  occludesNotifications: false,
-                  borderRadius: sheetRadius,
+                ValueListenableBuilder<bool>(
+                  valueListenable: _settled,
                   child: glass(background, sheetRadius),
+                  builder: (context, settled, sheetGlass) =>
+                      ShadeBackdropRegion(
+                        occludesNotifications: false,
+                        borderRadius: settled ? BorderRadius.zero : sheetRadius,
+                        child: sheetGlass!,
+                      ),
                 ),
                 if (!widget.headerAboveChild) header,
                 child,

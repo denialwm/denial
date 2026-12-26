@@ -8215,7 +8215,7 @@ impl<'a> PassRecorder<'a> {
         area_rect: [i32; 4],
         has_target_frost: bool,
     ) -> bool {
-        if self.from != 0 || self.from_step != 0 {
+        if self.from != 0 || self.from_step >= steps.len() {
             return false;
         }
         let scene = self.scene;
@@ -8224,7 +8224,7 @@ impl<'a> PassRecorder<'a> {
                 || m.frozen.is_some()
                 || (self.frosts && (m.direct_source.is_some() || m.chain_from.is_some()))
         };
-        let first_visible = steps.iter().find(|step| match step {
+        let first_visible = steps[self.from_step..].iter().find(|step| match step {
             Step::Material(m) => !scene.glasses[m.record as usize].is_anchor(),
             Step::Draws(b) => {
                 (b.first..b.first + b.count).any(|i| !scene.draws[i as usize].hidden())
@@ -8751,6 +8751,149 @@ impl<'a> PassRecorder<'a> {
         let inner_px = inner_vk.extent.width as u64 * inner_vk.extent.height as u64;
         let load_px = load_area.extent.width as u64 * load_area.extent.height as u64;
         (inner_px >= 128 * 128 && inner_px * 2 >= load_px).then_some(inner_vk)
+    }
+
+    /// On TBDR GPUs, when a frost-split `LOAD` resume spans distant top and
+    /// bottom draws (e.g., an early sliding shade at `y=0..168` plus the home
+    /// gesture pill at `y=2680..2694`), splits `load_area` into two disjoint
+    /// memory-space bands around the largest empty horizontal gap so untouched
+    /// middle tiles are neither loaded from nor written back to RAM.
+    fn disjoint_resume_bands(
+        &self,
+        steps: &[Step],
+        start: usize,
+        end: usize,
+        load_area: vk::Rect2D,
+    ) -> Option<[vk::Rect2D; 2]> {
+        #[cfg(test)]
+        let tbdr = self
+            .gpu
+            .tbdr_override
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let tbdr = self.gpu.tbdr;
+        if !tbdr {
+            return None;
+        }
+        let scene = self.scene;
+        let mut rects = InlineRects::<64>::new();
+        let mut push_target = |b: [i32; 4]| -> bool {
+            let r = intersect_rect(self.vk_rect(b), load_area);
+            if is_empty_rect(r) {
+                return true;
+            }
+            if rects.len >= 64 {
+                return false;
+            }
+            rects.push(r);
+            true
+        };
+        for s in &steps[start..end] {
+            match s {
+                Step::Draws(batch) => {
+                    if batch.first + batch.count <= self.from {
+                        continue;
+                    }
+                    let first = batch.first.max(self.from);
+                    for index in first..batch.first + batch.count {
+                        let draw = &scene.draws[index as usize];
+                        if !draw.hidden() && !push_target(pad_bounds(draw.bounds(self.size))) {
+                            return None;
+                        }
+                    }
+                }
+                Step::Shapes { first, count } => {
+                    for index in *first..*first + *count {
+                        if self.shape_skipped(index) {
+                            continue;
+                        }
+                        let quad = scene.shapes[index as usize].quad;
+                        if quad != [0.0; 4]
+                            && !push_target(pad_bounds(self.direct_target_bounds(quad)))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                Step::TexQuads { first, count, .. } => {
+                    for index in *first..*first + *count {
+                        let quad = scene.tex_quads[index as usize].quad;
+                        if quad != [0.0; 4]
+                            && !push_target(pad_bounds(self.direct_target_bounds(quad)))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                Step::Material(m) => {
+                    if scene.glasses[m.record as usize].is_anchor() {
+                        continue;
+                    }
+                    if !m.visible.is_empty() {
+                        for &vis in &m.visible {
+                            if !push_target(vis) {
+                                return None;
+                            }
+                        }
+                    } else {
+                        if !push_target(scene.glasses[m.record as usize].output_bounds(self.size)) {
+                            return None;
+                        }
+                        if let Some(w) = &m.window
+                            && !push_target(pad_bounds(
+                                scene.draws[w.draw as usize].bounds(self.size),
+                            ))
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        let slice = rects.as_slice();
+        if slice.len() < 2 {
+            return None;
+        }
+        // Sort by top memory row and find the widest vertical gap separating
+        // all earlier rectangles from all later rectangles.
+        let mut order = [0usize; 64];
+        let n = slice.len();
+        for (i, slot) in order.iter_mut().take(n).enumerate() {
+            *slot = i;
+        }
+        order[..n].sort_unstable_by_key(|&i| slice[i].offset.y);
+        let mut max_y1 = slice[order[0]].offset.y + slice[order[0]].extent.height as i32;
+        let mut best_gap = 0i32;
+        let mut best_split = 0usize;
+        for split in 1..n {
+            let r = slice[order[split]];
+            let gap = r.offset.y - max_y1;
+            if gap > best_gap {
+                best_gap = gap;
+                best_split = split;
+            }
+            max_y1 = max_y1.max(r.offset.y + r.extent.height as i32);
+        }
+        if best_gap < 32 || best_split == 0 {
+            return None;
+        }
+        let union_of = |indices: &[usize]| -> vk::Rect2D {
+            let mut e = rect_edges(slice[indices[0]]);
+            for &idx in &indices[1..] {
+                let re = rect_edges(slice[idx]);
+                e = [e[0].min(re[0]), e[1].min(re[1]), e[2].max(re[2]), e[3].max(re[3])];
+            }
+            rect_from_edges(e)
+        };
+        let band_a = union_of(&order[..best_split]);
+        let band_b = union_of(&order[best_split..n]);
+        let load_px = u64::from(load_area.extent.width) * u64::from(load_area.extent.height);
+        let bands_px = u64::from(band_a.extent.width) * u64::from(band_a.extent.height)
+            + u64::from(band_b.extent.width) * u64::from(band_b.extent.height);
+        // Require at least 40% tile savings (and >= 8192 px saved) so two
+        // small LOAD passes beat one tall LOAD pass cleanly.
+        (bands_px * 5 <= load_px * 3 && load_px.saturating_sub(bands_px) >= 8192)
+            .then_some([band_a, band_b])
     }
 
     /// Whether shape `index` is left out of this pass.
@@ -10361,6 +10504,32 @@ impl<'a> PassRecorder<'a> {
                                         inner_vk,
                                         later_steps,
                                     )?;
+                                    skip_until = seg_end;
+                                    rendering = false;
+                                    continue;
+                                }
+                                if !opaque_cover
+                                    && let Some([band_a, band_b]) = self.disjoint_resume_bands(
+                                        steps,
+                                        step_index,
+                                        seg_end,
+                                        load_area,
+                                    )
+                                {
+                                    for band_vk in [band_a, band_b] {
+                                        let band_target = self.target_rect(band_vk);
+                                        self.begin_rendering(
+                                            band_vk,
+                                            vk::AttachmentLoadOp::LOAD,
+                                            [0.0; 4],
+                                        );
+                                        self.replay_overlapping_steps(
+                                            &steps[step_index..seg_end],
+                                            band_vk,
+                                            band_target,
+                                        )?;
+                                        d.cmd_end_rendering(command);
+                                    }
                                     skip_until = seg_end;
                                     rendering = false;
                                     continue;

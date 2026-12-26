@@ -57,11 +57,13 @@ import 'package:denial_flutter_sdk/theme.dart' show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/wallpaper.dart'
     show
+        WallpaperResource,
         WallpaperResourceKind,
         lockWallpaper,
         wallpaperControllerProvider,
         wallpaperDepthDirectory,
         wallpaperDepthProvider,
+        wallpaperImageProvider,
         wallpaperSourceRect;
 
 import '../../state/notification_groups.dart';
@@ -209,13 +211,21 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   /// sliding the entire lock screen during unlock needs zero live blur passes.
   final GlobalKey _lockFrameKey = GlobalKey(debugLabel: 'lock scene');
 
-  /// How an app's always-on picture is presented.
-  final _AmbientPictureTuning _tuning = _AmbientPictureTuning();
+  /// How an app's always-on picture is presented (created lazily only when
+  /// an ambient app surface is active, avoiding synchronous directory stat and
+  /// inotify setup on every normal lock).
+  _AmbientPictureTuning? _tuning;
+
+  _AmbientPictureTuning _ensureTuning() {
+    final existing = _tuning;
+    if (existing != null) return existing;
+    final created = _AmbientPictureTuning()..addListener(_tuningChanged);
+    return _tuning = created;
+  }
 
   @override
   void initState() {
     super.initState();
-    _tuning.addListener(_tuningChanged);
     ref.listenManual<int?>(
       shellControllerProvider.select(
         (state) => state.ambientSurface?.ambientFrame,
@@ -401,8 +411,8 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
 
   @override
   void dispose() {
-    _tuning.removeListener(_tuningChanged);
-    _tuning.dispose();
+    _tuning?.removeListener(_tuningChanged);
+    _tuning?.dispose();
     _ambientChanges?.cancel();
     _ambient.dispose();
     _reveal.dispose();
@@ -478,30 +488,33 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                     offstage: !_ambientShown || _look != _AmbientLook.clock,
                     child: FadeTransition(
                       opacity: _ambient,
-                      child: _AmbientPicture(
-                        size: Size(
-                          ambientSurface.width.toDouble(),
-                          ambientSurface.height.toDouble(),
-                        ),
-                        picture: WindowSurfaceTree(window: ambientSurface),
-                        fade: _tuning.fade,
-                        corner: _tuning.corner,
-                        widthShare: _tuning.width,
-                        brightness: _tuning.brightness,
+                      child: Builder(
+                        builder: (_) {
+                          final tuning = _ensureTuning();
+                          return _AmbientPicture(
+                            size: Size(
+                              ambientSurface.width.toDouble(),
+                              ambientSurface.height.toDouble(),
+                            ),
+                            picture: WindowSurfaceTree(window: ambientSurface),
+                            fade: tuning.fade,
+                            corner: tuning.corner,
+                            widthShare: tuning.width,
+                            brightness: tuning.brightness,
+                          );
+                        },
                       ),
                     ),
                   ),
                 // The scene comes back through the veil near the subject's
-                // outline, so the cut meets light rather than black. It is
-                // laid out while hidden, so its mask is ready when the veil
-                // falls.
-                if (!desktop)
-                  Offstage(
-                    offstage: !_ambientShown || _look != _AmbientLook.picture,
-                    child: _LockDepthForeground(
-                      spread: _ambientHaloSpread,
-                      ambient: _ambient,
-                    ),
+                // outline, so the cut meets light rather than black. Its mask
+                // is already warmed in _LockDepthMaskCache by
+                // UnlockedAmbientDisplay, so only mount the live halo layer
+                // while ambient is actually active.
+                if (!desktop && _ambientShown && _look == _AmbientLook.picture)
+                  _LockDepthForeground(
+                    spread: _ambientHaloSpread,
+                    ambient: _ambient,
                   ),
                 _LockWallpaperBackdropScope(
                   frame: _lockFrameKey,

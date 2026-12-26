@@ -11588,3 +11588,192 @@ fn zoomed_opaque_tex_quad_and_fullscreen_glass_cull_match_reference() {
         "culled full-screen square MODE_GLASS + DONT_CARE diverged from reference (max_diff={max_diff})"
     );
 }
+
+/// TBDR disjoint-band `LOAD` resume (e.g. a top sliding shade plus a distant
+/// bottom gesture pill) must match an unsplit `LOAD` pass bit-for-bit, and
+/// `first_overwrites` on an underlay overlay pass (`from_step > 0`) with a
+/// full-screen opaque frozen glass must produce exact pixels with `DONT_CARE`.
+#[test]
+#[ignore = "needs a GPU"]
+fn disjoint_resume_bands_and_underlay_overlay_dont_care_match_reference() {
+    let mut rig = rig(2, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 3 + 25) % 256) as u8,
+            ((y * 5 + 45) % 256) as u8,
+            (((x + y) * 2 + 15) % 256) as u8,
+            255,
+        ]
+    });
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        [
+            ((x * 7 + 80) % 256) as u8,
+            ((y * 3 + 120) % 256) as u8,
+            ((x + y * 4) % 256) as u8,
+            255,
+        ]
+    });
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    // Part A: fresh glass in top 24 rows (scene y in [0, 24]) + shape in same
+    // batch at bottom 12 rows (scene y in [H-16, H-4]), leaving >70% empty gap.
+    let mut top_mat = record::tests::glass_material([0.0, 0.0, W as f32, 24.0], [[0.0; 2]; 4]);
+    top_mat.sigma = [8.0, 8.0];
+    let top_glass = record::material(
+        &top_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &output_from_scene,
+        (W, H),
+    )
+    .expect("top glass")
+    .expect("visible");
+    let frost = Arc::new(Frost::new(&rig.gpu, top_glass.plan).expect("frost"));
+    let (draws, mut steps) = scene(&rig, 1, false);
+    steps.push(material_step(0, top_glass.plan, Some(Arc::clone(&frost)), true, None));
+    let shapes = [
+        record::Shape::rrect([16.0, 4.0, 80.0, 18.0], [[4.0; 2]; 4], [0.9, 0.9, 0.9, 0.85], 0.0, true),
+        record::Shape::rrect(
+            [88.0, H as f32 - 14.0, 168.0, H as f32 - 6.0],
+            [[4.0; 2]; 4],
+            [1.0, 1.0, 1.0, 0.9],
+            0.0,
+            true,
+        ),
+    ];
+    steps.push(Step::Shapes { first: 0, count: 2 });
+
+    let mut run_part_a = |serial: u64, tbdr: bool| {
+        rig.gpu.set_tbdr_for_test(tbdr);
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &rig.target,
+                &draws,
+                &[top_glass.glass],
+                &[],
+                None,
+                &[],
+                &[],
+                &shapes,
+                &[],
+                &[],
+                &[],
+                direct_ndc,
+                &[],
+                &steps,
+                &[],
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000), "fence timeout");
+        }
+        let _ = frame.wait_and_take_gpu_us();
+        read_target(&rig)
+    };
+    let ref_a = run_part_a(1, false);
+    let split_a = run_part_a(2, true);
+    assert_eq!(
+        split_a, ref_a,
+        "TBDR disjoint-band LOAD resume must match unsplit LOAD bit-for-bit"
+    );
+
+    // Part B: underlay overlay pass (`from_step = 1`) starting with a
+    // full-screen opaque frozen glass (`DONT_CARE`) matches `from_step = 0`
+    // bit-for-bit with zero bleed from a pre-filled target.
+    let mut full_mat =
+        record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    full_mat.sigma = [8.0, 8.0];
+    let full_glass = record::material(
+        &full_mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &output_from_scene,
+        (W, H),
+    )
+    .expect("full glass")
+    .expect("visible");
+    let make_frozen = || {
+        Step::Material(MaterialStep {
+            record: 0,
+            plan: full_glass.plan,
+            frost: None,
+            fresh: false,
+            frozen: Some((Arc::clone(&rig.slices[1].1), 77)),
+            below: 0,
+            made: 0,
+            window: None,
+            visible: Vec::new(),
+            shared_with_leader: None,
+            direct_source: None,
+            chain_from: None,
+        })
+    };
+    let dummy_underlay = Step::Shapes { first: 0, count: 1 };
+    let overlay_steps = [dummy_underlay, make_frozen()];
+    let mut run_part_b = |serial: u64, steps_b: &[Step], split_step: usize| {
+        let underlay = (split_step > 0).then(|| device::UnderlayPass {
+            image: &rig.slices[0].1,
+            split_step,
+            bake: false,
+        });
+        let done = frame
+            .submit_with_shapes_and_bands(
+                serial,
+                &rig.target,
+                &[],
+                &[full_glass.glass],
+                &[],
+                None,
+                &[],
+                &[],
+                &[record::Shape::rect(
+                    [0.0, 0.0, W as f32, H as f32],
+                    [1.0, 0.0, 1.0, 1.0],
+                    false,
+                )],
+                &[],
+                &[],
+                &[],
+                direct_ndc,
+                &[],
+                steps_b,
+                &[],
+                &[],
+                WHOLE,
+                None,
+                0,
+                None,
+                underlay,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000), "fence timeout");
+        }
+        let _ = frame.wait_and_take_gpu_us();
+        read_target(&rig)
+    };
+    let ref_b = run_part_b(3, &[make_frozen()], 0);
+    let opt_b = run_part_b(4, &overlay_steps, 1);
+    assert_eq!(
+        opt_b, ref_b,
+        "underlay overlay pass (from_step > 0) with opaque frozen glass DONT_CARE must match reference bit-for-bit"
+    );
+}

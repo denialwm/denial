@@ -1439,8 +1439,57 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         final sigma = (settings.blurRadius + widget.spread) / cover;
         final mask = _LockDepthMaskCache.maskFor(source, sigma);
         if (widget.warmOnly) {
-          if (settings.blurRadius > 0.0) {
-            _LockDepthMaskCache.maskFor(source, settings.blurRadius / cover);
+          final normalSigma = settings.blurRadius / cover;
+          final normalMask = _LockDepthMaskCache.maskFor(source, normalSigma);
+          final displayLayout = ref.read(displayLayoutProvider);
+          final singleDisplay = (displayLayout?.outputs.length ?? 1) <= 1;
+          if (normalMask != null &&
+              wallpaperState.outgoing == null &&
+              singleDisplay &&
+              !client) {
+            final dpr = MediaQuery.devicePixelRatioOf(context);
+            final bgColor = context.shellColors.background;
+            final darkness = picture.own
+                ? 0.0
+                : (outputName == null
+                      ? assignment.allDarkness
+                      : assignment.darknessForOutput(outputName));
+            final cacheKey = (
+              wallpaper,
+              picture.own,
+              picture.resource,
+              picture.alignment,
+              picture.zoom,
+              assignment,
+              settings.blurRadius,
+              settings.dimAmount,
+              0.0,
+              _LockDepthMaskCache.generation,
+              _LockDepthMaskCache.sigmaKey(normalSigma),
+              bgColor,
+            );
+            final fullKey = (
+              cacheKey,
+              size.width.round(),
+              size.height.round(),
+              (dpr * 100).round(),
+            );
+            _CachedDepthCutoutState.prebakeOffFrame(
+              fullKey: fullKey,
+              size: size,
+              dpr: dpr,
+              resource: picture.resource,
+              alignment: picture.alignment,
+              zoom: picture.zoom,
+              backgroundColor: bgColor,
+              wallpaperDarkness: darkness,
+              blurRadius: settings.blurRadius,
+              dimAmount: settings.dimAmount,
+              mask: normalMask,
+              cover: cover,
+              maskTx: -shown.left * cover,
+              maskTy: -shown.top * cover,
+            );
           }
           return const SizedBox.shrink();
         }
@@ -1539,6 +1588,143 @@ class _CachedDepthCutoutState extends State<_CachedDepthCutout> {
 
   static void _disposeLater(ui.Image image) {
     SchedulerBinding.instance.addPostFrameCallback((_) => image.dispose());
+  }
+
+  /// Pre-bakes the lock-screen depth cutout off-frame during idle unlocked
+  /// startup so the very first lock draws a cached direct-draw [RawImage]
+  /// instead of hitting Impeller's [BlendMode.dstIn] slice fallback.
+  static void prebakeOffFrame({
+    required Object fullKey,
+    required Size size,
+    required double dpr,
+    required WallpaperResource resource,
+    required Alignment alignment,
+    required double zoom,
+    required Color backgroundColor,
+    required double wallpaperDarkness,
+    required double blurRadius,
+    required double dimAmount,
+    required ui.Image mask,
+    required double cover,
+    required double maskTx,
+    required double maskTy,
+  }) {
+    if (_cache.containsKey(fullKey) || _baking.contains(fullKey)) return;
+    final pw = (size.width * dpr).round();
+    final ph = (size.height * dpr).round();
+    if (pw <= 0 || ph <= 0) return;
+    final epoch = _epoch;
+    _baking.add(fullKey);
+    final provider = wallpaperImageProvider(
+      resource,
+      targetPixelSize: Size(pw.toDouble(), ph.toDouble()),
+    );
+    final stream = provider.resolve(ImageConfiguration.empty);
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (ImageInfo info, bool _) {
+        stream.removeListener(listener);
+        unawaited(() async {
+          try {
+            if (epoch != _epoch || _cache.containsKey(fullKey)) return;
+            final wp = info.image;
+            final bounds = Offset.zero & size;
+            final recorder = ui.PictureRecorder();
+            final canvas = Canvas(recorder);
+            canvas.scale(pw / size.width, ph / size.height);
+            canvas.saveLayer(bounds, Paint());
+            canvas.drawRect(bounds, Paint()..color = backgroundColor);
+            if (blurRadius > 0.0) {
+              canvas.saveLayer(
+                bounds,
+                Paint()
+                  ..imageFilter = ImageFilter.blur(
+                    sigmaX: blurRadius,
+                    sigmaY: blurRadius,
+                    tileMode: TileMode.clamp,
+                  ),
+              );
+            }
+            final src = wallpaperSourceRect(
+              imageSize: Size(wp.width.toDouble(), wp.height.toDouble()),
+              screenSize: size,
+              alignment: alignment,
+              zoom: zoom,
+            );
+            canvas.drawImageRect(
+              wp,
+              src,
+              bounds,
+              Paint()..filterQuality = FilterQuality.low,
+            );
+            if (wallpaperDarkness > 0.0) {
+              canvas.drawRect(
+                bounds,
+                Paint()
+                  ..color = ShellMediaColors.darkness.withValues(
+                    alpha: wallpaperDarkness,
+                  ),
+              );
+            }
+            if (blurRadius > 0.0) {
+              canvas.restore();
+            }
+            if (dimAmount > 0.0) {
+              canvas.drawRect(
+                bounds,
+                Paint()
+                  ..color = ShellMediaColors.darkness.withValues(
+                    alpha: dimAmount,
+                  ),
+              );
+            }
+            final matrix = Matrix4.diagonal3Values(cover, cover, 1.0)
+              ..setTranslationRaw(maskTx, maskTy, 0.0);
+            canvas.drawRect(
+              bounds,
+              Paint()
+                ..blendMode = BlendMode.dstIn
+                ..shader = ImageShader(
+                  mask,
+                  TileMode.clamp,
+                  TileMode.clamp,
+                  matrix.storage,
+                  filterQuality: FilterQuality.medium,
+                ),
+            );
+            canvas.restore();
+            final picture = recorder.endRecording();
+            final ui.Image baked;
+            try {
+              baked = await picture.toImage(pw, ph);
+            } finally {
+              picture.dispose();
+            }
+            if (epoch != _epoch || _cache.containsKey(fullKey)) {
+              baked.dispose();
+              return;
+            }
+            if (_cache.length >= _maxCached) {
+              final oldestKey = _cache.keys.first;
+              final oldest = _cache.remove(oldestKey);
+              if (oldest != null) _disposeLater(oldest);
+            }
+            _cache[fullKey] = baked;
+            _notify();
+          } on Object {
+            // Fall back to live ShaderMask if off-frame bake fails.
+          } finally {
+            info.dispose();
+            _baking.remove(fullKey);
+          }
+        }());
+      },
+      onError: (_, _) {
+        stream.removeListener(listener);
+        _baking.remove(fullKey);
+      },
+    );
+    stream.addListener(listener);
   }
 
   void _onCacheChanged() {
