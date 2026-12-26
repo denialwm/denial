@@ -155,6 +155,10 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
   /// face. Null until this pane has said it, and again after a new lock.
   bool? _fingerprintOffered;
 
+  /// Shared across lock notification cards and corner shortcuts so all mobile
+  /// lock glass reuses one frost capture instead of splitting the pass twice.
+  final BackdropKey _lockBackdropKey = BackdropKey();
+
   /// The opacity of everything the always-on picture leaves out.
   late Animation<double> _ambientHidden = _resolveAmbientHidden(widget.ambient);
 
@@ -507,21 +511,6 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   opacity: _ambientHidden,
                   child: _LiveLockStatusIcons(desktop: widget.desktop),
                 ),
-              // The swipe pill stays put and fades as the face moves away.
-              // The shell draws the fingerprint mark (FingerprintMark).
-              if (!widget.desktop &&
-                  widget.authenticationEnabled &&
-                  !docked &&
-                  !swipePillHidden) ...[
-                _AmbientHidden(
-                  opacity: _ambientHidden,
-                  child: _LockSwipePill(
-                    face: _face,
-                    fadeDistance: _dragDistance(size.height) * _unlockThreshold,
-                    area: face.area,
-                  ),
-                ),
-              ],
               CompositedTranslation(
                 translation: _face,
                 devicePixelRatio: devicePixelRatio,
@@ -561,20 +550,29 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       ),
                     ],
                     if (!widget.desktop && widget.authenticationEnabled) ...[
-                      // The cards fade their glass and content apart: in a
-                      // snapshot their blur would have nothing behind it.
-                      _LockNotifications(
-                        face: face,
-                        scroll: _cards,
-                        fade: _ambientHidden,
-                        onOpen: _openAfterUnlock,
-                      ),
-                      // Their glass fades by itself, as the cards' does.
-                      _LockShortcuts(
-                        area: face.area,
-                        fade: _ambientHidden,
-                        onOpenApp: (entry) =>
-                            _openAfterUnlock(lockOpenAppKey(entry)),
+                      BackdropGroup(
+                        backdropKey: _lockBackdropKey,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            // The cards fade their glass and content apart: in
+                            // a snapshot their blur would have nothing behind
+                            // it.
+                            _LockNotifications(
+                              face: face,
+                              scroll: _cards,
+                              fade: _ambientHidden,
+                              onOpen: _openAfterUnlock,
+                            ),
+                            // Their glass fades by itself, as the cards' does.
+                            _LockShortcuts(
+                              area: face.area,
+                              fade: _ambientHidden,
+                              onOpenApp: (entry) =>
+                                  _openAfterUnlock(lockOpenAppKey(entry)),
+                            ),
+                          ],
+                        ),
                       ),
                       // The docked pad shows its own lock.
                       if (!docked)
@@ -598,6 +596,21 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   ],
                 ),
               ),
+              // The swipe pill stays put and fades as the face moves away.
+              // The shell draws the fingerprint mark (FingerprintMark).
+              if (!widget.desktop &&
+                  widget.authenticationEnabled &&
+                  !docked &&
+                  !swipePillHidden) ...[
+                _AmbientHidden(
+                  opacity: _ambientHidden,
+                  child: _LockSwipePill(
+                    face: _face,
+                    fadeDistance: _dragDistance(size.height) * _unlockThreshold,
+                    area: face.area,
+                  ),
+                ),
+              ],
               if (widget.authenticationEnabled &&
                   !simPending &&
                   (widget.desktop

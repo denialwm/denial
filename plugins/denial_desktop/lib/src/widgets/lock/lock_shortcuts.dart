@@ -352,6 +352,7 @@ class _LockShortcutButtonState extends ConsumerState<_LockShortcutButton>
         child: ScaleTransition(
           scale: _scale,
           child: ShellBackdropBlur(
+            grouped: true,
             separateChild: true,
             blur: theme.effectivePanelOpacity < 1.0,
             opacity: widget.fade,

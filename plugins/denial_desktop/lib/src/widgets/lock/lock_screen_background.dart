@@ -83,14 +83,8 @@ class _LockBackdrop extends ConsumerWidget {
       ),
     );
     final backdrop = RepaintBoundary(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          CustomPaint(
-            painter: _LockFillPainter(color: context.shellColors.background),
-          ),
-          if (settings.blurRadius > 0 && wallpaperState.outgoing == null)
-            _CachedBlurredBackdrop(
+      child: settings.blurRadius > 0 && wallpaperState.outgoing == null
+          ? _CachedBlurredBackdrop(
               cacheKey: (
                 output?.monitorId,
                 picture.own,
@@ -99,6 +93,7 @@ class _LockBackdrop extends ConsumerWidget {
                 picture.zoom,
                 wallpaperState.assignment,
                 settings.blurRadius,
+                settings.dimAmount,
                 context.shellColors.background,
                 layoutSignature == null
                     ? null
@@ -107,6 +102,8 @@ class _LockBackdrop extends ConsumerWidget {
                           : layoutSignature),
               ),
               expectedImages: expectedImages,
+              backgroundColor: context.shellColors.background,
+              dimAmount: settings.dimAmount,
               liveBuilder: (onPainted) => ClipRect(
                 child: ImageFiltered(
                   key: ValueKey<String>(
@@ -125,17 +122,24 @@ class _LockBackdrop extends ConsumerWidget {
                 ),
               ),
             )
-          else
-            blurredWallpaper,
-          CustomPaint(
-            painter: _LockFillPainter(
-              color: ShellMediaColors.darkness.withValues(
-                alpha: settings.dimAmount,
-              ),
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                CustomPaint(
+                  painter: _LockFillPainter(
+                    color: context.shellColors.background,
+                  ),
+                ),
+                blurredWallpaper,
+                CustomPaint(
+                  painter: _LockFillPainter(
+                    color: ShellMediaColors.darkness.withValues(
+                      alpha: settings.dimAmount,
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ),
-        ],
-      ),
     );
     if (!client) {
       return backdrop;
@@ -162,19 +166,24 @@ class _LockBackdrop extends ConsumerWidget {
   }
 }
 
-/// Caches the blurred static lock wallpaper as a single [ui.Image] so sliding
-/// the lock screen during unlock draws one direct-draw texture quad instead of
-/// re-running a full-screen [ImageFiltered] blur into a new Vulkan slice on
-/// every frame.
+/// Caches the blurred and dimmed static lock wallpaper as a single opaque
+/// [ui.Image] so sliding the lock screen during unlock draws one opaque
+/// direct-draw texture quad (occlusion-culling the hidden desktop and acting as
+/// a zero-split direct frost source for lock glass) instead of re-running a
+/// full-screen [ImageFiltered] blur into a new Vulkan slice on every frame.
 class _CachedBlurredBackdrop extends StatefulWidget {
   const _CachedBlurredBackdrop({
     required this.cacheKey,
     required this.expectedImages,
+    required this.backgroundColor,
+    required this.dimAmount,
     required this.liveBuilder,
   });
 
   final Object cacheKey;
   final int expectedImages;
+  final Color backgroundColor;
+  final double dimAmount;
   final Widget Function(VoidCallback onSourcePainted) liveBuilder;
 
   @override
@@ -302,7 +311,31 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop> {
     }
     _baking.add(fullKey);
     try {
-      final image = await renderObject.toImage(pixelRatio: dpr);
+      final rawBlurred = await renderObject.toImage(pixelRatio: dpr);
+      final ui.Image image;
+      try {
+        final recorder = ui.PictureRecorder();
+        final canvas = Canvas(recorder);
+        canvas.drawColor(
+          widget.backgroundColor.withValues(alpha: 1.0),
+          BlendMode.src,
+        );
+        canvas.drawImage(rawBlurred, Offset.zero, Paint());
+        if (widget.dimAmount > 0.0) {
+          canvas.drawColor(
+            ShellMediaColors.darkness.withValues(alpha: widget.dimAmount),
+            BlendMode.srcOver,
+          );
+        }
+        final picture = recorder.endRecording();
+        try {
+          image = await picture.toImage(rawBlurred.width, rawBlurred.height);
+        } finally {
+          picture.dispose();
+        }
+      } finally {
+        rawBlurred.dispose();
+      }
       if (_cache.containsKey(fullKey)) {
         image.dispose();
         return;
@@ -351,9 +384,24 @@ class _CachedBlurredBackdropState extends State<_CachedBlurredBackdrop> {
             (_timer == null && !_postFrameScheduled && _retries == 0)) {
           _scheduleBake(fullKey, dpr, immediate: isFirstKey);
         }
-        return RepaintBoundary(
-          key: _boundaryKey,
-          child: widget.liveBuilder(_onSourcePainted),
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            CustomPaint(
+              painter: _LockFillPainter(color: widget.backgroundColor),
+            ),
+            RepaintBoundary(
+              key: _boundaryKey,
+              child: widget.liveBuilder(_onSourcePainted),
+            ),
+            CustomPaint(
+              painter: _LockFillPainter(
+                color: ShellMediaColors.darkness.withValues(
+                  alpha: widget.dimAmount,
+                ),
+              ),
+            ),
+          ],
         );
       },
     );
@@ -1433,8 +1481,6 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
     with TickerProviderStateMixin {
   static const double _clockGap = 24;
 
-  final BackdropKey _backdropKey = BackdropKey();
-
   late final _gaps = NotificationGaps(
     vsync: this,
     onChanged: () => setState(() {}),
@@ -1501,88 +1547,85 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
         // A scrollbar's thumb would take the swipe to the PIN.
         child: ScrollConfiguration(
           behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-          child: BackdropGroup(
-            backdropKey: _backdropKey,
-            child: LockCardList(
-              controller: scroll,
-              room: room,
-              // The recognizer drives it.
-              physics: const NeverScrollableScrollPhysics(
-                parent: ClampingScrollPhysics(),
-              ),
-              // Above the clock, the first card sits next to it too.
-              reverse: above,
-              delegate: SliverChildBuilderDelegate(
-                addAutomaticKeepAlives: false,
-                addRepaintBoundaries: false,
-                addSemanticIndexes: false,
-                childCount: first + items.length,
-                findChildIndexCallback: (key) =>
-                    key is ValueKey ? indices[key.value] : null,
-                (context, index) {
-                  if (index < first) {
-                    return LockCard(
-                      key: const ValueKey<Object>(mediaPlayerOpenKey),
-                      builder: (context, shown) => _LockMediaCard(
-                        showDetails: !hidden,
-                        fade: AnimationMin(fade, shown),
-                        onOpen: () => onOpen(mediaPlayerOpenKey),
-                      ),
-                    );
-                  }
-                  final item = items[index - first];
-                  if (item is NotificationGap) {
-                    return NotificationGapSpace(item);
-                  }
-                  final group = item as DesktopNotificationGroup;
+          child: LockCardList(
+            controller: scroll,
+            room: room,
+            // The recognizer drives it.
+            physics: const NeverScrollableScrollPhysics(
+              parent: ClampingScrollPhysics(),
+            ),
+            // Above the clock, the first card sits next to it too.
+            reverse: above,
+            delegate: SliverChildBuilderDelegate(
+              addAutomaticKeepAlives: false,
+              addRepaintBoundaries: false,
+              addSemanticIndexes: false,
+              childCount: first + items.length,
+              findChildIndexCallback: (key) =>
+                  key is ValueKey ? indices[key.value] : null,
+              (context, index) {
+                if (index < first) {
                   return LockCard(
-                    key: ValueKey<Object>(group.key),
-                    builder: (context, shown) => Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        margin,
-                        0,
-                        margin,
-                        metrics.visual(MobileNotificationMetrics.rowSpacing),
-                      ),
-                      // Swiped aside, it leaves the history; a swipe up still
-                      // opens the phone.
-                      child: Dismissible(
-                        key: ValueKey(group.key),
-                        direction: group.clearable
-                            ? MobileUiMetrics.notificationDismissDirection(
-                                context,
-                              )
-                            : DismissDirection.none,
-                        confirmDismiss: (_) async {
-                          // The controller drops the rows when it can.
-                          final height = context.size!.height;
-                          notifications.dismissGroupFromHistory(group.key);
-                          if (!ref
-                              .read(desktopNotificationsProvider)
-                              .hasGroup(group.key)) {
-                            _gaps.open(groups.indexOf(group), height);
-                          }
-                          return false;
+                    key: const ValueKey<Object>(mediaPlayerOpenKey),
+                    builder: (context, shown) => _LockMediaCard(
+                      showDetails: !hidden,
+                      fade: AnimationMin(fade, shown),
+                      onOpen: () => onOpen(mediaPlayerOpenKey),
+                    ),
+                  );
+                }
+                final item = items[index - first];
+                if (item is NotificationGap) {
+                  return NotificationGapSpace(item);
+                }
+                final group = item as DesktopNotificationGroup;
+                return LockCard(
+                  key: ValueKey<Object>(group.key),
+                  builder: (context, shown) => Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      margin,
+                      0,
+                      margin,
+                      metrics.visual(MobileNotificationMetrics.rowSpacing),
+                    ),
+                    // Swiped aside, it leaves the history; a swipe up still
+                    // opens the phone.
+                    child: Dismissible(
+                      key: ValueKey(group.key),
+                      direction: group.clearable
+                          ? MobileUiMetrics.notificationDismissDirection(
+                              context,
+                            )
+                          : DismissDirection.none,
+                      confirmDismiss: (_) async {
+                        // The controller drops the rows when it can.
+                        final height = context.size!.height;
+                        notifications.dismissGroupFromHistory(group.key);
+                        if (!ref
+                            .read(desktopNotificationsProvider)
+                            .hasGroup(group.key)) {
+                          _gaps.open(groups.indexOf(group), height);
+                        }
+                        return false;
+                      },
+                      child: _LockNotificationPress(
+                        onTap: () {
+                          ref.read(hapticsServiceProvider).pulse();
+                          onOpen(group.key);
                         },
-                        child: _LockNotificationPress(
-                          onTap: () {
-                            ref.read(hapticsServiceProvider).pulse();
-                            onOpen(group.key);
-                          },
-                          child: MobileNotificationCard(
-                            notification: group.newest.notification,
-                            group: group,
-                            interactive: false,
-                            previewMode: state.lockPreview,
-                            groupedBackdrop: true,
-                            fade: AnimationMin(fade, shown),
-                          ),
+                        child: MobileNotificationCard(
+                          notification: group.newest.notification,
+                          group: group,
+                          interactive: false,
+                          previewMode: state.lockPreview,
+                          groupedBackdrop: true,
+                          fade: AnimationMin(fade, shown),
                         ),
                       ),
                     ),
-                  );
-                },
-              ),
+                  ),
+                );
+              },
             ),
           ),
         ),
