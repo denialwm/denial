@@ -115,6 +115,8 @@ class QuickSettingsShade extends ConsumerStatefulWidget {
 }
 
 class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
+  final BackdropKey _shadeBackdropKey = BackdropKey();
+  final BackdropKey _chromeBackdropKey = BackdropKey();
   Widget? _frozen;
   bool _notificationsScrolled = false;
 
@@ -162,6 +164,7 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
         dimProgress: progress,
         cached: sheet == null && _frostedShadeBackdrop(context) != null,
         child: BackdropGroup(
+          backdropKey: _shadeBackdropKey,
           // A drag on the contents continues from where the shade is.
           child: ShadeDragProgress(
             progress: progress,
@@ -221,6 +224,7 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
                             // glass and backing tint without overlapping each
                             // other, so they share one frosted backdrop here.
                             child: BackdropGroup(
+                              backdropKey: _chromeBackdropKey,
                               child: _ShadeChrome(
                                 progress: contents,
                                 closed: closed,

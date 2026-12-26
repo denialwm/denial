@@ -162,28 +162,31 @@ class _LockStatusIcons extends StatelessWidget {
       );
     }
     // The operator sits opposite the icons, as far in from the left edge as
-    // the battery is from the right.
+    // the battery is from the right. Apply the 0.92 alpha directly to the
+    // foreground color instead of wrapping the row in an Opacity layer so
+    // direct-draw never hits a saveLayer-overlap fallback on the lock screen.
+    final baseColor = context.shellColors.textPrimary;
+    final foreground = baseColor.withValues(alpha: baseColor.a * 0.92);
     return Positioned(
       top: math.max(22.0, topPadding + 18.0),
       left: 28,
       right: 28,
-      child: Opacity(
-        opacity: 0.92,
-        child: Row(
-          children: [
-            const Expanded(child: _LockOperatorName()),
-            const SizedBox(width: 16),
-            const PluginStatusMarks(lockScreen: true),
-            StatusIconCluster(battery: power.batteryStatus),
-          ],
-        ),
+      child: Row(
+        children: [
+          Expanded(child: _LockOperatorName(color: foreground)),
+          const SizedBox(width: 16),
+          PluginStatusMarks(lockScreen: true, color: foreground),
+          StatusIconCluster(battery: power.batteryStatus, color: foreground),
+        ],
       ),
     );
   }
 }
 
 class _LockOperatorName extends ConsumerWidget {
-  const _LockOperatorName();
+  const _LockOperatorName({this.color});
+
+  final Color? color;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -200,7 +203,7 @@ class _LockOperatorName extends ConsumerWidget {
       overflow: TextOverflow.ellipsis,
       softWrap: false,
       style: ShellText.base.copyWith(
-        color: context.shellColors.textPrimary,
+        color: color ?? context.shellColors.textPrimary,
         fontSize: 15,
         height: 1,
         fontWeight: FontWeight.w600,
@@ -1179,6 +1182,8 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
     with TickerProviderStateMixin {
   static const double _clockGap = 24;
 
+  final BackdropKey _backdropKey = BackdropKey();
+
   late final _gaps = NotificationGaps(
     vsync: this,
     onChanged: () => setState(() {}),
@@ -1246,6 +1251,7 @@ class _LockNotificationsState extends ConsumerState<_LockNotifications>
         child: ScrollConfiguration(
           behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
           child: BackdropGroup(
+            backdropKey: _backdropKey,
             child: LockCardList(
               controller: scroll,
               room: room,
