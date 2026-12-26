@@ -3741,6 +3741,26 @@ impl Glass {
         }
     }
 
+    /// Decomposes an axis-aligned upright or quarter-turn `to_material` affine
+    /// transform (`mx = a*tx + b*ty + bx`, `my = c*tx + d*ty + by`).
+    /// Returns `(swapped, x_coeff, y_coeff)` where:
+    /// - `!swapped`: `mx = x_coeff * tx + bx`, `my = y_coeff * ty + by`
+    /// - `swapped`:  `mx = y_coeff * ty + bx`, `my = x_coeff * tx + by`
+    /// In both cases `x_coeff` maps target X and `y_coeff` maps target Y.
+    fn to_material_ortho(&self) -> Option<(bool, f32, f32)> {
+        let m00 = self.to_material0[0];
+        let m01 = self.to_material0[1];
+        let m10 = self.to_material1[0];
+        let m11 = self.to_material1[1];
+        if m01.abs() <= 1e-6 && m10.abs() <= 1e-6 && m00.abs() > 1e-6 && m11.abs() > 1e-6 {
+            Some((false, m00, m11))
+        } else if m00.abs() <= 1e-6 && m11.abs() <= 1e-6 && m01.abs() > 1e-6 && m10.abs() > 1e-6 {
+            Some((true, m10, m01))
+        } else {
+            None
+        }
+    }
+
     /// Target-pixel outer rectangle of this axis-aligned `MODE_GLASS` shape
     /// (before clamping to `self.quad` or clips), together with its circular
     /// corner radii `[ul, ur, lr, ll]` mapped into target pixels.
@@ -3748,14 +3768,10 @@ impl Glass {
         if self.mode != MODE_GLASS || self.shaped_blur != 0 {
             return None;
         }
-        let ax = self.to_material0[0].abs();
-        let ay = self.to_material1[1].abs();
-        if self.to_material0[1].abs() > 1e-6
-            || self.to_material1[0].abs() > 1e-6
-            || ax <= 1e-6
-            || ay <= 1e-6
-            || (ax - ay).abs() > 1e-4 * ax.max(ay)
-        {
+        let (swapped, cx_coeff, cy_coeff) = self.to_material_ortho()?;
+        let ax = cx_coeff.abs();
+        let ay = cy_coeff.abs();
+        if (ax - ay).abs() > 1e-4 * ax.max(ay) {
             return None;
         }
         let cx = self.half_size_light[0];
@@ -3764,16 +3780,33 @@ impl Glass {
         let limit = cx.min(cy);
         let inv = 1.0 / ax;
         // Permute radii from material corners [tl, tr, br, bl] into target-space
-        // corners [tl, tr, br, bl] when `to_material` flips an axis.
-        let mut r = self.radii.map(|v| v.clamp(0.0, limit) * inv);
-        if self.to_material0[0] < 0.0 {
-            r.swap(0, 1);
-            r.swap(3, 2);
-        }
-        if self.to_material1[1] < 0.0 {
-            r.swap(0, 3);
-            r.swap(1, 2);
-        }
+        // corners [tl, tr, br, bl] for flips and quarter-turn rotations.
+        let scaled = self.radii.map(|v| v.clamp(0.0, limit) * inv);
+        let mat_corner = |mr: bool, mb: bool| match (mr, mb) {
+            (false, false) => scaled[0],
+            (true, false) => scaled[1],
+            (true, true) => scaled[2],
+            (false, true) => scaled[3],
+        };
+        let flip_x = cx_coeff < 0.0;
+        let flip_y = cy_coeff < 0.0;
+        let r = if !swapped {
+            [
+                mat_corner(flip_x, flip_y),
+                mat_corner(!flip_x, flip_y),
+                mat_corner(!flip_x, !flip_y),
+                mat_corner(flip_x, !flip_y),
+            ]
+        } else {
+            // mx = cy_coeff * ty + bx (target Y -> material X),
+            // my = cx_coeff * tx + by (target X -> material Y).
+            [
+                mat_corner(flip_y, flip_x),
+                mat_corner(flip_y, !flip_x),
+                mat_corner(!flip_y, !flip_x),
+                mat_corner(!flip_y, flip_x),
+            ]
+        };
         Some((rect, r))
     }
 
@@ -3883,7 +3916,8 @@ impl Glass {
     }
 
     /// Maps a centered material-space rectangle `[x0, y0, x1, y1]` (relative
-    /// to `(cx, cy)`) into target pixels when `self.to_material` is axis-aligned.
+    /// to `(cx, cy)`) into target pixels when `self.to_material` is axis-aligned
+    /// (upright or quarter-turn).
     fn material_centered_rect_to_target(
         &self,
         [x0, y0, x1, y1]: [f32; 4],
@@ -3891,23 +3925,26 @@ impl Glass {
         if x1 <= x0 || y1 <= y0 {
             return None;
         }
-        let ax = self.to_material0[0];
-        let ay = self.to_material1[1];
-        if self.to_material0[1].abs() > 1e-6
-            || self.to_material1[0].abs() > 1e-6
-            || ax.abs() <= 1e-6
-            || ay.abs() <= 1e-6
-        {
-            return None;
-        }
+        let (swapped, cx_coeff, cy_coeff) = self.to_material_ortho()?;
         let cx = self.half_size_light[0];
         let cy = self.half_size_light[1];
         let bx = self.to_material0[2];
         let by = self.to_material1[2];
-        let tx0 = (cx + x0 - bx) / ax;
-        let tx1 = (cx + x1 - bx) / ax;
-        let ty0 = (cy + y0 - by) / ay;
-        let ty1 = (cy + y1 - by) / ay;
+        let (tx0, tx1, ty0, ty1) = if !swapped {
+            (
+                (cx + x0 - bx) / cx_coeff,
+                (cx + x1 - bx) / cx_coeff,
+                (cy + y0 - by) / cy_coeff,
+                (cy + y1 - by) / cy_coeff,
+            )
+        } else {
+            (
+                (cy + y0 - by) / cx_coeff,
+                (cy + y1 - by) / cx_coeff,
+                (cx + x0 - bx) / cy_coeff,
+                (cx + x1 - bx) / cy_coeff,
+            )
+        };
         Some([tx0.min(tx1), ty0.min(ty1), tx0.max(tx1), ty0.max(ty1)])
     }
 
@@ -3920,13 +3957,7 @@ impl Glass {
     /// beveled rim and corner arcs. Circles and narrow pills fall back to the
     /// largest corner-arc inscribed rectangle.
     fn glass_shape_flat_rects(&self) -> [Option<[f32; 4]>; 3] {
-        let ax = self.to_material0[0];
-        let ay = self.to_material1[1];
-        if self.to_material0[1].abs() > 1e-6
-            || self.to_material1[0].abs() > 1e-6
-            || ax.abs() <= 1e-6
-            || ay.abs() <= 1e-6
-        {
+        if self.to_material_ortho().is_none() {
             return [None, None, None];
         }
         let [ix, iy, rx, ry] = self.interior;
@@ -4030,15 +4061,7 @@ impl Glass {
     /// surface's own shape (without clamping to `self.quad`, which window
     /// materials leave empty).
     fn glass_shape_flat_interior(&self) -> Option<[f32; 4]> {
-        let ax = self.to_material0[0];
-        let ay = self.to_material1[1];
-        if self.to_material0[1].abs() > 1e-6
-            || self.to_material1[0].abs() > 1e-6
-            || ax.abs() <= 1e-6
-            || ay.abs() <= 1e-6
-        {
-            return None;
-        }
+        self.to_material_ortho()?;
         let [ix, iy, rx, ry] = self.interior;
         if ix <= 0.0 || iy <= 0.0 {
             return None;

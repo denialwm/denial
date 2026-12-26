@@ -2199,6 +2199,7 @@ impl Default for DimTransform {
 
 struct FrostMeta {
     below_snapshot: Arc<[DrawnSnap]>,
+    tracked_hash: u64,
     dim: DimTransform,
     glass_hash: u64,
     cache_key: FrostKey,
@@ -2211,6 +2212,7 @@ impl Default for FrostMeta {
     fn default() -> Self {
         Self {
             below_snapshot: Arc::default(),
+            tracked_hash: 0,
             dim: DimTransform::IDENTITY,
             glass_hash: 0,
             cache_key: FrostKey::Record(0),
@@ -2225,6 +2227,13 @@ struct DrawnSnap {
     fingerprint: u64,
     interior: Option<([i32; 4], u64, bool)>,
     dim: Option<([i32; 4], DimTransform)>,
+    /// Content hash of a `damage_tracked` client draw (buffer generation,
+    /// storage handle, color grade, and LUT), used to ignore unrelated frame
+    /// damage above a material when no tracked client below it actually
+    /// committed a new buffer.
+    tracked_content: u64,
+    /// True when this snapshot entry comes from a `damage_tracked` client draw.
+    tracked: bool,
     /// Non-zero (`1..=4` for `TL`/`TR`/`BL`/`BR`) when this entry is a small
     /// even-odd-path-clipped blurred rounded-rect shadow spandrel outside a
     /// rounded window corner.
@@ -2244,6 +2253,10 @@ struct CachedFrost {
     /// subregion superset reuse when unrelated entries animate outside the
     /// current material's read region.
     below_snapshot: Arc<[DrawnSnap]>,
+    /// Hash of `tracked_content` across `damage_tracked` clients below `frost`
+    /// when it was last built or validated. While unchanged, frame damage from
+    /// animations above the material cannot invalidate `frost`.
+    tracked_hash: u64,
     /// Uniform translucent scrim affine transform baked into `frost` when it
     /// was rendered (`scale` in `[0.5, 1.0]`, identity when no trailing scrim
     /// was peeled).
@@ -5143,6 +5156,7 @@ impl SceneComposer {
                     engine_token: staged.engine_tokens[material.record as usize],
                     below: material.below,
                     below_snapshot: meta.below_snapshot,
+                    tracked_hash: meta.tracked_hash,
                     dim: meta.dim,
                     glass_hash: meta.glass_hash,
                     chained_key: meta.chained_key,
@@ -5370,6 +5384,8 @@ impl SceneComposer {
                                 fingerprint: 0,
                                 interior: None,
                                 dim: None,
+                                tracked_content: 0,
+                                tracked: false,
                                 exterior_corner: 0,
                             },
                             tracked: false,
@@ -5387,6 +5403,8 @@ impl SceneComposer {
                             fingerprint: fingerprint.finish(),
                             interior: None,
                             dim: None,
+                            tracked_content: 0,
+                            tracked: false,
                             exterior_corner: 0,
                         },
                         tracked: false,
@@ -5431,9 +5449,10 @@ impl SceneComposer {
                     let below_changed = drawn
                         .iter()
                         .any(|entry| entry.remade && record::pixels_overlap(entry.snap.bounds, region));
-                    return (0u64, false, below_changed, DimTransform::IDENTITY);
+                    return (0u64, 0u64, false, below_changed, DimTransform::IDENTITY);
                 }
                 let (mut damaged, mut below_changed) = (false, false);
+                let mut tracked_h = record::FastHasher::new();
                 let (below, dim) = hash_below_region_for(
                     &drawn,
                     |e| &e.snap,
@@ -5442,27 +5461,34 @@ impl SceneComposer {
                     corner_boxes,
                     scratch,
                     |entry, used_interior| {
-                        if !damaged && !used_interior && entry.tracked {
-                            damaged = damage_reaches(damage, entry.snap.bounds, region);
+                        if !used_interior && entry.tracked {
+                            tracked_h.write_u64(entry.snap.tracked_content);
+                            if !damaged {
+                                damaged = damage_reaches(damage, entry.snap.bounds, region);
+                            }
                         }
                         below_changed |= entry.remade;
                     },
                 );
-                (below, damaged, below_changed, dim)
+                (below, tracked_h.finish(), damaged, below_changed, dim)
             };
             let cached = state.frosts.get(&(*view_id, cache_key)).or_else(|| {
                 matches!(cache_key, FrostKey::Group(_))
                     .then(|| state.frosts.get(&(*view_id, FrostKey::Record(material.record))))
                     .flatten()
             });
-            let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
+            let is_unchanged = |cached: &CachedFrost, below: u64, tracked_hash: u64, damaged: bool| {
                 !cached.stale
                     && if use_drawn && (token.is_none() || !cached.below_snapshot.is_empty()) {
-                        cached.below == below && !damaged
+                        let tracked_changed = cached.tracked_hash != tracked_hash;
+                        cached.below == below && (!tracked_changed || !damaged)
                     } else {
                         match token {
                             Some(_) => cached.backdrop_token == token,
-                            None => cached.below == below && !damaged,
+                            None => {
+                                let tracked_changed = cached.tracked_hash != tracked_hash;
+                                cached.below == below && (!tracked_changed || !damaged)
+                            }
                         }
                     }
             };
@@ -5475,31 +5501,32 @@ impl SceneComposer {
             // Invariant: whenever `saved_below` is `Some((r, ..))`, `below_scratch`
             // holds the exact `drawn` indices from `collect_below` for `r`.
             let superset_ok = material.window.is_none() || use_drawn;
-            let mut saved_below: Option<([i32; 4], u64, bool, bool, DimTransform)> = None;
+            let mut saved_below: Option<([i32; 4], u64, u64, bool, bool, DimTransform)> = None;
             let superset_hit = cached.and_then(|cached| {
                 let compatible = cached.plan == material.plan
                     || (superset_ok && covers_plan(&cached.plan, &material.plan));
                 if !compatible {
                     return None;
                 }
-                let (c_below, c_damaged, c_below_changed, c_dim) =
+                let (c_below, c_tracked, c_damaged, c_below_changed, c_dim) =
                     below_for(cached.plan.region, below_scratch);
                 saved_below = Some((
                     cached.plan.region,
                     c_below,
+                    c_tracked,
                     c_damaged,
                     c_below_changed,
                     c_dim,
                 ));
-                if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
+                if !c_below_changed && is_unchanged(cached, c_below, c_tracked, c_damaged) {
                     let (f_scale, f_bias) = c_dim.adjust_from(cached.dim);
-                    return Some((
-                        cached,
-                        cached.below,
-                        Arc::clone(&cached.below_snapshot),
-                        f_scale,
-                        f_bias,
-                    ));
+                    let stored_snap = if c_tracked != cached.tracked_hash && superset_ok && use_drawn
+                    {
+                        below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
+                    } else {
+                        Arc::clone(&cached.below_snapshot)
+                    };
+                    return Some((cached, cached.below, c_tracked, stored_snap, f_scale, f_bias));
                 }
                 // Subregion-exact superset reuse: if unrelated animations or
                 // damage occurred strictly outside `material.plan.region`
@@ -5511,15 +5538,22 @@ impl SceneComposer {
                     && !cached.stale
                     && !cached.below_snapshot.is_empty()
                 {
-                    let (sub_below, sub_damaged, sub_changed, sub_dim) =
+                    let (sub_below, sub_tracked, sub_damaged, sub_changed, sub_dim) =
                         if material.plan.region == cached.plan.region {
-                            (c_below, c_damaged, c_below_changed, c_dim)
+                            (c_below, c_tracked, c_damaged, c_below_changed, c_dim)
                         } else {
                             let res = below_for(material.plan.region, below_scratch);
-                            saved_below =
-                                Some((material.plan.region, res.0, res.1, res.2, res.3));
+                            saved_below = Some((
+                                material.plan.region,
+                                res.0,
+                                res.1,
+                                res.2,
+                                res.3,
+                                res.4,
+                            ));
                             res
                         };
+                    let mut snap_tracked_h = record::FastHasher::new();
                     let (snap_hash, snap_dim) = hash_below_region_for(
                         &cached.below_snapshot,
                         |s| s,
@@ -5527,14 +5561,27 @@ impl SceneComposer {
                         peel_dim,
                         corner_boxes,
                         snap_scratch,
-                        |_, _| {},
+                        |snap, used_interior| {
+                            if !used_interior && snap.tracked {
+                                snap_tracked_h.write_u64(snap.tracked_content);
+                            }
+                        },
                     );
-                    if !sub_changed && !sub_damaged && sub_below == snap_hash {
+                    let snap_tracked = snap_tracked_h.finish();
+                    let sub_tracked_changed = sub_tracked != snap_tracked;
+                    if !sub_changed
+                        && (!sub_tracked_changed || !sub_damaged)
+                        && sub_below == snap_hash
+                    {
                         let baked = cached.dim.over(snap_dim);
                         if baked.scale >= 0.5 {
-                            let (stored_below, stored_snap) = if c_damaged {
+                            let c_actually_damaged =
+                                c_damaged && c_tracked != cached.tracked_hash;
+                            let (stored_below, stored_tracked, stored_snap) = if c_actually_damaged
+                            {
                                 (
                                     c_below ^ 1,
+                                    cached.tracked_hash,
                                     poison_damaged_snapshot(
                                         &cached.below_snapshot,
                                         damage,
@@ -5542,10 +5589,21 @@ impl SceneComposer {
                                     ),
                                 )
                             } else {
-                                (cached.below, Arc::clone(&cached.below_snapshot))
+                                (
+                                    cached.below,
+                                    cached.tracked_hash,
+                                    Arc::clone(&cached.below_snapshot),
+                                )
                             };
                             let (f_scale, f_bias) = sub_dim.adjust_from(baked);
-                            return Some((cached, stored_below, stored_snap, f_scale, f_bias));
+                            return Some((
+                                cached,
+                                stored_below,
+                                stored_tracked,
+                                stored_snap,
+                                f_scale,
+                                f_bias,
+                            ));
                         }
                     }
                 }
@@ -5565,21 +5623,29 @@ impl SceneComposer {
                     .iter()
                     .any(|prev| prev.above == above && covers_plan(&prev.plan, &material.plan))
             {
-                let (sub_below, sub_damaged, sub_changed, sub_dim) =
-                    if let Some((r, b, d, bc, dim)) = saved_below
+                let (sub_below, sub_tracked, sub_damaged, sub_changed, sub_dim) =
+                    if let Some((r, b, th, d, bc, dim)) = saved_below
                         && r == material.plan.region
                     {
-                        (b, d, bc, dim)
+                        (b, th, d, bc, dim)
                     } else {
                         let res = below_for(material.plan.region, below_scratch);
-                        saved_below = Some((material.plan.region, res.0, res.1, res.2, res.3));
+                        saved_below = Some((
+                            material.plan.region,
+                            res.0,
+                            res.1,
+                            res.2,
+                            res.3,
+                            res.4,
+                        ));
                         res
                     };
-                if !sub_changed && !sub_damaged {
+                if !sub_changed {
                     resolved_reusable.iter().find_map(|prev| {
                         if prev.above != above || !covers_plan(&prev.plan, &material.plan) {
                             return None;
                         }
+                        let mut snap_tracked_h = record::FastHasher::new();
                         let (snap_hash, snap_dim) = hash_below_region_for(
                             &prev.below_snapshot,
                             |s| s,
@@ -5587,9 +5653,14 @@ impl SceneComposer {
                             peel_dim,
                             corner_boxes,
                             snap_scratch,
-                            |_, _| {},
+                            |snap, used_interior| {
+                                if !used_interior && snap.tracked {
+                                    snap_tracked_h.write_u64(snap.tracked_content);
+                                }
+                            },
                         );
-                        if sub_below != snap_hash {
+                        let snap_tracked = snap_tracked_h.finish();
+                        if sub_below != snap_hash || (sub_tracked != snap_tracked && sub_damaged) {
                             return None;
                         }
                         let baked = prev.dim.over(snap_dim);
@@ -5619,209 +5690,242 @@ impl SceneComposer {
                     material.made = prev.made;
                     (prev.made, prev.fresh, None)
                 } else {
-                    let (frost, kept, below, snapshot, stored_dim, frost_scale, frost_bias, dirty_why) =
-                        if let Some((cached, c_below, c_snapshot, f_scale, f_bias)) = superset_hit {
-                            remade_why[4] += 1;
-                            material.plan = cached.plan;
-                            material.direct_source = None;
+                    let (
+                        frost,
+                        kept,
+                        below,
+                        tracked_hash,
+                        snapshot,
+                        stored_dim,
+                        frost_scale,
+                        frost_bias,
+                        dirty_why,
+                    ) = if let Some((cached, c_below, c_tracked, c_snapshot, f_scale, f_bias)) =
+                        superset_hit
+                    {
+                        remade_why[4] += 1;
+                        material.plan = cached.plan;
+                        material.direct_source = None;
+                        (
+                            Arc::clone(&cached.frost),
+                            Some(cached.made),
+                            c_below,
+                            c_tracked,
+                            c_snapshot,
+                            cached.dim,
+                            f_scale,
+                            f_bias,
+                            4usize,
+                        )
+                    } else {
+                        // When a material with downscaled blur misses only because its
+                        // region moved or grew over a static backdrop, or because its
+                        // blur sigma stepped while already full-output over a static
+                        // backdrop at the same halving level, keep/expand to the whole
+                        // output once so subsequent frames (and non-overlapping
+                        // siblings) reuse it via the superset paths above. When the
+                        // backdrop below is actively changing, keep only the material's
+                        // own bounds instead of re-blurring the full output every frame.
+                        material.direct_source = None;
+                        let mut expanded = false;
+                        let mut whole_direct_used: Option<(DrawnSnap, DimTransform)> = None;
+                        let full_region = [0, 0, size.0 as i32, size.1 as i32];
+                        let can_expand_whole =
+                            !expand_blocked.get(record).copied().unwrap_or(false);
+                        // Whole-source direct frost expansion: when a moving/resizing
+                        // window or panel sits strictly over a single fullscreen opaque
+                        // direct-source image (e.g. static wallpaper, plus optional
+                        // peeled scrims), compute a full-output direct-source frost once
+                        // before Pass 1 starts (zero render-pass splits, zero ghost
+                        // shadows) and cache its single-source snapshot for exact
+                        // subregion reuse across all subsequent frames and sibling windows.
+                        if superset_ok
+                            && can_expand_whole
+                            && from == 0
+                            && use_drawn
+                            && material.plan.halvings >= 2
+                            && let Some(cached) = cached
+                            && !cached.stale
+                            && cached.plan.same_blur(&material.plan)
+                            && !covers_plan(&cached.plan, &material.plan)
+                            && let Some(whole_plan) =
+                                material.plan.with_region(full_region, size)
+                            && covers_plan(&whole_plan, &material.plan)
+                            && material::uses_fused_compute(&whole_plan)
+                        {
+                            let (cur_below, cur_tracked, cur_damaged, cur_changed, cur_dim) =
+                                if let Some((r, b, th, d, bc, dim)) = saved_below
+                                    && r == material.plan.region
+                                {
+                                    (b, th, d, bc, dim)
+                                } else {
+                                    let res = below_for(material.plan.region, below_scratch);
+                                    saved_below = Some((
+                                        material.plan.region,
+                                        res.0,
+                                        res.1,
+                                        res.2,
+                                        res.3,
+                                        res.4,
+                                    ));
+                                    res
+                                };
+                            let _ = cur_below;
+                            let cur_tracked_changed = cur_tracked != cached.tracked_hash;
+                            if !cur_changed
+                                && (!cur_tracked_changed || !cur_damaged)
+                                && below_scratch.len() == 1
+                                && let Some((src_step_idx, src_item_idx)) =
+                                    drawn[below_scratch[0]].direct_source_step
+                                && let Some(whole_src) = direct_source_for_step(
+                                    &prev_steps[src_step_idx],
+                                    src_item_idx,
+                                    draws,
+                                    clips,
+                                    edges,
+                                    tex_quads,
+                                    output_from_scene,
+                                    scene_from_target.as_ref(),
+                                    whole_plan.region,
+                                    size,
+                                )
+                            {
+                                material.plan = whole_plan;
+                                material.direct_source = Some(whole_src);
+                                whole_direct_used =
+                                    Some((drawn[below_scratch[0]].snap, cur_dim));
+                                expanded = true;
+                            }
+                        }
+                        if !expanded
+                            && superset_ok
+                            && can_expand_whole
+                            && material.plan.halvings >= 1
+                            && let Some(cached) = cached
+                            && !cached.stale
+                            && ((cached.plan.same_blur(&material.plan)
+                                && !covers_plan(&cached.plan, &material.plan))
+                                || (material.window.is_none()
+                                    && cached.plan.region == full_region
+                                    && cached.plan.halvings == material.plan.halvings
+                                    && !cached.plan.same_blur(&material.plan)))
+                            && let Some(whole_plan) =
+                                material.plan.with_region(full_region, size)
+                            && covers_plan(&whole_plan, &material.plan)
+                        {
+                            let (old_below, old_tracked, old_damaged, old_below_changed, _) =
+                                if let Some((r, b, th, d, bc, dim)) = saved_below
+                                    && r == cached.plan.region
+                                {
+                                    (b, th, d, bc, dim)
+                                } else {
+                                    let res = below_for(cached.plan.region, below_scratch);
+                                    saved_below = Some((
+                                        cached.plan.region,
+                                        res.0,
+                                        res.1,
+                                        res.2,
+                                        res.3,
+                                        res.4,
+                                    ));
+                                    res
+                                };
+                            if !old_below_changed
+                                && is_unchanged(cached, old_below, old_tracked, old_damaged)
+                            {
+                                material.plan = whole_plan;
+                                expanded = true;
+                            }
+                        }
+                        if let Some((src_snap, cur_dim)) = whole_direct_used {
+                            let why_idx = 1usize;
+                            remade_why[why_idx] += 1;
+                            let frost = match cached {
+                                Some(cached) if cached.frost.fits(&material.plan) => {
+                                    Arc::clone(&cached.frost)
+                                }
+                                _ => {
+                                    *frosts_allocated += 1;
+                                    Arc::new(Frost::with_room(gpu, material.plan)?)
+                                }
+                            };
+                            let snap: Arc<[DrawnSnap]> = Arc::from([src_snap]);
+                            let mut stored_tracked_h = record::FastHasher::new();
+                            let (stored_below, _) = hash_below_region_for(
+                                &snap,
+                                |s| s,
+                                material.plan.region,
+                                false,
+                                None,
+                                snap_scratch,
+                                |s, used_interior| {
+                                    if !used_interior && s.tracked {
+                                        stored_tracked_h.write_u64(s.tracked_content);
+                                    }
+                                },
+                            );
+                            let (f_scale, f_bias) =
+                                cur_dim.adjust_from(DimTransform::IDENTITY);
                             (
-                                Arc::clone(&cached.frost),
-                                Some(cached.made),
-                                c_below,
-                                c_snapshot,
-                                cached.dim,
+                                frost,
+                                None,
+                                stored_below,
+                                stored_tracked_h.finish(),
+                                snap,
+                                DimTransform::IDENTITY,
                                 f_scale,
                                 f_bias,
-                                4usize,
+                                why_idx,
                             )
                         } else {
-                            // When a material with downscaled blur misses only because its
-                            // region moved or grew over a static backdrop, or because its
-                            // blur sigma stepped while already full-output over a static
-                            // backdrop at the same halving level, keep/expand to the whole
-                            // output once so subsequent frames (and non-overlapping
-                            // siblings) reuse it via the superset paths above. When the
-                            // backdrop below is actively changing, keep only the material's
-                            // own bounds instead of re-blurring the full output every frame.
-                            material.direct_source = None;
-                            let mut expanded = false;
-                            let mut whole_direct_used: Option<(DrawnSnap, DimTransform)> = None;
-                            let full_region = [0, 0, size.0 as i32, size.1 as i32];
-                            let can_expand_whole =
-                                !expand_blocked.get(record).copied().unwrap_or(false);
-                            // Whole-source direct frost expansion: when a moving/resizing
-                            // window or panel sits strictly over a single fullscreen opaque
-                            // direct-source image (e.g. static wallpaper, plus optional
-                            // peeled scrims), compute a full-output direct-source frost once
-                            // before Pass 1 starts (zero render-pass splits, zero ghost
-                            // shadows) and cache its single-source snapshot for exact
-                            // subregion reuse across all subsequent frames and sibling windows.
-                            if superset_ok
-                                && can_expand_whole
-                                && from == 0
-                                && use_drawn
-                                && material.plan.halvings >= 2
-                                && let Some(cached) = cached
-                                && !cached.stale
-                                && cached.plan.same_blur(&material.plan)
-                                && !covers_plan(&cached.plan, &material.plan)
-                                && let Some(whole_plan) =
-                                    material.plan.with_region(full_region, size)
-                                && covers_plan(&whole_plan, &material.plan)
-                                && material::uses_fused_compute(&whole_plan)
-                            {
-                                let (cur_below, cur_damaged, cur_changed, cur_dim) =
-                                    if let Some((r, b, d, bc, dim)) = saved_below
-                                        && r == material.plan.region
-                                    {
-                                        (b, d, bc, dim)
-                                    } else {
-                                        let res = below_for(material.plan.region, below_scratch);
-                                        saved_below = Some((
-                                            material.plan.region,
-                                            res.0,
-                                            res.1,
-                                            res.2,
-                                            res.3,
-                                        ));
-                                        res
-                                    };
-                                let _ = cur_below;
-                                if !cur_changed
-                                    && !cur_damaged
-                                    && below_scratch.len() == 1
-                                    && let Some((src_step_idx, src_item_idx)) =
-                                        drawn[below_scratch[0]].direct_source_step
-                                    && let Some(whole_src) = direct_source_for_step(
-                                        &prev_steps[src_step_idx],
-                                        src_item_idx,
-                                        draws,
-                                        clips,
-                                        edges,
-                                        tex_quads,
-                                        output_from_scene,
-                                        scene_from_target.as_ref(),
-                                        whole_plan.region,
-                                        size,
-                                    )
+                            let (below, tracked_hash, damaged, below_changed, cur_dim) =
+                                if let Some((r, b, th, d, bc, dim)) = saved_below
+                                    && r == material.plan.region
                                 {
-                                    material.plan = whole_plan;
-                                    material.direct_source = Some(whole_src);
-                                    whole_direct_used =
-                                        Some((drawn[below_scratch[0]].snap, cur_dim));
-                                    expanded = true;
-                                }
-                            }
-                            if !expanded
-                                && superset_ok
-                                && can_expand_whole
-                                && material.plan.halvings >= 1
-                                && let Some(cached) = cached
-                                && !cached.stale
-                                && ((cached.plan.same_blur(&material.plan)
-                                    && !covers_plan(&cached.plan, &material.plan))
-                                    || (material.window.is_none()
-                                        && cached.plan.region == full_region
-                                        && cached.plan.halvings == material.plan.halvings
-                                        && !cached.plan.same_blur(&material.plan)))
-                                && let Some(whole_plan) =
-                                    material.plan.with_region(full_region, size)
-                                && covers_plan(&whole_plan, &material.plan)
-                            {
-                                let (old_below, old_damaged, old_below_changed, _) =
-                                    if let Some((r, b, d, bc, dim)) = saved_below
-                                        && r == cached.plan.region
-                                    {
-                                        (b, d, bc, dim)
-                                    } else {
-                                        let res = below_for(cached.plan.region, below_scratch);
-                                        saved_below = Some((
-                                            cached.plan.region,
-                                            res.0,
-                                            res.1,
-                                            res.2,
-                                            res.3,
-                                        ));
-                                        res
-                                    };
-                                if !old_below_changed
-                                    && is_unchanged(cached, old_below, old_damaged)
-                                {
-                                    material.plan = whole_plan;
-                                    expanded = true;
-                                }
-                            }
-                            if let Some((src_snap, cur_dim)) = whole_direct_used {
-                                let why_idx = 1usize;
-                                remade_why[why_idx] += 1;
-                                let frost = match cached {
-                                    Some(cached) if cached.frost.fits(&material.plan) => {
-                                        Arc::clone(&cached.frost)
-                                    }
-                                    _ => {
-                                        *frosts_allocated += 1;
-                                        Arc::new(Frost::with_room(gpu, material.plan)?)
-                                    }
-                                };
-                                let snap: Arc<[DrawnSnap]> = Arc::from([src_snap]);
-                                let (stored_below, _) = hash_below_region_for(
-                                    &snap,
-                                    |s| s,
-                                    material.plan.region,
-                                    false,
-                                    None,
-                                    snap_scratch,
-                                    |_, _| {},
-                                );
-                                let (f_scale, f_bias) =
-                                    cur_dim.adjust_from(DimTransform::IDENTITY);
-                                (
-                                    frost,
-                                    None,
-                                    stored_below,
-                                    snap,
-                                    DimTransform::IDENTITY,
-                                    f_scale,
-                                    f_bias,
-                                    why_idx,
-                                )
-                            } else {
-                                let (below, damaged, below_changed, cur_dim) =
-                                    if let Some((r, b, d, bc, dim)) = saved_below
-                                        && r == material.plan.region
-                                    {
-                                        (b, d, bc, dim)
-                                    } else {
-                                        below_for(material.plan.region, below_scratch)
-                                    };
-                                // Diagnostic: why a cached frost is made again.
-                                let why_idx = match cached {
-                                    Some(_) if below_changed => 0,
-                                    Some(cached) if expanded || cached.plan != material.plan => 1,
-                                    Some(cached) if !is_unchanged(cached, below, damaged) => {
-                                        2 + usize::from(token.is_none())
-                                    }
-                                    Some(_) => 4,
-                                    None => 5,
-                                };
-                                remade_why[why_idx] += 1;
-                                let frost = match cached {
-                                    Some(cached) if cached.frost.fits(&material.plan) => {
-                                        Arc::clone(&cached.frost)
-                                    }
-                                    _ => {
-                                        *frosts_allocated += 1;
-                                        Arc::new(Frost::with_room(gpu, material.plan)?)
-                                    }
-                                };
-                                let snap: Arc<[DrawnSnap]> = if superset_ok && use_drawn {
-                                    below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
+                                    (b, th, d, bc, dim)
                                 } else {
-                                    Arc::default()
+                                    below_for(material.plan.region, below_scratch)
                                 };
-                                (frost, None, below, snap, cur_dim, 1.0f32, [0.0; 3], why_idx)
-                            }
-                        };
+                            // Diagnostic: why a cached frost is made again.
+                            let why_idx = match cached {
+                                Some(_) if below_changed => 0,
+                                Some(cached) if expanded || cached.plan != material.plan => 1,
+                                Some(cached)
+                                    if !is_unchanged(cached, below, tracked_hash, damaged) =>
+                                {
+                                    2 + usize::from(token.is_none())
+                                }
+                                Some(_) => 4,
+                                None => 5,
+                            };
+                            remade_why[why_idx] += 1;
+                            let frost = match cached {
+                                Some(cached) if cached.frost.fits(&material.plan) => {
+                                    Arc::clone(&cached.frost)
+                                }
+                                _ => {
+                                    *frosts_allocated += 1;
+                                    Arc::new(Frost::with_room(gpu, material.plan)?)
+                                }
+                            };
+                            let snap: Arc<[DrawnSnap]> = if superset_ok && use_drawn {
+                                below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
+                            } else {
+                                Arc::default()
+                            };
+                            (
+                                frost,
+                                None,
+                                below,
+                                tracked_hash,
+                                snap,
+                                cur_dim,
+                                1.0f32,
+                                [0.0; 3],
+                                why_idx,
+                            )
+                        }
+                    };
                     glasses[record].place_frost(&material.plan, frost.last_storage());
                     let fresh = kept.is_none();
                     let cur_glass_hash = if fresh {
@@ -5874,6 +5978,7 @@ impl SceneComposer {
                     }
                     frost_meta[record] = Some(FrostMeta {
                         below_snapshot: snapshot,
+                        tracked_hash,
                         dim: stored_dim,
                         glass_hash: cur_glass_hash,
                         cache_key,
@@ -5919,6 +6024,8 @@ impl SceneComposer {
                             fingerprint: 0,
                             interior: None,
                             dim: None,
+                            tracked_content: 0,
+                            tracked: false,
                             exterior_corner: 0,
                         },
                         tracked: false,
@@ -5956,6 +6063,8 @@ impl SceneComposer {
                     fingerprint: fingerprint.finish(),
                     interior,
                     dim: None,
+                    tracked_content: 0,
+                    tracked: false,
                     exterior_corner: 0,
                 },
                 tracked: false,
@@ -5969,6 +6078,8 @@ impl SceneComposer {
                         fingerprint: serial,
                         interior: None,
                         dim: None,
+                        tracked_content: 0,
+                        tracked: false,
                         exterior_corner: 0,
                     },
                     tracked: false,
@@ -6058,6 +6169,8 @@ impl DrawnEntry {
                 fingerprint,
                 interior: None,
                 dim: None,
+                tracked_content: 0,
+                tracked: false,
                 exterior_corner: 0,
             },
             tracked: false,
@@ -6892,6 +7005,8 @@ fn record_drawn_step_inner(
                         fingerprint: fingerprint.finish(),
                         interior,
                         dim: None,
+                        tracked_content: if batch.damage_tracked { batch.content } else { 0 },
+                        tracked: batch.damage_tracked,
                         exterior_corner: 0,
                     },
                     tracked: batch.damage_tracked,
@@ -7023,6 +7138,8 @@ fn record_drawn_step_inner(
                         fingerprint: h.finish(),
                         interior,
                         dim,
+                        tracked_content: 0,
+                        tracked: false,
                         exterior_corner,
                     },
                     tracked: false,
@@ -7055,6 +7172,8 @@ fn record_drawn_step_inner(
                         fingerprint: h.finish(),
                         interior: None,
                         dim: None,
+                        tracked_content: 0,
+                        tracked: false,
                         exterior_corner: 0,
                     },
                     tracked: false,
@@ -7078,7 +7197,11 @@ fn isolated_dirty_box(
     output: [i32; 4],
 ) -> Option<[i32; 4]> {
     let same = |a: &DrawnSnap, b: &DrawnSnap| {
-        a.bounds == b.bounds && a.fingerprint == b.fingerprint && a.interior == b.interior
+        a.bounds == b.bounds
+            && a.fingerprint == b.fingerprint
+            && a.interior == b.interior
+            && a.tracked == b.tracked
+            && a.tracked_content == b.tracked_content
     };
     let mut dirty: Option<[i32; 4]> = None;
     let mut add = |r: [i32; 4]| {
@@ -7232,6 +7355,8 @@ fn poison_damaged_snapshot(
                 fingerprint: DAMAGED_SNAPSHOT_FINGERPRINT,
                 interior: None,
                 dim: None,
+                tracked_content: 0,
+                tracked: false,
                 exterior_corner: 0,
             });
     }
@@ -11191,9 +11316,10 @@ fn fold_glass_flat_overlays_from_with_scratch(
                 ],
                 target,
             );
-            let upright = m[1] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0;
-            if upright && !record::pixels_empty(g_bounds) {
-                let (sx, sy) = (m[0].abs(), m[4].abs());
+            let affine = m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0;
+            let upright = affine && m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0;
+            let turned = affine && m[0] == 0.0 && m[4] == 0.0 && m[1] != 0.0 && m[3] != 0.0;
+            if (upright || turned) && !record::pixels_empty(g_bounds) {
                 let mut matched_full: Option<(u32, [f32; 4])> = None;
                 for si in first..first + count {
                     let sh = staged.shapes[si as usize];
@@ -11238,20 +11364,40 @@ fn fold_glass_flat_overlays_from_with_scratch(
                             .is_some_and(|bf_vis| {
                                 (0..4).all(|k| (bf_vis[k] - g_quad[k]).abs() <= 1.5)
                             });
-                        let mut sh_radii = [
-                            [sh.radii_top[0] * sx, sh.radii_top[1] * sy],
-                            [sh.radii_top[2] * sx, sh.radii_top[3] * sy],
-                            [sh.radii_bottom[0] * sx, sh.radii_bottom[1] * sy],
-                            [sh.radii_bottom[2] * sx, sh.radii_bottom[3] * sy],
-                        ];
-                        if m[0] < 0.0 {
-                            sh_radii.swap(0, 1);
-                            sh_radii.swap(3, 2);
-                        }
-                        if m[4] < 0.0 {
-                            sh_radii.swap(0, 3);
-                            sh_radii.swap(1, 2);
-                        }
+                        let scene_corner = |sr: bool, sb: bool| match (sr, sb) {
+                            (false, false) => sh_scene_radii[0],
+                            (true, false) => sh_scene_radii[1],
+                            (true, true) => sh_scene_radii[2],
+                            (false, true) => sh_scene_radii[3],
+                        };
+                        let sh_radii = if upright {
+                            let (sx, sy) = (m[0].abs(), m[4].abs());
+                            let (fx, fy) = (m[0] < 0.0, m[4] < 0.0);
+                            let map = |sr: bool, sb: bool| {
+                                let [rx, ry] = scene_corner(sr, sb);
+                                [rx * sx, ry * sy]
+                            };
+                            [
+                                map(fx, fy),
+                                map(!fx, fy),
+                                map(!fx, !fy),
+                                map(fx, !fy),
+                            ]
+                        } else {
+                            // tx = m[1] * sy + m[2], ty = m[3] * sx + m[5]
+                            let (sx, sy) = (m[1].abs(), m[3].abs());
+                            let (fx, fy) = (m[1] < 0.0, m[3] < 0.0);
+                            let map = |sr: bool, sb: bool| {
+                                let [rx, ry] = scene_corner(sr, sb);
+                                [ry * sx, rx * sy]
+                            };
+                            [
+                                map(fy, fx),
+                                map(fy, !fx),
+                                map(!fy, !fx),
+                                map(!fy, fx),
+                            ]
+                        };
                         let radii_match = sh_radii
                             .into_iter()
                             .zip(g_radii)
@@ -12197,6 +12343,7 @@ fn resolve_cached_chained_frosts(
                 .and_then(Option::as_mut)
             {
                 meta.below_snapshot = Arc::clone(&cached.below_snapshot);
+                meta.tracked_hash = cached.tracked_hash;
                 meta.dim = cached.dim;
                 meta.glass_hash = cached.glass_hash;
                 meta.chained_key = Some(chain_fp);
@@ -14041,6 +14188,98 @@ mod retained_scene_tests {
         // Reversed u expanded outward past 40/128 on the high side and below 10/128 on the low side.
         assert!(blur.uv_rect[0] > 40.0 / 128.0);
         assert!(blur.uv_rect[2] < 10.0 / 128.0);
+    }
+
+    #[test]
+    fn rotated_glass_geometry_flat_interior_and_overlay_fold() {
+        // 90-degree CCW screen (scene 1840x2944 -> target 2944x1840):
+        // tx = sy, ty = 1840 - sx.
+        let output_from_scene = Matrix3([
+            0.0, 1.0, 0.0, //
+            -1.0, 0.0, 1840.0, //
+            0.0, 0.0, 1.0,
+        ]);
+        let size = (2944u32, 1840u32);
+        // Bottom-rounded sheet in scene space [0, 0, 1840, 2944] with bottom corners r=48.
+        let mat_spec = record::tests::glass_material(
+            [0.0, 0.0, 1840.0, 2944.0],
+            [[0.0, 0.0], [0.0, 0.0], [48.0, 48.0], [48.0, 48.0]],
+        );
+        let drawn = record::material(
+            &mat_spec,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            size,
+        )
+        .expect("supported rotated glass")
+        .expect("visible rotated glass");
+
+        // target_glass_shape must succeed and map scene bottom corners (BR, BL)
+        // to target right edge (TR, BR) under tx = sy, ty = 1840 - sx.
+        let (shape_rect, radii) = drawn
+            .glass
+            .target_glass_shape()
+            .expect("quarter-turn target_glass_shape");
+        assert!((shape_rect[0] - 0.0).abs() < 1e-3);
+        assert!((shape_rect[1] - 0.0).abs() < 1e-3);
+        assert!((shape_rect[2] - 2944.0).abs() < 1e-3);
+        assert!((shape_rect[3] - 1840.0).abs() < 1e-3);
+        assert!(radii[0].abs() < 1e-3, "target TL maps from scene TR (r=0)");
+        assert!((radii[1] - 48.0).abs() < 1e-3, "target TR maps from scene BR (r=48)");
+        assert!((radii[2] - 48.0).abs() < 1e-3, "target BR maps from scene BL (r=48)");
+        assert!(radii[3].abs() < 1e-3, "target BL maps from scene TL (r=0)");
+
+        // Flat interior and opaque inscribed rects must both be non-empty.
+        let flat = drawn
+            .glass
+            .flat_cover(&[], &[], size)
+            .expect("quarter-turn glass flat_cover");
+        assert!(flat[2] - flat[0] > 2800 && flat[3] - flat[1] > 1750);
+        let rects = drawn.glass.flat_interior_rects_with_edges(&[], &[]);
+        assert!(rects[0].is_some());
+        let occ = drawn.glass.opaque_inscribed_rects(&[], &[], size);
+        assert!(occ[0].is_some());
+        assert!(drawn.glass.opaque_quad_cover(&[], &[], size).is_some());
+
+        // Full-glass overlay fold must fold a matching translucent rounded rect
+        // backing directly into Glass.overlay on quarter-turn outputs.
+        let mut staged = Staged::default();
+        staged.output_from_scene = output_from_scene;
+        staged.glasses.push(drawn.glass);
+        staged.outputs.push([0, 0, 2944, 1840]);
+        staged.shapes.push(record::Shape::rrect(
+            [0.0, 0.0, 1840.0, 2944.0],
+            [[0.0, 0.0], [0.0, 0.0], [48.0, 48.0], [48.0, 48.0]],
+            [0.1, 0.1, 0.12, 0.5],
+            0.0,
+            true,
+        ));
+        staged.steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: drawn.plan,
+            frost: None,
+            fresh: true,
+            frozen: None,
+            below: 0,
+            made: 1,
+            window: None,
+            visible: Vec::new(),
+            shared_with_leader: None,
+            direct_source: None,
+            chain_from: None,
+        }));
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+        let mut scratch = SubmitScratch::default();
+        fold_glass_flat_overlays_from_with_scratch(&mut staged, size, 0, &mut scratch);
+        assert!(
+            staged.glasses[0].has_overlay(),
+            "quarter-turn glass must fold matching translucent RRect backing into overlay"
+        );
+        assert_eq!(
+            staged.shapes[0].quad, [0.0; 4],
+            "folded backing shape must be zeroed out"
+        );
     }
 }
 

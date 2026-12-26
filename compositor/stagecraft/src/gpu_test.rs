@@ -4020,6 +4020,7 @@ fn moving_sheet_expands_and_reuses_superset_frost_bit_identically() {
                     engine_token: None,
                     below: m.below,
                     below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
+                    tracked_hash: meta.map(|f| f.tracked_hash).unwrap_or(0),
                     dim: meta.map(|f| f.dim).unwrap_or_default(),
                     glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
                     chained_key: meta.and_then(|f| f.chained_key),
@@ -4989,6 +4990,8 @@ fn poison_damaged_snapshot_isolates_and_invalidates_damaged_subregions() {
         fingerprint: 42,
         interior: None,
         dim: None,
+        tracked_content: 0,
+        tracked: false,
         exterior_corner: 0,
     }]);
     let mut scratch = Vec::new();
@@ -5216,6 +5219,7 @@ fn superset_frost_reuses_under_outside_tracked_damage_and_invalidates_on_overlap
                     engine_token: None,
                     below: m.below,
                     below_snapshot: meta.map(|f| f.below_snapshot.clone()).unwrap_or_default(),
+                    tracked_hash: meta.map(|f| f.tracked_hash).unwrap_or(0),
                     dim: meta.map(|f| f.dim).unwrap_or_default(),
                     glass_hash: meta.map(|f| f.glass_hash).unwrap_or(0),
                     chained_key: meta.and_then(|f| f.chained_key),
@@ -10747,5 +10751,215 @@ fn gpu_direct_tex_quad_orthogonal_rotations() {
         sample_quadrants(&target_buf),
         [[0, 255, 0, 255], [255, 255, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255]],
         "clipped rot90_ccw quadrants mismatch"
+    );
+}
+
+/// Verifies on a real Vulkan GPU that quarter-turn rotated `MODE_GLASS`
+/// split (`GlassFlat` interior + hollow `Program::Glass` bevel rim) produces
+/// pixel-identical output to unsplit `Program::Glass`, and that static
+/// `damage_tracked` client draws below a material do not trigger frost
+/// rebuilds when unrelated full-screen frame damage arrives from animations
+/// above the material.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_rotated_glass_flat_split_and_static_tracked_client_reuse() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            [210, 80, 140, 255]
+        } else {
+            [50, 160, 230, 255]
+        }
+    });
+    let size = rig.target.size;
+    // Quarter-turn CCW output: scene [0..H, 0..W] -> target [0..W, 0..H].
+    let output_from_scene = Matrix3([
+        0.0, 1.0, 0.0, //
+        -1.0, 0.0, H as f32, //
+        0.0, 0.0, 1.0,
+    ]);
+    let mat_spec = record::tests::glass_material(
+        [12.0, 16.0, H as f32 - 12.0, W as f32 - 16.0],
+        [[14.0, 14.0], [8.0, 8.0], [20.0, 20.0], [0.0, 0.0]],
+    );
+    let draw_split = record::material(
+        &mat_spec,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &output_from_scene,
+        size,
+    )
+    .expect("supported rotated glass")
+    .expect("visible rotated glass");
+    assert!(
+        draw_split.glass.flat_interior_rect(&[]).is_some(),
+        "rotated glass must expose flat interior for GlassFlat split"
+    );
+
+    let frost = Arc::new(Frost::new(&rig.gpu, draw_split.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let (draws_split, steps_split) = steps_with(&rig, &draw_split, &frost, true);
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        1,
+        &draws_split,
+        &[draw_split.glass],
+        &[],
+        &[],
+        &steps_split,
+        WHOLE,
+    );
+    let split_px = read_target(&rig);
+
+    // Full-screen 4-edge path clip in scene space ([0..H, 0..W]) which maps
+    // through `output_from_scene` to the entire target [0..W, 0..H].
+    let (sw, sh) = (H as f32, W as f32);
+    let path_clip = record::ClipRecord::path_clip_fill([0.0, 0.0, sw, sh], 0, 4, false);
+    let edges = [
+        [0.0, 0.0, sw, 0.0],
+        [sw, 0.0, sw, sh],
+        [sw, sh, 0.0, sh],
+        [0.0, sh, 0.0, 0.0],
+    ];
+    let draw_ref = record::material(
+        &mat_spec,
+        &record::tests::plain_local(),
+        ClipSpan { first: 0, count: 1 },
+        &output_from_scene,
+        size,
+    )
+    .expect("supported ref rotated glass")
+    .expect("visible ref rotated glass");
+    assert!(
+        draw_ref.glass.flat_interior_rect(&[path_clip]).is_none(),
+        "reference glass must take unsplit Program::Glass path"
+    );
+    let (draws_ref, steps_ref) = steps_with(&rig, &draw_ref, &frost, false);
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        2,
+        &draws_ref,
+        &[draw_ref.glass],
+        &[path_clip],
+        &edges,
+        &steps_ref,
+        WHOLE,
+    );
+    let ref_px = read_target(&rig);
+    let max_diff = split_px
+        .iter()
+        .zip(ref_px.iter())
+        .map(|(a, b)| (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "rotated GlassFlat split must match unsplit Program::Glass (max channel diff={max_diff})"
+    );
+
+    // Part 2: static damage_tracked client below a material must NOT invalidate
+    // the cached frost when full-screen frame damage comes from UI above it,
+    // while an actual new client buffer (content change) + overlapping damage
+    // must invalidate it.
+    let ndc = record::ndc_from_target(W, H);
+    let full = [0.0, 0.0, f64::from(W), f64::from(H)];
+    let bg_draw = record::slice_blit(
+        &SliceBlit {
+            source: full,
+            destination: full,
+        },
+        rig.slices[0].1.size,
+        false,
+        &ndc,
+    );
+    let build_tracked = |client_content: u64| {
+        let mut s = super::Staged::default();
+        s.view_id = 77;
+        s.output_from_scene = output_from_scene;
+        s.draws.push(bg_draw);
+        s.glasses.push(draw_split.glass);
+        s.outputs.push(WHOLE);
+        s.backdrop_tokens.push(None);
+        s.engine_tokens.push(None);
+        s.backdrop_groups.push(None);
+        s.steps.push(Step::Draws(Batch {
+            image: Arc::clone(&rig.slices[0].1),
+            look: Arc::clone(&rig.no_look),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: client_content,
+            damage_tracked: true,
+            layers: None,
+        }));
+        s.steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: draw_split.plan,
+            frost: None,
+            fresh: false,
+            frozen: None,
+            below: 0,
+            made: 0,
+            window: None,
+            visible: Vec::new(),
+            shared_with_leader: None,
+            direct_source: None,
+            chain_from: None,
+        }));
+        s
+    };
+    let mut state = super::State::default();
+    let store_cache = |state: &mut super::State, staged: &super::Staged| {
+        if let Some(Step::Material(m)) = staged.steps.last() {
+            let meta = staged.frost_meta[0].as_ref().unwrap();
+            state.frosts.insert(
+                (staged.view_id, super::FrostKey::Record(0)),
+                super::CachedFrost {
+                    frost: Arc::clone(m.frost.as_ref().unwrap()),
+                    plan: m.plan,
+                    backdrop_token: None,
+                    engine_token: None,
+                    below: m.below,
+                    below_snapshot: meta.below_snapshot.clone(),
+                    tracked_hash: meta.tracked_hash,
+                    dim: meta.dim,
+                    glass_hash: meta.glass_hash,
+                    chained_key: meta.chained_key,
+                    made: m.made,
+                    stale: false,
+                    idle_frames: 0,
+                },
+            );
+        }
+    };
+    let mut s1 = build_tracked(100);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s1, size, 0, &[WHOLE])
+        .expect("resolve 1");
+    assert!(matches!(&s1.steps[1], Step::Material(m) if m.fresh));
+    store_cache(&mut state, &s1);
+    state.serial += 1;
+
+    // Frame 2: full-screen damage from UI above the material, but tracked
+    // client buffer content is STILL 100 -> must reuse frost (fresh == false)!
+    let mut s2 = build_tracked(100);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s2, size, 0, &[WHOLE])
+        .expect("resolve 2");
+    assert!(
+        matches!(&s2.steps[1], Step::Material(m) if !m.fresh),
+        "static tracked client must not invalidate frost on unrelated frame damage"
+    );
+    store_cache(&mut state, &s2);
+    state.serial += 1;
+
+    // Frame 3: tracked client commits a new buffer (content = 101) AND damage
+    // touches the region -> must rebuild frost (fresh == true)!
+    let mut s3 = build_tracked(101);
+    super::SceneComposer::resolve_frosts(&state, &rig.gpu, &mut s3, size, 0, &[WHOLE])
+        .expect("resolve 3");
+    assert!(
+        matches!(&s3.steps[1], Step::Material(m) if m.fresh),
+        "changed tracked client buffer with overlapping damage must rebuild frost"
     );
 }
