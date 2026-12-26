@@ -17,6 +17,9 @@ enum HomeDropKind {
 
   /// To a position in the open folder.
   folder,
+
+  /// Off home, onto the pill that says so; it has no index.
+  remove,
 }
 
 typedef HomeDropTarget = ({HomeDropKind kind, int index});
@@ -61,6 +64,9 @@ class HomeDrag {
 
   /// Not on home: an app off home, from the drawer.
   bool get offHome => source < 0;
+
+  /// An app lifted from its place on a page.
+  bool get fromPage => item.isApp && !inFolder && !fromDrawer;
 
   /// The lifted tile's size, its icon's, and where in the tile the finger
   /// holds it.
@@ -146,10 +152,18 @@ class HomeDragController {
   /// took it; the menu then gives way to the drag.
   static const double engageDistance = 24;
 
+  /// An app dragged this far past the ends of the "Remove from home" pill
+  /// is still on it.
+  static const double removeReach = 16;
+
   final drag = ValueNotifier<HomeDrag?>(null);
 
   /// The finger, in global coordinates.
   final pointer = ValueNotifier<Offset>(Offset.zero);
+
+  /// Where the "Remove from home" pill is, in global coordinates, while it
+  /// is laid out.
+  Rect? Function()? removePill;
 
   Timer? _mergeTimer;
   int? _mergeCandidate;
@@ -168,6 +182,11 @@ class HomeDragController {
 
   /// A tile moves with the finger and aims at a drop.
   bool get engaged => active && !drag.value!.held;
+
+  /// Whether the moving tile may leave home: an app from a page, which the
+  /// drawer keeps.
+  bool get removable =>
+      engaged && drag.value!.fromPage && (_host.grid?.drawer ?? false);
 
   /// Lifts [item]. With [held], it stays under its menu until the finger
   /// moves on. [fromDrawer]: an app off home, from the drawer.
@@ -343,6 +362,14 @@ class HomeDragController {
       folder.close();
     }
 
+    if (_onRemovePill(current)) {
+      _dropMergeCandidate();
+      _previewTimer?.cancel();
+      _previewTimer = null;
+      _setTarget((kind: HomeDropKind.remove, index: -1));
+      return;
+    }
+
     final tile =
         _host.globalToGrid(pointer.value) - current.grip & current.size;
     final candidate = _mergeCandidateAt(current, grid, geometry, tile);
@@ -367,9 +394,7 @@ class HomeDragController {
       _setTarget(null);
       return;
     }
-    _mergeCandidate = null;
-    _mergeTimer?.cancel();
-    _mergeTimer = null;
+    _dropMergeCandidate();
     final cell = _cellTarget(current, grid, geometry, tile);
     if (cell == current.target) return;
     _setTarget(cell, preview: false);
@@ -380,6 +405,24 @@ class HomeDragController {
             _previewTimer = null;
             if (!_released && drag.value?.target == cell) _setTarget(cell);
           });
+  }
+
+  void _dropMergeCandidate() {
+    _mergeCandidate = null;
+    _mergeTimer?.cancel();
+    _mergeTimer = null;
+  }
+
+  /// Whether the dragged app's icon is centered on the pill, or was pushed
+  /// past it to the top of the screen. Below it is the first row, whose
+  /// cells stay in reach.
+  bool _onRemovePill(HomeDrag drag) {
+    final pill = removable ? removePill?.call() : null;
+    if (pill == null) return false;
+    final icon = visualRectFor(drag, pointer.value).center;
+    return icon.dy <= pill.bottom &&
+        icon.dx >= pill.left - removeReach &&
+        icon.dx <= pill.right + removeReach;
   }
 
   /// The app or folder whose icon the dragged app's icon is centered on.
@@ -536,6 +579,10 @@ class HomeDragController {
     final pageSize = geometry.pageSize;
 
     switch (target) {
+      case (kind: HomeDropKind.remove, index: _):
+        controller.removeFromHome(appId);
+        final pill = removePill?.call();
+        return pill == null ? null : _absorbedAt(pill.center, drag.iconSize);
       case (kind: HomeDropKind.folder, :final index):
         controller.reorderFolder(drag.source, appId, index);
         final layout = _host.folders.layout;
@@ -566,16 +613,7 @@ class HomeDragController {
           geometry.rectAt(index),
           drag.iconSize,
         );
-        return (
-          rect: _host.gridToGlobal(
-            Rect.fromCenter(
-              center: icon.center,
-              width: icon.width * 0.3,
-              height: icon.height * 0.3,
-            ),
-          ),
-          absorbed: true,
-        );
+        return _absorbedAt(_host.gridToGlobal(icon).center, drag.iconSize);
       case (kind: HomeDropKind.cell, :final index):
         if (drag.offHome) {
           controller.putOnHome(appId, index);
@@ -619,6 +657,16 @@ class HomeDragController {
     }
     return _landingOnGrid(drag, geometry);
   }
+
+  /// The icon shrinks into [center], in global coordinates, and is gone.
+  static HomeLanding _absorbedAt(Offset center, double iconSize) => (
+    rect: Rect.fromCenter(
+      center: center,
+      width: iconSize * 0.3,
+      height: iconSize * 0.3,
+    ),
+    absorbed: true,
+  );
 
   /// Where the item now sits on the visible page, or a fade where it is when
   /// it went to another page.

@@ -37,6 +37,7 @@ import 'widgets/home_drag_layer.dart';
 import 'widgets/home_folder_panel.dart';
 import 'widgets/home_grid_page.dart';
 import 'widgets/home_page_editor.dart';
+import 'widgets/home_remove_pill.dart';
 import 'widgets/home_resize_frame.dart';
 import 'widgets/home_widget_picker.dart';
 
@@ -1287,6 +1288,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
             ),
             const Positioned.fill(child: HomeFolderPanel()),
             const Positioned.fill(child: HomeAppMenuLayer()),
+            const Positioned.fill(child: HomeRemovePill()),
             const Positioned.fill(child: HomeDragLayer()),
           ],
         ),
