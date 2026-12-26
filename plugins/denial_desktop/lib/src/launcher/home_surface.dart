@@ -13,6 +13,7 @@ import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/rendering.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
@@ -423,7 +424,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (catalog != null &&
         currentWidgets.isNotEmpty &&
         (gridController.orientation == null ||
-            gridController.orientation == geometry.orientation)) {
+            gridController.arrangedFor(
+              geometry.orientation,
+              geometry.columns,
+            ))) {
       final bounds =
           <
             String,
@@ -912,12 +916,18 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final changed = _geometry != geometry;
     _geometry = geometry;
     _geometryByOrientation[geometry.orientation] = geometry;
+    if (changed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref.read(homeTileWidthProvider.notifier).show(geometry.tileSize.width);
+      });
+    }
     final grid = this.grid;
     if (grid == null || drag.active) return;
     if (changed || !ref.read(homeWidgetsControllerProvider).initialSyncSent) {
       _scheduleWidgetSync();
     }
-    if (geometry.orientation != gridController.orientation) {
+    if (!gridController.arrangedFor(geometry.orientation, geometry.columns)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           gridController.arrange(geometry.orientation, geometry.pageSize);
@@ -925,6 +935,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       });
       return;
     }
+    gridController.noteGrid((columns: geometry.columns, rows: geometry.rows));
     final last =
         HomeGridLayout.pageCount(grid.slots, geometry.pageSize, grid.pages) - 1;
     if (grid.page > last) {
@@ -1232,14 +1243,14 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   Widget? _content;
   List<HomeGridItem?>? _contentSlots;
   bool? _contentError;
-  ({int pages, bool shared})? _contentPages;
+  ({int pages, bool shared, HomeIconsPerRow perRow})? _contentPages;
 
   /// The same grid widget while its slots hold: visibility, interactivity and
   /// opacity changes then rebuild only the wrappers above it, not each tile.
   Widget _contentFor(
     List<HomeGridItem?>? slots,
     bool hasError,
-    ({int pages, bool shared}) pages,
+    ({int pages, bool shared, HomeIconsPerRow perRow}) pages,
   ) {
     if (_content == null ||
         !identical(slots, _contentSlots) ||
@@ -1260,6 +1271,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                 hasError: hasError,
                 pages: pages.pages,
                 sharedBottomRow: pages.shared,
+                iconsPerRow: pages.perRow,
                 controller: _pages,
                 viewportKey: _viewportKey,
                 onLayout: _layout,
@@ -1297,6 +1309,14 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         ),
       ),
     );
+    final iconsPerRow = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => (
+          portrait: settings.appearance.homeColumns,
+          landscape: settings.appearance.homeColumnsLandscape,
+        ),
+      ),
+    );
     // The editor reads the whole grid while it is open.
     if (_editing) ref.watch(homeGridControllerProvider);
     // Republish widget regions and visibility whenever compositor widgets,
@@ -1318,6 +1338,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final grid = _contentFor(contents.slots, contents.hasError, (
       pages: contents.pages,
       shared: contents.shared,
+      perRow: iconsPerRow,
     ));
     // The editor shows the pages itself.
     final shown = AnimatedOpacity(

@@ -167,6 +167,16 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
   /// Every orientation's saved layout, the shown one as of its last save.
   Map<HomeOrientation, List<HomeLayoutSlot?>> _layouts = {};
 
+  /// The grid each orientation's layout is for, the shown one's included.
+  Map<HomeOrientation, HomeGridSize> _grids = {};
+
+  /// Layouts left for another choice of columns, until the shell restarts.
+  final _left =
+      <
+        (HomeOrientation, int),
+        ({List<HomeLayoutSlot?> slots, HomeGridSize grid, int pages})
+      >{};
+
   /// Pages the user made in each orientation.
   Map<HomeOrientation, int> _pages = {};
 
@@ -230,11 +240,15 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
             ], offHome)
           : const <String>[];
       offHome = [...offHome, ...unseen];
-      final slots = HomeGridLayout.initialSlotsForApps(
-        apps,
-        localApps,
-        savedLayout,
-        offHome: offHome.toSet(),
+      // In the grid it was saved in: home moves it into another once shown.
+      final slots = HomeGridLayout.inGrid(
+        saved.grids[orientation],
+        () => HomeGridLayout.initialSlotsForApps(
+          apps,
+          localApps,
+          savedLayout,
+          offHome: offHome.toSet(),
+        ),
       );
       final offHomeApps = HomeGridLayout.appItems(offHome, apps, localApps);
       final loaded = HomeGridState(
@@ -251,6 +265,8 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       }
       _orientation = orientation;
       _layouts = {...saved.layouts};
+      _grids = {...saved.grids};
+      _left.clear();
       _pages = {...saved.pages};
       _offHome = [for (final app in offHomeApps) app.id];
       _lastDesktopRefresh = DateTime.now();
@@ -451,17 +467,35 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
   /// The orientation the grid shows, null before it first lays out.
   HomeOrientation? get orientation => _orientation;
 
-  /// Lays the grid out for [orientation], in pages of [pageSize]: its saved
-  /// layout, or the shown one reflowed into the new pages when it has none.
+  /// Whether the slots are laid out for [orientation] in [columns].
+  bool arrangedFor(HomeOrientation orientation, int columns) =>
+      orientation == _orientation &&
+      columns == (_grids[orientation]?.columns ?? columns);
+
+  /// Notes the grid the arranged slots show in. Its rows follow the height,
+  /// and a layout from before grids were kept is for the first one it shows
+  /// in.
+  void noteGrid(HomeGridSize grid) {
+    final orientation = _orientation;
+    if (orientation != null) _grids[orientation] = grid;
+  }
+
+  /// Lays the grid out for [orientation], in the grid's current columns and
+  /// pages of [pageSize]: its saved layout, moved into the new columns when
+  /// it was made for others, or the shown one reflowed into the new pages
+  /// when it has none.
   void arrange(HomeOrientation orientation, int pageSize) {
     final current = state.asData?.value;
     final shown = _orientation;
-    if (current == null || orientation == shown) {
+    final columns = HomeGridLayout.columns;
+    if (current == null || arrangedFor(orientation, columns)) {
       return;
     }
+    final grid = (columns: columns, rows: pageSize ~/ columns);
     _orientation = orientation;
     if (shown == null) {
       // The slots are this orientation's layout from now on.
+      _grids[orientation] = grid;
       final slots = HomeGridLayout.conform(current.slots);
       if (!identical(slots, current.slots)) {
         state = AsyncData(current.copyWith(slots: slots));
@@ -472,15 +506,35 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
 
     _layouts[shown] = _layoutOf(current.slots);
     _pages[shown] = current.pages;
-    final saved = _layouts[orientation];
+    var saved = _layouts[orientation];
+    HomeGridSize? from = _grids[orientation];
+    if (saved != null && from != null && from.columns != columns) {
+      // Another choice of columns. Going back to one finds its layout as it
+      // was left, as each orientation's is.
+      _left[(orientation, from.columns)] = (
+        slots: saved,
+        grid: from,
+        pages: _pages[orientation] ?? 0,
+      );
+      if (_left.remove((orientation, columns)) case final left?) {
+        final placed = {
+          for (final widget in allPlacedWidgets()) widget.widgetInstanceId,
+        };
+        saved = [
+          for (final slot in left.slots)
+            // Widgets removed since stay removed.
+            slot?.instanceId == null || placed.contains(slot!.instanceId)
+                ? slot
+                : null,
+        ];
+        from = left.grid;
+        _pages[orientation] = left.pages;
+      }
+    }
+    _grids[orientation] = grid;
     var slots = saved == null
         ? HomeGridLayout.reflowSlots(current.slots, pageSize)
-        : HomeGridLayout.initialSlotsForApps(
-            [for (final item in current.apps) ?item.app],
-            ref.read(localFlutterApplicationRegistryProvider).applications,
-            saved,
-            offHome: _offHome.toSet(),
-          );
+        : _slotsOf(current, saved, from);
     if (saved != null) {
       // Keep the union of placed widget instanceIds across portrait and
       // landscape: retain any widget already present in this orientation and
@@ -502,6 +556,23 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       current.copyWith(slots: slots, pages: _pages[orientation] ?? 0),
     );
     _save(slots);
+  }
+
+  /// The slots of the layout [saved], made for the grid [from], in the
+  /// current grid.
+  List<HomeGridItem?> _slotsOf(
+    HomeGridState current,
+    List<HomeLayoutSlot?> saved,
+    HomeGridSize? from,
+  ) {
+    List<HomeGridItem?> read() => HomeGridLayout.initialSlotsForApps(
+      [for (final item in current.apps) ?item.app],
+      ref.read(localFlutterApplicationRegistryProvider).applications,
+      saved,
+      offHome: _offHome.toSet(),
+    );
+    if (from == null || from.columns == HomeGridLayout.columns) return read();
+    return HomeGridLayout.regrid(HomeGridLayout.inGrid(from, read), from);
   }
 
   /// Moves items the bottom row's rules leave out, once the grid knows its
@@ -955,6 +1026,7 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
           .saveLayouts(
             HomeSavedLayouts(
               layouts: orientation == null ? const {} : {..._layouts},
+              grids: orientation == null ? const {} : {..._grids},
               unassigned: orientation == null ? layout : null,
               pages: {
                 for (final MapEntry(:key, :value) in _pages.entries)

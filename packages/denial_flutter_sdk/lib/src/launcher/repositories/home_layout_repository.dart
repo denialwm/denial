@@ -15,6 +15,7 @@ class HomeSavedLayouts {
   const HomeSavedLayouts({
     this.layouts = const {},
     this.unassigned,
+    this.grids = const {},
     this.pages = const {},
     this.drawer = false,
     this.offHome = const [],
@@ -24,6 +25,10 @@ class HomeSavedLayouts {
   });
 
   final Map<HomeOrientation, List<HomeLayoutSlot?>> layouts;
+
+  /// The grid each orientation's layout was made for. Files from before it
+  /// was kept have none.
+  final Map<HomeOrientation, HomeGridSize> grids;
 
   /// Pages the user added in each orientation, empty ones included. Home
   /// shows at least as many pages as its items need.
@@ -80,10 +85,19 @@ class HomeLayoutRepository {
         _ => null,
       };
       final pages = decoded['pages'];
+      final grids = decoded['grids'];
       return HomeSavedLayouts(
         layouts: {
           for (final orientation in HomeOrientation.values)
             orientation: ?read(orientation.name),
+        },
+        grids: {
+          if (grids is Map)
+            for (final orientation in HomeOrientation.values)
+              if (grids[orientation.name]
+                  case {'columns': final int columns, 'rows': final int rows}
+                  when columns > 0 && rows > 0)
+                orientation: (columns: columns, rows: rows),
         },
         unassigned: read('slots'),
         pages: {
@@ -132,6 +146,11 @@ class HomeLayoutRepository {
         for (final MapEntry(:key, :value) in saved.layouts.entries)
           key.name: encode(value),
         if (saved.unassigned case final slots?) 'slots': encode(slots),
+        if (saved.grids.isNotEmpty)
+          'grids': {
+            for (final MapEntry(:key, :value) in saved.grids.entries)
+              key.name: {'columns': value.columns, 'rows': value.rows},
+          },
         if (saved.pages.isNotEmpty)
           'pages': {
             for (final MapEntry(:key, :value) in saved.pages.entries)

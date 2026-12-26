@@ -45,8 +45,17 @@ class HomeGridLayout {
   static const int minRows = 3;
   static const int maxRows = 16;
 
-  /// Column count so tiles stay at or under [maxTileWidth].
-  static int columnsForViewport(double width) {
+  /// The narrowest cell a chosen column count makes: an icon shrinks to it
+  /// and stays easy to hit.
+  static const double minTileWidth = 64;
+
+  /// Column count so tiles stay at or under [maxTileWidth], or [chosen] as
+  /// far as its tiles stay at or above [minTileWidth]; 0 chooses none.
+  static int columnsForViewport(double width, {int chosen = 0}) {
+    if (chosen > 0) {
+      final fitting = (width + gridGap) ~/ (minTileWidth + gridGap);
+      return math.min(chosen, math.max(1, fitting));
+    }
     final cols = ((width + gridGap) / (maxTileWidth + gridGap)).ceil();
     return cols.clamp(4, 14).toInt();
   }
@@ -336,6 +345,90 @@ class HomeGridLayout {
     return next;
   }
 
+  /// What [action] returns with the grid as [grid], which slots laid out for
+  /// other columns than the shown ones need.
+  static T inGrid<T>(HomeGridSize? grid, T Function() action) {
+    if (grid == null) return action();
+    final shown = (columns: columns, rows: rows);
+    columns = grid.columns;
+    rows = grid.rows;
+    try {
+      return action();
+    } finally {
+      columns = shown.columns;
+      rows = shown.rows;
+    }
+  }
+
+  /// [slots], laid out for [from], moved into the current grid. Every page
+  /// keeps its items: those of its bottom row stay there, closing up when it
+  /// got too short, and the others follow each other in order above it. Items
+  /// that no longer fit go before the next page's.
+  static List<HomeGridItem?> regrid(
+    List<HomeGridItem?> slots,
+    HomeGridSize from,
+  ) {
+    final pageRows = math.max(1, rows);
+    final pageSize = columns * pageRows;
+    final fromPageSize = from.columns * from.rows;
+    final pages = <({List<HomeGridItem> above, Map<int, HomeGridItem> bottom})>[
+      for (var start = 0; start < slots.length; start += fromPageSize)
+        (above: [], bottom: {}),
+    ];
+    for (final (index, slot) in slots.indexed) {
+      if (slot == null) continue;
+      final page = pages[index ~/ fromPageSize];
+      final item = fitItem(slot, pageSize: pageSize);
+      final row = index % fromPageSize ~/ from.columns;
+      if (rows >= 2 && from.rows >= 2 && row == from.rows - 1) {
+        page.bottom[index % from.columns] = item;
+      } else {
+        page.above.add(item);
+      }
+    }
+
+    var next = <HomeGridItem?>[];
+    void put(int index, HomeGridItem item) {
+      next = ensureListLength(next, cellsFor(index, item).last + 1);
+      next[index] = item;
+    }
+
+    for (final (page, (:above, :bottom)) in pages.indexed) {
+      final start = (page + 1) * pageSize - columns;
+      final short = bottom.entries.any(
+        (entry) => entry.key + entry.value.colSpan > columns,
+      );
+      var free = 0;
+      for (final MapEntry(key: column, value: item) in bottom.entries) {
+        final index = start + (short ? free : column);
+        if (canPlaceAt(next, index, item, pageSize, ignoreAnchors: const {})) {
+          put(index, item);
+          free += item.colSpan;
+        } else {
+          above.add(item);
+        }
+      }
+    }
+    var index = 0;
+    for (final (page, (:above, bottom: _)) in pages.indexed) {
+      index = math.max(index, page * pageSize);
+      for (final item in above) {
+        final target =
+            _findReflowSlot(
+              next,
+              index,
+              item,
+              pageSize,
+              aboveBottomRow: true,
+            ) ??
+            math.max(index, _occupiedEnd(next));
+        put(target, item);
+        index = target + 1;
+      }
+    }
+    return next;
+  }
+
   // Placement ----------------------------------------------------------------
 
   static List<HomeGridItem?> placeItemAt(
@@ -427,8 +520,9 @@ class HomeGridLayout {
     List<HomeGridItem?> slots,
     int startIndex,
     HomeGridItem item,
-    int pageSize,
-  ) {
+    int pageSize, {
+    bool aboveBottomRow = false,
+  }) {
     if (columns <= 0 || pageSize <= 0) return null;
     final start = math.max(0, startIndex);
     final end = _occupiedEnd(slots);
@@ -436,6 +530,7 @@ class HomeGridLayout {
     final cycle = gridPageSize > 0 ? _lcm(pageSize, gridPageSize) : pageSize;
     final limit = math.max(math.max(start, end), gridPageSize) + cycle;
     for (var index = start; index < limit; index += 1) {
+      if (aboveBottomRow && inBottomRow(index)) continue;
       if (canPlaceAt(slots, index, item, pageSize, ignoreAnchors: const {})) {
         return index;
       }

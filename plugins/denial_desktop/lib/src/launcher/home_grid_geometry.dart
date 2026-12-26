@@ -32,16 +32,35 @@ abstract final class HomeTileMetrics {
   );
 }
 
-/// The size home and its drawer draw an app's or folder's icon at.
+/// The size home and its drawer draw an app's or folder's icon at: the
+/// chosen one, or its cell's width when many icons share a row.
 final homeIconSizeProvider = Provider<double>(
-  (ref) =>
-      HomeTileMetrics.icon *
-      ref.watch(
-        shellSettingsProvider.select(
-          (settings) => settings.appearance.homeIconScale,
+  (ref) => math.min(
+    HomeTileMetrics.icon *
+        ref.watch(
+          shellSettingsProvider.select(
+            (settings) => settings.appearance.homeIconScale,
+          ),
         ),
-      ),
+    ref.watch(homeTileWidthProvider),
+  ),
 );
+
+/// The width of the shown home grid's cells; infinite before home shows.
+final homeTileWidthProvider = NotifierProvider<HomeTileWidth, double>(
+  HomeTileWidth.new,
+);
+
+class HomeTileWidth extends Notifier<double> {
+  @override
+  double build() => double.infinity;
+
+  void show(double width) => state = width;
+}
+
+/// The icons in a row chosen for each orientation; 0 leaves it to the
+/// screen's width.
+typedef HomeIconsPerRow = ({int portrait, int landscape});
 
 /// Where the home grid's cells are for one layout of the pager.
 ///
@@ -63,15 +82,26 @@ class HomeGridGeometry {
   /// The grid for a pager of [size]. Wide panels get more columns and rows
   /// rather than larger cells; rows fill the height but [rowGap] above the
   /// bottom row, which sits at the bottom of [size] with any height left
-  /// over above it.
+  /// over above it. [iconsPerRow] sets the columns instead, as far as they
+  /// fit.
   factory HomeGridGeometry.forViewport(
     Size size, {
     required double inset,
     double rowGap = 0,
     bool sharedBottomRow = false,
+    HomeIconsPerRow iconsPerRow = (portrait: 0, landscape: 0),
   }) {
     final width = size.width - inset * 2;
-    final columns = HomeGridLayout.columnsForViewport(width);
+    final orientation = size.width > size.height
+        ? HomeOrientation.landscape
+        : HomeOrientation.portrait;
+    final columns = HomeGridLayout.columnsForViewport(
+      width,
+      chosen: switch (orientation) {
+        HomeOrientation.portrait => iconsPerRow.portrait,
+        HomeOrientation.landscape => iconsPerRow.landscape,
+      },
+    );
     const gap = HomeGridLayout.gridGap;
     final tileWidth = (width - gap * (columns - 1)) / columns;
     // Cell content is fixed-size. Phone cells keep the tuned aspect, and a
@@ -107,9 +137,7 @@ class HomeGridGeometry {
       rows: rows,
       tileSize: Size(tileWidth, tileHeight),
       inset: inset,
-      orientation: size.width > size.height
-          ? HomeOrientation.landscape
-          : HomeOrientation.portrait,
+      orientation: orientation,
       bottomRowTop: rows < 2
           ? 0
           : math.max(

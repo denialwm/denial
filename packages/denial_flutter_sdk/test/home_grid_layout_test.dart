@@ -489,6 +489,29 @@ void main() {
       expect(saved.layouts[HomeOrientation.landscape]!.single!.id, 'app:c');
     });
 
+    test('a layout keeps the grid it was made for', () async {
+      final home = await Directory.systemTemp.createTemp('home-layout');
+      addTearDown(() => home.delete(recursive: true));
+      final paths = RuntimePaths(environment: {'HOME': home.path});
+      final repository = HomeLayoutRepository(paths: paths);
+      await repository.saveLayouts(
+        HomeSavedLayouts(
+          layouts: {
+            HomeOrientation.portrait: [HomeLayoutSlot.of(_item('a'))],
+          },
+          grids: const {HomeOrientation.portrait: (columns: 5, rows: 6)},
+        ),
+      );
+      expect((await repository.readSavedLayouts()).grids, {
+        HomeOrientation.portrait: (columns: 5, rows: 6),
+      });
+
+      await (await paths.layoutFile()).writeAsString(
+        '{"portrait": ["app:a"], "grids": {"portrait": {"columns": 0}}}',
+      );
+      expect((await repository.readSavedLayouts()).grids, isEmpty);
+    });
+
     test('a layout from before orientations belongs to none yet', () async {
       final home = await Directory.systemTemp.createTemp('home-layout');
       addTearDown(() => home.delete(recursive: true));
@@ -500,6 +523,74 @@ void main() {
       final saved = await HomeLayoutRepository(paths: paths).readSavedLayouts();
       expect(saved.layouts, isEmpty);
       expect([for (final slot in saved.unassigned!) slot?.id], ['app:a', null]);
+    });
+  });
+
+  group('icons per row', () {
+    // Two pages of 4 x 3: a clock and apps above, apps in the bottom rows.
+    List<HomeGridItem?> pages() => [
+      HomeGridItem.clock(), null, _item('a'), _item('b'), //
+      _item('c'), null, null, _item('d'),
+      _item('e'), null, _item('f'), _item('g'),
+      _item('h'), _item('i'), _item('j'), _item('k'),
+      _item('l'), null, null, null,
+      null, _item('m'), null, null,
+    ];
+    const from = (columns: 4, rows: 3);
+
+    void expectWhole(List<HomeGridItem?> slots) {
+      expect([for (final app in HomeGridLayout.appsIn(slots)) app.id]..sort(), [
+        for (final id in 'abcdefghijklm'.split('')) 'app:$id',
+      ]);
+      final covered = <int>{};
+      for (final (index, item) in slots.indexed) {
+        if (item == null) continue;
+        for (final cell in HomeGridLayout.cellsFor(index, item)) {
+          expect(covered.add(cell), isTrue, reason: 'cell $cell twice');
+        }
+      }
+      expect(identical(HomeGridLayout.conform(slots), slots), isTrue);
+    }
+
+    test('more columns keep each page and its bottom row', () {
+      HomeGridLayout.columns = 5;
+      HomeGridLayout.rows = 3;
+      final slots = HomeGridLayout.regrid(pages(), from);
+      expectWhole(slots);
+      expect(_ids(slots), [
+        'widget:clock', null, 'app:a', 'app:b', 'app:c', //
+        'app:d', null, null, null, null,
+        'app:e', null, 'app:f', 'app:g', null,
+        'app:h', 'app:i', 'app:j', 'app:k', 'app:l',
+        null, null, null, null, null,
+        null, 'app:m',
+      ]);
+    });
+
+    test('fewer columns lose no item', () {
+      HomeGridLayout.columns = 3;
+      HomeGridLayout.rows = 2;
+      final slots = HomeGridLayout.regrid(pages(), from);
+      expectWhole(slots);
+      expect(_ids(slots).sublist(3, 6), ['app:e', 'app:f', 'app:g']);
+    });
+
+    test('a shared bottom row stays the only one', () {
+      HomeGridLayout.sharedBottomRow = true;
+      HomeGridLayout.columns = 6;
+      HomeGridLayout.rows = 3;
+      final slots = HomeGridLayout.regrid(pages(), from);
+      expectWhole(slots);
+      expect(_ids(slots).sublist(12, 18), [
+        'app:e', null, 'app:f', 'app:g', null, null, //
+      ]);
+    });
+
+    test('a chosen count holds as far as its cells stay wide enough', () {
+      expect(HomeGridLayout.columnsForViewport(588), 4);
+      expect(HomeGridLayout.columnsForViewport(588, chosen: 3), 3);
+      expect(HomeGridLayout.columnsForViewport(588, chosen: 5), 5);
+      expect(HomeGridLayout.columnsForViewport(588, chosen: 12), 7);
     });
   });
 

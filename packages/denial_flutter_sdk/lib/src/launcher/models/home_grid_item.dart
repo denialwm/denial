@@ -7,6 +7,10 @@ enum HomeGridItemType { clock, app, folder, widget }
 /// rearranges the other.
 enum HomeOrientation { portrait, landscape }
 
+/// The cells of one home page. A slot list only means something together with
+/// the columns it was laid out for.
+typedef HomeGridSize = ({int columns, int rows});
+
 /// One saved grid slot. A folder lists its applications in [children]. A
 /// widget carries its shared [instanceId], [providerId], and [widgetKind].
 class HomeLayoutSlot {
