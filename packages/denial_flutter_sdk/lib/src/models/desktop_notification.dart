@@ -122,7 +122,10 @@ class DesktopNotification {
   final bool clearable;
 
   /// Ongoing notifications belong in history, without a heads-up banner.
-  bool get historyOnly => resident || expireTimeoutMs == 0;
+  /// Critical notifications with a zero (no-expiry) timeout still alert.
+  bool get historyOnly =>
+      resident ||
+      (expireTimeoutMs == 0 && urgency != DesktopNotificationUrgency.critical);
 
   /// A call ringing here: the notification spec's `call.incoming` category.
   /// Its banner shows its actions, such as Answer and Decline, at once.
