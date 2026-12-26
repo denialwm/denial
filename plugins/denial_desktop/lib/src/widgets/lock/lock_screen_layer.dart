@@ -34,6 +34,7 @@ import 'package:denial_flutter_sdk/lock_screen.dart' show ShellLockWidget;
 
 import '../../features/default_shell/panel_composition.dart';
 import '../burn_in_shift.dart';
+import '../shade/status_row_place.dart';
 import '../../launcher/widgets/home_tiles.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';

@@ -437,7 +437,7 @@ class _LockFillPainter extends CustomPainter {
   }
 }
 
-class _LockStatusIcons extends StatelessWidget {
+class _LockStatusIcons extends ConsumerWidget {
   const _LockStatusIcons({
     required this.power,
     required this.cpu,
@@ -450,8 +450,10 @@ class _LockStatusIcons extends StatelessWidget {
   final List<GpuLoad> gpus;
   final bool desktop;
 
+  static const double _rowHeight = 30;
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final topPadding = MediaQuery.paddingOf(context).top;
     if (desktop) {
       return Positioned(
@@ -461,15 +463,23 @@ class _LockStatusIcons extends StatelessWidget {
       );
     }
     // The operator sits opposite the icons, as far in from the left edge as
-    // the battery is from the right. Apply the 0.92 alpha directly to the
-    // foreground color instead of wrapping the row in an Opacity layer so
-    // direct-draw never hits a saveLayer-overlap fallback on the lock screen.
+    // the battery is from the right, save for a camera in a corner. Apply the
+    // 0.92 alpha directly to the foreground color instead of wrapping the row
+    // in an Opacity layer so direct-draw never hits a saveLayer-overlap
+    // fallback on the lock screen.
     final baseColor = context.shellColors.textPrimary;
     final foreground = baseColor.withValues(alpha: baseColor.a * 0.92);
+    final row = StatusRowPlace.watch(
+      context,
+      ref,
+      centerY: math.max(22.0, topPadding + 18.0) + _LockOperatorName.size / 2,
+      inset: 28,
+    );
     return Positioned(
-      top: math.max(22.0, topPadding + 18.0),
-      left: 28,
-      right: 28,
+      top: row.centerY - _rowHeight / 2,
+      height: _rowHeight,
+      left: row.left,
+      right: row.right,
       child: Row(
         children: [
           Expanded(child: _LockOperatorName(color: foreground)),
@@ -484,6 +494,8 @@ class _LockStatusIcons extends StatelessWidget {
 
 class _LockOperatorName extends ConsumerWidget {
   const _LockOperatorName({this.color});
+
+  static const double size = 15;
 
   final Color? color;
 
@@ -503,7 +515,7 @@ class _LockOperatorName extends ConsumerWidget {
       softWrap: false,
       style: ShellText.base.copyWith(
         color: color ?? context.shellColors.textPrimary,
-        fontSize: 15,
+        fontSize: size,
         height: 1,
         fontWeight: FontWeight.w600,
         letterSpacing: 0,

@@ -15,12 +15,19 @@ whoever builds the system for a phone says it in `/etc/denial/front-camera.json`
 - `panel_width` and `panel_height`: the panel's pixels, with the phone upright.
 - `center_x` and `center_y`: the middle of the camera in those pixels, from the
   top left. A fraction of a pixel is fine.
+- `radius`: how far the hole reaches from there, in the same pixels. Needed for a
+  camera in a corner; may be left out for one in the middle.
 - `under_display`: `true` for a camera behind the pixels, where nothing of it is seen.
   Leave it out for a hole in the screen.
 
 Without the file, or with a place that is not on the panel, there is no camera as
 far as Denial knows. A tablet with its camera in the frame needs no file. The shell
 reads it once, as it starts.
+
+With the phone upright, the clock and the marks of the status bar and of the lock
+screen are level with the camera, as far as the bar is tall, and begin after one in
+a corner. A camera behind the pixels changes nothing there. The corners themselves
+have [a file of their own](SCREEN_CORNERS.md).
 
 `frontCameraProvider` in `environment.dart` gives it to plugins, as fractions of the
 screen, so it holds at any scale. Mix's island sits around the camera with it, and

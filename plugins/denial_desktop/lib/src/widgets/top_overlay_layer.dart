@@ -46,13 +46,14 @@ class _TopOverlay extends ConsumerWidget {
       referenceShellProvider.select((state) => !state.statusBarTucked),
     );
     final playback = ref.watch(mediaPlaybackProvider).value;
+    final row = statusBarRow(context, ref);
     return ValueListenableBuilder<StatusBarReach>(
       valueListenable: ref.watch(statusBarReachProvider),
       builder: (context, reach, _) => ShellPieceSlot(
         piece: ShellPieces.topOverlay,
         facts: TopOverlayFacts(
-          statusBar: statusBarLine(context),
-          room: statusBarRoom(context, reach),
+          statusBar: statusBarLine(context, row),
+          room: statusBarRoom(context, row, reach),
           statusBarShown: statusBarShown,
           openNotification: (id) => openNotification(ref, id),
           banner: notification == null || locked
