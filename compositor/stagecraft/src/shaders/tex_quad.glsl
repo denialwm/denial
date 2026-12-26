@@ -20,7 +20,8 @@ struct TexQuad {
   // z: texel_x (1.0 / tex_width)
   // w: texel_y (1.0 / tex_height)
   vec4 params;
-  // x: mode (0=image, 1=glyph_mask, 2=glyph_color, 3=glyph_blur)
+  // x: bits 0..1 = mode (0=image, 1=glyph_mask, 2=glyph_color, 3=glyph_blur),
+  //    bit 2 (4u) = swap_uv (quarter-turn orthogonal rotation: u along Y, v along X)
   // y: clip_count
   // z: clip_first
   // w: use_alpha_channel (0=.r, 1=.a)
@@ -46,7 +47,10 @@ layout(push_constant) uniform DirectTexPass {
 vec2 texQuadCorner(TexQuad q, out vec2 uv) {
   const bool rx = (gl_VertexIndex & 1) != 0;
   const bool ry = (gl_VertexIndex & 2) != 0;
-  uv = vec2(rx ? q.uv_rect.z : q.uv_rect.x, ry ? q.uv_rect.w : q.uv_rect.y);
+  const bool swap_uv = (q.flags.x & 4u) != 0u;
+  const bool ru = swap_uv ? ry : rx;
+  const bool rv = swap_uv ? rx : ry;
+  uv = vec2(ru ? q.uv_rect.z : q.uv_rect.x, rv ? q.uv_rect.w : q.uv_rect.y);
   return vec2(rx ? q.quad.z : q.quad.x, ry ? q.quad.w : q.quad.y);
 }
 

@@ -9215,7 +9215,7 @@ impl SceneComposer {
         let mut fold_direct_clips = |c_first: u32,
                                      c_count: u32,
                                      quad: &mut [f32; 4],
-                                     mut uv_rect: Option<&mut [f32; 4]>,
+                                     mut uv_rect: Option<(&mut [f32; 4], bool)>,
                                      staged_clips: &mut Vec<ClipRecord>,
                                      edges: &[[f32; 4]]|
          -> Option<ClipSpan> {
@@ -9228,7 +9228,7 @@ impl SceneComposer {
                     edges,
                     Some(mat_clip_inscribed.as_slice()),
                     quad,
-                    uv_rect.as_deref_mut(),
+                    uv_rect.as_mut().map(|(uv, swap)| (&mut **uv, *swap)),
                     scratch_clips,
                 ) {
                     return None;
@@ -9424,9 +9424,11 @@ impl SceneComposer {
             };
             let mut rgba = dt.rgba;
             rgba[3] *= mat_opacity;
-            let mut tq = match dt.mode {
+            let swap_uv = (dt.mode & record::TEX_FLAG_SWAP_UV) != 0;
+            let mut tq = match dt.mode & record::TEX_MODE_MASK {
                 0 => record::TexQuad::image(dt.dst, dt.src, img.size, rgba[3], dt.strict != 0)
-                    .with_opaque(dt.use_alpha_channel != 0),
+                    .with_opaque(dt.use_alpha_channel != 0)
+                    .with_swap_uv(swap_uv),
                 1 => record::TexQuad::glyph(
                     dt.dst,
                     dt.src,
@@ -9435,7 +9437,8 @@ impl SceneComposer {
                     false,
                     dt.use_alpha_channel != 0,
                     dt.gamma_correct != 0,
-                ),
+                )
+                .with_swap_uv(swap_uv),
                 2 => record::TexQuad::glyph(
                     dt.dst,
                     dt.src,
@@ -9444,14 +9447,16 @@ impl SceneComposer {
                     true,
                     dt.use_alpha_channel != 0,
                     false,
-                ),
-                _ => record::TexQuad::glyph_blur(
+                )
+                .with_swap_uv(swap_uv),
+                _ => record::TexQuad::glyph_blur_oriented(
                     dt.dst,
                     dt.src,
                     img.size,
                     rgba,
                     dt.blur_sigma,
                     dt.use_alpha_channel != 0,
+                    swap_uv,
                 ),
             };
             let run_start = staged.tex_quads.len() as u32;
@@ -9459,7 +9464,7 @@ impl SceneComposer {
                 dt.clip_first,
                 dt.clip_count,
                 &mut tq.quad,
-                Some(&mut tq.uv_rect),
+                Some((&mut tq.uv_rect, swap_uv)),
                 &mut staged.clips,
                 &staged.edges,
             ) else {
@@ -9793,18 +9798,19 @@ fn fold_clip_slice(
     edges: &[[f32; 4]],
     inscribed: Option<&[Option<[f32; 4]>]>,
     quad: &mut [f32; 4],
-    mut uv_rect: Option<&mut [f32; 4]>,
+    mut uv_rect: Option<(&mut [f32; 4], bool)>,
     kept: &mut Vec<ClipRecord>,
 ) -> bool {
     for (i, cl) in clips.iter().enumerate() {
+        let uv_arg = uv_rect.as_mut().map(|(uv, swap)| (&mut **uv, *swap));
         let fold = match inscribed {
             Some(pre) => cl.fold_quad_with_inscribed(
                 quad,
-                uv_rect.as_deref_mut(),
+                uv_arg,
                 edges,
                 pre.get(i).copied(),
             ),
-            None => cl.fold_quad_with_edges(quad, uv_rect.as_deref_mut(), edges),
+            None => cl.fold_quad_with_edges(quad, uv_arg, edges),
         };
         match fold {
             record::ClipFold::Culled => return false,
@@ -9968,7 +9974,7 @@ fn target_piece_to_scene(m: [f32; 9], quad: [f32; 4], piece: [f32; 4]) -> Option
 /// Returns a copy of `tq` cropped to `sub_quad` with linearly remapped UV coordinates.
 fn tex_quad_piece(tq: record::TexQuad, sub_quad: [f32; 4]) -> record::TexQuad {
     let mut out = tq;
-    out.uv_rect = record::remap_uv(tq.quad, tq.uv_rect, sub_quad);
+    out.uv_rect = record::remap_uv_oriented(tq.quad, tq.uv_rect, sub_quad, tq.swap_uv());
     out.quad = sub_quad;
     out
 }
@@ -10201,7 +10207,7 @@ impl DirectQuad for record::TexQuad {
         self.quad = quad;
     }
     fn can_split(&self) -> bool {
-        self.flags[0] == record::TEX_MODE_IMAGE
+        self.mode() == record::TEX_MODE_IMAGE
     }
     fn into_piece(self, sub_quad: [f32; 4]) -> Self {
         tex_quad_piece(self, sub_quad)
@@ -10719,7 +10725,7 @@ fn tex_batch_bucket(
     nearest: bool,
     has_bindless: bool,
 ) -> (u8, u64) {
-    let prog = match (tq.flags[0], tq.flags[1] > 0) {
+    let prog = match (tq.mode(), tq.flags[1] > 0) {
         (3, false) => 7,
         (3, true) => 8,
         (0, false) => 9,
@@ -13970,6 +13976,71 @@ mod retained_scene_tests {
         // needing a live Vulkan Image handle in headless unit tests.
         let rects = opaque_wp.opaque_rects(&[], &[], &Matrix3::IDENTITY, size, false);
         assert_eq!(rects[0], Some([0, 0, 2944, 1840]));
+    }
+
+    #[test]
+    fn rotated_tex_quad_uv_remap_clip_fold_and_limits() {
+        // 90-deg CCW rotated image: local (100x50) -> scene (50x100) at [40, 20, 90, 120].
+        // u runs along scene Y reversed ([100 -> 0]), v runs along scene X ([0 -> 50]).
+        let dst = [40.0f32, 20.0, 90.0, 120.0];
+        let src = [100.0f32, 0.0, 0.0, 50.0];
+        let tq = record::TexQuad::image(dst, src, (100, 50), 1.0, true)
+            .with_opaque(true)
+            .with_swap_uv(true);
+        assert_eq!(tq.mode(), record::TEX_MODE_IMAGE);
+        assert!(tq.swap_uv());
+        assert!(tq.is_opaque_image());
+        // uv_limits must stay ordered (u_min <= u_max, v_min <= v_max) even when src[0] > src[2].
+        assert!(tq.uv_limits[0] < tq.uv_limits[2]);
+        assert!(tq.uv_limits[1] < tq.uv_limits[3]);
+        assert!((tq.uv_rect[0] - 1.0).abs() < 1e-6);
+        assert!((tq.uv_rect[2] - 0.0).abs() < 1e-6);
+
+        // Clip to left half in scene X ([40, 20, 65, 120]) and top half in scene Y ([40, 20, 90, 70]).
+        let mut q = tq.quad;
+        let mut uv = tq.uv_rect;
+        let mut kept = Vec::new();
+        let clip = ClipRecord::rect([40.0, 20.0, 65.0, 70.0]);
+        assert!(fold_clip_slice(
+            &[clip],
+            &[],
+            None,
+            &mut q,
+            Some((&mut uv, tq.swap_uv())),
+            &mut kept,
+        ));
+        assert!(kept.is_empty());
+        assert_eq!(q, [40.0, 20.0, 65.0, 70.0]);
+        // Top half of scene Y -> u runs [1.0 -> 0.5]; left half of scene X -> v runs [0.0 -> 0.5].
+        assert!((uv[0] - 1.0).abs() < 1e-6);
+        assert!((uv[2] - 0.5).abs() < 1e-6);
+        assert!((uv[1] - 0.0).abs() < 1e-6);
+        assert!((uv[3] - 0.5).abs() < 1e-6);
+
+        // tex_quad_piece must match the same oriented UV interpolation.
+        let piece = tex_quad_piece(tq, [65.0, 70.0, 90.0, 120.0]);
+        assert!((piece.uv_rect[0] - 0.5).abs() < 1e-6);
+        assert!((piece.uv_rect[2] - 0.0).abs() < 1e-6);
+        assert!((piece.uv_rect[1] - 0.5).abs() < 1e-6);
+        assert!((piece.uv_rect[3] - 1.0).abs() < 1e-6);
+
+        // Rotated blurred glyph keeps ordered tight uv_limits and sign-preserving UV pad.
+        let blur = record::TexQuad::glyph_blur_oriented(
+            [10.0, 20.0, 30.0, 50.0],
+            [40.0, 10.0, 10.0, 30.0],
+            (128, 128),
+            [1.0, 1.0, 1.0, 1.0],
+            2.0,
+            false,
+            true,
+        );
+        assert_eq!(blur.mode(), record::TEX_MODE_GLYPH_BLUR);
+        assert!(blur.swap_uv());
+        assert!(blur.uv_limits[0] < blur.uv_limits[2]);
+        assert!(blur.uv_limits[1] < blur.uv_limits[3]);
+        // Reversed u expanded outward past 40/128 on the high side and below 10/128 on the low side.
+        assert!(blur.uv_rect[0] > 40.0 / 128.0);
+        assert!(blur.uv_rect[2] < 10.0 / 128.0);
     }
 }
 

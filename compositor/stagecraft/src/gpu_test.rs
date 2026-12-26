@@ -10568,3 +10568,184 @@ fn hardware_underlay_retained_replay_bakes_replays_and_invalidates() {
         Ok(ReplayOutcome::Fallback)
     ));
 }
+
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_direct_tex_quad_orthogonal_rotations() {
+    let fd = node();
+    let gpu = Gpu::new(fd.as_fd()).expect("Stagecraft device");
+    let gbm = GbmDevice::new(DrmDeviceFd::new(smithay::utils::DeviceFd::from(fd))).expect("GBM");
+    // 4-quadrant source texture (W x H, Y-down in GBM linear memory; ABGR/BGRA
+    // matches `fill_with` and `read_pixels` directly):
+    //   TL = red, TR = green, BL = blue, BR = yellow.
+    let mut src_buf = allocate(&gbm);
+    fill_with(&mut src_buf, |x, y| match (x >= W / 2, y >= H / 2) {
+        (false, false) => [255, 0, 0, 255],
+        (true, false) => [0, 255, 0, 255],
+        (false, true) => [0, 0, 255, 255],
+        (true, true) => [255, 255, 0, 255],
+    });
+    let src_img = gpu
+        .import(&src_buf.export().unwrap(), Usage::Target, None)
+        .expect("import src");
+    let target_buf = allocate(&gbm);
+    let target_img = gpu
+        .import(&target_buf.export().unwrap(), Usage::Target, None)
+        .expect("import target");
+    let mut frame = Frame::new(&gpu).expect("frame");
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let wf = W as f32;
+    let hf = H as f32;
+    let dst = [0.0, 0.0, wf, hf];
+    let sample_quadrants = |buf: &GbmBuffer| -> [[u8; 4]; 4] {
+        buf.map(0, 0, W, H, |mapping| {
+            let stride = mapping.stride() as usize;
+            let bytes = mapping.buffer();
+            let at = |x: u32, y: u32| -> [u8; 4] {
+                let off = y as usize * stride + x as usize * 4;
+                bytes[off..off + 4].try_into().unwrap()
+            };
+            [
+                at(W / 4, H / 4),
+                at(3 * W / 4, H / 4),
+                at(W / 4, 3 * H / 4),
+                at(3 * W / 4, 3 * H / 4),
+            ]
+        })
+        .expect("map target")
+    };
+
+    // Expected (TL, TR, BL, BR) colors in scene Y-down coordinates for each rotation:
+    //   0 deg:   TL=R, TR=G, BL=B, BR=Y
+    //   90 CCW:  local TR->TL(G), BR->TR(Y), TL->BL(R), BL->BR(B)
+    //   180 deg: local BR->TL(Y), BL->TR(B), TR->BL(G), TL->BR(R)
+    //   270 CCW: local BL->TL(B), TL->TR(R), BR->BL(Y), TR->BR(G)
+    let cases: [(&str, [f32; 4], bool, [[u8; 4]; 4]); 4] = [
+        (
+            "rot0",
+            [0.0, 0.0, wf, hf],
+            false,
+            [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]],
+        ),
+        (
+            "rot90_ccw",
+            [wf, 0.0, 0.0, hf],
+            true,
+            [[0, 255, 0, 255], [255, 255, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255]],
+        ),
+        (
+            "rot180",
+            [wf, hf, 0.0, 0.0],
+            false,
+            [[255, 255, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]],
+        ),
+        (
+            "rot270_ccw",
+            [0.0, hf, wf, 0.0],
+            true,
+            [[0, 0, 255, 255], [255, 0, 0, 255], [255, 255, 0, 255], [0, 255, 0, 255]],
+        ),
+    ];
+
+    for (idx, (label, src_rect, swap_uv, expected)) in cases.iter().enumerate() {
+        let serial = (idx + 1) as u64;
+        let tq = record::TexQuad::image(dst, *src_rect, (W, H), 1.0, true)
+            .with_opaque(true)
+            .with_swap_uv(*swap_uv);
+        let steps = [Step::TexQuads {
+            image: Arc::clone(&src_img),
+            nearest: true,
+            first: 0,
+            count: 1,
+            content: serial,
+        }];
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &target_img,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[tq],
+                &[],
+                direct_ndc,
+                &[],
+                &steps,
+                &[],
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000));
+        }
+        frame.wait_idle();
+        let got = sample_quadrants(&target_buf);
+        assert_eq!(got, *expected, "{label} quadrants mismatch");
+    }
+
+    // Also verify the general `DirectTex` (clipped, non-fast-path) shader path
+    // with `TEX_FLAG_SWAP_UV` so `direct_tex.frag` masks `flags.x & 3u`.
+    let clip = record::ClipRecord::rrect(dst, [2.0, 2.0, 2.0, 2.0], [2.0, 2.0, 2.0, 2.0]);
+    let tq_clipped = record::TexQuad::image(dst, [wf, 0.0, 0.0, hf], (W, H), 1.0, true)
+        .with_swap_uv(true)
+        .with_clips(ClipSpan { first: 0, count: 1 });
+    let steps = [Step::TexQuads {
+        image: Arc::clone(&src_img),
+        nearest: true,
+        first: 0,
+        count: 1,
+        content: 99,
+    }];
+    let done = frame
+        .submit_with_shapes(
+            99,
+            &target_img,
+            &[],
+            &[],
+            &[],
+            None,
+            &[clip],
+            &[],
+            &[],
+            &[],
+            &[tq_clipped],
+            &[],
+            direct_ndc,
+            &[],
+            &steps,
+            &[],
+            &[],
+            WHOLE,
+            0,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .expect("submit clipped");
+    if let Some(done) = done {
+        assert!(wait_fd(done.as_fd(), 5000));
+    }
+    frame.wait_idle();
+    assert_eq!(
+        sample_quadrants(&target_buf),
+        [[0, 255, 0, 255], [255, 255, 0, 255], [255, 0, 0, 255], [0, 0, 255, 255]],
+        "clipped rot90_ccw quadrants mismatch"
+    );
+}

@@ -169,18 +169,34 @@ pub(super) fn invert_axis_aligned_rect(
 
 /// Linearly remaps `uv` from `quad` onto `sub`, leaving `uv` unchanged if
 /// `quad` is degenerate.
-pub(super) fn remap_uv(quad: [f32; 4], uv: [f32; 4], sub: [f32; 4]) -> [f32; 4] {
+pub(super) fn remap_uv_oriented(
+    quad: [f32; 4],
+    uv: [f32; 4],
+    sub: [f32; 4],
+    swap_uv: bool,
+) -> [f32; 4] {
     let qw = quad[2] - quad[0];
     let qh = quad[3] - quad[1];
     if qw > 0.0 && qh > 0.0 {
-        let du = (uv[2] - uv[0]) / qw;
-        let dv = (uv[3] - uv[1]) / qh;
-        [
-            uv[0] + (sub[0] - quad[0]) * du,
-            uv[1] + (sub[1] - quad[1]) * dv,
-            uv[0] + (sub[2] - quad[0]) * du,
-            uv[1] + (sub[3] - quad[1]) * dv,
-        ]
+        if swap_uv {
+            let du = (uv[2] - uv[0]) / qh;
+            let dv = (uv[3] - uv[1]) / qw;
+            [
+                uv[0] + (sub[1] - quad[1]) * du,
+                uv[1] + (sub[0] - quad[0]) * dv,
+                uv[0] + (sub[3] - quad[1]) * du,
+                uv[1] + (sub[2] - quad[0]) * dv,
+            ]
+        } else {
+            let du = (uv[2] - uv[0]) / qw;
+            let dv = (uv[3] - uv[1]) / qh;
+            [
+                uv[0] + (sub[0] - quad[0]) * du,
+                uv[1] + (sub[1] - quad[1]) * dv,
+                uv[0] + (sub[2] - quad[0]) * du,
+                uv[1] + (sub[3] - quad[1]) * dv,
+            ]
+        }
     } else {
         uv
     }
@@ -605,12 +621,12 @@ impl ClipRecord {
     }
 
     /// Evaluates whether an axis-aligned clip can be folded into `quad` (and
-    /// optional linear `uv_rect`) on the CPU, culls `quad` completely, or must
-    /// stay on the GPU.
+    /// optional linear `uv_rect`, with `swap_uv` for quarter-turn quads) on
+    /// the CPU, culls `quad` completely, or must stay on the GPU.
     pub(super) fn fold_quad_with_edges(
         &self,
         quad: &mut [f32; 4],
-        uv_rect: Option<&mut [f32; 4]>,
+        uv_rect: Option<(&mut [f32; 4], bool)>,
         edges: &[[f32; 4]],
     ) -> ClipFold {
         self.fold_quad_with_inscribed(quad, uv_rect, edges, None)
@@ -621,7 +637,7 @@ impl ClipRecord {
     pub(super) fn fold_quad_with_inscribed(
         &self,
         quad: &mut [f32; 4],
-        uv_rect: Option<&mut [f32; 4]>,
+        uv_rect: Option<(&mut [f32; 4], bool)>,
         edges: &[[f32; 4]],
         precomputed_inscribed: Option<Option<[f32; 4]>>,
     ) -> ClipFold {
@@ -629,16 +645,17 @@ impl ClipRecord {
         let Some((sr, inv_sx, inv_sy)) = self.axis_aligned_scene_space() else {
             return ClipFold::Keep;
         };
-        let clamp_to = |quad: &mut [f32; 4], uv: Option<&mut [f32; 4]>, box_r: [f32; 4]| -> bool {
-            let Some(next) = intersect(*quad, box_r) else {
-                return false;
+        let clamp_to =
+            |quad: &mut [f32; 4], uv: Option<(&mut [f32; 4], bool)>, box_r: [f32; 4]| -> bool {
+                let Some(next) = intersect(*quad, box_r) else {
+                    return false;
+                };
+                if let Some((uv, swap_uv)) = uv {
+                    *uv = remap_uv_oriented(*quad, *uv, next, swap_uv);
+                }
+                *quad = next;
+                true
             };
-            if let Some(uv) = uv {
-                *uv = remap_uv(*quad, *uv, next);
-            }
-            *quad = next;
-            true
-        };
         if self.path[3] != 0 {
             let pad = inv_sx.max(inv_sy);
             let padded = [sr[0] - pad, sr[1] - pad, sr[2] + pad, sr[3] + pad];
@@ -675,8 +692,8 @@ impl ClipRecord {
         if self.quad_inside_inscribed_bars(*quad, sr, inv_sx, inv_sy, eps) {
             return ClipFold::Drop;
         }
-        if let Some(uv) = uv_rect {
-            *uv = remap_uv(*quad, *uv, next);
+        if let Some((uv, swap_uv)) = uv_rect {
+            *uv = remap_uv_oriented(*quad, *uv, next, swap_uv);
         }
         *quad = next;
         ClipFold::Keep
@@ -5502,10 +5519,39 @@ pub(super) const TEX_MODE_IMAGE: u32 = 0;
 pub(super) const TEX_MODE_GLYPH_MASK: u32 = 1;
 pub(super) const TEX_MODE_GLYPH_COLOR: u32 = 2;
 pub(super) const TEX_MODE_GLYPH_BLUR: u32 = 3;
+pub(super) const TEX_MODE_MASK: u32 = 3;
+/// Flag bit in `flags[0]` indicating quarter-turn UV axis swap (u varies along
+/// scene Y, v varies along scene X).
+pub(super) const TEX_FLAG_SWAP_UV: u32 = 4;
+
+fn ordered_rect(r: [f32; 4]) -> [f32; 4] {
+    [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])]
+}
 
 impl TexQuad {
-    /// `drawImageRect`: draws `src` (texel coords) of a `tex_size` RGBA image
-    /// into `dst` (scene coords) with `opacity` and strict half-texel clamping.
+    #[inline]
+    pub(super) fn mode(&self) -> u32 {
+        self.flags[0] & TEX_MODE_MASK
+    }
+
+    #[inline]
+    pub(super) fn swap_uv(&self) -> bool {
+        (self.flags[0] & TEX_FLAG_SWAP_UV) != 0
+    }
+
+    #[inline]
+    pub(super) fn with_swap_uv(mut self, swap_uv: bool) -> Self {
+        if swap_uv {
+            self.flags[0] |= TEX_FLAG_SWAP_UV;
+        } else {
+            self.flags[0] &= !TEX_FLAG_SWAP_UV;
+        }
+        self
+    }
+
+    /// `drawImageRect`: draws `src` (texel coords, possibly reversed per axis
+    /// for 180/90/270 rotations) of a `tex_size` RGBA image into `dst` (scene
+    /// coords) with `opacity` and strict half-texel clamping.
     pub(super) fn image(
         dst: [f32; 4],
         src: [f32; 4],
@@ -5516,7 +5562,7 @@ impl TexQuad {
         let tw = (tex_size.0.max(1)) as f32;
         let th = (tex_size.1.max(1)) as f32;
         let uv_rect = [src[0] / tw, src[1] / th, src[2] / tw, src[3] / th];
-        let uv_limits = texel_limits(src, (tw, th), strict);
+        let uv_limits = texel_limits(ordered_rect(src), (tw, th), strict);
         Self {
             quad: dst,
             uv_rect,
@@ -5532,7 +5578,7 @@ impl TexQuad {
     /// `DONT_CARE` render-pass loads, occlusion culling, and direct-source
     /// compute frost sampling without a mid-frame render-pass split.
     pub(super) fn with_opaque(mut self, opaque: bool) -> Self {
-        if self.flags[0] == TEX_MODE_IMAGE {
+        if self.mode() == TEX_MODE_IMAGE {
             self.flags[3] = u32::from(opaque);
         }
         self
@@ -5541,7 +5587,7 @@ impl TexQuad {
     /// True when this quad is an unclipped, full-opacity image guaranteed to
     /// overwrite every pixel it covers with `alpha == 1.0`.
     pub(super) fn is_opaque_image(&self) -> bool {
-        self.flags[0] == TEX_MODE_IMAGE
+        self.mode() == TEX_MODE_IMAGE
             && self.flags[1] == 0
             && self.flags[3] != 0
             && self.color[3] >= 1.0 - 1e-4
@@ -5637,7 +5683,7 @@ impl TexQuad {
             atlas_bounds[2] / tw,
             atlas_bounds[3] / th,
         ];
-        let uv_limits = texel_limits(atlas_bounds, (tw, th), true);
+        let uv_limits = texel_limits(ordered_rect(atlas_bounds), (tw, th), true);
         let contrast = if !is_color && gamma_correct {
             let luma = rgba[0] * 0.2126 + rgba[1] * 0.7152 + rgba[2] * 0.0722;
             1.0 + luma * 1.2
@@ -5675,31 +5721,59 @@ impl TexQuad {
         blur_sigma: f32,
         use_alpha_channel: bool,
     ) -> Self {
+        Self::glyph_blur_oriented(
+            dst,
+            atlas_bounds,
+            atlas_size,
+            rgba,
+            blur_sigma,
+            use_alpha_channel,
+            false,
+        )
+    }
+
+    pub(super) fn glyph_blur_oriented(
+        dst: [f32; 4],
+        atlas_bounds: [f32; 4],
+        atlas_size: (u32, u32),
+        rgba: [f32; 4],
+        blur_sigma: f32,
+        use_alpha_channel: bool,
+        swap_uv: bool,
+    ) -> Self {
         let tw = (atlas_size.0.max(1)) as f32;
         let th = (atlas_size.1.max(1)) as f32;
         let step_px = (blur_sigma.max(0.25) * 0.62).clamp(0.75, 3.0);
         let reach_texels = (3.0 * step_px + 0.5).min((blur_sigma * 3.0).max(1.0));
         let dw = (dst[2] - dst[0]).max(1e-4);
         let dh = (dst[3] - dst[1]).max(1e-4);
-        let sw = (atlas_bounds[2] - atlas_bounds[0]).max(1e-4);
-        let sh = (atlas_bounds[3] - atlas_bounds[1]).max(1e-4);
-        let pad_x = (reach_texels * (dw / sw)).ceil().max(1.0);
-        let pad_y = (reach_texels * (dh / sh)).ceil().max(1.0);
-        let pad_u = pad_x * (sw / dw) / tw;
-        let pad_v = pad_y * (sh / dh) / th;
+        let sw = (atlas_bounds[2] - atlas_bounds[0]).abs().max(1e-4);
+        let sh = (atlas_bounds[3] - atlas_bounds[1]).abs().max(1e-4);
+        let (pad_x, pad_y, pad_u, pad_v) = if swap_uv {
+            let px = (reach_texels * (dw / sh)).ceil().max(1.0);
+            let py = (reach_texels * (dh / sw)).ceil().max(1.0);
+            (px, py, py * (sw / dh) / tw, px * (sh / dw) / th)
+        } else {
+            let px = (reach_texels * (dw / sw)).ceil().max(1.0);
+            let py = (reach_texels * (dh / sh)).ceil().max(1.0);
+            (px, py, px * (sw / dw) / tw, py * (sh / dh) / th)
+        };
+        let su = if atlas_bounds[2] >= atlas_bounds[0] { 1.0 } else { -1.0 };
+        let sv = if atlas_bounds[3] >= atlas_bounds[1] { 1.0 } else { -1.0 };
         let uv_rect = [
-            atlas_bounds[0] / tw - pad_u,
-            atlas_bounds[1] / th - pad_v,
-            atlas_bounds[2] / tw + pad_u,
-            atlas_bounds[3] / th + pad_v,
+            atlas_bounds[0] / tw - su * pad_u,
+            atlas_bounds[1] / th - sv * pad_v,
+            atlas_bounds[2] / tw + su * pad_u,
+            atlas_bounds[3] / th + sv * pad_v,
         ];
         // Tight cell boundaries (not half-texel inset) so outer blur samples
         // drop cleanly to 0 outside the glyph cell.
+        let ordered = ordered_rect(atlas_bounds);
         let uv_limits = [
-            atlas_bounds[0] / tw,
-            atlas_bounds[1] / th,
-            atlas_bounds[2] / tw,
-            atlas_bounds[3] / th,
+            ordered[0] / tw,
+            ordered[1] / th,
+            ordered[2] / tw,
+            ordered[3] / th,
         ];
         Self {
             quad: [dst[0] - pad_x, dst[1] - pad_y, dst[2] + pad_x, dst[3] + pad_y],
@@ -5707,7 +5781,12 @@ impl TexQuad {
             uv_limits,
             color: premultiply_rgba(rgba),
             params: [1.0, blur_sigma, 1.0 / tw, 1.0 / th],
-            flags: [TEX_MODE_GLYPH_BLUR, 0, 0, u32::from(use_alpha_channel)],
+            flags: [
+                TEX_MODE_GLYPH_BLUR | if swap_uv { TEX_FLAG_SWAP_UV } else { 0 },
+                0,
+                0,
+                u32::from(use_alpha_channel),
+            ],
         }
     }
 

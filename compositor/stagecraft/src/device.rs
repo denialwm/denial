@@ -8528,7 +8528,7 @@ impl<'a> PassRecorder<'a> {
     }
 
     fn tex_program(&self, tq: &TexQuad) -> Program {
-        match (tq.flags[0], tq.flags[1] > 0) {
+        match (tq.mode(), tq.flags[1] > 0) {
             (3, false) => Program::DirectTexBlur,
             (3, true) => Program::DirectTexBlurClipped,
             (0, false) if self.is_pixel_aligned_rect(tq.quad) => {
@@ -8544,7 +8544,7 @@ impl<'a> PassRecorder<'a> {
     }
 
     fn tex_program_bindless(&self, tq: &TexQuad) -> Program {
-        match (tq.flags[0], tq.flags[1] > 0) {
+        match (tq.mode(), tq.flags[1] > 0) {
             (3, false) => Program::DirectTexBlurBindless,
             (3, true) => Program::DirectTexBlurClippedBindless,
             (0, false) if self.is_pixel_aligned_rect(tq.quad) => {
