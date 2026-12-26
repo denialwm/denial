@@ -79,6 +79,8 @@ import '../shade/status_glyphs.dart';
 
 import 'lock_card_edges.dart';
 import 'sim_pin_lock.dart';
+import '../../features/mobile/mobile_application_scene.dart'
+    show mobileWallpaperGlassProvider;
 import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../launcher/widgets/app_icon_slot.dart';
 import '../../state/phone_desk.dart';
@@ -198,6 +200,10 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   /// What the always-on picture keeps, chosen as it starts.
   _AmbientLook _look = _AmbientLook.picture;
   StreamSubscription<bool>? _ambientChanges;
+
+  /// Anchors shared frosted wallpaper slices to the mobile lock stack so
+  /// sliding the entire lock screen during unlock needs zero live blur passes.
+  final GlobalKey _lockFrameKey = GlobalKey(debugLabel: 'lock scene');
 
   /// How an app's always-on picture is presented.
   final _AmbientPictureTuning _tuning = _AmbientPictureTuning();
@@ -424,6 +430,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
           late final Widget scene;
           if (outputs.length <= 1) {
             scene = Stack(
+              key: _lockFrameKey,
               fit: StackFit.expand,
               children: [
                 _LockBackdrop(
@@ -468,15 +475,20 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                       ambient: _ambient,
                     ),
                   ),
-                _LockScreenPane(
-                  unlockProgress: widget.unlockProgress,
-                  authenticationEnabled: !ambientOnly,
-                  ambientOnly: ambientOnly,
-                  desktop: desktop,
-                  ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
-                  fingerprintOnly:
-                      !desktop && _look == _AmbientLook.fingerprint,
-                  subjectFalloff: !desktop && _look == _AmbientLook.picture,
+                _LockWallpaperBackdropScope(
+                  frame: _lockFrameKey,
+                  frameSize: constraints.biggest,
+                  enabled: !desktop && !ambientOnly && !_ambientShown,
+                  child: _LockScreenPane(
+                    unlockProgress: widget.unlockProgress,
+                    authenticationEnabled: !ambientOnly,
+                    ambientOnly: ambientOnly,
+                    desktop: desktop,
+                    ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
+                    fingerprintOnly:
+                        !desktop && _look == _AmbientLook.fingerprint,
+                    subjectFalloff: !desktop && _look == _AmbientLook.picture,
+                  ),
                 ),
               ],
             );
@@ -548,6 +560,65 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
           return _DesktopLockEntrance(animation: _entrance, child: scene);
         },
       ),
+    );
+  }
+}
+
+/// Shares the mobile scene's pre-frosted static wallpaper with mobile lock
+/// cards and corner shortcuts when the lock screen displays that same
+/// wallpaper with uniform dim and no live veil or wallpaper client.
+class _LockWallpaperBackdropScope extends ConsumerWidget {
+  const _LockWallpaperBackdropScope({
+    required this.frame,
+    required this.frameSize,
+    required this.enabled,
+    required this.child,
+  });
+
+  final GlobalKey frame;
+  final Size frameSize;
+  final bool enabled;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(
+      shellSettingsProvider.select((value) => value.lockScreen),
+    );
+    final wallpaperState = ref.watch(
+      wallpaperControllerProvider.select(
+        (state) =>
+            (assignment: state.assignment, outgoing: state.outgoingAssignment),
+      ),
+    );
+    final picture = lockWallpaper(settings, wallpaperState.assignment, null);
+    final hasClient = ref.watch(lockWallpaperClientProvider) != null;
+    final shareFrost =
+        enabled &&
+        !picture.own &&
+        settings.blurRadius <= 0 &&
+        wallpaperState.outgoing == null &&
+        !hasClient;
+    final overlayColor = settings.dimAmount > 0.0
+        ? ShellMediaColors.darkness.withValues(alpha: settings.dimAmount)
+        : const Color(0x00000000);
+    return ValueListenableBuilder<FrostedBackdrop?>(
+      valueListenable: ref.watch(mobileWallpaperGlassProvider),
+      builder: (context, backdrop, content) {
+        final usable =
+            shareFrost &&
+            backdrop != null &&
+            (backdrop.rect.width - frameSize.width).abs() <= 1.0 &&
+            (backdrop.rect.height - frameSize.height).abs() <= 1.0;
+        return WindowBackdropCache(
+          backdrop: usable ? backdrop : null,
+          motion: const AlwaysStoppedAnimation<double>(0),
+          frame: frame,
+          overlayColor: overlayColor,
+          child: content!,
+        );
+      },
+      child: child,
     );
   }
 }

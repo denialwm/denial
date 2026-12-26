@@ -16,10 +16,17 @@ import 'package:denial_flutter_sdk/applications.dart';
 import 'package:denial_flutter_sdk/effects.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/motion.dart';
-import 'package:denial_flutter_sdk/rendering.dart' show CompositedTranslation;
+import 'package:denial_flutter_sdk/rendering.dart'
+    show
+        CompositedTranslation,
+        WindowBackdropCache,
+        WindowBackdropMotion,
+        WindowBackdropSlice;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
+import '../../features/mobile/mobile_wallpaper_client.dart'
+    show homeWallpaperClientProvider;
 import '../../state/osk_shape.dart';
 import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_metrics.dart';
@@ -384,6 +391,11 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
           )
         : 0.0;
     final barClearance = padding.bottom + _barClearance;
+    final hasLiveWallpaper = ref.watch(homeWallpaperClientProvider) != null;
+    final cachedBackdrop =
+        theme.effectivePanelOpacity < 1.0 && !hasLiveWallpaper
+        ? WindowBackdropCache.maybeOf(context)
+        : null;
     final gridPadding = EdgeInsets.fromLTRB(
       _margin,
       padding.top + _headroom,
@@ -409,6 +421,37 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
           rowGap: _rowGap,
           rightToLeft: Directionality.of(context) == TextDirection.rtl,
         );
+        final foreground = TextFieldTapRegion(
+          // The apps and the sheet belong to the search: a touch on
+          // them keeps the keyboard, which the sheet may take along.
+          child: Listener(
+            onPointerDown: _down,
+            onPointerMove: _move,
+            onPointerUp: _up,
+            onPointerCancel: _up,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  excludeFromSemantics: true,
+                  onTap: _blankTapped,
+                  child: _list(
+                    apps,
+                    gridPadding,
+                    paintBackdrop: cachedBackdrop == null,
+                  ),
+                ),
+                if (_reflow.leaving.isNotEmpty) _leavingTiles(),
+                _NothingFound(
+                  visible: apps.isEmpty && _query.isNotEmpty,
+                  top: gridPadding.top,
+                ),
+                _searchBar(barClearance),
+              ],
+            ),
+          ),
+        );
         // No fade: glass under an opacity layer has nothing to blur.
         // Closed, it paints nothing, yet a finger that pulled it down
         // holds it. Snap vertical offset to physical pixels so placed
@@ -419,46 +462,62 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
           child: CompositedTranslation(
             translation: _translation,
             devicePixelRatio: dpr,
-            child: Semantics(
-              container: true,
-              label: context.l10n.homeDrawerSemantics,
-              child: ShellBackdropBlur(
-                separateChild: true,
-                blur: theme.effectivePanelOpacity < 1.0,
-                borderRadius: BorderRadius.zero,
-                // Paint the dark backing inside the scroll viewport via
-                // DecoratedSliver so the entire drawer foreground (backing +
-                // icons + labels) lands in RenderViewport's single full-screen
-                // PictureLayer. The engine then automatically isolates it from
-                // the status bar and places it on the GPU once for the whole
-                // slide.
-                child: TextFieldTapRegion(
-                  // The apps and the sheet belong to the search: a touch on
-                  // them keeps the keyboard, which the sheet may take along.
-                  child: Listener(
-                    onPointerDown: _down,
-                    onPointerMove: _move,
-                    onPointerUp: _up,
-                    onPointerCancel: _up,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          excludeFromSemantics: true,
-                          onTap: _blankTapped,
-                          child: _list(apps, gridPadding),
-                        ),
-                        if (_reflow.leaving.isNotEmpty) _leavingTiles(),
-                        _NothingFound(
-                          visible: apps.isEmpty && _query.isNotEmpty,
-                          top: gridPadding.top,
-                        ),
-                        _searchBar(barClearance),
-                      ],
-                    ),
-                  ),
-                ),
+            child: WindowBackdropMotion(
+              motion: _translation,
+              child: Semantics(
+                container: true,
+                label: context.l10n.homeDrawerSemantics,
+                child: cachedBackdrop != null
+                    ? Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          // Reuse home's pre-frosted static wallpaper with the
+                          // sheet's darkness folded into the single glass pass
+                          // instead of running a full-screen live blur on every
+                          // frame of the drawer slide.
+                          Positioned.fill(
+                            child: Builder(
+                              builder: (context) {
+                                final moving =
+                                    WindowBackdropCache.maybeOf(context) ??
+                                    cachedBackdrop;
+                                return WindowBackdropCache(
+                                  backdrop: moving.backdrop,
+                                  motion: moving.motion,
+                                  frame: moving.frame,
+                                  overlayColor: ShellMediaColors.darkness
+                                      .withValues(
+                                        alpha: MobileUiMetrics.sheetDarkness,
+                                      ),
+                                  child: Builder(
+                                    builder: (context) => WindowBackdropSlice(
+                                      cache:
+                                          WindowBackdropCache.maybeOf(
+                                            context,
+                                          ) ??
+                                          moving,
+                                      glass: theme.windowGlassShading,
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                          foreground,
+                        ],
+                      )
+                    : ShellBackdropBlur(
+                        separateChild: true,
+                        blur: theme.effectivePanelOpacity < 1.0,
+                        borderRadius: BorderRadius.zero,
+                        // Paint the dark backing inside the scroll viewport via
+                        // DecoratedSliver so the entire drawer foreground (backing +
+                        // icons + labels) lands in RenderViewport's single full-screen
+                        // PictureLayer. The engine then automatically isolates it from
+                        // the status bar and places it on the GPU once for the whole
+                        // slide.
+                        child: foreground,
+                      ),
               ),
             ),
           ),
@@ -467,63 +526,73 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
     );
   }
 
-  Widget _list(List<HomeGridItem> apps, EdgeInsets padding) => CustomScrollView(
-    controller: _scroll,
-    physics: _physics,
-    slivers: [
-      DecoratedSliver(
-        decoration: BoxDecoration(
-          // Dark like the wallpaper under home: the labels are white.
-          color: ShellMediaColors.darkness.withValues(
-            alpha: MobileUiMetrics.sheetDarkness,
+  Widget _list(
+    List<HomeGridItem> apps,
+    EdgeInsets padding, {
+    required bool paintBackdrop,
+  }) {
+    final group = SliverMainAxisGroup(
+      slivers: [
+        SliverPadding(
+          padding: padding,
+          sliver: SliverGrid(
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: widget.columns,
+              mainAxisExtent: HomeGridLayout.minTileHeight,
+              mainAxisSpacing: _rowGap,
+              crossAxisSpacing: HomeGridLayout.gridGap,
+            ),
+            delegate: SliverChildBuilderDelegate(
+              (context, index) {
+                final app = apps[index];
+                return _ReflowTile(
+                  key: ValueKey(app.id),
+                  motion: _reflowProgress,
+                  offset: () => _reflow.offsetOf(app.id),
+                  scale: () => _reflow.scaleOf(app.id),
+                  child: _DrawerTile(
+                    app: app,
+                    onLaunch: _launch,
+                    onHold: _hold,
+                  ),
+                );
+              },
+              childCount: apps.length,
+              addRepaintBoundaries: false,
+              // An app that moves in the list keeps its tile and icon.
+              findChildIndexCallback: (key) {
+                final id = (key as ValueKey<String>).value;
+                final index = apps.indexWhere((app) => app.id == id);
+                return index < 0 ? null : index;
+              },
+            ),
           ),
         ),
-        sliver: SliverMainAxisGroup(
-          slivers: [
-            SliverPadding(
-              padding: padding,
-              sliver: SliverGrid(
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: widget.columns,
-                  mainAxisExtent: HomeGridLayout.minTileHeight,
-                  mainAxisSpacing: _rowGap,
-                  crossAxisSpacing: HomeGridLayout.gridGap,
-                ),
-                delegate: SliverChildBuilderDelegate(
-                  (context, index) {
-                    final app = apps[index];
-                    return _ReflowTile(
-                      key: ValueKey(app.id),
-                      motion: _reflowProgress,
-                      offset: () => _reflow.offsetOf(app.id),
-                      scale: () => _reflow.scaleOf(app.id),
-                      child: _DrawerTile(
-                        app: app,
-                        onLaunch: _launch,
-                        onHold: _hold,
-                      ),
-                    );
-                  },
-                  childCount: apps.length,
-                  addRepaintBoundaries: false,
-                  // An app that moves in the list keeps its tile and icon.
-                  findChildIndexCallback: (key) {
-                    final id = (key as ValueKey<String>).value;
-                    final index = apps.indexWhere((app) => app.id == id);
-                    return index < 0 ? null : index;
-                  },
-                ),
+        const SliverFillRemaining(
+          hasScrollBody: false,
+          child: SizedBox.shrink(),
+        ),
+      ],
+    );
+    return CustomScrollView(
+      controller: _scroll,
+      physics: _physics,
+      slivers: [
+        if (paintBackdrop)
+          DecoratedSliver(
+            decoration: BoxDecoration(
+              // Dark like the wallpaper under home: the labels are white.
+              color: ShellMediaColors.darkness.withValues(
+                alpha: MobileUiMetrics.sheetDarkness,
               ),
             ),
-            const SliverFillRemaining(
-              hasScrollBody: false,
-              child: SizedBox.shrink(),
-            ),
-          ],
-        ),
-      ),
-    ],
-  );
+            sliver: group,
+          )
+        else
+          group,
+      ],
+    );
+  }
 
   /// The apps the search no longer finds, shrinking where they were.
   Widget _leavingTiles() => IgnorePointer(

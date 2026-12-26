@@ -1248,7 +1248,7 @@ pub(super) fn run_flutter_event_loop(
             warn!(%error, path = %path.display(), "could not watch the system settings defaults");
         }
     }
-    if let Err(error) = crate::charge_hold::watch(&event_loop.handle()) {
+    if let Err(error) = crate::charge_hold::watch(&event_loop.handle(), &mut events.charge_hold) {
         warn!(%error, "could not watch the power supplies for bypass charging");
     }
     let initial_weather = events.frontend().settings.weather();

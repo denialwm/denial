@@ -86,6 +86,7 @@ class QuickSettingsShade extends ConsumerStatefulWidget {
     this.active = true,
     this.closed = false,
     this.live,
+    this.warmAllPages = false,
     this.page = ShadePage.quickSettings,
     this.onPageChanged,
     this.sheet,
@@ -101,6 +102,10 @@ class QuickSettingsShade extends ConsumerStatefulWidget {
   /// re-inflate every tile and slider. Defaults to `active || !closed`, so a
   /// non-interactive preview with `active: false, closed: false` still renders.
   final bool? live;
+
+  /// When true during a one-frame offstage warm-up pass, inflates both shade
+  /// pages into their frozen subtrees so the first pull-down is already warm.
+  final bool warmAllPages;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
 
@@ -227,8 +232,10 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
                               backdropKey: _chromeBackdropKey,
                               child: _ShadeChrome(
                                 progress: contents,
+                                openProgress: progress,
                                 closed: closed,
                                 active: active,
+                                warmAllPages: widget.warmAllPages,
                                 editing: editing,
                                 page: page,
                                 onPageChanged: onPageChanged,
@@ -531,8 +538,10 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
 class _ShadeChrome extends StatelessWidget {
   const _ShadeChrome({
     required this.progress,
+    required this.openProgress,
     required this.closed,
     required this.active,
+    required this.warmAllPages,
     required this.editing,
     required this.page,
     required this.onPageChanged,
@@ -540,8 +549,10 @@ class _ShadeChrome extends StatelessWidget {
   });
 
   final Animation<double> progress;
+  final Animation<double> openProgress;
   final bool closed;
   final bool active;
+  final bool warmAllPages;
   final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
@@ -560,8 +571,10 @@ class _ShadeChrome extends StatelessWidget {
           top: contentTop,
           child: _ShadePager(
             progress: progress,
+            openProgress: openProgress,
             closed: closed,
             active: active,
+            warmAllPages: warmAllPages,
             editing: editing,
             page: page,
             onPageChanged: onPageChanged,
@@ -576,8 +589,10 @@ class _ShadeChrome extends StatelessWidget {
 class _ShadePager extends StatefulWidget {
   const _ShadePager({
     required this.progress,
+    required this.openProgress,
     required this.closed,
     required this.active,
+    required this.warmAllPages,
     required this.editing,
     required this.page,
     required this.onPageChanged,
@@ -585,8 +600,13 @@ class _ShadePager extends StatefulWidget {
   });
 
   final Animation<double> progress;
+
+  /// The real 0..1 shade expansion progress (distinct from [progress], which
+  /// jumps straight to 1 on Frame 0 for sheet-mode shades).
+  final Animation<double> openProgress;
   final bool closed;
   final bool active;
+  final bool warmAllPages;
   final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
@@ -617,7 +637,7 @@ class _ShadePagerState extends State<_ShadePager>
   /// Warms the hidden neighbor page once the shade finishes opening so
   /// starting a horizontal page swipe never flips ShadeLiveScope on Frame 0.
   void _observeProgress() {
-    if (!widget.active || widget.progress.value <= 0) {
+    if (!widget.active || widget.openProgress.value <= 0) {
       if (_neighborWarm && mounted) {
         setState(() => _neighborWarm = false);
       } else {
@@ -627,7 +647,7 @@ class _ShadePagerState extends State<_ShadePager>
     }
     if (_neighborWarm ||
         _neighborWarmScheduled ||
-        widget.progress.value < 0.99) {
+        widget.openProgress.value < 0.99) {
       return;
     }
     _neighborWarmScheduled = true;
@@ -636,7 +656,7 @@ class _ShadePagerState extends State<_ShadePager>
       if (!mounted ||
           !widget.active ||
           _neighborWarm ||
-          widget.progress.value < 0.99) {
+          widget.openProgress.value < 0.99) {
         return;
       }
       setState(() => _neighborWarm = true);
@@ -669,16 +689,16 @@ class _ShadePagerState extends State<_ShadePager>
         final animation = _settleValue;
         if (animation != null) _setDragFraction(animation.value);
       });
-    widget.progress.addListener(_observeProgress);
+    widget.openProgress.addListener(_observeProgress);
     _observeProgress();
   }
 
   @override
   void didUpdateWidget(covariant _ShadePager oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.progress != widget.progress) {
-      oldWidget.progress.removeListener(_observeProgress);
-      widget.progress.addListener(_observeProgress);
+    if (oldWidget.openProgress != widget.openProgress) {
+      oldWidget.openProgress.removeListener(_observeProgress);
+      widget.openProgress.addListener(_observeProgress);
     }
     if (oldWidget.active && !widget.active) {
       _settle.stop();
@@ -696,7 +716,7 @@ class _ShadePagerState extends State<_ShadePager>
 
   @override
   void dispose() {
-    widget.progress.removeListener(_observeProgress);
+    widget.openProgress.removeListener(_observeProgress);
     _settle.dispose();
     for (final translation in _pageTranslations) {
       translation.dispose();
@@ -715,7 +735,7 @@ class _ShadePagerState extends State<_ShadePager>
       : (index == 0 ? ShadePage.quickSettings : ShadePage.notifications);
 
   void _startHorizontalDrag(DragStartDetails _) {
-    if (widget.editing || widget.progress.value < 0.98) return;
+    if (widget.editing || widget.openProgress.value < 0.98) return;
     // A finger that lands while the pages settle catches them where they
     // are; the page they were heading for changes only when one settles.
     _settle.stop();
@@ -834,7 +854,8 @@ class _ShadePagerState extends State<_ShadePager>
           final index = _index(page, direction);
           final isCurrent = index == currentIndex;
           final offstage = !isCurrent && _dragFraction == 0;
-          final pageLive = outerLive && (!offstage || _neighborWarm);
+          final pageLive =
+              outerLive && (!offstage || _neighborWarm || widget.warmAllPages);
           return Positioned.fill(
             child: CompositedTranslation(
               translation: _pageTranslations[index],
@@ -940,11 +961,20 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
   List<String> _editAvailableIds = const <String>[];
   Set<String> _registeredIds = MobileQuickTileIds.all;
   Widget? _frozen;
+  Object? _frozenKey;
 
   @override
   void dispose() {
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _handleTilesCataloged(
+    List<String> editAvailableIds,
+    Set<String> registeredIds,
+  ) {
+    _editAvailableIds = editAvailableIds;
+    _registeredIds = registeredIds;
   }
 
   void _handleStartEdit() {
@@ -972,6 +1002,21 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
       mobileQuickTileEditProvider.select((state) => state.editing),
     );
     final padding = MediaQuery.paddingOf(context);
+    final inverseScale = ShadeReferenceGeometry.inverseScaleOf(context);
+    final hasLiquidSheet =
+        context.dependOnInheritedWidgetOfExactType<LiquidSheet>() != null;
+    final key = (
+      widget.progress,
+      editing,
+      padding,
+      inverseScale,
+      hasLiquidSheet,
+    );
+    final cached = _frozen;
+    if (cached != null && _frozenKey == key) {
+      return cached;
+    }
+    _frozenKey = key;
     return _frozen = ShadeDismissGesture(
       progress: widget.progress,
       enabled: !editing,
@@ -981,9 +1026,7 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
           children: [
             // The status bar draws the grown clock and date in this block.
             SizedBox(
-              height:
-                  ShadeHeaderClock.blockHeight *
-                  ShadeReferenceGeometry.inverseScaleOf(context),
+              height: ShadeHeaderClock.blockHeight * inverseScale,
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 28),
                 child: Align(
@@ -1013,12 +1056,9 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
                 child: RepaintBoundary(
                   child: _QuickSettingsTilesSection(
                     progress: widget.progress,
-                    active: widget.active,
+                    active: true,
                     scrollController: _scrollController,
-                    onTilesCataloged: (editAvailableIds, registeredIds) {
-                      _editAvailableIds = editAvailableIds;
-                      _registeredIds = registeredIds;
-                    },
+                    onTilesCataloged: _handleTilesCataloged,
                   ),
                 ),
               ),

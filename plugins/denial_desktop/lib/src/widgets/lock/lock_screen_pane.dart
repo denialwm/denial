@@ -550,28 +550,34 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       ),
                     ],
                     if (!widget.desktop && widget.authenticationEnabled) ...[
-                      BackdropGroup(
-                        backdropKey: _lockBackdropKey,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            // The cards fade their glass and content apart: in
-                            // a snapshot their blur would have nothing behind
-                            // it.
-                            _LockNotifications(
-                              face: face,
-                              scroll: _cards,
-                              fade: _ambientHidden,
-                              onOpen: _openAfterUnlock,
-                            ),
-                            // Their glass fades by itself, as the cards' does.
-                            _LockShortcuts(
-                              area: face.area,
-                              fade: _ambientHidden,
-                              onOpenApp: (entry) =>
-                                  _openAfterUnlock(lockOpenAppKey(entry)),
-                            ),
-                          ],
+                      WindowBackdropMotion(
+                        motion: _face,
+                        child: BackdropGroup(
+                          backdropKey: _lockBackdropKey,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              // The cards fade their glass and content apart: in
+                              // a snapshot their blur would have nothing behind
+                              // it.
+                              WindowBackdropMotion(
+                                motion: _cards,
+                                child: _LockNotifications(
+                                  face: face,
+                                  scroll: _cards,
+                                  fade: _ambientHidden,
+                                  onOpen: _openAfterUnlock,
+                                ),
+                              ),
+                              // Their glass fades by itself, as the cards' does.
+                              _LockShortcuts(
+                                area: face.area,
+                                fade: _ambientHidden,
+                                onOpenApp: (entry) =>
+                                    _openAfterUnlock(lockOpenAppKey(entry)),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                       // The docked pad shows its own lock.
