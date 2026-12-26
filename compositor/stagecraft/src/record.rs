@@ -1672,6 +1672,141 @@ impl Draw {
         Some(([u0, v0], scale, self.limits, strip, force_opaque, swap_axes))
     }
 
+    /// True when this standalone `KIND_WINDOW` draw covers every pixel in
+    /// `region` with full opacity (`frag_color.a == 1.0`), including any
+    /// inset backing strip adjacent to `self.coverage`.
+    pub(super) fn opaque_window_covers(
+        &self,
+        image_opaque: bool,
+        target: (u32, u32),
+        region: [i32; 4],
+    ) -> bool {
+        if self.flags[0] != KIND_WINDOW
+            || self.hidden()
+            || pixels_empty(region)
+            || self.flags[1] != 0
+            || self.flags[2] != 1
+            || self.params[1] < 1.0 - 1e-4
+            || self.params[2] < 1.0 - 1e-4
+            || self.params[3] != 0.0
+            || !(image_opaque || self.is_opaque_client())
+            || self.ndc[2][0] != 0.0
+            || self.ndc[2][1] != 0.0
+            || self.ndc[2][2] <= 0.0
+        {
+            return false;
+        }
+        let Some(local) = intersect(self.window, self.content).and_then(|r| intersect(r, self.quad))
+        else {
+            return false;
+        };
+        if !self
+            .covered_rounded(local, target)
+            .into_iter()
+            .flatten()
+            .any(|c| pixels_contain(c, region))
+        {
+            return false;
+        }
+        let (tw, th) = (target.0 as f32, target.1 as f32);
+        let [nx, ny, nw] = self.ndc;
+        let (lx0, dlx_dtx, dlx_dty, ly0, dly_dtx, dly_dty) =
+            if nx[1] == 0.0 && ny[0] == 0.0 && nx[0] != 0.0 && ny[1] != 0.0 {
+                (
+                    (-nw[2] - nx[2]) / nx[0],
+                    2.0 * nw[2] / (tw * nx[0]),
+                    0.0,
+                    (nw[2] - ny[2]) / ny[1],
+                    0.0,
+                    -2.0 * nw[2] / (th * ny[1]),
+                )
+            } else if nx[0] == 0.0 && ny[1] == 0.0 && nx[1] != 0.0 && ny[0] != 0.0 {
+                (
+                    (nw[2] - ny[2]) / ny[0],
+                    0.0,
+                    -2.0 * nw[2] / (th * ny[0]),
+                    (-nw[2] - nx[2]) / nx[1],
+                    2.0 * nw[2] / (tw * nx[1]),
+                    0.0,
+                )
+            } else {
+                return false;
+            };
+        let u0 = self.uv_x[0] * lx0 + self.uv_x[1] * ly0 + self.uv_x[2];
+        let v0 = self.uv_y[0] * lx0 + self.uv_y[1] * ly0 + self.uv_y[2];
+        let du_dtx = self.uv_x[0] * dlx_dtx + self.uv_x[1] * dly_dtx;
+        let du_dty = self.uv_x[0] * dlx_dty + self.uv_x[1] * dly_dty;
+        let dv_dtx = self.uv_y[0] * dlx_dtx + self.uv_y[1] * dly_dtx;
+        let dv_dty = self.uv_y[0] * dlx_dty + self.uv_y[1] * dly_dty;
+        let (scale, swap_axes) = if du_dty == 0.0 && dv_dtx == 0.0 && du_dtx != 0.0 && dv_dty != 0.0
+        {
+            ([du_dtx, dv_dty], false)
+        } else if du_dtx == 0.0 && dv_dty == 0.0 && du_dty != 0.0 && dv_dtx != 0.0 {
+            ([du_dty, dv_dtx], true)
+        } else {
+            return false;
+        };
+        let has_strip = self.strip[2] > self.strip[0] && self.strip[3] > self.strip[1];
+        let corners = [
+            (region[0] as f32 + 0.5, region[1] as f32 + 0.5),
+            (region[2] as f32 - 0.5, region[1] as f32 + 0.5),
+            (region[0] as f32 + 0.5, region[3] as f32 - 0.5),
+            (region[2] as f32 - 0.5, region[3] as f32 - 0.5),
+        ];
+        let mut uses_strip = false;
+        let mut u_min = f32::INFINITY;
+        let mut u_max = f32::NEG_INFINITY;
+        let mut v_min = f32::INFINITY;
+        let mut v_max = f32::NEG_INFINITY;
+        for (tx, ty) in corners {
+            let u = u0 + if swap_axes { ty } else { tx } * scale[0];
+            let v = v0 + if swap_axes { tx } else { ty } * scale[1];
+            u_min = u_min.min(u);
+            u_max = u_max.max(u);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+            let in_cov = u >= self.coverage[0]
+                && u <= self.coverage[2]
+                && v >= self.coverage[1]
+                && v <= self.coverage[3];
+            let in_strip = has_strip
+                && u >= self.strip[0]
+                && u < self.strip[2]
+                && v >= self.strip[1]
+                && v < self.strip[3];
+            if !in_cov && !in_strip {
+                return false;
+            }
+            if in_strip {
+                uses_strip = true;
+            }
+        }
+        if uses_strip {
+            let union_x = [
+                self.coverage[0].min(self.strip[0]),
+                self.coverage[2].max(self.strip[2]),
+            ];
+            let union_y = [
+                self.coverage[1].min(self.strip[1]),
+                self.coverage[3].max(self.strip[3]),
+            ];
+            let x_touches = self.strip[2] >= self.coverage[0] - 1e-4
+                && self.coverage[2] >= self.strip[0] - 1e-4;
+            let y_touches = self.strip[3] >= self.coverage[1] - 1e-4
+                && self.coverage[3] >= self.strip[1] - 1e-4;
+            if !x_touches
+                || !y_touches
+                || u_min < union_x[0]
+                || u_max > union_x[1]
+                || v_min < union_y[0]
+                || v_max > union_y[1]
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Integer target-pixel rectangle strictly inside an ungraded, axis-aligned
     /// standalone `KIND_WINDOW` (e.g. Recents app cards, rounded windows) or
     /// clipped `KIND_TEXTURE` / `KIND_SLICE` draw, where `compose_single.frag`
@@ -3955,11 +4090,24 @@ impl Glass {
         else {
             return [None, None];
         };
+        let Some((_, cx_coeff, _)) = self.to_material_ortho() else {
+            return [None, None];
+        };
+        let ax = cx_coeff.abs();
         let left_r = r_tl.max(r_bl);
         let top_r = r_tl.max(r_tr);
         let right_r = r_tr.max(r_br);
         let bot_r = r_bl.max(r_br);
-        let aa_pad = 1.0;
+        // `glass_shading.glsl` evaluates `clamp(0.5 - signed_distance, 0, 1)`
+        // at pixel centers (`ix + 0.5`). `inscribed_pixels` (`ceil..floor`)
+        // already keeps every pixel center at least 0.5 target px inside the
+        // straight edges, which is >= 0.5 material units whenever `ax >= 1.0`.
+        // Only zoomed-up materials (`ax < 1.0`) need extra target-px padding.
+        let aa_pad = if ax >= 1.0 - 1e-4 {
+            0.0
+        } else {
+            0.5 / ax - 0.5 + 1e-3
+        };
         let raw_bars: [Option<[f32; 4]>; 2] = if left_r <= 0.0
             && top_r <= 0.0
             && right_r <= 0.0

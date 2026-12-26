@@ -11180,3 +11180,411 @@ fn gpu_rotated_direct_source_frost_matches_composed() {
         }
     }
 }
+
+/// TBDR tiled `DONT_CARE` resume for a rounded `WindowGlass` with a trailing
+/// translucent overlay (both `WindowGlassFlatOpaque` and `SliceSimpleOpaque`
+/// interior paths) must match unsplit `LOAD` rendering bit-for-bit.
+#[test]
+#[ignore = "needs a GPU"]
+fn window_glass_tiled_dont_care_resume_matches_unsplit() {
+    let mut rig = rig(3, false);
+    // Asymmetric colorful background behind the window.
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        if y < H / 2 {
+            [215, 65, 95, 255]
+        } else if ((x / 8) + (y / 8)) % 2 == 0 {
+            [35, 185, 210, 255]
+        } else {
+            [45, 85, 225, 255]
+        }
+    });
+    // Client surface: translucent with some transparent pixels for case 1,
+    // and opaque inside an inner subrect for case 2 (`opaque_surface`).
+    fill_with(&mut rig.slices[1].0, |x, y| {
+        if (x + y) % 5 == 0 {
+            [0, 0, 0, 0]
+        } else if (x + y) % 3 == 0 {
+            [40, 65, 115, 140]
+        } else {
+            [175, 195, 220, 215]
+        }
+    });
+    // Trailing translucent overlay spanning both DONT_CARE interior and LOAD borders.
+    fill_with(&mut rig.slices[2].0, |x, y| {
+        if (12..244).contains(&x) && (6..122).contains(&y) {
+            [245, 210, 55, 150]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+
+    // Window [8, 8, 248, 120] with radius 6: flat interior is ~[16, 16, 240, 112],
+    // snapping to 32x16 tiles gives [32, 16, 224, 112] = 192x96 = 18432 px (>= 128*128
+    // and >= 50% of 256x128 = 32768 px), triggering `run_tiled_resume`.
+    let rect = Rect {
+        left: 8.0,
+        top: 8.0,
+        right: 248.0,
+        bottom: 120.0,
+    };
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: rect,
+        content_bounds: rect,
+        material_bounds: None,
+        radius: 6.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let local = record::tests::plain_local();
+    let client = Arc::clone(&rig.slices[1].1);
+    let placement = record::Placement::new(rect, client.size, None).expect("placement");
+    let mut material = record::tests::glass_material(
+        [rect.left, rect.top, rect.right, rect.bottom],
+        [[6.0; 2]; 4],
+    );
+    material.sigma = [6.0, 6.0];
+    material.alpha_threshold = -1.0;
+    let behind = record::window_material(
+        &material,
+        None,
+        &local,
+        ClipSpan::default(),
+        &Matrix3::IDENTITY,
+        rig.target.size,
+    )
+    .expect("supported window material")
+    .expect("visible window material");
+    let draw_win = record::window(
+        &local,
+        ClipSpan::default(),
+        &record::ndc_from_target(W, H),
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, client.size)),
+    )
+    .expect("window draw")
+    .with_glass(0);
+    let frost = Arc::new(Frost::new(&rig.gpu, behind.plan).expect("frost"));
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    // Case 1: translucent client (`WindowGlassFlatOpaque` interior in tiled resume).
+    // Case 2: opaque client (`SliceSimpleOpaque` interior in tiled resume).
+    for (case_idx, opaque_surface) in [None, Some([rect.left, rect.top, rect.right, rect.bottom])]
+        .into_iter()
+        .enumerate()
+    {
+        if opaque_surface.is_some() {
+            fill_with(&mut rig.slices[1].0, |x, y| {
+                [
+                    ((x * 3 + 30) % 256) as u8,
+                    ((y * 5 + 40) % 256) as u8,
+                    ((x + y * 2) % 256) as u8,
+                    255,
+                ]
+            });
+        }
+        let (mut draws, mut steps) = window_glass_scene(
+            &rig,
+            draw_win,
+            behind.plan,
+            &frost,
+            true,
+            &client,
+            opaque_surface,
+        );
+        // Append trailing overlay slice over the window.
+        let ov_idx = draws.len() as u32;
+        let full_f64 = [0.0, 0.0, f64::from(W), f64::from(H)];
+        draws.push(record::slice_blit(
+            &SliceBlit {
+                source: full_f64,
+                destination: full_f64,
+            },
+            rig.slices[2].1.size,
+            false,
+            &record::ndc_from_target(W, H),
+        ));
+        steps.push(Step::Draws(Batch {
+            image: Arc::clone(&rig.slices[2].1),
+            look: Arc::clone(&rig.no_look),
+            nearest: true,
+            first: ov_idx,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+
+        rig.gpu.set_tbdr_for_test(false);
+        submit_with_clips(
+            &rig,
+            &mut frame,
+            (case_idx as u64) * 2 + 1,
+            &draws,
+            &[behind.glass],
+            &[],
+            &[],
+            &steps,
+            WHOLE,
+        );
+        let ref_px = read_target(&rig);
+
+        rig.gpu.set_tbdr_for_test(true);
+        submit_with_clips(
+            &rig,
+            &mut frame,
+            (case_idx as u64) * 2 + 2,
+            &draws,
+            &[behind.glass],
+            &[],
+            &[],
+            &steps,
+            WHOLE,
+        );
+        let tiled_px = read_target(&rig);
+        assert_eq!(
+            tiled_px, ref_px,
+            "case {case_idx}: WindowGlass tiled DONT_CARE resume must match unsplit LOAD bit-for-bit"
+        );
+    }
+}
+
+/// Zoomed off-viewport opaque `TexQuad` stays on `DirectTexImageOpaque` +
+/// `DONT_CARE` without background bleed, and full-screen square `MODE_GLASS`
+/// over an inset-strip opaque `KIND_WINDOW` produces zero 1-px rim in
+/// `opaque_inscribed_rects`, culls the window cleanly, and matches unculled
+/// rendering.
+#[test]
+#[ignore = "needs a GPU"]
+fn zoomed_opaque_tex_quad_and_fullscreen_glass_cull_match_reference() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        [
+            ((x * 7 + 13) % 256) as u8,
+            ((y * 5 + 29) % 256) as u8,
+            (((x + y) * 3) % 256) as u8,
+            255,
+        ]
+    });
+    let output_from_scene = Matrix3([1.0, 0.0, 0.0, 0.0, -1.0, H as f32, 0.0, 0.0, 1.0]);
+    let direct_ndc = [
+        [2.0 / W as f32, 0.0, -1.0, 0.0],
+        [0.0, 2.0 / H as f32, -1.0, 0.0],
+    ];
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+
+    // Part A: zoomed opaque TexQuad with fractional edges outside [0, W] x [0, H].
+    let zoomed_tq = record::TexQuad::image(
+        [-6.3, -4.7, W as f32 + 6.3, H as f32 + 4.7],
+        [0.0, 0.0, W as f32, H as f32],
+        (W, H),
+        1.0,
+        false,
+    )
+    .with_opaque(true);
+    let blended_tq = zoomed_tq.with_opaque(false); // force DirectTex (non-opaque) reference
+
+    let mut submit_tq = |serial: u64, tq: record::TexQuad| {
+        let steps = [Step::TexQuads {
+            image: Arc::clone(&rig.slices[0].1),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 99,
+        }];
+        let done = frame
+            .submit_with_shapes(
+                serial,
+                &rig.target,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[tq],
+                &[],
+                direct_ndc,
+                &[],
+                &steps,
+                &[],
+                &[],
+                WHOLE,
+                0,
+                None,
+                None,
+                None,
+                &[],
+                None,
+            )
+            .expect("submit");
+        if let Some(done) = done {
+            assert!(wait_fd(done.as_fd(), 5000), "fence timeout");
+        }
+        let _ = frame.wait_and_take_gpu_us();
+    };
+    submit_tq(1, blended_tq);
+    let ref_zoom = read_target(&rig);
+    submit_tq(2, zoomed_tq);
+    let opt_zoom = read_target(&rig);
+    assert_eq!(
+        opt_zoom, ref_zoom,
+        "zoomed off-viewport opaque TexQuad must match blended DirectTex bit-for-bit"
+    );
+
+    // Part B: full-screen square MODE_GLASS over an inset-strip opaque KIND_WINDOW.
+    let full = Rect {
+        left: 0.0,
+        top: 0.0,
+        right: W as f32,
+        bottom: H as f32,
+    };
+    let pres = denial_flutter_engine::ExternalTexturePresentation {
+        struct_size: 0,
+        width: f64::from(W),
+        height: f64::from(H),
+        source: [0.0, 0.0, f64::from(W), f64::from(H - 16)],
+        destination: [0.0, 16.0, f64::from(W), f64::from(H - 16)],
+        background: [0.0, 0.0, f64::from(W), 16.0],
+        background_argb: 0,
+    };
+    let placement = record::Placement::new(full, rig.slices[0].1.size, Some(&pres))
+        .expect("inset placement");
+    let style = denial_flutter_engine::scene::WindowStyle {
+        bounds: full,
+        content_bounds: full,
+        material_bounds: None,
+        radius: 0.0,
+        frame_color: 0,
+        direct_texture: true,
+    };
+    let ndc_from_scene = Matrix3([
+        2.0 / W as f32,
+        0.0,
+        -1.0,
+        0.0,
+        2.0 / H as f32,
+        -1.0,
+        0.0,
+        0.0,
+        1.0,
+    ]);
+    let win_draw = record::window(
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &ndc_from_scene,
+        &style,
+        &Matrix3::IDENTITY,
+        1.0,
+        Some((&placement, rig.slices[0].1.size)),
+    )
+    .expect("inset window draw")
+    .with_opaque_client(true);
+    let full_px = [0, 0, W as i32, H as i32];
+    assert!(
+        win_draw.opaque_window_covers(true, (W, H), full_px),
+        "full-screen inset-strip opaque window must satisfy opaque_window_covers"
+    );
+
+    let mut mat = record::tests::glass_material([0.0, 0.0, W as f32, H as f32], [[0.0; 2]; 4]);
+    mat.sigma = [10.0, 10.0];
+    let glass_draw = record::material(
+        &mat,
+        &record::tests::plain_local(),
+        ClipSpan::default(),
+        &output_from_scene,
+        (W, H),
+    )
+    .expect("glass")
+    .expect("visible");
+    assert_eq!(
+        glass_draw.glass.opaque_inscribed_rects(&[], &[], (W, H)),
+        [Some(full_px), None],
+        "full-screen square MODE_GLASS must cover whole target with zero 1-px rim"
+    );
+
+    let frost_ref = Arc::new(Frost::new(&rig.gpu, glass_draw.plan).expect("frost ref"));
+    let frost_opt = Arc::new(Frost::new(&rig.gpu, glass_draw.plan).expect("frost opt"));
+    let make_staged = |frost: Arc<Frost>| {
+        let mut s = super::Staged::default();
+        s.output_from_scene = output_from_scene;
+        s.draws.push(win_draw);
+        s.glasses.push(glass_draw.glass);
+        s.outputs.push(glass_draw.output);
+        s.backdrop_tokens.push(None);
+        s.engine_tokens.push(None);
+        s.backdrop_groups.push(None);
+        s.steps.push(Step::Draws(Batch {
+            image: Arc::clone(&rig.slices[0].1),
+            look: Arc::clone(&rig.no_look),
+            nearest: false,
+            first: 0,
+            count: 1,
+            content: 0,
+            damage_tracked: false,
+            layers: None,
+        }));
+        s.steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: glass_draw.plan,
+            frost: Some(frost),
+            fresh: true,
+            frozen: None,
+            below: 0,
+            made: 0,
+            window: None,
+            visible: Vec::new(),
+            shared_with_leader: None,
+            direct_source: None,
+            chain_from: None,
+        }));
+        s
+    };
+
+    let s_ref = make_staged(frost_ref);
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        3,
+        &s_ref.draws,
+        &s_ref.glasses,
+        &[],
+        &[],
+        &s_ref.steps,
+        WHOLE,
+    );
+    let ref_glass = read_target(&rig);
+
+    let mut s_opt = make_staged(frost_opt);
+    super::plan_direct_source_frosts(&mut s_opt, (W, H));
+    super::cull_after_frosts(&mut s_opt, (W, H));
+    assert_eq!(
+        s_opt.culled_draws, 1,
+        "full-screen square MODE_GLASS with direct_source must cull underlying inset window"
+    );
+    submit_with_clips(
+        &rig,
+        &mut frame,
+        4,
+        &s_opt.draws,
+        &s_opt.glasses,
+        &[],
+        &[],
+        &s_opt.steps,
+        WHOLE,
+    );
+    let opt_glass = read_target(&rig);
+    let max_diff = ref_glass
+        .iter()
+        .zip(opt_glass.iter())
+        .map(|(a, b)| (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "culled full-screen square MODE_GLASS + DONT_CARE diverged from reference (max_diff={max_diff})"
+    );
+}

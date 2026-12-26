@@ -391,9 +391,14 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
       builder: (context, _) {
         final opacity = ColorOsShadeMotion.blurFraction(progress.value);
         if (opacity <= 0) return const SizedBox.shrink();
+        final activeRadius = progress.value >= 1.0
+            ? BorderRadius.zero
+            : sheetRadius;
         return DecoratedBox(
           decoration: BoxDecoration(
-            borderRadius: sheetRadius == BorderRadius.zero ? null : sheetRadius,
+            borderRadius: activeRadius == BorderRadius.zero
+                ? null
+                : activeRadius,
             color: backing == null
                 ? null
                 : opacity >= 1
@@ -474,13 +479,14 @@ class _FullScreenShadeState extends State<_FullScreenShade> {
       child: composedShade,
       builder: (context, composedShade) {
         final blur = ColorOsShadeMotion.blurFraction(progress.value);
+        final activeRadius = progress.value >= 1.0 ? BorderRadius.zero : radius;
         return ShellBackdropBlur(
           grouped: true,
           blur:
               !ShadeBackdropScene.sharesBlur(context) &&
               theme.effectivePanelOpacity < 1.0,
           strength: blur,
-          borderRadius: radius,
+          borderRadius: activeRadius,
           child: composedShade!,
         );
       },
