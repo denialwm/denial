@@ -3643,30 +3643,31 @@ impl Glass {
             let Some((shape_rect, [r_tl, r_tr, r_br, r_bl])) = self.target_glass_shape() else {
                 return false;
             };
-            let left_r = r_tl.max(r_bl);
-            let top_r = r_tl.max(r_tr);
-            let right_r = r_tr.max(r_br);
-            let bot_r = r_bl.max(r_br);
-            let bars = [
-                [
-                    shape_rect[0],
-                    shape_rect[1] + top_r,
-                    shape_rect[2],
-                    shape_rect[3] - bot_r,
-                ],
-                [
-                    shape_rect[0] + left_r,
-                    shape_rect[1],
-                    shape_rect[2] - right_r,
-                    shape_rect[3],
-                ],
-            ];
-            let inside_glass = bars.into_iter().any(|bar| {
-                intersect(bar, target_f)
-                    .and_then(|r| inscribed_pixels(r, 1))
-                    .is_some_and(|r| pixels_contain(r, query))
-            });
-            if !inside_glass {
+            let Some(shape_px) = intersect(shape_rect, target_f).and_then(|r| inscribed_pixels(r, 1))
+            else {
+                return false;
+            };
+            if !pixels_contain(shape_px, query) {
+                return false;
+            }
+            // A rounded rectangle is convex, so `query` lies strictly inside
+            // it iff all four vertices clear every rounded corner arc (with a
+            // 1 px conservative edge-AA margin).
+            let [sl, st, sr, sb] = shape_rect;
+            let [ql, qt, qr, qb] = query.map(|v| v as f32);
+            let corner_ok = |dx: f32, dy: f32, r: f32| -> bool {
+                if r <= 0.0 || dx <= 0.0 || dy <= 0.0 {
+                    true
+                } else {
+                    let eff = r - 1.0;
+                    eff > 0.0 && dx * dx + dy * dy <= eff * eff
+                }
+            };
+            if !corner_ok(sl + r_tl - ql, st + r_tl - qt, r_tl)
+                || !corner_ok(qr - (sr - r_tr), st + r_tr - qt, r_tr)
+                || !corner_ok(qr - (sr - r_br), qb - (sb - r_br), r_br)
+                || !corner_ok(sl + r_bl - ql, qb - (sb - r_bl), r_bl)
+            {
                 return false;
             }
         }

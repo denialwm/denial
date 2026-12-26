@@ -14241,6 +14241,11 @@ mod retained_scene_tests {
         let occ = drawn.glass.opaque_inscribed_rects(&[], &[], size);
         assert!(occ[0].is_some());
         assert!(drawn.glass.opaque_quad_cover(&[], &[], size).is_some());
+        // Convex rounded-rect vertex test: a tile with 32px side margin and
+        // bottom at x=2900 clears the r=48 rounded corners at target TR/BR,
+        // while a box reaching into the actual corner spandrel (2940, 4) is rejected.
+        assert!(drawn.glass.opaque_contains_rect(&[], &[], [100, 32, 2900, 1808], size));
+        assert!(!drawn.glass.opaque_contains_rect(&[], &[], [100, 4, 2940, 1808], size));
 
         // Full-glass overlay fold must fold a matching translucent rounded rect
         // backing directly into Glass.overlay on quarter-turn outputs.
