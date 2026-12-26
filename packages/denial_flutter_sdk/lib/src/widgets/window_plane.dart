@@ -194,6 +194,7 @@ class RenderWindowPlane extends RenderShiftedBox {
         texture.destination.width * content.width,
         texture.destination.height * content.height,
       );
+      final globalOrigin = MatrixUtils.getAsTranslation(getTransformTo(null));
       final geometry = windowPlaneTextureGeometry(
         texture: texture,
         target: target,
@@ -202,7 +203,8 @@ class RenderWindowPlane extends RenderShiftedBox {
         // RenderView-relative coordinates are logical, just like the existing
         // external texture viewport. Align only when the buffer still covers
         // the entire fractional viewport after the correction.
-        globalOrigin: MatrixUtils.getAsTranslation(getTransformTo(null)),
+        globalOrigin: globalOrigin,
+        ancestorTransformed: globalOrigin == null,
         localTargetOrigin: target.topLeft - offset,
         pixelGridOrigin: config.pixelGridOrigin,
       );
@@ -235,6 +237,7 @@ WindowPlaneTextureGeometry windowPlaneTextureGeometry({
   required FilterQuality requested,
   required double presentationScale,
   Offset? globalOrigin,
+  bool ancestorTransformed = false,
   Offset localTargetOrigin = Offset.zero,
   Offset pixelGridOrigin = Offset.zero,
 }) {
@@ -253,6 +256,7 @@ WindowPlaneTextureGeometry windowPlaneTextureGeometry({
       (source.left - source.left.roundToDouble()).abs() < 0.001 &&
       (source.top - source.top.roundToDouble()).abs() < 0.001;
   final nativePixels =
+      !ancestorTransformed &&
       texture.transform == 0 &&
       integralSource &&
       source.width + 0.001 >= target.width * ratio &&

@@ -1073,6 +1073,88 @@ impl Draw {
         Some((x, size.1 as f32 - y))
     }
 
+    /// Whether `uv_x`/`uv_y` over `image_size` texels maps one source texel to
+    /// one target pixel along screen axes (upright, flipped, or quarter-turned,
+    /// without scaling, oblique rotation, shear, or perspective).
+    ///
+    /// A 1x1 single-pixel buffer samples identically under nearest and linear
+    /// filtering, so it never disqualifies a layered draw from 1:1 nearest
+    /// sampling.
+    pub(super) fn uv_unit_texel_scale(
+        &self,
+        uv_x: [f32; 4],
+        uv_y: [f32; 4],
+        image_size: (u32, u32),
+        target_size: (u32, u32),
+    ) -> bool {
+        if image_size == (1, 1) {
+            return true;
+        }
+        if image_size.0 == 0 || image_size.1 == 0 || target_size.0 == 0 || target_size.1 == 0 {
+            return false;
+        }
+        let [x, y, w] = self.ndc;
+        if w[0] != 0.0 || w[1] != 0.0 || w[2] <= 0.0 {
+            return false;
+        }
+        let inv_w = 1.0 / w[2];
+        let hx = target_size.0 as f32 * 0.5 * inv_w;
+        let hy = target_size.1 as f32 * 0.5 * inv_w;
+        let (t00, t01) = (x[0] * hx, x[1] * hx);
+        let (t10, t11) = (-y[0] * hy, -y[1] * hy);
+        let det = t00 * t11 - t01 * t10;
+        if !det.is_finite() || det.abs() < 1e-6 {
+            return false;
+        }
+        let (iw, ih) = (image_size.0 as f32, image_size.1 as f32);
+        let (b00, b01) = (uv_x[0] * iw, uv_x[1] * iw);
+        let (b10, b11) = (uv_y[0] * ih, uv_y[1] * ih);
+        let j00 = (b00 * t11 - b01 * t10) / det;
+        let j01 = (b01 * t00 - b00 * t01) / det;
+        let j10 = (b10 * t11 - b11 * t10) / det;
+        let j11 = (b11 * t00 - b10 * t01) / det;
+        const EPS: f32 = 1e-3;
+        let unit = |v: f32| (v.abs() - 1.0).abs() <= EPS;
+        let zero = |v: f32| v.abs() <= EPS;
+        (unit(j00) && zero(j01) && zero(j10) && unit(j11))
+            || (zero(j00) && unit(j01) && unit(j10) && zero(j11))
+    }
+
+    /// Whether this draw's primary image maps 1:1 texel-to-pixel on `target_size`.
+    pub(super) fn unit_texel_scale(&self, image_size: (u32, u32), target_size: (u32, u32)) -> bool {
+        self.uv_unit_texel_scale(self.uv_x, self.uv_y, image_size, target_size)
+    }
+
+    /// Whether every active RGB layer of this layered draw maps 1:1
+    /// texel-to-pixel on `target_size`. `layer_sizes[i]` is `None` for YCbCr
+    /// layers (whose immutable samplers filter independently).
+    pub(super) fn layered_unit_texel_scale(
+        &self,
+        draws: &[Self],
+        layer_sizes: [Option<(u32, u32)>; DRAW_LAYERS],
+        target_size: (u32, u32),
+    ) -> bool {
+        let first = self.layers_first as usize;
+        let Some(further) = draws.get(first..first + DRAW_LAYERS - 1) else {
+            return false;
+        };
+        if further[0].params[3] > 0.0
+            && let Some(size) = layer_sizes[0]
+            && !self.uv_unit_texel_scale(self.uv_x, self.uv_y, size, target_size)
+        {
+            return false;
+        }
+        for (record, size) in further.iter().zip(layer_sizes[1..].iter()) {
+            if record.params[2] > 0.0
+                && let Some(size) = *size
+                && !self.uv_unit_texel_scale(record.uv_x, record.uv_y, size, target_size)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Target pixels the draw can change, rounded out; the whole target
     /// when it projects its quad.
     pub(super) fn bounds(&self, size: (u32, u32)) -> [i32; 4] {
@@ -8422,5 +8504,114 @@ pub(super) mod tests {
         assert_eq!(sh.exterior_corner_spandrel([50, 50, 350, 120], &sft, &clips, &edges), 0);
         // Pure outer strip has all 4 corners inside -> rejected (0).
         assert_eq!(sh.exterior_corner_spandrel([50, 50, 350, 100], &sft, &clips, &edges), 0);
+    }
+
+    #[test]
+    fn unit_texel_scale_accepts_one_to_one_and_rejects_scaled_or_rotated() {
+        let target = (1216u32, 2688u32);
+        let ndc_from_target = ndc_from_target(target.0, target.1);
+        let bounds = Rect {
+            left: 0.0,
+            top: 0.0,
+            right: 608.0,
+            bottom: 1344.0,
+        };
+        let placement = Placement::new(bounds, target, None).unwrap();
+        let make = |scene_from_local: Matrix3| {
+            let local = EntryLocal {
+                scene_from_local,
+                opacity: 1.0,
+                clips: 0..0,
+                sampling: denial_flutter_engine::scene::Sampling::Nearest,
+                freeze: false,
+            };
+            let output_from_scene = Matrix3([2.0, 0.0, 0.0, 0.0, -2.0, 2688.0, 0.0, 0.0, 1.0]);
+            let ndc_from_scene = ndc_from_target.then(&output_from_scene);
+            texture(&local, ClipSpan::default(), &ndc_from_scene, &placement, target).unwrap()
+        };
+
+        // At rest (scale 1.0) and pure translation (including fractional).
+        assert!(make(Matrix3::IDENTITY).unit_texel_scale(target, target));
+        assert!(
+            make(Matrix3([1.0, 0.0, 12.4, 0.0, 1.0, -3.7, 0.0, 0.0, 1.0]))
+                .unit_texel_scale(target, target)
+        );
+        // Quarter turn keeps 1:1 axis-aligned texel mapping.
+        assert!(
+            make(Matrix3([0.0, -1.0, 608.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+                .unit_texel_scale(target, target)
+        );
+        // Scaled recents card (0.7x), press shrink (0.965x), animation tail (0.995x), upscale (1.2x).
+        for scale in [0.7f32, 0.965, 0.995, 1.2] {
+            let scaled = Matrix3([scale, 0.0, 40.0, 0.0, scale, 80.0, 0.0, 0.0, 1.0]);
+            assert!(!make(scaled).unit_texel_scale(target, target), "scale {scale}");
+        }
+        // Oblique rotation (15 deg) and perspective projection must use linear.
+        let angle = 15.0f32.to_radians();
+        let rotated = Matrix3([
+            angle.cos(),
+            -angle.sin(),
+            0.0,
+            angle.sin(),
+            angle.cos(),
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ]);
+        assert!(!make(rotated).unit_texel_scale(target, target));
+        let mut projected = make(Matrix3::IDENTITY);
+        projected.ndc[2][0] = 0.001;
+        assert!(!projected.unit_texel_scale(target, target));
+        // A 1x1 single-pixel buffer always passes regardless of scale.
+        assert!(
+            make(Matrix3([0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0]))
+                .unit_texel_scale((1, 1), target)
+        );
+
+        // Layered draw (e.g. Vector5 GPUI root + Firefox subsurface): 1:1
+        // layers stay nearest, any scaled active RGB layer drops to linear,
+        // and an inactive or YCbCr or 1x1 layer does not block nearest.
+        let mut base = make(Matrix3::IDENTITY);
+        let layers = [
+            Layer {
+                quad: [0.0, 0.0, 1216.0, 2688.0],
+                uv: [[0.0, 0.0], [1216.0 / 1218.0, 0.0], [0.0, 1.0]],
+                limits: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+            },
+            Layer {
+                quad: [0.0, 279.0, 1216.0, 2688.0],
+                uv: [[0.0, 0.0], [1216.0 / 1218.0, 0.0], [0.0, 1.0]],
+                limits: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+            },
+        ];
+        let (further, _) = layered(&mut base, target, &layers, None).unwrap();
+        let mut draws = Vec::new();
+        base.set_layers(0);
+        draws.extend(further);
+        assert!(base.layered_unit_texel_scale(
+            &draws,
+            [Some((1218, 2688)), Some((1218, 2409)), None, None],
+            target,
+        ));
+        // If the subsurface buffer is half-resolution RGB (609x1205), it must filter linearly.
+        assert!(!base.layered_unit_texel_scale(
+            &draws,
+            [Some((1218, 2688)), Some((609, 1205)), None, None],
+            target,
+        ));
+        // Under a 0.7x recents transform, layered draw must filter linearly.
+        let mut scaled = make(Matrix3([0.7, 0.0, 40.0, 0.0, 0.7, 80.0, 0.0, 0.0, 1.0]));
+        let (further_scaled, _) = layered(&mut scaled, target, &layers, None).unwrap();
+        let scaled_first = draws.len() as u32;
+        scaled.set_layers(scaled_first);
+        draws.extend(further_scaled);
+        assert!(!scaled.layered_unit_texel_scale(
+            &draws,
+            [Some((1218, 2688)), Some((1218, 2409)), None, None],
+            target,
+        ));
     }
 }

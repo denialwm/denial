@@ -549,6 +549,54 @@ fn native_routing_preserves_reserved_system_images() {
 }
 
 #[test]
+fn unrounded_app_scale_subsurfaces_map_one_to_one_without_upscale() {
+    // Moto Edge 70 (1220x2712 at 2x, apps_scale 1.5, preferred_scale 3x):
+    // Vector5 root 407x904 (1221x2712) + Firefox 407x811 at (0, 93) (1221x2433)
+    // in exact logical space: root 610.5x1356.0, Firefox (0, 139.5) 610.5x1216.5.
+    let roadstr_canvas = ClientRect::new(0.0, 0.0, 610.0, 1356.0).unwrap();
+    let roadstr_layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 610.5, 1356.0).unwrap(),
+            [1221, 2712],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 139.5, 610.5, 1216.5).unwrap(),
+            [1221, 2433],
+        ),
+    ];
+    let plan = NativeWindowPlan::new(1, roadstr_canvas, 2.0, &roadstr_layers).unwrap();
+    let firefox = plan.vertices(&plan.layers[1], [1221, 2433]).unwrap();
+    assert_eq!(firefox[0].position, [0.0, 279.0]);
+    assert_eq!(firefox[3].position, [1220.0, 2712.0]);
+    assert!((firefox[3].uv[0] * 1221.0 - 1220.0).abs() < 1e-4);
+    assert!((firefox[3].uv[1] * 2433.0 - 2433.0).abs() < 1e-4);
+
+    // RedMagic 11 Pro (1216x2688 at 2x, apps_scale 1.5, client 406x896):
+    // root 609.0x1344.0 (1218x2688), Firefox (0, 139.5) 609.0x1204.5 (1218x2409).
+    let nx_canvas = ClientRect::new(0.0, 0.0, 608.0, 1344.0).unwrap();
+    let nx_layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 609.0, 1344.0).unwrap(),
+            [1218, 2688],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 139.5, 609.0, 1204.5).unwrap(),
+            [1218, 2409],
+        ),
+    ];
+    let plan = NativeWindowPlan::new(2, nx_canvas, 2.0, &nx_layers).unwrap();
+    let firefox = plan.vertices(&plan.layers[1], [1218, 2409]).unwrap();
+    assert_eq!(firefox[0].position, [0.0, 279.0]);
+    assert_eq!(firefox[3].position, [1216.0, 2688.0]);
+    assert!((firefox[3].uv[0] * 1218.0 - 1216.0).abs() < 1e-4);
+    assert!((firefox[3].uv[1] * 2409.0 - 2409.0).abs() < 1e-4);
+}
+
+#[test]
 fn registry_bounds_live_plans_and_never_wraps_geometry_revision() {
     let mut registry = NativeWindowRegistry::default();
     for id in 1..=MAX_NATIVE_WINDOW_PLANS as u64 {

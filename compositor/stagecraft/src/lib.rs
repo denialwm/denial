@@ -7769,6 +7769,31 @@ impl ResolvedClient {
     }
 }
 
+/// Whether every sampled RGB layer of `draw` maps one buffer texel to one
+/// target pixel on `target_size`. Used to gate `Sampling::Nearest` so windows
+/// scaled by an ancestor `TransformLayer` (such as recents cards or launch
+/// animations under `PosedWindow`) automatically fall back to linear filtering
+/// without requiring a Flutter repaint.
+fn draw_unit_texel_scale(
+    draw: &Draw,
+    draws: &[Draw],
+    image: &Image,
+    layers: Option<&[Arc<Image>; device::LAYERS]>,
+    target_size: (u32, u32),
+) -> bool {
+    let Some(further_images) = layers else {
+        return image.ycbcr.is_some() || draw.unit_texel_scale(image.size, target_size);
+    };
+    let rgb_size = |img: &Image| img.ycbcr.is_none().then_some(img.size);
+    let layer_sizes = [
+        rgb_size(image),
+        rgb_size(&further_images[0]),
+        rgb_size(&further_images[1]),
+        rgb_size(&further_images[2]),
+    ];
+    draw.layered_unit_texel_scale(draws, layer_sizes, target_size)
+}
+
 impl MergedClient {
     /// One draw can sample the layers themselves: they are few enough, one
     /// that `gpu` samples as its planes counting twice, each lies in the
@@ -8874,6 +8899,14 @@ impl SceneComposer {
                                 });
                             }
                         }
+                        let nearest = local.sampling == Sampling::Nearest
+                            && draw_unit_texel_scale(
+                                &draw,
+                                &staged.draws,
+                                &image,
+                                layers.as_deref(),
+                                (width, height),
+                            );
                         let tracked = tracked && layers.is_none();
                         push(
                             &mut staged,
@@ -8883,7 +8916,7 @@ impl SceneComposer {
                             content,
                             tracked,
                             &look_image,
-                            local.sampling == Sampling::Nearest,
+                            nearest,
                         );
                     }
                     BorrowedSceneEntry::Window {
@@ -8985,7 +9018,15 @@ impl SceneComposer {
                                 _ => Arc::clone(&self.placeholder),
                             },
                         };
-                        let nearest = local.sampling == Sampling::Nearest;
+                        let nearest = local.sampling == Sampling::Nearest
+                            && image.is_some()
+                            && draw_unit_texel_scale(
+                                &draw,
+                                &staged.draws,
+                                &bound,
+                                layers.as_deref(),
+                                (width, height),
+                            );
                         let behind = match backdrop {
                             Some(material) => {
                                 if !copyable {

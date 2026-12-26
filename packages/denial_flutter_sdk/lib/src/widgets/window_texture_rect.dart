@@ -100,7 +100,7 @@ class WindowTextureRect extends StatelessWidget {
             texture: texture,
             radius: radius,
             backdrop: backdrop,
-            filterQuality: FilterQuality.low,
+            filterQuality: FilterQuality.none,
             presentationScale: devicePixelRatio,
           );
           if (popups.isEmpty) {
@@ -118,7 +118,7 @@ class WindowTextureRect extends StatelessWidget {
                     rect: window.mapSurfaceRect(layer, targetRect),
                     child: SurfaceLayerTexture(
                       layer: layer,
-                      filterQuality: FilterQuality.low,
+                      filterQuality: FilterQuality.none,
                       presentationScale: devicePixelRatio,
                     ),
                   ),
@@ -138,7 +138,7 @@ class WindowTextureRect extends StatelessWidget {
           final tree = WindowSurfaceTree(
             window: window,
             includePopups: true,
-            filterQuality: FilterQuality.low,
+            filterQuality: FilterQuality.none,
             presentationScale: devicePixelRatio,
           );
           plane = radius > 0
@@ -154,7 +154,7 @@ class WindowTextureRect extends StatelessWidget {
             child: WindowSurfaceTree(
               window: window,
               includePopups: true,
-              filterQuality: FilterQuality.low,
+              filterQuality: FilterQuality.none,
               presentationScale: devicePixelRatio,
             ),
           );
