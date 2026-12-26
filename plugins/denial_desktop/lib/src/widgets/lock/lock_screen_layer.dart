@@ -185,6 +185,9 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     value: widget.ambientOnly ? 0.0 : 1.0,
   )..addStatusListener(_revealStatusChanged);
 
+  /// Whether the desktop-only entrance animation has been started.
+  bool _desktopEntranceStarted = false;
+
   /// Whether this layer has been on screen. Until then a request for the
   /// always-on picture is the phone turning off as it locks: the lock
   /// screen comes up already dark over what was shown, and its face shows
@@ -222,9 +225,6 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       vsync: this,
       duration: Motion.scaled(const Duration(milliseconds: 360)),
     );
-    if (widget.animateDesktopEntrance) {
-      _entrance.forward();
-    }
     // The ambient-only picture is always dark, with its subject's halo.
     if (widget.ambientOnly) {
       _ambientShown = true;
@@ -324,11 +324,38 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     });
   }
 
+  bool _desktopPresentation(BuildContext context) {
+    final shellProfile = ref.read(effectiveShellPresentationProvider);
+    if (shellProfile == ReferenceShellProfile.desktop) {
+      return true;
+    }
+    final outputs = ref
+        .read(sceneDisplayLayoutProvider(ShellPart.of(context)))
+        ?.outputs;
+    return (outputs?.length ?? 0) > 1;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_desktopEntranceStarted &&
+        widget.animateDesktopEntrance &&
+        _desktopPresentation(context) &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      _desktopEntranceStarted = true;
+      _entrance.forward();
+    }
+  }
+
   @override
   void didUpdateWidget(covariant LockScreenLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!oldWidget.animateDesktopEntrance && widget.animateDesktopEntrance) {
-      _entrance.forward(from: 0.0);
+      if (_desktopPresentation(context) &&
+          !MediaQuery.disableAnimationsOf(context)) {
+        _desktopEntranceStarted = true;
+        _entrance.forward(from: 0.0);
+      }
     } else if (oldWidget.animateDesktopEntrance &&
         !widget.animateDesktopEntrance) {
       _entrance.stop();

@@ -37,6 +37,56 @@ pub(super) fn initialize() -> Option<String> {
         .map(|groups| cpu_affinity::cpu_list(&groups.applications))
 }
 
+const MIN_FREQ_FALLBACK_RATIO_NUM: u64 = 110;
+const MIN_FREQ_FALLBACK_RATIO_DEN: u64 = 100;
+
+fn read_cpu_u32(cpu: usize, relative: &str) -> io::Result<u32> {
+    let value = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/{relative}"))?;
+    value.trim().parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid kernel CPU attribute {relative}"),
+        )
+    })
+}
+
+fn groups_from_topology(
+    original: CpuSet,
+    capacities: io::Result<Vec<(usize, u32)>>,
+    max_freqs: impl FnOnce() -> io::Result<Vec<(usize, u32)>>,
+) -> io::Result<Groups> {
+    match capacities.and_then(|caps| Groups::from_capacities(original, &caps)) {
+        Ok(groups) => Ok(groups),
+        Err(cap_err) => {
+            let freqs = max_freqs().map_err(|_| cap_err)?;
+            let Some(min_freq) = freqs.iter().map(|(_, f)| *f).min() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty CPU frequency data",
+                ));
+            };
+            let Some(max_freq) = freqs.iter().map(|(_, f)| *f).max() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty CPU frequency data",
+                ));
+            };
+            // Only classify tiers by max frequency when there is a real
+            // heterogeneous spread (>= 10%), ignoring minor turbo-bin variance
+            // on homogeneous desktop CPUs.
+            if u64::from(max_freq) * MIN_FREQ_FALLBACK_RATIO_DEN
+                < u64::from(min_freq) * MIN_FREQ_FALLBACK_RATIO_NUM
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "homogeneous CPU topology",
+                ));
+            }
+            Groups::from_capacities(original, &freqs)
+        }
+    }
+}
+
 fn configure() -> io::Result<Groups> {
     let original = sched_getaffinity(None)?;
     let groups = match (
@@ -49,19 +99,22 @@ fn configure() -> io::Result<Groups> {
             cpu_affinity::parse_list(&little)?,
         )?,
         (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {
-            let capacities = (0..CpuSet::MAX_CPU)
+            let cpus: Vec<usize> = (0..CpuSet::MAX_CPU)
                 .filter(|&cpu| original.is_set(cpu))
-                .map(|cpu| {
-                    let value = fs::read_to_string(format!(
-                        "/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"
-                    ))?;
-                    let capacity = value.trim().parse().map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid kernel CPU capacity")
-                    })?;
-                    Ok((cpu, capacity))
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            Groups::from_capacities(original, &capacities)?
+                .collect();
+            let capacities = cpus
+                .iter()
+                .map(|&cpu| Ok((cpu, read_cpu_u32(cpu, "cpu_capacity")?)))
+                .collect::<io::Result<Vec<_>>>();
+            // Some ARM64 big.LITTLE kernels omit DT capacity-dmips-mhz and
+            // report cpu_capacity=1024 on every core; fall back to
+            // cpufreq/cpuinfo_max_freq so compositor frame threads still land
+            // on the big/prime cluster instead of in-order little cores.
+            groups_from_topology(original, capacities, || {
+                cpus.iter()
+                    .map(|&cpu| Ok((cpu, read_cpu_u32(cpu, "cpufreq/cpuinfo_max_freq")?)))
+                    .collect()
+            })?
         }
         _ => {
             return Err(io::Error::new(
@@ -155,6 +208,7 @@ fn background_name(name: &str) -> bool {
             | "denial-xembed-t"
             | "denial-child-re"
             | "denial-clipboar"
+            | "denial-charge-i"
             | "denial-cpu-hint"
             | "Shm dropping th"
             | "Dart Profiler T"
@@ -289,9 +343,44 @@ mod tests {
             "denial-screensh",
             "Shm dropping th",
             "denial-control-",
+            "denial-charge-i",
             "denial-cpu-hint",
         ] {
             assert!(background_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn falls_back_to_max_freq_when_cpu_capacity_is_uniform() {
+        let all = cpu_affinity::parse_list("0-7").unwrap();
+        let uniform_caps = Ok((0..8).map(|cpu| (cpu, 1024)).collect());
+        let sm8350_freqs = vec![
+            (0, 1_804_800),
+            (1, 1_804_800),
+            (2, 1_804_800),
+            (3, 1_804_800),
+            (4, 2_419_200),
+            (5, 2_419_200),
+            (6, 2_419_200),
+            (7, 2_841_600),
+        ];
+        let groups = groups_from_topology(all, uniform_caps, || Ok(sm8350_freqs)).unwrap();
+        assert_eq!(groups.little, cpu_affinity::parse_list("0-3").unwrap());
+        assert_eq!(groups.big, cpu_affinity::parse_list("4-7").unwrap());
+
+        // Minor turbo-bin differences (<10%) must still be treated as homogeneous.
+        let turbo_freqs = vec![
+            (0, 5_000_000),
+            (1, 5_000_000),
+            (2, 5_200_000),
+            (3, 5_200_000),
+        ];
+        let quad = cpu_affinity::parse_list("0-3").unwrap();
+        assert!(
+            groups_from_topology(quad, Ok((0..4).map(|c| (c, 1024)).collect()), || {
+                Ok(turbo_freqs)
+            })
+            .is_err()
+        );
     }
 }
