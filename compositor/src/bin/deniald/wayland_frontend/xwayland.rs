@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use denial_core::topology::SCALE_BASE;
 use smithay::desktop::Window;
-use smithay::input::pointer::Focus;
 use smithay::reexports::calloop::channel::Event as ChannelEvent;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
@@ -43,6 +42,7 @@ use tracing::{debug, error, info, warn};
 use super::super::PendingWindowEvent;
 use super::super::RuntimeState;
 use super::focus::request_keyboard_focus;
+use super::input::WindowPress;
 use super::window_management::activate_window;
 use super::window_management::{
     ManagedClientStateRequest, apply_managed_client_state_request, deferred_move_restore,
@@ -1676,10 +1676,10 @@ impl XwmHandler for RuntimeState {
             );
             return;
         }
-        let Some(start_data) = pointer.grab_start_data() else {
+        let Some(press) = WindowPress::on_window(self, &element) else {
             debug!(
                 window = window.window_id(),
-                "ignored X11 resize without a pointer grab"
+                "ignored X11 resize without a pointer grab or a finger on the window"
             );
             return;
         };
@@ -1693,18 +1693,15 @@ impl XwmHandler for RuntimeState {
         );
         self.frontend()
             .prepare_window_interactive_resize(&element, geometry.size, false);
-        pointer.set_grab(
-            self,
+        press.start_grab(self, SERIAL_COUNTER.next_serial(), |start_data| {
             ResizeSurfaceGrab::new(
                 start_data,
                 element,
                 ResizeEdges::from_x11(edge),
                 geometry.loc,
                 geometry.size,
-            ),
-            SERIAL_COUNTER.next_serial(),
-            Focus::Clear,
-        );
+            )
+        });
         self.scene_sync.mark_dirty();
     }
 
@@ -1727,10 +1724,10 @@ impl XwmHandler for RuntimeState {
             );
             return;
         }
-        let Some(start_data) = pointer.grab_start_data() else {
+        let Some(press) = WindowPress::on_window(self, &element) else {
             debug!(
                 window = window.window_id(),
-                "ignored X11 move without a pointer grab"
+                "ignored X11 move without a pointer grab or a finger on the window"
             );
             return;
         };
@@ -1748,7 +1745,7 @@ impl XwmHandler for RuntimeState {
         // that is enabled only by this begin packet. Without it, every update
         // during the grab stays invisible until the end packet commits.
         if pending_restore.is_none() {
-            self.frontend_mut().queue_drag_position(start_data.location);
+            self.frontend_mut().queue_drag_position(press.location());
             let geometry = self.frontend().window_geometry_target(&element);
             queue_window_placement(
                 self,
@@ -1758,12 +1755,9 @@ impl XwmHandler for RuntimeState {
                 WindowPlacementChange::Move,
             );
         }
-        pointer.set_grab(
-            self,
-            MoveSurfaceGrab::new(start_data, element, initial_location, pending_restore),
-            SERIAL_COUNTER.next_serial(),
-            Focus::Clear,
-        );
+        press.start_grab(self, SERIAL_COUNTER.next_serial(), |start_data| {
+            MoveSurfaceGrab::new(start_data, element, initial_location, pending_restore)
+        });
         self.scene_sync.mark_dirty();
     }
 

@@ -384,6 +384,7 @@ impl WaylandFrontend {
             flutter_touch_slots: HashSet::new(),
             flutter_observed_touch_slots: HashMap::new(),
             client_touch_routes: HashMap::new(),
+            client_touch_presses: HashMap::new(),
             edge_swipe_candidates: HashMap::new(),
             client_touch_frame_pending: false,
             touch_gestures: touch_gestures::TouchGestureState::default(),

@@ -165,6 +165,42 @@ pub(in super::super) fn cancel_captured_touch_routes(
     cancel_non_widget_client || !widget_slots.is_empty()
 }
 
+/// Hands a finger a client holds to `grab`, the move or resize the client
+/// asked for. The client's touch is cancelled; from here on the finger drives
+/// the grab as one on the shell's own title bar does.
+pub(super) fn start_client_touch_grab<G>(state: &mut RuntimeState, press: ClientTouchPress, grab: G)
+where
+    G: PointerGrab<RuntimeState> + 'static,
+{
+    // A window gesture that was still watching the finger lets go of it.
+    let gesture = state
+        .frontend_mut()
+        .touch_gestures
+        .cancel_at(press.slot, InputTime::now().micros());
+    apply_touch_gesture_update(state, gesture);
+    cancel_captured_touch_routes(state, &[press.slot]);
+    state.frontend_mut().shell_touch_grab_slot = Some(press.slot);
+    let pointer = state
+        .frontend()
+        .seat
+        .get_pointer()
+        .expect("seat has no pointer");
+    let serial = SERIAL_COUNTER.next_serial();
+    // The grab goes in before its press: it clears the pointer's focus, and
+    // the window the mouse rests on must not see a click.
+    pointer.set_grab(state, grab, serial, Focus::Clear);
+    pointer.button(
+        state,
+        &ButtonEvent {
+            button: BTN_LEFT,
+            state: ButtonState::Pressed,
+            serial,
+            time: press.time,
+        },
+    );
+    pointer.frame(state);
+}
+
 /// Moves the window grab a contact drives to where the contact is now.
 fn move_shell_touch_grab(
     state: &mut RuntimeState,
@@ -529,6 +565,15 @@ pub(super) fn process_flutter_input_event(
                     let scale = {
                         let frontend = state.frontend_mut();
                         frontend.client_touch_routes.insert(slot, route);
+                        frontend.client_touch_presses.insert(
+                            slot,
+                            ClientTouchPress {
+                                slot,
+                                serial,
+                                time: touch_event.time(),
+                                location: position,
+                            },
+                        );
                         frontend.client_touch_frame_pending = true;
                         let candidate = frontend.input_layout.as_ref().and_then(|layout| {
                             super::edge_swipe::EdgeSwipeCandidate::at(
