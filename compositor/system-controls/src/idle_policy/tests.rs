@@ -577,7 +577,7 @@ fn resume_without_input_suspends_again_after_a_fresh_interval() {
 
     // An alarm wakes the system; `Instant` did not advance during sleep.
     let resumed = started + Duration::from_secs(16);
-    policy.note_resume(resumed);
+    policy.note_resume(resumed, false);
     assert_eq!(
         policy.next_deadline(),
         Some(resumed + Duration::from_secs(5))
@@ -1143,7 +1143,7 @@ fn a_suspend_inhibitor_lets_the_screen_go_dark_but_holds_sleep() {
         ),
         started,
     );
-    policy.set_suspend_inhibited(true);
+    policy.set_suspend_inhibited(true, started);
 
     assert!(
         policy
@@ -1175,7 +1175,7 @@ fn a_suspend_inhibitor_lets_the_screen_go_dark_but_holds_sleep() {
     );
 
     // The sleep the inactivity earned comes once nothing holds it.
-    policy.set_suspend_inhibited(false);
+    policy.set_suspend_inhibited(false, started);
     assert!(
         policy
             .evaluate(
@@ -1242,7 +1242,7 @@ fn suspend_without_dpms_blanks_first_and_stays_dark_across_resume() {
     // An alarm wakes the SoC from s2idle without user input: the display stays
     // dark and the next idle interval suspends immediately without re-blanking.
     let resumed = started + Duration::from_secs(305);
-    policy.note_resume(resumed);
+    policy.note_resume(resumed, false);
     assert_eq!(policy.next_deadline(), Some(resumed + suspend_timeout));
 
     let mid_wake = policy.evaluate(
@@ -1321,7 +1321,7 @@ fn suspend_without_dpms_resumes_after_suspend_inhibitor_releases() {
     let suspend_timeout = Duration::from_secs(15);
     let mut policy = IdlePolicy::default();
     policy.configure(configuration(None, None, Some(suspend_timeout)), started);
-    policy.set_suspend_inhibited(true);
+    policy.set_suspend_inhibited(true, started);
 
     assert_eq!(policy.next_deadline(), None);
     assert_eq!(
@@ -1335,7 +1335,7 @@ fn suspend_without_dpms_resumes_after_suspend_inhibitor_releases() {
 
     // Releasing the sleep hold lets the overdue idle suspend blank first, then
     // suspend on the next evaluation.
-    policy.set_suspend_inhibited(false);
+    policy.set_suspend_inhibited(false, started);
     assert_eq!(policy.next_deadline(), Some(started + suspend_timeout));
 
     let blank = policy.evaluate(
@@ -1400,4 +1400,110 @@ fn suspend_without_dpms_beside_a_desk_waits_for_phone_panel_then_blanks_desk() {
     );
     assert!(suspend.suspend);
     assert!(suspend.power_requests.is_empty());
+}
+
+/// A phone that slept with its screen dark: 30 s to dark, 300 s to sleep.
+fn phone_asleep(started: Instant) -> IdlePolicy {
+    let mut policy = IdlePolicy::default();
+    policy.configure(
+        configuration(
+            None,
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(300)),
+        ),
+        started,
+    );
+    policy.evaluate(
+        started + Duration::from_secs(30),
+        false,
+        [(output(1), true)],
+    );
+    assert!(
+        policy
+            .evaluate(
+                started + Duration::from_secs(300),
+                false,
+                [(output(1), false)]
+            )
+            .suspend
+    );
+    policy
+}
+
+#[test]
+fn an_unattended_wake_sleeps_again_soon_unless_used_or_held() {
+    let started = Instant::now();
+    let woke = started + Duration::from_secs(301);
+    let at = |seconds| woke + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+
+    let mut alone = phone_asleep(started);
+    alone.note_resume(woke, true);
+    assert_eq!(alone.next_deadline(), Some(at(20)));
+    assert!(!alone.evaluate(at(19), false, dark).suspend);
+    assert!(alone.evaluate(at(20), false, dark).suspend);
+    assert!(!alone.evaluate(at(21), false, dark).suspend);
+
+    // Sound or an app holds sleep off; the delay counts again from its end.
+    let mut held = phone_asleep(started);
+    held.note_resume(woke, true);
+    held.set_suspend_inhibited(true, at(5));
+    assert!(!held.evaluate(at(35), false, dark).suspend);
+    held.set_suspend_inhibited(false, at(40));
+    assert_eq!(held.next_deadline(), Some(at(60)));
+    assert!(!held.evaluate(at(59), false, dark).suspend);
+    assert!(held.evaluate(at(60), false, dark).suspend);
+
+    // Used: the usual timeouts.
+    let mut used = phone_asleep(started);
+    used.note_resume(woke, true);
+    used.note_activity(at(5));
+    used.evaluate(at(35), false, [(output(1), true)]);
+    assert_eq!(used.next_deadline(), Some(at(305)));
+    assert!(!used.evaluate(at(304), false, dark).suspend);
+
+    // Automatic sleep off.
+    let mut never = phone_asleep(started);
+    never.note_resume(woke, true);
+    never.configure(
+        configuration(None, Some(Duration::from_secs(30)), None),
+        at(1),
+    );
+    never.evaluate(at(31), false, dark);
+    assert_eq!(never.next_deadline(), None);
+    assert!(!never.evaluate(at(400), false, dark).suspend);
+}
+
+#[test]
+fn a_notification_lights_an_unattended_phone_for_the_screen_timeout() {
+    let started = Instant::now();
+    let woke = started + Duration::from_secs(301);
+    let at = |seconds| woke + Duration::from_secs(seconds);
+    let mut policy = phone_asleep(started);
+    policy.note_resume(woke, true);
+
+    assert_eq!(
+        policy.light_screens(at(19)),
+        [IdlePowerRequest {
+            output: output(1),
+            powered: true,
+        }]
+    );
+    // The panel is still on its way up when the first delay would end.
+    assert!(!policy.evaluate(at(20), false, [(output(1), false)]).suspend);
+    let lit = policy.evaluate(at(48), false, [(output(1), true)]);
+    assert_eq!(lit, IdlePolicyActions::default());
+
+    let off = policy.evaluate(at(49), false, [(output(1), true)]);
+    assert!(!off.suspend);
+    assert_eq!(
+        off.power_requests,
+        [IdlePowerRequest {
+            output: output(1),
+            powered: false,
+        }]
+    );
+    assert_eq!(policy.next_deadline(), Some(at(69)));
+    assert!(!policy.evaluate(at(68), false, [(output(1), false)]).suspend);
+    assert!(policy.evaluate(at(69), false, [(output(1), false)]).suspend);
 }

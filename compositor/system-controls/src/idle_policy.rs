@@ -620,6 +620,10 @@ struct PhoneScreen {
     dpms_triggered: bool,
 }
 
+/// How long a phone that woke from sleep by itself stays up once it is dark
+/// and nothing holds sleep off: Wi-Fi comes back and a message arrives.
+const UNATTENDED_SLEEP_DELAY: Duration = Duration::from_secs(20);
+
 #[derive(Debug)]
 pub struct IdlePolicy {
     configuration: IdlePolicyConfiguration,
@@ -631,6 +635,11 @@ pub struct IdlePolicy {
     lock_triggered: bool,
     dpms_triggered: bool,
     suspend_triggered: bool,
+    /// The system woke from sleep and nobody has used it since.
+    unattended: bool,
+    /// Since when an unattended system is dark with nothing holding sleep
+    /// off.
+    quiet_since: Option<Instant>,
     blanked_outputs: BTreeSet<OutputId>,
     manually_blanked: bool,
     /// When the dark screen locks, while `lock_after_screen_off` counts.
@@ -654,6 +663,8 @@ impl Default for IdlePolicy {
             lock_triggered: false,
             dpms_triggered: false,
             suspend_triggered: false,
+            unattended: false,
+            quiet_since: None,
             blanked_outputs: BTreeSet::new(),
             manually_blanked: false,
             screen_off_lock_at: None,
@@ -707,6 +718,7 @@ impl IdlePolicy {
 
     /// A finger touched the phone's panel.
     pub fn note_phone_touch(&mut self, now: Instant) {
+        self.unattended = false;
         if let Some(phone) = self.phone.as_mut() {
             phone.last_touch = now;
             phone.dpms_triggered = false;
@@ -753,6 +765,7 @@ impl IdlePolicy {
         outputs: impl IntoIterator<Item = (OutputId, bool)>,
         now: Instant,
     ) -> IdlePolicyActions {
+        self.unattended = false;
         self.reset_idle_interval(now);
         let outputs = outputs.into_iter().collect::<Vec<_>>();
         if let Some(phone) = self.phone.as_mut() {
@@ -839,6 +852,7 @@ impl IdlePolicy {
     /// The wake key targets the built-in panel, including an externally
     /// blanked display. It can never toggle a lit display off or unlock.
     pub fn wake_output_now(&mut self, output: OutputId, now: Instant) -> IdlePowerRequest {
+        self.unattended = false;
         self.reset_idle_interval(now);
         if let Some(phone) = self.phone.as_mut().filter(|phone| phone.output == output) {
             phone.last_touch = now;
@@ -862,8 +876,14 @@ impl IdlePolicy {
     /// it, not the user, so a fresh interval starts and the next timeout
     /// suspends again. Dark screens stay dark: `Instant` stops during sleep,
     /// so without this the interval before the sleep would still count.
-    pub fn note_resume(&mut self, now: Instant) {
+    ///
+    /// An `unattended` system, a phone that nobody has woken yet, sleeps again
+    /// `UNATTENDED_SLEEP_DELAY` after it is dark and nothing holds sleep off,
+    /// if the timeout does not come first. That ends when someone uses it.
+    pub fn note_resume(&mut self, now: Instant, unattended: bool) {
         self.reset_idle_interval(now);
+        self.unattended = unattended;
+        self.quiet_since = unattended.then_some(now);
     }
 
     /// Hold automatic sleep off, or let it come again. Sleep that the
@@ -874,8 +894,11 @@ impl IdlePolicy {
         self.inhibition_lapses_at = at;
     }
 
-    pub fn set_suspend_inhibited(&mut self, inhibited: bool) {
-        self.suspend_inhibited = inhibited;
+    pub fn set_suspend_inhibited(&mut self, inhibited: bool, now: Instant) {
+        if std::mem::replace(&mut self.suspend_inhibited, inhibited) && !inhibited {
+            // An unattended system's delay counts again from here.
+            self.quiet_since = Some(now);
+        }
     }
 
     /// The user's own hold ended, maybe with the screen already dark and
@@ -888,6 +911,15 @@ impl IdlePolicy {
     }
 
     pub fn note_activity(&mut self, now: Instant) -> Vec<IdlePowerRequest> {
+        self.unattended = false;
+        self.light_screens(now)
+    }
+
+    /// A notification lights the screens for their usual timeout. Nobody may
+    /// be there to see it, so an unattended system stays unattended.
+    pub fn light_screens(&mut self, now: Instant) -> Vec<IdlePowerRequest> {
+        // Not to sleep on the way there.
+        self.quiet_since = None;
         self.reset_idle_interval(now);
         self.wake_blanked_outputs()
     }
@@ -904,6 +936,7 @@ impl IdlePolicy {
             self.screen_off_lock_at = None;
         }
         if inhibited {
+            self.quiet_since = None;
             if !std::mem::replace(&mut self.inhibited, true) {
                 self.reset_idle_interval(now);
             }
@@ -950,11 +983,15 @@ impl IdlePolicy {
             .configuration
             .dpms_timeout
             .is_some_and(|timeout| elapsed >= timeout);
+        self.follow_quiet(now, outputs.clone().any(|(_, powered)| powered));
         let suspend_due = !self.suspend_inhibited
             && !self.suspend_triggered
-            && self
+            && (self
                 .effective_suspend_timeout()
-                .is_some_and(|timeout| elapsed >= timeout);
+                .is_some_and(|timeout| elapsed >= timeout)
+                || self
+                    .unattended_sleep_at()
+                    .is_some_and(|deadline| now >= deadline));
         let can_suspend = suspend_due
             && (phone.is_none()
                 || !outputs
@@ -962,6 +999,7 @@ impl IdlePolicy {
                     .any(|(output, powered)| Some(output) == phone && powered));
         if !self.dpms_triggered && (dpms_due || can_suspend) {
             self.dpms_triggered = true;
+            self.follow_quiet(now, false);
             // The phone's panel keeps its own clock beside a desk.
             for (output, powered) in outputs.clone().filter(|(output, _)| Some(*output) != phone) {
                 if powered && self.blanked_outputs.insert(output) {
@@ -1025,7 +1063,31 @@ impl IdlePolicy {
         if !self.suspend_triggered && !self.suspend_inhibited {
             deadline = earlier(deadline, self.effective_suspend_timeout());
         }
-        deadline.map(|timeout| self.last_activity + timeout)
+        let deadline = deadline.map(|timeout| self.last_activity + timeout);
+        let unattended = (!self.suspend_triggered && !self.suspend_inhibited)
+            .then(|| self.unattended_sleep_at())
+            .flatten();
+        [deadline, unattended].into_iter().flatten().min()
+    }
+
+    /// Follows how long an unattended system is dark. A display the timeout
+    /// already turned off counts as dark before, and also without, its KMS
+    /// transition.
+    fn follow_quiet(&mut self, now: Instant, lit: bool) {
+        if !self.unattended || (lit && !self.dpms_triggered) {
+            self.quiet_since = None;
+        } else {
+            self.quiet_since.get_or_insert(now);
+        }
+    }
+
+    /// When an unattended system sleeps again. Never with automatic sleep
+    /// off.
+    fn unattended_sleep_at(&self) -> Option<Instant> {
+        self.effective_suspend_timeout()?;
+        self.quiet_since
+            .filter(|_| self.unattended)
+            .map(|since| since + UNATTENDED_SLEEP_DELAY)
     }
 
     pub fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {

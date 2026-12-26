@@ -438,7 +438,7 @@ pub(super) fn synchronize_requested_display_power(
         Some(idle_policy::DisplayPowerRequest::On) => {
             // The idle timer starts again, so the screen stays on for the
             // usual timeout; clients are not told of user activity.
-            let requests = events.idle_policy.note_activity(Instant::now());
+            let requests = events.idle_policy.light_screens(Instant::now());
             events.queue_idle_power_requests(requests);
             info!("requested compositor-owned display power-on");
             !events.output_power_requests.is_empty()

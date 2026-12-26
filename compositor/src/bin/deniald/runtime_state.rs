@@ -686,6 +686,7 @@ impl RuntimeState {
             self.portal_suspend_hold
                 || self.audio_activity.holds_sleep()
                 || self.logind_sleep_block_inhibited(),
+            Instant::now(),
         );
     }
 

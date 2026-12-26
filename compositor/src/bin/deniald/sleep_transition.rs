@@ -8,6 +8,8 @@ pub(super) struct SleepTransitionState {
     blanking_outputs: BTreeSet<OutputId>,
     preparing: bool,
     delay_release_pending: bool,
+    /// How often the system had slept when this sleep was prepared.
+    sleeps_before: Option<u64>,
 }
 
 impl SleepTransitionState {
@@ -108,6 +110,7 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
                 })
                 .collect::<Vec<_>>();
             let requests = events.sleep_transition.prepare(outputs);
+            events.sleep_transition.sleeps_before = sleeps();
             events.queue_idle_power_requests(requests);
             info!("queued display power-off before system sleep");
         }
@@ -118,11 +121,22 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
             // Opening the lid often ends the sleep, and some lid drivers report
             // no toggle on resume.
             events.lid.request_reading();
-            events.idle_policy.note_resume(Instant::now());
             let mobile_shell = events
                 .wayland
                 .as_ref()
                 .is_some_and(wayland_frontend::WaylandFrontend::mobile_shell);
+            // A phone comes back dark, and the modem or a timer wakes it far
+            // more often than its user. A sleep that failed is not tried again
+            // so soon.
+            let slept = events
+                .sleep_transition
+                .sleeps_before
+                .take()
+                .zip(sleeps())
+                .is_some_and(|(before, now)| now > before);
+            events
+                .idle_policy
+                .note_resume(Instant::now(), mobile_shell && slept);
             let requests = events.sleep_transition.resume(!mobile_shell);
             if mobile_shell {
                 info!(
@@ -159,6 +173,16 @@ pub(super) fn release_sleep_delay_if_ready(scanouts: &[Scanout], events: &mut Ru
     } else {
         warn!("sleep preparation completed without a logind delay inhibitor");
     }
+}
+
+/// How often the system has slept since it started, a failed sleep not
+/// counted.
+fn sleeps() -> Option<u64> {
+    std::fs::read_to_string("/sys/power/suspend_stats/success")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn ensure_session_locked(events: &mut RuntimeState) {
