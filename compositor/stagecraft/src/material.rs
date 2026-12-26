@@ -383,6 +383,7 @@ fn downsample_constants(target_size: (u32, u32), plan: &FrostPlan) -> (Downsampl
 const FROST_FLAG_CLAMP: u32 = 1;
 const FROST_FLAG_STRIP: u32 = 2;
 const FROST_FLAG_FORCE_OPAQUE: u32 = 4;
+const FROST_FLAG_SWAP_AXES: u32 = 8;
 
 /// Whether a staged compute downsample with `taps` and `flags` can use the
 /// zero-LDS, zero-barrier subgroup-cooperative shader (`frost_downsample_subgroup.comp`).
@@ -456,16 +457,37 @@ fn direct_source_downsample_constants(
             FROST_FLAG_FORCE_OPAQUE
         } else {
             0
+        }
+        | if src.swap_axes {
+            FROST_FLAG_SWAP_AXES
+        } else {
+            0
         };
+    let (origin, pixel_step, taps) = if src.swap_axes {
+        (
+            [
+                src.origin[0] + (top + off_y) * src.scale[0],
+                src.origin[1] + (left + off_x) * src.scale[1],
+            ],
+            [sy as f32 * src.scale[0], sx as f32 * src.scale[1]],
+            [ny, nx],
+        )
+    } else {
+        (
+            [
+                src.origin[0] + (left + off_x) * src.scale[0],
+                src.origin[1] + (top + off_y) * src.scale[1],
+            ],
+            [sx as f32 * src.scale[0], sy as f32 * src.scale[1]],
+            [nx, ny],
+        )
+    };
     FrostDownsamplePass {
-        origin: [
-            src.origin[0] + (left + off_x) * src.scale[0],
-            src.origin[1] + (top + off_y) * src.scale[1],
-        ],
-        pixel_step: [sx as f32 * src.scale[0], sy as f32 * src.scale[1]],
+        origin,
+        pixel_step,
         tap_step: [2.0 * src.scale[0], 2.0 * src.scale[1]],
         out_size: [width, height],
-        taps: [nx, ny],
+        taps,
         inv_count: 1.0 / (nx * ny) as f32,
         flags,
         uv_limits: src.uv_limits,

@@ -10963,3 +10963,157 @@ fn gpu_rotated_glass_flat_split_and_static_tracked_client_reuse() {
         "changed tracked client buffer with overlapping damage must rebuild frost"
     );
 }
+
+/// Quarter-turn rotated (`transform=90` and `transform=270`) opaque `TexQuad`
+/// must qualify for `DirectFrostSource` (`swap_axes = true`) and match the
+/// target-composed reference across both fused (`sigma = 8`) and staged
+/// downsampled (`sigma = 30`, exercising `frost_downsample` /
+/// `frost_downsample_subgroup`) compute frost paths.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_rotated_direct_source_frost_matches_composed() {
+    let mut rig = rig(1, false);
+    fill_with(&mut rig.slices[0].0, |x, y| {
+        // Strongly asymmetric 2D color field so any axis swap or flip
+        // produces a large pixel diff.
+        let r = ((x * 255) / W) as u8;
+        let g = ((y * 255) / H) as u8;
+        let b = (((x + y * 2) * 3) & 0xff) as u8;
+        [r, g, b, 255]
+    });
+    let size = rig.target.size;
+    let scene_full = [0.0, 0.0, H as f32, W as f32];
+    let bg_quad =
+        record::TexQuad::image(scene_full, scene_full, rig.slices[0].1.size, 1.0, false)
+            .with_opaque(true);
+    let mut frame = Frame::new(&rig.gpu).expect("frame");
+    let mut serial = 1u64;
+
+    let rotations = [
+        (
+            "ccw90",
+            Matrix3([0.0, 1.0, 0.0, -1.0, 0.0, H as f32, 0.0, 0.0, 1.0]),
+        ),
+        (
+            "cw90",
+            Matrix3([0.0, -1.0, W as f32, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+        ),
+    ];
+
+    for (rot_name, output_from_scene) in rotations {
+        let [d0, d1, _] = record::rows(&record::ndc_from_target(W, H).then(&output_from_scene));
+        let direct_ndc = [d0, d1];
+        for sigma in [8.0f32, 30.0f32] {
+            let mut mat = record::tests::glass_material(
+                [12.0, 16.0, H as f32 - 12.0, W as f32 - 16.0],
+                [[14.0, 14.0]; 4],
+            );
+            mat.sigma = [sigma, sigma];
+            let glass_draw = record::material(
+                &mat,
+                &record::tests::plain_local(),
+                ClipSpan::default(),
+                &output_from_scene,
+                size,
+            )
+            .expect("rotated glass")
+            .expect("rotated glass visible");
+
+            let build = |frost: Arc<Frost>| {
+                let mut s = super::Staged::default();
+                s.output_from_scene = output_from_scene;
+                s.tex_quads.push(bg_quad);
+                s.glasses.push(glass_draw.glass);
+                s.outputs.push(glass_draw.output);
+                s.backdrop_tokens.push(None);
+                s.engine_tokens.push(None);
+                s.backdrop_groups.push(None);
+                s.steps.push(Step::TexQuads {
+                    image: Arc::clone(&rig.slices[0].1),
+                    nearest: false,
+                    first: 0,
+                    count: 1,
+                    content: 42,
+                });
+                s.steps.push(Step::Material(MaterialStep {
+                    record: 0,
+                    plan: glass_draw.plan,
+                    frost: Some(frost),
+                    fresh: true,
+                    frozen: None,
+                    below: 0,
+                    made: 0,
+                    window: None,
+                    visible: Vec::new(),
+                    shared_with_leader: None,
+                    direct_source: None,
+                    chain_from: None,
+                }));
+                s
+            };
+
+            let frost_ref = Arc::new(Frost::new(&rig.gpu, glass_draw.plan).expect("frost ref"));
+            let frost_opt = Arc::new(Frost::new(&rig.gpu, glass_draw.plan).expect("frost opt"));
+
+            let mut submit_tex = |s: &super::Staged| {
+                let done = frame
+                    .submit_with_shapes(
+                        serial,
+                        &rig.target,
+                        &s.draws,
+                        &s.glasses,
+                        &[],
+                        None,
+                        &s.clips,
+                        &s.edges,
+                        &s.shapes,
+                        &[],
+                        &s.tex_quads,
+                        &[],
+                        direct_ndc,
+                        &[],
+                        &s.steps,
+                        &[],
+                        &[],
+                        WHOLE,
+                        0,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        None,
+                    )
+                    .expect("submit");
+                serial += 1;
+                if let Some(done) = done {
+                    assert!(wait_fd(done.as_fd(), 5000), "fence timeout");
+                }
+                let _ = frame.wait_and_take_gpu_us();
+            };
+
+            let s_ref = build(frost_ref);
+            submit_tex(&s_ref);
+            let ref_px = read_target(&rig);
+
+            let mut s_opt = build(frost_opt);
+            super::plan_direct_source_frosts(&mut s_opt, size);
+            assert!(
+                matches!(&s_opt.steps[1], Step::Material(m) if m.direct_source.as_ref().is_some_and(|d| d.swap_axes)),
+                "{rot_name} sigma={sigma}: rotated opaque TexQuad must attach swap_axes DirectFrostSource"
+            );
+            submit_tex(&s_opt);
+            let opt_px = read_target(&rig);
+
+            let max_diff = ref_px
+                .iter()
+                .zip(opt_px.iter())
+                .map(|(a, b)| (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "{rot_name} sigma={sigma}: rotated DirectFrostSource diverged from target-composed reference (max_diff={max_diff})"
+            );
+        }
+    }
+}

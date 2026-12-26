@@ -4437,6 +4437,10 @@ pub(super) struct DirectFrostSource {
     pub(super) strip: Option<([f32; 4], [f32; 2])>,
     /// Force output alpha to 1.0 (opaque client surface in an alpha format).
     pub(super) force_opaque: bool,
+    /// True when the source mapping swaps target axes (quarter-turn rotated
+    /// display or buffer): `u = origin[0] + ty * scale[0]`,
+    /// `v = origin[1] + tx * scale[1]`.
+    pub(super) swap_axes: bool,
     /// True when `resolve_frosts` pre-planned this direct source (for example
     /// a whole-output wallpaper frost reused across moving desktop windows),
     /// so `plan_direct_source_frosts_with` must keep it intact.

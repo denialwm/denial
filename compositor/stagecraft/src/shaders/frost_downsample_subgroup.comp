@@ -58,10 +58,12 @@ void main() {
   const uint flags = (kFrostFlags == 0xffffffffu) ? pass.flags : kFrostFlags;
   const bool do_clamp = (flags & 1u) != 0u;
   const bool do_opaque = (flags & 4u) != 0u;
+  const bool do_swap = (flags & 8u) != 0u;
 
   const uint lane_x = lane & 1u;
   const uint lane_y = lane >> 1u;
-  const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
+  const vec2 base =
+      pass.origin + (do_swap ? vec2(coord.yx) : vec2(coord)) * pass.pixel_step;
   const vec2 step = pass.tap_step;
   const vec2 lo = pass.uv_limits.xy;
   const vec2 hi = pass.uv_limits.zw;

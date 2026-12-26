@@ -6734,7 +6734,7 @@ fn direct_source_for_step(
                 return None;
             }
             let tq = tex_quads.get(item_idx as usize)?;
-            let (origin, scale, uv_limits, force_opaque) = tq.direct_frost_source_map(
+            let (origin, scale, uv_limits, force_opaque, swap_axes) = tq.direct_frost_source_map(
                 output_from_scene,
                 clips,
                 edges,
@@ -6750,6 +6750,7 @@ fn direct_source_for_step(
                 uv_limits,
                 strip: None,
                 force_opaque,
+                swap_axes,
                 preplanned: true,
             })
         }
@@ -6758,15 +6759,16 @@ fn direct_source_for_step(
                 return None;
             }
             let draw = draws.get(item_idx as usize)?;
-            let (origin, scale, uv_limits, strip, force_opaque) = draw.direct_frost_source_map(
-                clips,
-                edges,
-                scene_from_target,
-                region,
-                size,
-                batch.image.size,
-                batch.image.opaque,
-            )?;
+            let (origin, scale, uv_limits, strip, force_opaque, swap_axes) = draw
+                .direct_frost_source_map(
+                    clips,
+                    edges,
+                    scene_from_target,
+                    region,
+                    size,
+                    batch.image.size,
+                    batch.image.opaque,
+                )?;
             Some(DirectFrostSource {
                 image: Arc::clone(&batch.image),
                 origin,
@@ -6774,6 +6776,7 @@ fn direct_source_for_step(
                 uv_limits,
                 strip,
                 force_opaque,
+                swap_axes,
                 preplanned: true,
             })
         }
@@ -7156,6 +7159,7 @@ fn record_drawn_step_inner(
             content,
         } => {
             let can_direct = !*nearest && image.ycbcr.is_none();
+            let target = [0, 0, size.0 as i32, size.1 as i32];
             for tq_idx in *first..*first + *count {
                 let tq = &tex_quads[tq_idx as usize];
                 if tq.quad == [0.0; 4] {
@@ -7166,11 +7170,18 @@ fn record_drawn_step_inner(
                 h.write_u64(*content);
                 h.write_u8(u8::from(*nearest));
                 tq.hash_into_cached(clips, edges, &mut h, clip_cache);
+                let fingerprint = h.finish();
+                let interior = if from == 0 && axis_aligned && tq.is_opaque_image() {
+                    let rect = scene_rect_inner_cover(output_from_scene, tq.quad, target);
+                    (!record::pixels_empty(rect)).then_some((rect, fingerprint, true))
+                } else {
+                    None
+                };
                 drawn.push(DrawnEntry {
                     snap: DrawnSnap {
                         bounds: scene_quad_to_target(output_from_scene, tq.quad).1,
-                        fingerprint: h.finish(),
-                        interior: None,
+                        fingerprint,
+                        interior,
                         dim: None,
                         tracked_content: 0,
                         tracked: false,
@@ -11692,8 +11703,8 @@ fn plan_direct_source_frosts_with(
                         }
                         if !*nearest
                             && image.ycbcr.is_none()
-                            && let Some((origin, scale, uv_limits, force_opaque)) =
-                                tq.direct_frost_source_map(
+                            && let Some((origin, scale, uv_limits, force_opaque, swap_axes)) = tq
+                                .direct_frost_source_map(
                                     &staged.output_from_scene,
                                     &staged.clips,
                                     &staged.edges,
@@ -11710,6 +11721,7 @@ fn plan_direct_source_frosts_with(
                                 uv_limits,
                                 strip: None,
                                 force_opaque,
+                                swap_axes,
                                 preplanned: false,
                             });
                         } else {
@@ -11726,16 +11738,22 @@ fn plan_direct_source_frosts_with(
                         }
                         if batch.layers.is_none()
                             && batch.image.ycbcr.is_none()
-                            && let Some((origin, scale, uv_limits, strip, force_opaque)) =
-                                draw.direct_frost_source_map(
-                                    &staged.clips,
-                                    &staged.edges,
-                                    scene_from_target.as_ref(),
-                                    region,
-                                    size,
-                                    batch.image.size,
-                                    batch.image.opaque,
-                                )
+                            && let Some((
+                                origin,
+                                scale,
+                                uv_limits,
+                                strip,
+                                force_opaque,
+                                swap_axes,
+                            )) = draw.direct_frost_source_map(
+                                &staged.clips,
+                                &staged.edges,
+                                scene_from_target.as_ref(),
+                                region,
+                                size,
+                                batch.image.size,
+                                batch.image.opaque,
+                            )
                         {
                             found = Some(DirectFrostSource {
                                 image: Arc::clone(&batch.image),
@@ -11744,6 +11762,7 @@ fn plan_direct_source_frosts_with(
                                 uv_limits,
                                 strip,
                                 force_opaque,
+                                swap_axes,
                                 preplanned: false,
                             });
                         } else {
@@ -11772,6 +11791,7 @@ fn plan_direct_source_frosts_with(
                 uv_limits: [0.5 / tw, 0.5 / th, 1.0 - 0.5 / tw, 1.0 - 0.5 / th],
                 strip: None,
                 force_opaque: true,
+                swap_axes: false,
                 preplanned: false,
             });
         }
@@ -14080,7 +14100,7 @@ mod retained_scene_tests {
 
         let scene_from_target = record::rows(&Matrix3::IDENTITY);
         let region = [100, 200, 900, 1000];
-        let (origin, scale, limits, force_opaque) = opaque_wp
+        let (origin, scale, limits, force_opaque, swap_axes) = opaque_wp
             .direct_frost_source_map(
                 &Matrix3::IDENTITY,
                 &[],
@@ -14092,6 +14112,7 @@ mod retained_scene_tests {
             )
             .expect("opaque wallpaper TexQuad must map directly for compute frosts");
         assert!(force_opaque);
+        assert!(!swap_axes);
         assert!((origin[0]).abs() < 1e-6);
         assert!((origin[1]).abs() < 1e-6);
         assert!((scale[0] - 1.0 / 2944.0).abs() < 1e-7);

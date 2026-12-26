@@ -1396,11 +1396,13 @@ impl Draw {
     /// compute frosting directly from this draw's backing image without
     /// rendering the draw to the target buffer first.
     ///
-    /// Returns `(origin, scale, uv_limits, optional_strip, force_opaque)` where
-    /// `u = origin[0] + tx * scale[0]` and `v = origin[1] + ty * scale[1]` in
-    /// Stagecraft bottom-up target pixels `(tx, ty)`, when every pixel in
-    /// `region` is guaranteed opaque and identically produced by direct
-    /// sampling (including optional inset backing strip fill).
+    /// Returns `(origin, scale, uv_limits, optional_strip, force_opaque, swap_axes)`
+    /// where `u = origin[0] + tx * scale[0]` and `v = origin[1] + ty * scale[1]`
+    /// when `!swap_axes`, or `u = origin[0] + ty * scale[0]` and
+    /// `v = origin[1] + tx * scale[1]` when `swap_axes`, in Stagecraft bottom-up
+    /// target pixels `(tx, ty)`, when every pixel in `region` is guaranteed
+    /// opaque and identically produced by direct sampling (including optional
+    /// inset backing strip fill).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn direct_frost_source_map(
         &self,
@@ -1411,7 +1413,14 @@ impl Draw {
         target: (u32, u32),
         image_size: (u32, u32),
         image_opaque: bool,
-    ) -> Option<([f32; 2], [f32; 2], [f32; 4], Option<([f32; 4], [f32; 2])>, bool)> {
+    ) -> Option<(
+        [f32; 2],
+        [f32; 2],
+        [f32; 4],
+        Option<([f32; 4], [f32; 2])>,
+        bool,
+        bool,
+    )> {
         if self.hidden()
             || pixels_empty(region)
             || self.params[3] != 0.0
@@ -1420,15 +1429,47 @@ impl Draw {
             || self.ndc[2][0] != 0.0
             || self.ndc[2][1] != 0.0
             || self.ndc[2][2] <= 0.0
-            || self.ndc[0][1] != 0.0
-            || self.ndc[1][0] != 0.0
-            || self.ndc[0][0] == 0.0
-            || self.ndc[1][1] == 0.0
-            || self.uv_x[1] != 0.0
-            || self.uv_y[0] != 0.0
         {
             return None;
         }
+        let (tw, th) = (target.0 as f32, target.1 as f32);
+        let [nx, ny, nw] = self.ndc;
+        let (lx0, dlx_dtx, dlx_dty, ly0, dly_dtx, dly_dty) =
+            if nx[1] == 0.0 && ny[0] == 0.0 && nx[0] != 0.0 && ny[1] != 0.0 {
+                (
+                    (-nw[2] - nx[2]) / nx[0],
+                    2.0 * nw[2] / (tw * nx[0]),
+                    0.0,
+                    (nw[2] - ny[2]) / ny[1],
+                    0.0,
+                    -2.0 * nw[2] / (th * ny[1]),
+                )
+            } else if nx[0] == 0.0 && ny[1] == 0.0 && nx[1] != 0.0 && ny[0] != 0.0 {
+                (
+                    (nw[2] - ny[2]) / ny[0],
+                    0.0,
+                    -2.0 * nw[2] / (th * ny[0]),
+                    (-nw[2] - nx[2]) / nx[1],
+                    2.0 * nw[2] / (tw * nx[1]),
+                    0.0,
+                )
+            } else {
+                return None;
+            };
+        let u0 = self.uv_x[0] * lx0 + self.uv_x[1] * ly0 + self.uv_x[2];
+        let v0 = self.uv_y[0] * lx0 + self.uv_y[1] * ly0 + self.uv_y[2];
+        let du_dtx = self.uv_x[0] * dlx_dtx + self.uv_x[1] * dly_dtx;
+        let du_dty = self.uv_x[0] * dlx_dty + self.uv_x[1] * dly_dty;
+        let dv_dtx = self.uv_y[0] * dlx_dtx + self.uv_y[1] * dly_dtx;
+        let dv_dty = self.uv_y[0] * dlx_dty + self.uv_y[1] * dly_dty;
+        let (scale, swap_axes) = if du_dty == 0.0 && dv_dtx == 0.0 && du_dtx != 0.0 && dv_dty != 0.0
+        {
+            ([du_dtx, dv_dty], false)
+        } else if du_dtx == 0.0 && dv_dty == 0.0 && du_dty != 0.0 && dv_dtx != 0.0 {
+            ([du_dty, dv_dtx], true)
+        } else {
+            return None;
+        };
         if self.flags[1] > 0 {
             let sft = scene_from_target?;
             let clipped = shrink_rect_by_clips(
@@ -1446,15 +1487,10 @@ impl Draw {
                 return None;
             }
         }
-        let (tw, th) = (target.0 as f32, target.1 as f32);
-        let [nx, ny, nw] = self.ndc;
-        let du_dtx = self.uv_x[0] * (2.0 * nw[2] / (tw * nx[0]));
-        let u0 = self.uv_x[0] * ((-nw[2] - nx[2]) / nx[0]) + self.uv_x[2];
-        let dv_dty = self.uv_y[1] * (-2.0 * nw[2] / (th * ny[1]));
-        let v0 = self.uv_y[1] * ((nw[2] - ny[2]) / ny[1]) + self.uv_y[2];
         // Avoid aliasing when a high-res source is significantly downscaled onto
         // the target (bilinear 2-target-px taps would skip source texels).
-        if du_dtx.abs() * image_size.0 as f32 > 1.1 || dv_dty.abs() * image_size.1 as f32 > 1.1 {
+        if scale[0].abs() * image_size.0 as f32 > 1.1 || scale[1].abs() * image_size.1 as f32 > 1.1
+        {
             return None;
         }
         let has_strip = self.strip[2] > self.strip[0] && self.strip[3] > self.strip[1];
@@ -1488,8 +1524,8 @@ impl Draw {
                 let mut v_min = f32::INFINITY;
                 let mut v_max = f32::NEG_INFINITY;
                 for (tx, ty) in corners {
-                    let u = u0 + tx * du_dtx;
-                    let v = v0 + ty * dv_dty;
+                    let u = u0 + if swap_axes { ty } else { tx } * scale[0];
+                    let v = v0 + if swap_axes { tx } else { ty } * scale[1];
                     u_min = u_min.min(u);
                     u_max = u_max.max(u);
                     v_min = v_min.min(v);
@@ -1551,7 +1587,7 @@ impl Draw {
             _ => return None,
         }
         let strip = uses_strip.then_some((self.strip, self.strip_texel));
-        Some(([u0, v0], [du_dtx, dv_dty], self.limits, strip, force_opaque))
+        Some(([u0, v0], scale, self.limits, strip, force_opaque, swap_axes))
     }
 
     /// Integer target-pixel rectangle strictly inside an ungraded, axis-aligned
@@ -5620,6 +5656,7 @@ impl TexQuad {
     /// Maps Stagecraft bottom-up target pixels `(tx, ty)` directly to
     /// normalized source UVs for a covering opaque `TEX_MODE_IMAGE` quad so
     /// compute frosts can sample the texture before `begin_rendering`.
+    /// Returns `(origin, scale, uv_limits, force_opaque, swap_axes)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn direct_frost_source_map(
         &self,
@@ -5630,7 +5667,7 @@ impl TexQuad {
         region: [i32; 4],
         target: (u32, u32),
         image_size: (u32, u32),
-    ) -> Option<([f32; 2], [f32; 2], [f32; 4], bool)> {
+    ) -> Option<([f32; 2], [f32; 2], [f32; 4], bool, bool)> {
         if self.quad == [0.0; 4]
             || pixels_empty(region)
             || self.flags[0] != TEX_MODE_IMAGE
@@ -5640,12 +5677,18 @@ impl TexQuad {
             return None;
         }
         let sft = scene_from_target?;
-        if sft[0][1].abs() > 1e-6
-            || sft[1][0].abs() > 1e-6
-            || sft[2][0].abs() > 1e-6
-            || sft[2][1].abs() > 1e-6
-            || (sft[2][2] - 1.0).abs() > 1e-6
-        {
+        if sft[2][0].abs() > 1e-6 || sft[2][1].abs() > 1e-6 || (sft[2][2] - 1.0).abs() > 1e-6 {
+            return None;
+        }
+        let upright = sft[0][1].abs() <= 1e-6
+            && sft[1][0].abs() <= 1e-6
+            && sft[0][0].abs() > 1e-6
+            && sft[1][1].abs() > 1e-6;
+        let quarter_turn = sft[0][0].abs() <= 1e-6
+            && sft[1][1].abs() <= 1e-6
+            && sft[0][1].abs() > 1e-6
+            && sft[1][0].abs() > 1e-6;
+        if !upright && !quarter_turn {
             return None;
         }
         let target_rect = [0, 0, target.0 as i32, target.1 as i32];
@@ -5676,16 +5719,20 @@ impl TexQuad {
         }
         let du_dsx = (self.uv_rect[2] - self.uv_rect[0]) / qw;
         let dv_dsy = (self.uv_rect[3] - self.uv_rect[1]) / qh;
-        let du_dtx = du_dsx * sft[0][0];
         let u0 = self.uv_rect[0] + (sft[0][2] - self.quad[0]) * du_dsx;
-        let dv_dty = dv_dsy * sft[1][1];
         let v0 = self.uv_rect[1] + (sft[1][2] - self.quad[1]) * dv_dsy;
+        let (scale, swap_axes) = if upright {
+            ([du_dsx * sft[0][0], dv_dsy * sft[1][1]], false)
+        } else {
+            ([du_dsx * sft[0][1], dv_dsy * sft[1][0]], true)
+        };
         // Avoid aliasing when a high-res source is significantly downscaled onto
         // the target (bilinear 2-target-px taps would skip source texels).
-        if du_dtx.abs() * image_size.0 as f32 > 1.1 || dv_dty.abs() * image_size.1 as f32 > 1.1 {
+        if scale[0].abs() * image_size.0 as f32 > 1.1 || scale[1].abs() * image_size.1 as f32 > 1.1
+        {
             return None;
         }
-        Some(([u0, v0], [du_dtx, dv_dty], self.uv_limits, true))
+        Some(([u0, v0], scale, self.uv_limits, true, swap_axes))
     }
 
     /// `drawText` alpha-mask or color glyph from Impeller's glyph atlas.
