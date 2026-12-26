@@ -437,8 +437,12 @@ struct FrostComputeVariants {
     plain: Arc<Mutex<vk::Pipeline>>,
     /// `kFrostFlags = 1` (`FROST_FLAG_CLAMP`).
     clamp: Arc<Mutex<vk::Pipeline>>,
+    /// `kFrostFlags = 3` (`FROST_FLAG_CLAMP | FROST_FLAG_STRIP`).
+    clamp_strip: Arc<Mutex<vk::Pipeline>>,
     /// `kFrostFlags = 5` (`FROST_FLAG_CLAMP | FROST_FLAG_FORCE_OPAQUE`).
     clamp_opaque: Arc<Mutex<vk::Pipeline>>,
+    /// `kFrostFlags = 7` (`FROST_FLAG_CLAMP | FROST_FLAG_STRIP | FROST_FLAG_FORCE_OPAQUE`).
+    clamp_strip_opaque: Arc<Mutex<vk::Pipeline>>,
     /// Unspecialized fallback (`kFrostFlags = 0xffffffff`, dynamic `pass.flags`).
     dynamic: Arc<Mutex<vk::Pipeline>>,
 }
@@ -448,7 +452,9 @@ impl FrostComputeVariants {
         Self {
             plain: Arc::new(Mutex::new(vk::Pipeline::null())),
             clamp: Arc::new(Mutex::new(vk::Pipeline::null())),
+            clamp_strip: Arc::new(Mutex::new(vk::Pipeline::null())),
             clamp_opaque: Arc::new(Mutex::new(vk::Pipeline::null())),
+            clamp_strip_opaque: Arc::new(Mutex::new(vk::Pipeline::null())),
             dynamic: Arc::new(Mutex::new(vk::Pipeline::null())),
         }
     }
@@ -457,7 +463,9 @@ impl FrostComputeVariants {
         match flags {
             0 => (&self.plain, Some(0)),
             1 => (&self.clamp, Some(1)),
+            3 => (&self.clamp_strip, Some(3)),
             5 => (&self.clamp_opaque, Some(5)),
+            7 => (&self.clamp_strip_opaque, Some(7)),
             _ => (&self.dynamic, None),
         }
     }
@@ -467,7 +475,14 @@ impl FrostComputeVariants {
     /// # Safety
     /// `device` is live and idle (no submissions reference these pipelines).
     unsafe fn destroy(&self, device: &ash::Device) {
-        for slot in [&self.plain, &self.clamp, &self.clamp_opaque, &self.dynamic] {
+        for slot in [
+            &self.plain,
+            &self.clamp,
+            &self.clamp_strip,
+            &self.clamp_opaque,
+            &self.clamp_strip_opaque,
+            &self.dynamic,
+        ] {
             let pipeline = std::mem::replace(&mut *lock(slot), vk::Pipeline::null());
             // SAFETY: upheld by caller; vkDestroyPipeline ignores VK_NULL_HANDLE.
             unsafe { device.destroy_pipeline(pipeline, None) };
@@ -2199,6 +2214,13 @@ impl Gpu {
                     "frost downsample compute pipeline (clamp+opaque)",
                 ),
                 (
+                    Arc::clone(&inner.frost_downsample_pipelines.clamp_strip_opaque),
+                    inner.frost_compute_layout,
+                    inner.frost_downsample_module,
+                    Some(7u32),
+                    "frost downsample compute pipeline (clamp+strip+opaque)",
+                ),
+                (
                     Arc::clone(&inner.frost_downsample_pipelines.dynamic),
                     inner.frost_compute_layout,
                     inner.frost_downsample_module,
@@ -2234,6 +2256,13 @@ impl Gpu {
                     inner.frost_downsample_subgroup_module,
                     Some(5u32),
                     "frost subgroup downsample pipeline (clamp+opaque)",
+                ));
+                compute_warmup_specs.push((
+                    Arc::clone(&inner.frost_downsample_subgroup_pipelines.clamp_strip_opaque),
+                    inner.frost_compute_layout,
+                    inner.frost_downsample_subgroup_module,
+                    Some(7u32),
+                    "frost subgroup downsample pipeline (clamp+strip+opaque)",
                 ));
             }
             let compute_warmups = compute_warmup_specs
@@ -6137,31 +6166,59 @@ impl Frame {
         self.tex_slots
             .resize(scene.tex_quads.len() + scene.draws.len(), BINDLESS_NONE);
         if use_bindless {
+            // Register consecutive `Step::TexQuads` runs (>= 2 steps) so
+            // multi-texture runs (e.g. icon grids, emoji + text) collapse into
+            // one instanced bindless draw while single-texture steps (full-screen
+            // wallpapers, single glyph-atlas text runs) keep direct push
+            // descriptors without `nonuniformEXT` waterfall loops or sampler
+            // branching.
+            let is_bindless_tex_step = |idx: usize| -> bool {
+                if idx < skip_steps_below {
+                    return false;
+                }
+                matches!(
+                    steps.get(idx),
+                    Some(Step::TexQuads { image, count, .. }) if *count > 0 && image.ycbcr.is_none()
+                )
+            };
             for (step_idx, step) in steps.iter().enumerate() {
-                if step_idx < skip_steps_below {
+                if !is_bindless_tex_step(step_idx) {
                     continue;
                 }
-                if let Step::TexQuads {
+                let Step::TexQuads {
                     image,
                     nearest,
                     first,
                     count,
                     ..
                 } = step
+                else {
+                    unreachable!();
+                };
+                let prev_contiguous = step_idx > 0
+                    && is_bindless_tex_step(step_idx - 1)
+                    && matches!(
+                        &steps[step_idx - 1],
+                        Step::TexQuads { first: pf, count: pc, .. } if pf + pc == *first
+                    );
+                let next_contiguous = step_idx + 1 < steps.len()
+                    && is_bindless_tex_step(step_idx + 1)
+                    && matches!(
+                        &steps[step_idx + 1],
+                        Step::TexQuads { first: nf, .. } if first + count == *nf
+                    );
+                if !prev_contiguous && !next_contiguous {
+                    continue;
+                }
+                if let Some(slot) = self
+                    .scratch
+                    .bindless_table
+                    .register(image.view, image.sampled_layout)
                 {
-                    if *count == 0 || image.ycbcr.is_some() {
-                        continue;
-                    }
-                    if let Some(slot) = self
-                        .scratch
-                        .bindless_table
-                        .register(image.view, image.sampled_layout)
-                    {
-                        let packed = BindlessTable::pack_slot(slot, *nearest);
-                        let start = *first as usize;
-                        let end = start + *count as usize;
-                        self.tex_slots[start..end].fill(packed);
-                    }
+                    let packed = BindlessTable::pack_slot(slot, *nearest);
+                    let start = *first as usize;
+                    let end = start + *count as usize;
+                    self.tex_slots[start..end].fill(packed);
                 }
             }
             // Register consecutive simple-slice `Step::Draws` runs (>= 2 steps)
@@ -7936,6 +7993,8 @@ struct PassRecorder<'a> {
     /// (such as backdrop samples and partial damage redraws), skipping steps
     /// and direct records completely outside the pass's render area.
     cull_area: Option<[i32; 4]>,
+    /// Opt-in per-pass program breakdown when `DENIAL_STAGECRAFT_FRAME_LOG=1`.
+    log_progs: Option<(vk::Rect2D, vk::AttachmentLoadOp, [u32; Program::COUNT])>,
     #[cfg(test)]
     draw_calls: u32,
     #[cfg(test)]
@@ -8018,6 +8077,7 @@ impl<'a> PassRecorder<'a> {
             skip_shapes_before: None,
             shapes_end: None,
             cull_area: None,
+            log_progs: None,
             #[cfg(test)]
             draw_calls: 0,
             #[cfg(test)]
@@ -8123,9 +8183,16 @@ impl<'a> PassRecorder<'a> {
         out
     }
 
-    /// Whether the very first step overwrites every pixel of `area_rect` with
-    /// blending disabled, letting the initial render pass use `DONT_CARE`.
-    fn first_overwrites(&self, steps: &[Step], area_rect: [i32; 4]) -> bool {
+    /// Whether the first visible step overwrites every pixel of `area_rect`
+    /// with blending disabled (or with holes punched strictly by later opaque
+    /// occluders in the same single render pass), letting the initial render
+    /// pass use `DONT_CARE`.
+    fn first_overwrites(
+        &self,
+        steps: &[Step],
+        area_rect: [i32; 4],
+        has_target_frost: bool,
+    ) -> bool {
         if self.from != 0 || self.from_step != 0 {
             return false;
         }
@@ -8135,9 +8202,31 @@ impl<'a> PassRecorder<'a> {
                 || m.frozen.is_some()
                 || (self.frosts && (m.direct_source.is_some() || m.chain_from.is_some()))
         };
-        match steps.first() {
+        let first_visible = steps.iter().find(|step| match step {
+            Step::Material(m) => !scene.glasses[m.record as usize].is_anchor(),
+            Step::Draws(b) => {
+                (b.first..b.first + b.count).any(|i| !scene.draws[i as usize].hidden())
+            }
+            Step::Shapes { first, count } => {
+                (*first..*first + *count).any(|i| scene.shapes[i as usize].quad != [0.0; 4])
+            }
+            Step::TexQuads { first, count, .. } => {
+                (*first..*first + *count).any(|i| scene.tex_quads[i as usize].quad != [0.0; 4])
+            }
+        });
+        // `cull_after_frosts` only populates `m.visible` by subtracting opaque
+        // occluders that follow in paint order. When no mid-pass target frost
+        // splits this render pass and the target is UNORM (where src_a == 1
+        // multiplies dst by exact 0 without NaN), every punched-out pixel is
+        // still overwritten in this same render pass.
+        let holes_covered_in_pass = !has_target_frost
+            && self.shapes_end.is_none()
+            && self.into.format != vk::Format::R16G16B16A16_SFLOAT;
+        match first_visible {
             Some(Step::Material(m))
-                if prebuilt(m) && m.visible.is_empty() && m.window.is_some() =>
+                if prebuilt(m)
+                    && (m.visible.is_empty() || holes_covered_in_pass)
+                    && m.window.is_some() =>
             {
                 let window = m.window.as_ref().unwrap();
                 window.layers.is_none()
@@ -8153,7 +8242,9 @@ impl<'a> PassRecorder<'a> {
                         .any(|c| super::record::pixels_contain(c, area_rect))
             }
             Some(Step::Material(m))
-                if prebuilt(m) && m.visible.is_empty() && m.window.is_none() =>
+                if prebuilt(m)
+                    && (m.visible.is_empty() || holes_covered_in_pass)
+                    && m.window.is_none() =>
             {
                 self.opaque_flat_interior(m.record)
                     .is_some_and(|c| super::record::pixels_contain(c, area_rect))
@@ -8849,10 +8940,39 @@ impl<'a> PassRecorder<'a> {
         layout: vk::PipelineLayout,
         features: u32,
     ) -> Result<()> {
+        if let Some((_, _, counts)) = &mut self.log_progs {
+            counts[program as usize] += 1;
+        }
         let wanted = self.pipelines.get_for(program, layout, features)?;
         // SAFETY: upheld by caller.
         unsafe { self.use_pipeline(wanted, layout) };
         Ok(())
+    }
+
+    fn flush_pass_log(&mut self) {
+        let Some((area, load, counts)) = self.log_progs.take() else {
+            return;
+        };
+        let load_str = match load {
+            vk::AttachmentLoadOp::DONT_CARE => "dont_care",
+            vk::AttachmentLoadOp::CLEAR => "clear",
+            vk::AttachmentLoadOp::LOAD => "load",
+            _ => "other",
+        };
+        let mut parts = Vec::new();
+        for prog in Program::ALL {
+            let n = counts[prog as usize];
+            if n > 0 {
+                parts.push(format!("{}:{n}", prog.name()));
+            }
+        }
+        tracing::info!(
+            fmt = ?self.into.format,
+            area = format!("{}x{}", area.extent.width, area.extent.height),
+            load = load_str,
+            progs = parts.join(","),
+            "stagecraft_pass"
+        );
     }
 
     unsafe fn begin_rendering(
@@ -8861,6 +8981,10 @@ impl<'a> PassRecorder<'a> {
         load: vk::AttachmentLoadOp,
         clear_rgba: [f32; 4],
     ) {
+        if super::frame_log_enabled() {
+            self.flush_pass_log();
+            self.log_progs = Some((area, load, [0; Program::COUNT]));
+        }
         // SAFETY: recording; `self.into` is COLOR_ATTACHMENT_OPTIMAL.
         unsafe {
             begin_color_pass(
@@ -9381,7 +9505,7 @@ impl<'a> PassRecorder<'a> {
                     image,
                     vis_areas.as_slice(),
                     pass_area,
-                    false,
+                    self.from == 0,
                 )?;
             }
             return Ok(());
@@ -9536,14 +9660,7 @@ impl<'a> PassRecorder<'a> {
                         count,
                         ..
                     } => {
-                        if *count > 0
-                            && self.bindless_set != vk::DescriptorSet::null()
-                            && self.tex_slot(*first) != BINDLESS_NONE
-                        {
-                            self.draw_tex_quads_bindless(*first, *count)?;
-                        } else {
-                            self.draw_tex_quads_step(image, *nearest, *first, *count)?;
-                        }
+                        self.draw_tex_quads_step(image, *nearest, *first, *count)?;
                     }
                     Step::Material(m) => self.draw_material_step(m, cur_area)?,
                 }
@@ -9760,22 +9877,6 @@ impl<'a> PassRecorder<'a> {
         let gpu = self.gpu;
         let d = &gpu.device;
         let command = self.command;
-        let first_overwrites = !preserve_existing && self.first_overwrites(steps, area_rect);
-        let clear_fold =
-            if !preserve_existing && self.from == 0 && self.from_step == 0 && !first_overwrites {
-                self.fold_leading_clear(steps, area_rect)
-            } else {
-                None
-            };
-        let (load, clear_rgba) = if preserve_existing {
-            (vk::AttachmentLoadOp::LOAD, [0.0; 4])
-        } else {
-            match clear_fold {
-                Some((_, rgba)) => (vk::AttachmentLoadOp::CLEAR, rgba),
-                None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
-                None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
-            }
-        };
         if scratch.frost_done.len() < steps.len() {
             scratch.frost_done.resize(steps.len(), false);
         }
@@ -9818,6 +9919,23 @@ impl<'a> PassRecorder<'a> {
         if !draw_after_last_frost && last_target_frost.is_none() {
             return Ok(());
         }
+        let first_overwrites = !preserve_existing
+            && self.first_overwrites(steps, area_rect, last_target_frost.is_some());
+        let clear_fold =
+            if !preserve_existing && self.from == 0 && self.from_step == 0 && !first_overwrites {
+                self.fold_leading_clear(steps, area_rect)
+            } else {
+                None
+            };
+        let (load, clear_rgba) = if preserve_existing {
+            (vk::AttachmentLoadOp::LOAD, [0.0; 4])
+        } else {
+            match clear_fold {
+                Some((_, rgba)) => (vk::AttachmentLoadOp::CLEAR, rgba),
+                None if first_overwrites => (vk::AttachmentLoadOp::DONT_CARE, [0.0; 4]),
+                None => (vk::AttachmentLoadOp::CLEAR, [0.0; 4]),
+            }
+        };
         // SAFETY: recording into a command buffer with live resources retained by Frame::keep.
         unsafe {
             self.begin_rendering(area, load, clear_rgba);
@@ -9956,6 +10074,7 @@ impl<'a> PassRecorder<'a> {
                             let run_first = *first;
                             let mut run_end = *first + *count;
                             let mut next_step = step_index + 1;
+                            let mut merged_steps = 1usize;
                             while let Some(Step::TexQuads {
                                 first: nf,
                                 count: nc,
@@ -9969,12 +10088,17 @@ impl<'a> PassRecorder<'a> {
                                 if *nf == run_end && self.tex_slot(*nf) != BINDLESS_NONE {
                                     run_end += *nc;
                                     next_step += 1;
+                                    merged_steps += 1;
                                 } else {
                                     break;
                                 }
                             }
-                            skip_until = next_step;
-                            self.draw_tex_quads_bindless(run_first, run_end - run_first)?;
+                            if merged_steps >= 2 {
+                                skip_until = next_step;
+                                self.draw_tex_quads_bindless(run_first, run_end - run_first)?;
+                            } else {
+                                self.draw_tex_quads_step(image, *nearest, *first, *count)?;
+                            }
                         } else {
                             self.draw_tex_quads_step(image, *nearest, *first, *count)?;
                         }
@@ -10142,6 +10266,9 @@ impl<'a> PassRecorder<'a> {
             }
             if rendering {
                 d.cmd_end_rendering(command);
+            }
+            if self.log_progs.is_some() {
+                self.flush_pass_log();
             }
         }
         Ok(())

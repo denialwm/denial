@@ -385,15 +385,14 @@ const FROST_FLAG_STRIP: u32 = 2;
 const FROST_FLAG_FORCE_OPAQUE: u32 = 4;
 const FROST_FLAG_SWAP_AXES: u32 = 8;
 
-/// Whether a staged compute downsample with `taps` and `flags` can use the
+/// Whether a staged compute downsample with `taps` can use the
 /// zero-LDS, zero-barrier subgroup-cooperative shader (`frost_downsample_subgroup.comp`).
-pub(super) fn uses_subgroup_downsample(gpu: &GpuInner, taps: [u32; 2], flags: u32) -> bool {
+pub(super) fn uses_subgroup_downsample(gpu: &GpuInner, taps: [u32; 2]) -> bool {
     #[cfg(test)]
     if FORCE_NO_SUBGROUP_DOWNSAMPLE.with(std::cell::Cell::get) {
         return false;
     }
     gpu.subgroup_quad
-        && (flags & FROST_FLAG_STRIP) == 0
         && taps[0] >= 4
         && taps[1] >= 4
         && taps[0].is_multiple_of(2)
@@ -405,7 +404,7 @@ fn downsample_pipeline_for(
     taps: [u32; 2],
     flags: u32,
 ) -> Result<vk::Pipeline> {
-    if uses_subgroup_downsample(gpu, taps, flags) {
+    if uses_subgroup_downsample(gpu, taps) {
         gpu.frost_downsample_subgroup_pipeline(flags)
     } else {
         gpu.frost_downsample_pipeline(flags)

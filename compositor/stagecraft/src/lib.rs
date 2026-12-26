@@ -2027,13 +2027,17 @@ fn kinds_fill(kinds: &[(String, u64)], pooled_slices: u64) -> String {
         .join(", ")
 }
 
-/// Opt-in per-frame breakdown log (`DENIAL_STAGECRAFT_FRAME_LOG=1`).
-fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, size: (u32, u32)) {
+pub(crate) fn frame_log_enabled() -> bool {
     static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*FRAME_LOG.get_or_init(|| {
+    *FRAME_LOG.get_or_init(|| {
         std::env::var_os("DENIAL_STAGECRAFT_FRAME_LOG")
             .is_some_and(|v| !v.is_empty() && v != "0")
-    }) {
+    })
+}
+
+/// Opt-in per-frame breakdown log (`DENIAL_STAGECRAFT_FRAME_LOG=1`).
+fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, size: (u32, u32)) {
+    if !frame_log_enabled() {
         return;
     }
     let (mut mats, mut fresh, mut flat_g, mut full_g) = (0u32, 0u32, 0u32, 0u32);
@@ -6616,13 +6620,40 @@ fn plan_backdrop_groups(
                 };
                 let is_real = !glasses[material.record as usize].is_anchor();
                 let buckets = candidates.entry((scan_above, gid)).or_default();
-                if let Some(entry) = buckets
-                    .iter_mut()
-                    .find(|entry| material.plan.same_raw_blur(&entry.base_plan))
-                {
+                let matches_bucket = |entry: &GroupCandidate| -> bool {
+                    if material.plan.same_raw_blur(&entry.base_plan) {
+                        return true;
+                    }
+                    // When a BackdropGroup has an explicit anchor (e.g. the
+                    // mobile shade chrome group), children with transient
+                    // entrance/swipe scale transforms still share the anchor's
+                    // downsampled frost as long as they stay at the same
+                    // halving level and within 35% of the anchor's sigma.
+                    if entry.anchor_region.is_some()
+                        && material.plan.halvings > 0
+                        && material.plan.halvings == entry.base_plan.halvings
+                    {
+                        let bx = entry.base_plan.raw_sigma[0];
+                        let by = entry.base_plan.raw_sigma[1];
+                        let mx = material.plan.raw_sigma[0];
+                        let my = material.plan.raw_sigma[1];
+                        if bx > 0.0
+                            && by > 0.0
+                            && mx >= bx * 0.65
+                            && mx <= bx * 1.35
+                            && my >= by * 0.65
+                            && my <= by * 1.35
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if let Some(entry) = buckets.iter_mut().find(|entry| matches_bucket(entry)) {
                     if is_real
-                        && (!entry.base_is_real
-                            || material.plan.levels() > entry.base_plan.levels())
+                        && (material.plan.levels() > entry.base_plan.levels()
+                            || (!entry.base_is_real
+                                && material.plan.same_raw_blur(&entry.base_plan)))
                     {
                         entry.base_plan = material.plan;
                         entry.base_is_real = true;
@@ -13455,6 +13486,87 @@ mod retained_scene_tests {
         assert_eq!(scratch.group_members.get(&4), Some(&4));
         assert_eq!(scratch.group_members.get(&5), Some(&4));
         assert!(!scratch.group_keys.contains_key(&4));
+    }
+
+    #[test]
+    fn anchored_backdrop_group_absorbs_transient_scaled_siblings() {
+        let size = (1220, 2712);
+        let mk_glass = |rect: [f32; 4], sigma: f32, anchor: bool| {
+            let mut m = record::tests::glass_material(rect, [[0.0; 2]; 4]);
+            m.sigma = [sigma, sigma];
+            m.backdrop_group = Some(1);
+            if anchor {
+                m.blend_mode = BLEND_DST;
+            }
+            let mut draw = record::material(
+                &m,
+                &record::tests::plain_local(),
+                ClipSpan::default(),
+                &Matrix3::IDENTITY,
+                size,
+            )
+            .expect("supported")
+            .expect("visible");
+            if anchor {
+                draw.glass.set_anchor();
+            }
+            draw
+        };
+        let d0 = mk_glass([24.0, 200.0, 25.0, 2400.0], 45.2, true);
+        let anchor_sigma = d0.plan.raw_sigma[0];
+        let d1 = mk_glass([32.0, 400.0, 1188.0, 720.0], 41.2, false);
+        let d2 = mk_glass([32.0, 760.0, 1188.0, 1080.0], 43.1, false);
+        let d3 = mk_glass([32.0, 1120.0, 1188.0, 1440.0], 45.2, false);
+        let glasses = vec![d0.glass, d1.glass, d2.glass, d3.glass];
+        let backdrop_groups = vec![Some(1); 4];
+        let steps: Vec<Step> = [d0.plan, d1.plan, d2.plan, d3.plan]
+            .into_iter()
+            .enumerate()
+            .map(|(i, plan)| {
+                Step::Material(MaterialStep {
+                    record: i as u32,
+                    plan,
+                    frost: None,
+                    fresh: false,
+                    below: 0,
+                    made: 0,
+                    window: None,
+                    frozen: None,
+                    shared_with_leader: None,
+                    chain_from: None,
+                    direct_source: None,
+                    visible: Vec::new(),
+                })
+            })
+            .collect();
+
+        let mut scratch = SubmitScratch::default();
+        plan_backdrop_groups(
+            &steps,
+            &glasses,
+            &backdrop_groups,
+            size,
+            0,
+            &mut scratch.group_candidates,
+            &mut scratch.group_primary,
+            &mut scratch.shared_groups,
+            &mut scratch.group_members,
+            &mut scratch.group_keys,
+        );
+
+        let shared = scratch
+            .shared_groups
+            .get(&0)
+            .expect("anchor leads the shared group");
+        assert!(
+            (shared.raw_sigma[0] - anchor_sigma).abs() < 1e-3,
+            "anchor base sigma ({anchor_sigma}) must be preserved, got {}",
+            shared.raw_sigma[0]
+        );
+        for rec in 0..4u32 {
+            assert_eq!(scratch.group_members.get(&rec), Some(&0));
+        }
+        assert_eq!(scratch.group_keys.get(&0), Some(&FrostKey::Group(1)));
     }
 
     #[test]

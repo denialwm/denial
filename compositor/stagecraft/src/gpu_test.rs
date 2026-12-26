@@ -5161,6 +5161,69 @@ fn subgroup_downsample_matches_scalar_compute_downsample_within_one_lsb() {
             "{label}: subgroup vs baseline compute downsample differed by {max_diff} LSB (worst={worst:?})"
         );
     }
+
+    // Verify FROST_FLAG_STRIP (mobile status-bar inset backing strip) parity
+    // for both 4x4 (h3) and 8x8 (h4) direct-source subgroup downsamples.
+    for (label, sigma) in [("h3_strip_4x4", 24.0f32), ("h4_strip_8x8", 32.0f32)] {
+        let draw = blur_material(&rig, [0.0, 0.0, W as f32, H as f32], sigma);
+        let direct = device::DirectFrostSource {
+            image: Arc::clone(&rig.slices[0].1),
+            origin: [0.0, 0.0],
+            scale: [1.0 / W as f32, 1.0 / H as f32],
+            uv_limits: [0.5 / W as f32, 0.5 / H as f32, 1.0 - 0.5 / W as f32, 1.0 - 0.5 / H as f32],
+            strip: Some(([0.0, 0.0, 1.0, 24.0 / H as f32], [0.5 / W as f32, 0.5 / H as f32])),
+            force_opaque: true,
+            swap_axes: false,
+            preplanned: true,
+        };
+        let build_step = |frost: &Arc<Frost>| {
+            let mut glass = draw.glass;
+            glass.place_frost(&draw.plan, frost.last_storage());
+            let step = Step::Material(MaterialStep {
+                record: 0,
+                plan: draw.plan,
+                frost: Some(Arc::clone(frost)),
+                fresh: true,
+                below: 0,
+                made: 1,
+                window: None,
+                frozen: None,
+                shared_with_leader: None,
+                chain_from: None,
+                direct_source: Some(direct.clone()),
+                visible: Vec::new(),
+            });
+            (glass, vec![step])
+        };
+
+        let sub_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("subgroup strip frost"));
+        let (glass_s, steps_s) = build_step(&sub_frost);
+        submit_and_wait(&rig, &mut frame, &[], &[glass_s], &steps_s);
+        let subgroup_pixels = read_target(&rig);
+
+        let baseline_pixels = super::material::with_subgroup_downsample_disabled(|| {
+            let base_frost = Arc::new(Frost::new(&rig.gpu, draw.plan).expect("base strip frost"));
+            let (glass_b, steps_b) = build_step(&base_frost);
+            submit_and_wait(&rig, &mut frame, &[], &[glass_b], &steps_b);
+            read_target(&rig)
+        });
+
+        let mut max_diff = 0i32;
+        let mut worst = None;
+        for (idx, (s, b)) in subgroup_pixels.iter().zip(baseline_pixels.iter()).enumerate() {
+            for ch in 0..4 {
+                let d = (i32::from(s[ch]) - i32::from(b[ch])).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    worst = Some((idx as u32 % W, idx as u32 / W, *s, *b));
+                }
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "{label}: subgroup vs baseline strip downsample differed by {max_diff} LSB (worst={worst:?})"
+        );
+    }
 }
 
 /// Full-screen superset frost reuse succeeds when tracked client damage lands

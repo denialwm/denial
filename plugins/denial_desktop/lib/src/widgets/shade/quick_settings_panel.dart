@@ -912,28 +912,34 @@ class _ShadePagerState extends State<_ShadePager>
                 // Zero-draw anchor captures the shared BackdropGroup frost before either page paints.
                 // Start below the expanded header clock so it never overlaps
                 // notifications' clock glyphs when headerAboveChild is false,
-                // and extend through the upper tile rows so it stays on screen
-                // during sheet slides and precedes active non-glass QS tiles.
+                // and extend down above the bottom sheet corner radius so it
+                // stays on screen throughout sheet slides and live drags.
                 if (context.shellTheme.effectivePanelOpacity < 1)
-                  Positioned(
-                    left: 24,
-                    top:
-                        ShadeHeaderClock.blockHeight *
-                            ShadeReferenceGeometry.inverseScaleOf(context) +
-                        16,
-                    width: 1,
-                    height: math.max(
-                      1.0,
-                      math.min(constraints.maxHeight * 0.4, 300.0),
-                    ),
-                    child: IgnorePointer(
-                      child: ShellBackdropBlur(
-                        grouped: true,
-                        blur: true,
-                        blendMode: BlendMode.dst,
-                        child: const SizedBox.expand(),
-                      ),
-                    ),
+                  Builder(
+                    builder: (context) {
+                      final anchorTop =
+                          ShadeHeaderClock.blockHeight *
+                              ShadeReferenceGeometry.inverseScaleOf(context) +
+                          16;
+                      final anchorHeight = math.max(
+                        1.0,
+                        constraints.maxHeight - anchorTop - 48.0,
+                      );
+                      return Positioned(
+                        left: 24,
+                        top: anchorTop,
+                        width: 1,
+                        height: anchorHeight,
+                        child: IgnorePointer(
+                          child: ShellBackdropBlur(
+                            grouped: true,
+                            blur: true,
+                            blendMode: BlendMode.dst,
+                            child: const SizedBox.expand(),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 buildPage(ShadePage.quickSettings),
                 buildPage(ShadePage.notifications),
