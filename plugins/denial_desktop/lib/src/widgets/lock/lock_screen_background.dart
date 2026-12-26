@@ -1126,7 +1126,11 @@ class _LockDepthMaskCache {
     });
   }
 
+  static int get generation => _generation;
+
   static int _sigmaKey(double sigma) => (sigma * 1000).round();
+
+  static int sigmaKey(double sigma) => _sigmaKey(sigma);
 
   static void _syncSource(
     String? wallpaper,
@@ -1140,6 +1144,7 @@ class _LockDepthMaskCache {
     }
     if (wallpaper != _wallpaper || masks != _masks) {
       _generation++;
+      _CachedDepthCutoutState.invalidateAll();
       final stale = <ui.Image>[?_source, ..._baked.values];
       _source = null;
       _sourceLoaded = false;
@@ -1387,9 +1392,13 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
       sceneDisplayLayoutProvider(ShellPart.of(context))
           .select((layout) => layout?.mainOutput?.name),
     );
-    final assignment = ref.watch(
-      wallpaperControllerProvider.select((state) => state.assignment),
+    final wallpaperState = ref.watch(
+      wallpaperControllerProvider.select(
+        (state) =>
+            (assignment: state.assignment, outgoing: state.outgoingAssignment),
+      ),
     );
+    final assignment = wallpaperState.assignment;
     final picture = lockWallpaper(settings, assignment, outputName);
     final wallpaper = picture.resource.kind == WallpaperResourceKind.file
         ? picture.resource.path
@@ -1426,23 +1435,217 @@ class _LockDepthForegroundState extends ConsumerState<_LockDepthForeground> {
         if (mask == null) {
           return const SizedBox.shrink();
         }
-        final cut = RepaintBoundary(
-          child: ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: _shaderCallbackFor(
-              mask,
-              cover,
-              -shown.left * cover,
-              -shown.top * cover,
-            ),
-            child: const _LockBackdrop(stillOnly: true),
+        final shaderMask = ShaderMask(
+          blendMode: BlendMode.dstIn,
+          shaderCallback: _shaderCallbackFor(
+            mask,
+            cover,
+            -shown.left * cover,
+            -shown.top * cover,
           ),
+          child: const _LockBackdrop(stillOnly: true),
         );
+        final cut = wallpaperState.outgoing == null
+            ? _CachedDepthCutout(
+                cacheKey: (
+                  wallpaper,
+                  picture.own,
+                  picture.resource,
+                  picture.alignment,
+                  picture.zoom,
+                  assignment,
+                  settings.blurRadius,
+                  settings.dimAmount,
+                  widget.spread,
+                  _LockDepthMaskCache.generation,
+                  _LockDepthMaskCache.sigmaKey(sigma),
+                  context.shellColors.background,
+                ),
+                liveChild: shaderMask,
+              )
+            : RepaintBoundary(child: shaderMask);
         return IgnorePointer(
           child: client
               ? FadeTransition(opacity: widget.ambient, child: cut)
               : cut,
         );
+      },
+    );
+  }
+}
+
+/// Caches the depth-masked foreground cutout as a single [ui.Image] so unlock
+/// and ambient transitions draw one direct-draw texture quad instead of
+/// falling back out of direct-draw on [BlendMode.dstIn] and allocating a
+/// full-screen slice texture on every animated frame.
+class _CachedDepthCutout extends StatefulWidget {
+  const _CachedDepthCutout({required this.cacheKey, required this.liveChild});
+
+  final Object cacheKey;
+  final Widget liveChild;
+
+  @override
+  State<_CachedDepthCutout> createState() => _CachedDepthCutoutState();
+}
+
+class _CachedDepthCutoutState extends State<_CachedDepthCutout> {
+  static const int _maxCached = 2;
+  static const int _maxRetries = 10;
+  static const Duration _settleDelay = Duration(milliseconds: 120);
+  static const Duration _retryDelay = Duration(milliseconds: 60);
+  static final Map<Object, ui.Image> _cache = <Object, ui.Image>{};
+  static final Set<Object> _baking = <Object>{};
+  static final Set<VoidCallback> _listeners = <VoidCallback>{};
+  static int _epoch = 0;
+
+  final GlobalKey _boundaryKey = GlobalKey();
+  Timer? _timer;
+  Object? _activeFullKey;
+  bool _postFrameScheduled = false;
+  int _retries = 0;
+
+  static void invalidateAll() {
+    _epoch += 1;
+    final stale = _cache.values.toList(growable: false);
+    _cache.clear();
+    _baking.clear();
+    if (stale.isNotEmpty) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        for (final image in stale) {
+          image.dispose();
+        }
+      });
+    }
+    _notify();
+  }
+
+  static void _notify() {
+    for (final listener in List<VoidCallback>.of(_listeners)) {
+      listener();
+    }
+  }
+
+  static void _disposeLater(ui.Image image) {
+    SchedulerBinding.instance.addPostFrameCallback((_) => image.dispose());
+  }
+
+  void _onCacheChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _listeners.add(_onCacheChanged);
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _listeners.remove(_onCacheChanged);
+    super.dispose();
+  }
+
+  void _scheduleBake(Object fullKey, double dpr, {required bool immediate}) {
+    if (_activeFullKey != fullKey) {
+      _retries = 0;
+    }
+    _activeFullKey = fullKey;
+    if (_cache.containsKey(fullKey) || _baking.contains(fullKey)) return;
+    _timer?.cancel();
+    if (immediate) {
+      if (_postFrameScheduled) return;
+      _postFrameScheduled = true;
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        _postFrameScheduled = false;
+        if (!mounted || _activeFullKey != fullKey) return;
+        unawaited(_bake(fullKey, dpr));
+      });
+      return;
+    }
+    _timer = Timer(_settleDelay, () => unawaited(_bake(fullKey, dpr)));
+  }
+
+  void _scheduleRetry(Object fullKey, double dpr) {
+    if (_retries >= _maxRetries ||
+        _cache.containsKey(fullKey) ||
+        _baking.contains(fullKey)) {
+      return;
+    }
+    _retries += 1;
+    _timer?.cancel();
+    _timer = Timer(_retryDelay, () => unawaited(_bake(fullKey, dpr)));
+  }
+
+  Future<void> _bake(Object fullKey, double dpr) async {
+    _timer = null;
+    if (!mounted ||
+        _activeFullKey != fullKey ||
+        _cache.containsKey(fullKey) ||
+        _baking.contains(fullKey)) {
+      return;
+    }
+    final renderObject = _boundaryKey.currentContext?.findRenderObject();
+    if (renderObject is! RenderRepaintBoundary ||
+        !renderObject.attached ||
+        !renderObject.hasSize ||
+        renderObject.size.isEmpty ||
+        renderObject.debugNeedsPaint ||
+        _CachedBlurredBackdropState._countLoadedImages(renderObject) < 1) {
+      _scheduleRetry(fullKey, dpr);
+      return;
+    }
+    final epoch = _epoch;
+    _baking.add(fullKey);
+    try {
+      final image = await renderObject.toImage(pixelRatio: dpr);
+      if (epoch != _epoch || _cache.containsKey(fullKey)) {
+        image.dispose();
+        return;
+      }
+      if (_cache.length >= _maxCached) {
+        final oldestKey = _cache.keys.first;
+        final oldest = _cache.remove(oldestKey);
+        if (oldest != null) _disposeLater(oldest);
+      }
+      _cache[fullKey] = image;
+      _notify();
+    } catch (_) {
+      // Leave live ShaderMask active if offscreen capture fails.
+    } finally {
+      _baking.remove(fullKey);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = constraints.biggest;
+        if (size.isEmpty) return const SizedBox.shrink();
+        final fullKey = (
+          widget.cacheKey,
+          size.width.round(),
+          size.height.round(),
+          (dpr * 100).round(),
+        );
+        final cached = _cache[fullKey];
+        if (cached != null) {
+          _activeFullKey = fullKey;
+          _timer?.cancel();
+          return RawImage(
+            image: cached,
+            fit: BoxFit.fill,
+            filterQuality: FilterQuality.low,
+          );
+        }
+        final isFirstKey = _activeFullKey == null;
+        if (_activeFullKey != fullKey ||
+            (_timer == null && !_postFrameScheduled && _retries == 0)) {
+          _scheduleBake(fullKey, dpr, immediate: isFirstKey);
+        }
+        return RepaintBoundary(key: _boundaryKey, child: widget.liveChild);
       },
     );
   }

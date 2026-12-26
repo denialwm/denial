@@ -1031,6 +1031,14 @@ class _TilePour extends ChangeNotifier {
   Path region(Size size, {required bool liquid}) {
     _height = size.height;
     final points = _surfaceLine(size);
+    if (points.length == 2 && (points[0].dy - points[1].dy).abs() < 1e-4) {
+      final y = points[0].dy;
+      return Path()..addRect(
+        liquid
+            ? Rect.fromLTRB(0, y, size.width, size.height)
+            : Rect.fromLTRB(0, 0, size.width, y),
+      );
+    }
     final path = Path()..moveTo(points.first.dx, points.first.dy);
     for (final point in points.skip(1)) {
       path.lineTo(point.dx, point.dy);

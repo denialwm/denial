@@ -611,6 +611,37 @@ class _ShadePagerState extends State<_ShadePager>
   late final _pageMotion = Listenable.merge(_pageTranslations);
   double _width = 0;
   int _currentIndex = 0;
+  bool _neighborWarm = false;
+  bool _neighborWarmScheduled = false;
+
+  /// Warms the hidden neighbor page once the shade finishes opening so
+  /// starting a horizontal page swipe never flips ShadeLiveScope on Frame 0.
+  void _observeProgress() {
+    if (!widget.active || widget.progress.value <= 0) {
+      if (_neighborWarm && mounted) {
+        setState(() => _neighborWarm = false);
+      } else {
+        _neighborWarm = false;
+      }
+      return;
+    }
+    if (_neighborWarm ||
+        _neighborWarmScheduled ||
+        widget.progress.value < 0.99) {
+      return;
+    }
+    _neighborWarmScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _neighborWarmScheduled = false;
+      if (!mounted ||
+          !widget.active ||
+          _neighborWarm ||
+          widget.progress.value < 0.99) {
+        return;
+      }
+      setState(() => _neighborWarm = true);
+    });
+  }
 
   /// Moves the pages to [fraction]. Rebuilds only when the neighbor page
   /// starts or stops being painted.
@@ -638,25 +669,34 @@ class _ShadePagerState extends State<_ShadePager>
         final animation = _settleValue;
         if (animation != null) _setDragFraction(animation.value);
       });
+    widget.progress.addListener(_observeProgress);
+    _observeProgress();
   }
 
   @override
   void didUpdateWidget(covariant _ShadePager oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.progress != widget.progress) {
+      oldWidget.progress.removeListener(_observeProgress);
+      widget.progress.addListener(_observeProgress);
+    }
     if (oldWidget.active && !widget.active) {
       _settle.stop();
       _settleValue = null;
       _dragFraction = 0;
       _dragging = false;
+      _neighborWarm = false;
       return;
     }
     if (oldWidget.page != widget.page && !_settle.isAnimating) {
       _dragFraction = 0;
     }
+    _observeProgress();
   }
 
   @override
   void dispose() {
+    widget.progress.removeListener(_observeProgress);
     _settle.dispose();
     for (final translation in _pageTranslations) {
       translation.dispose();
@@ -794,7 +834,7 @@ class _ShadePagerState extends State<_ShadePager>
           final index = _index(page, direction);
           final isCurrent = index == currentIndex;
           final offstage = !isCurrent && _dragFraction == 0;
-          final pageLive = outerLive && !offstage;
+          final pageLive = outerLive && (!offstage || _neighborWarm);
           return Positioned.fill(
             child: CompositedTranslation(
               translation: _pageTranslations[index],

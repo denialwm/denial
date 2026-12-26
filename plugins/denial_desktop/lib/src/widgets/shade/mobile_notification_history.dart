@@ -66,8 +66,9 @@ class _MobileNotificationHistoryState
   final _rowMotion = _RowMotion();
   late final _gaps = NotificationGaps(
     vsync: this,
-    onChanged: () => setState(() {}),
+    onChanged: () => setState(() => _gapsRevision++),
   );
+  int _gapsRevision = 0;
   Animation<double>? _motionProgress;
   Listenable? _motion;
   bool _armed = true;
@@ -76,6 +77,7 @@ class _MobileNotificationHistoryState
   bool _scopeLive = true;
   bool _scrolled = false;
   Widget? _frozen;
+  Object? _frozenKey;
 
   @override
   void initState() {
@@ -179,27 +181,50 @@ class _MobileNotificationHistoryState
       return _frozen ?? const SizedBox.shrink();
     }
     final state = ref.watch(desktopNotificationsProvider);
+    final theme = context.shellTheme;
     final cachedGlass =
-        context.shellTheme.effectivePanelOpacity < 1 &&
+        theme.effectivePanelOpacity < 1 &&
         WindowBackdropCache.maybeOf(context) != null;
     final controller = ref.read(desktopNotificationsProvider.notifier);
     final locked = ref.watch(
       referenceShellProvider.select((state) => state.lockLayerVisible),
     );
     final preview = locked ? state.lockPreview : NotificationPreviewMode.full;
+    final expanded = ref.watch(expandedNotificationGroupsProvider);
+    // The playing media leads the list, as its own card.
+    final media = ref.watch(
+      mediaPlaybackProvider.select(
+        (playback) => playback.value?.available ?? false,
+      ),
+    );
+    final viewPadding = MediaQuery.viewPaddingOf(context);
+    final textDirection = Directionality.of(context);
+    final metrics = MobileUiMetrics.of(context);
+    final buildKey = (
+      widget.progress,
+      state.groups,
+      preview,
+      locked,
+      expanded,
+      media,
+      cachedGlass,
+      _gapsRevision,
+      viewPadding,
+      textDirection,
+      theme,
+      metrics.visual(1),
+    );
+    if (_frozen != null && _frozenKey == buildKey) {
+      _scheduleAcknowledgement();
+      return _frozen!;
+    }
     final groups = preview == NotificationPreviewMode.hidden
         ? const <DesktopNotificationGroup>[]
         : state.groups;
     // Locked, groups stay folded and history only shows.
     final rows = notificationHistoryRows(
       groups,
-      locked ? const <String>{} : ref.watch(expandedNotificationGroupsProvider),
-    );
-    // The playing media leads the list, as its own card.
-    final media = ref.watch(
-      mediaPlaybackProvider.select(
-        (playback) => playback.value?.available ?? false,
-      ),
+      locked ? const <String>{} : expanded,
     );
     final first = media ? 1 : 0;
     final items = _gaps.among(rows);
@@ -209,6 +234,7 @@ class _MobileNotificationHistoryState
         if (item is NotificationHistoryRow) item.key: first + i,
     };
     _scheduleAcknowledgement();
+    _frozenKey = buildKey;
     // Clamping physics only installs a scroll drag recognizer when content
     // actually overflows. Otherwise the parent moves the shade with the finger.
     return _frozen = ShadeDismissGesture(
