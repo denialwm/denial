@@ -984,6 +984,10 @@ struct OutputPipeline {
     /// Variable refresh: the panel waits for each frame, so there is no
     /// fixed edge for a late frame to miss.
     vrr: bool,
+    /// Minimum refresh rate (Hz) used to keep an idle variable refresh output
+    /// in range across seamless refresh switches; `None` when VRR is off or
+    /// KMS permanently refused idle repeats.
+    vrr_min_hz: Option<u32>,
     /// On a variable refresh output, how long the panel may go without a new
     /// frame before Denial shows the current one again (`refresh_idle_vrr`).
     vrr_hold: Option<Duration>,
@@ -1213,6 +1217,27 @@ impl OutputPipeline {
             None => due,
         })
     }
+
+    /// Recomputes `vrr_hold` after a seamless refresh switch (`switch.presented()`)
+    /// or wake modeset reset (`switch.reset()`) and clears any stale retry backoff.
+    fn update_vrr_hold_for_mode(&mut self, mode: &Mode) {
+        update_vrr_hold_fields(
+            self.vrr_min_hz,
+            mode,
+            &mut self.vrr_hold,
+            &mut self.vrr_retry_at,
+        );
+    }
+
+    /// Permanently disables idle VRR repeats after a non-transient KMS refusal
+    /// so later refresh switches do not re-enable them.
+    fn refuse_idle_vrr(&mut self) {
+        refuse_idle_vrr_fields(
+            &mut self.vrr_min_hz,
+            &mut self.vrr_hold,
+            &mut self.vrr_retry_at,
+        );
+    }
 }
 
 /// Room before the panel's longest wait, for the refresh to reach KMS.
@@ -1226,9 +1251,9 @@ const VRR_FALLBACK_MINIMUM_HZ: u32 = 60;
 /// driver's low frame rate compensation, which repeats frames on its own
 /// schedule; the first frames after the wait then miss a refresh. Showing
 /// the current frame again just inside the minimum keeps the panel in range.
-fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
+fn vrr_hold_config(scanout: &Scanout) -> (Option<u32>, Option<Duration>) {
     if !scanout.output.vrr_enabled {
-        return None;
+        return (None, None);
     }
     let edid = crate::output_color::minimum_refresh(scanout.surface.device_fd(), scanout.output.id);
     let minimum = edid.unwrap_or(VRR_FALLBACK_MINIMUM_HZ);
@@ -1249,7 +1274,28 @@ fn vrr_hold(scanout: &Scanout) -> Option<Duration> {
             "variable refresh output keeps no idle repeat: its minimum is its mode's rate"
         ),
     }
-    hold
+    (Some(minimum), hold)
+}
+
+fn update_vrr_hold_fields(
+    vrr_min_hz: Option<u32>,
+    mode: &Mode,
+    vrr_hold: &mut Option<Duration>,
+    vrr_retry_at: &mut Option<Instant>,
+) {
+    let refresh = crate::presentation_clock::mode_timing(mode).refresh;
+    *vrr_hold = vrr_min_hz.and_then(|minimum| idle_vrr_hold(minimum, refresh));
+    *vrr_retry_at = None;
+}
+
+fn refuse_idle_vrr_fields(
+    vrr_min_hz: &mut Option<u32>,
+    vrr_hold: &mut Option<Duration>,
+    vrr_retry_at: &mut Option<Instant>,
+) {
+    *vrr_min_hz = None;
+    *vrr_hold = None;
+    *vrr_retry_at = None;
 }
 
 /// How long an idle variable refresh output shows one frame before it is
@@ -2294,8 +2340,7 @@ impl OutputScheduler {
                         %error,
                         "idle variable refresh repeat refused; the panel may fall below its range"
                     );
-                    pipeline.vrr_hold = None;
-                    pipeline.vrr_retry_at = None;
+                    pipeline.refuse_idle_vrr();
                 }
             }
         }
@@ -2404,6 +2449,7 @@ impl OutputScheduler {
                     pool.render_view_id.get(),
                     !is_amdgpu(scanout.surface.device_fd()),
                 );
+                let (vrr_min_hz, vrr_hold) = vrr_hold_config(scanout);
                 Ok(OutputPipeline {
                     cursor: HardwareCursor::discover(scanout),
                     planes: PlaneProbe::new(scanout),
@@ -2426,7 +2472,8 @@ impl OutputScheduler {
                     latch_lead: AdaptiveSubmitLead::default(),
                     last_presented_edge: None,
                     vrr: scanout.output.vrr_enabled,
-                    vrr_hold: vrr_hold(scanout),
+                    vrr_min_hz,
+                    vrr_hold,
                     vrr_retry_at: None,
                     last_scanout_at: Instant::now(),
                     crtc_lut: CrtcLut::default(),
@@ -3793,6 +3840,7 @@ impl OutputScheduler {
                 {
                     pipeline.blanking =
                         crate::presentation_clock::mode_timing(&mode).blanking_limit;
+                    pipeline.update_vrr_hold_for_mode(&mode);
                     refresh_changes.push((pipeline.output_id, mode));
                 }
                 ready_fence.release_user()?;
@@ -4165,6 +4213,7 @@ impl OutputScheduler {
             {
                 switched_blanking =
                     Some(crate::presentation_clock::mode_timing(&mode).blanking_limit);
+                pipeline.update_vrr_hold_for_mode(&mode);
                 self.refresh_changes.push((output_id, mode));
             }
             let previous = pipeline.scanning;
@@ -4812,6 +4861,7 @@ impl OutputScheduler {
             pool.render_view_id.get(),
             !is_amdgpu(output.surface.device_fd()),
         );
+        let (vrr_min_hz, vrr_hold) = vrr_hold_config(output);
         self.pipelines.push(OutputPipeline {
             cursor: HardwareCursor::discover(output),
             planes: PlaneProbe::new(output),
@@ -4833,7 +4883,8 @@ impl OutputScheduler {
             latch_lead: AdaptiveSubmitLead::default(),
             last_presented_edge: None,
             vrr: output.output.vrr_enabled,
-            vrr_hold: vrr_hold(output),
+            vrr_min_hz,
+            vrr_hold,
             vrr_retry_at: None,
             last_scanout_at: Instant::now(),
             crtc_lut: CrtcLut::default(),
@@ -6170,7 +6221,24 @@ mod direct_bypass_tests {
 mod idle_vrr_hold_tests {
     use super::*;
 
+    const ONE_TWENTY_HZ: Duration = Duration::from_nanos(8_333_333);
     const SIXTY_HZ: Duration = Duration::from_nanos(16_666_667);
+    const FORTY_EIGHT_HZ: Duration = Duration::from_nanos(20_833_333);
+    const THIRTY_HZ: Duration = Duration::from_nanos(33_333_333);
+
+    fn pudding_mode(vfp: u16) -> Mode {
+        let mut raw = drm_ffi::drm_mode_modeinfo::default();
+        raw.clock = 452_424;
+        raw.hdisplay = 1220;
+        raw.hsync_start = 1220 + 62;
+        raw.hsync_end = 1220 + 62 + 16;
+        raw.htotal = 1220 + 62 + 16 + 80;
+        raw.vdisplay = 2656;
+        raw.vsync_start = 2656 + vfp;
+        raw.vsync_end = 2656 + vfp + 2;
+        raw.vtotal = 2656 + vfp + 2 + 25;
+        Mode::from(raw)
+    }
 
     #[test]
     fn a_panel_whose_minimum_is_its_mode_rate_keeps_no_idle_repeat() {
@@ -6178,6 +6246,7 @@ mod idle_vrr_hold_tests {
         // would land before each refresh (#388).
         assert_eq!(idle_vrr_hold(60, Some(SIXTY_HZ)), None);
         assert_eq!(idle_vrr_hold(90, Some(SIXTY_HZ)), None);
+        assert_eq!(idle_vrr_hold(30, Some(THIRTY_HZ)), None);
     }
 
     #[test]
@@ -6186,7 +6255,79 @@ mod idle_vrr_hold_tests {
         assert!(hold > SIXTY_HZ && hold < Duration::from_millis(19));
         let hold = idle_vrr_hold(60, Some(Duration::from_nanos(6_944_444))).unwrap();
         assert!(hold > Duration::from_millis(14) && hold < Duration::from_millis(15));
+        for period in [ONE_TWENTY_HZ, SIXTY_HZ, FORTY_EIGHT_HZ] {
+            let hold = idle_vrr_hold(30, Some(period)).unwrap();
+            assert!(hold > Duration::from_millis(31) && hold < Duration::from_millis(32));
+        }
         assert!(idle_vrr_hold(48, None).is_some());
+    }
+
+    #[test]
+    fn refresh_switch_recomputes_vrr_hold_and_clears_retry_backoff() {
+        let mode_120 = pudding_mode(53);
+        let mode_60 = pudding_mode(2789);
+        let mode_48 = pudding_mode(4157);
+        let mode_30 = pudding_mode(8261);
+
+        let vrr_min_hz = Some(30);
+        let mut vrr_hold = None;
+        let mut vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+
+        // Initial 120 Hz mode: ~31.33 ms idle hold.
+        update_vrr_hold_fields(vrr_min_hz, &mode_120, &mut vrr_hold, &mut vrr_retry_at);
+        let hold_120 = vrr_hold.expect("120 Hz has room down to 30 Hz");
+        assert!(hold_120 > Duration::from_millis(31) && hold_120 < Duration::from_millis(32));
+        assert_eq!(vrr_retry_at, None);
+
+        // Switch presented at 30 Hz: hold must drop to None so idle repeats do
+        // not fire before each 33.33 ms frame finishes, and retry backoff clears.
+        vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+        update_vrr_hold_fields(vrr_min_hz, &mode_30, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, None);
+        assert_eq!(vrr_retry_at, None);
+
+        // Switch presented at 48 Hz / 60 Hz restores the ~31.33 ms hold.
+        update_vrr_hold_fields(vrr_min_hz, &mode_48, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, Some(hold_120));
+        update_vrr_hold_fields(vrr_min_hz, &mode_60, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, Some(hold_120));
+
+        // Wake modeset reset back to 120 Hz from 30 Hz restores the hold and
+        // clears any pending retry backoff.
+        update_vrr_hold_fields(vrr_min_hz, &mode_30, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, None);
+        vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+        update_vrr_hold_fields(vrr_min_hz, &mode_120, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_hold, Some(hold_120));
+        assert_eq!(vrr_retry_at, None);
+    }
+
+    #[test]
+    fn permanent_kms_refusal_clears_vrr_min_hz_across_subsequent_refresh_switches() {
+        let mode_120 = pudding_mode(53);
+        let mode_60 = pudding_mode(2789);
+        let mode_30 = pudding_mode(8261);
+
+        let mut vrr_min_hz = Some(30);
+        let mut vrr_hold = None;
+        let mut vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+
+        update_vrr_hold_fields(vrr_min_hz, &mode_120, &mut vrr_hold, &mut vrr_retry_at);
+        assert!(vrr_hold.is_some());
+
+        // Permanent KMS refusal clears minimum, hold, and retry backoff.
+        vrr_retry_at = Some(Instant::now() + VRR_REFRESH_RETRY_BACKOFF);
+        refuse_idle_vrr_fields(&mut vrr_min_hz, &mut vrr_hold, &mut vrr_retry_at);
+        assert_eq!(vrr_min_hz, None);
+        assert_eq!(vrr_hold, None);
+        assert_eq!(vrr_retry_at, None);
+
+        // Subsequent presented switches and wake resets must not re-enable idle repeats.
+        for mode in [&mode_30, &mode_60, &mode_120] {
+            update_vrr_hold_fields(vrr_min_hz, mode, &mut vrr_hold, &mut vrr_retry_at);
+            assert_eq!(vrr_hold, None);
+            assert_eq!(vrr_retry_at, None);
+        }
     }
 }
 
