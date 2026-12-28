@@ -1252,6 +1252,12 @@ pub(super) fn run_flutter_event_loop(
             warn!(%error, path = %path.display(), "could not watch the system settings defaults");
         }
     }
+    let ambient_profile = Path::new(crate::ambient_display::PROFILE_PATH);
+    if ambient_profile.parent().is_some_and(Path::is_dir)
+        && let Err(error) = settings_watch::install(&event_loop.handle(), ambient_profile)
+    {
+        warn!(%error, path = %ambient_profile.display(), "could not watch the always-on display profile");
+    }
     if let Err(error) = crate::charge_hold::watch(&event_loop.handle(), &mut events.charge_hold) {
         warn!(%error, "could not watch the power supplies for bypass charging");
     }

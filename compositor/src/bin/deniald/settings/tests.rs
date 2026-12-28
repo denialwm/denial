@@ -1432,6 +1432,74 @@ fn always_on_picture_follows_the_document_and_only_lets_its_app_through() {
 }
 
 #[test]
+fn always_on_brightness_setting_and_capability_metadata() {
+    let temporary = TemporaryDirectory::new("settings-always-on-brightness");
+    let path = temporary.settings_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, br#"{"version":29}"#).unwrap();
+
+    // Unsupported by default: advertised as false, default omitted, setting unset.
+    let mut manager = SettingsManager::load_path(path.clone()).unwrap();
+    assert_eq!(manager.always_on_brightness(), None);
+    let doc = effective(&manager);
+    assert_eq!(doc["alwaysOnBrightnessSupported"], false);
+    assert!(doc.get("alwaysOnBrightnessDefault").is_none());
+
+    // Supported display advertises capability + normalized default without
+    // persisting either runtime metadata key on disk.
+    manager.always_on_brightness_default = Some(0.1618);
+    let doc = effective(&manager);
+    assert_eq!(doc["alwaysOnBrightnessSupported"], true);
+    assert_eq!(doc["alwaysOnBrightnessDefault"], 0.1618);
+
+    // Echoing document_json() back with lockScreen.alwaysOnBrightness set
+    // persists the user preference and strips the runtime metadata fields.
+    let mut update = doc.as_object().unwrap().clone();
+    update.insert(
+        "lockScreen".to_owned(),
+        serde_json::json!({"alwaysOnBrightness": 0.42}),
+    );
+    let prepared = manager
+        .prepare_shell_update(manager.revision(), &serde_json::to_string(&update).unwrap())
+        .unwrap();
+    manager.commit(prepared).unwrap();
+    assert_eq!(manager.always_on_brightness(), Some(0.42));
+    let saved = on_disk(&manager);
+    assert_eq!(saved["lockScreen"]["alwaysOnBrightness"], 0.42);
+    assert!(saved.get("alwaysOnBrightnessSupported").is_none());
+    assert!(saved.get("alwaysOnBrightnessDefault").is_none());
+
+    // Clamping and invalid values on load (including legacy schema 29).
+    for (raw, expected) in [
+        (r#"{"version":29,"lockScreen":{"alwaysOnBrightness":0.0}}"#, Some(0.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":1.0}}"#, Some(1.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":-0.5}}"#, Some(0.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":2.5}}"#, Some(1.0)),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":null}}"#, None),
+        (r#"{"version":30,"lockScreen":{"alwaysOnBrightness":"bright"}}"#, None),
+    ] {
+        fs::write(&path, raw).unwrap();
+        let loaded = SettingsManager::load_path(path.clone()).unwrap();
+        assert_eq!(loaded.always_on_brightness(), expected, "{raw}");
+    }
+
+    // System defaults cannot forge runtime capability metadata.
+    let defaults_dir = TemporaryDirectory::new("settings-aod-brightness-defaults");
+    let (defaults_mgr, _) = defaults_manager(
+        &defaults_dir,
+        serde_json::json!({
+            "version": SETTINGS_SCHEMA_VERSION,
+            "alwaysOnBrightnessSupported": true,
+            "alwaysOnBrightnessDefault": 0.9,
+        }),
+        None,
+    );
+    let defaults_doc = effective(&defaults_mgr);
+    assert_eq!(defaults_doc["alwaysOnBrightnessSupported"], false);
+    assert!(defaults_doc.get("alwaysOnBrightnessDefault").is_none());
+}
+
+#[test]
 fn background_persist_coalesces_rapid_commits_and_flushes_on_drop() {
     let temporary = TemporaryDirectory::new("settings-bg-persist");
     let path = temporary.settings_path();

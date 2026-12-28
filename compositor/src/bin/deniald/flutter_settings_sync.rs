@@ -571,6 +571,7 @@ fn synchronize_external_settings(
     if !std::mem::take(&mut events.settings_external_change_pending) {
         return;
     }
+    crate::ambient_display::sync_capability(events);
     let prepared = match events.frontend().settings.prepare_external_reload() {
         Ok(None) => return,
         Err(error) => {
@@ -763,7 +764,9 @@ fn publish_settings_document(events: &mut RuntimeState) -> Result<(), Box<dyn Er
         return Ok(());
     }
     synchronize_fingerprint_unlock(events);
-    if publisher.publish_settings_document(revision, frontend.settings.document_json()?) {
+    if publisher.publish_settings_document(revision, frontend.settings.document_json()?)
+        || revision <= publisher.settings_document_revision()
+    {
         events.published_settings_document_revision = Some(revision);
     }
     Ok(())
@@ -841,6 +844,7 @@ fn synchronize_control_settings(
         let (command, reply) = request.into_parts();
         let result = match command {
             SettingsControlCommand::ReadDocument => {
+                crate::ambient_display::sync_capability(events);
                 let settings = &events.frontend().settings;
                 settings
                     .document_json()

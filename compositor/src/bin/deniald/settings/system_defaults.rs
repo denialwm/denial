@@ -60,10 +60,12 @@ pub(super) struct SystemDefaults {
 impl SystemDefaults {
     pub(super) fn parse(path: &Path, bytes: Vec<u8>) -> Result<Self, SettingsError> {
         let mut layer = parse_object(&bytes)?;
-        // The session owns the revision and whether rotation lock is
-        // supported. The locked orientation is always the live one.
+        // The session owns the revision, runtime hardware capability flags,
+        // and the live locked orientation.
         layer.remove("revision");
         layer.remove("rotationLockSupported");
+        layer.remove("alwaysOnBrightnessSupported");
+        layer.remove("alwaysOnBrightnessDefault");
         if let Some(lock) = layer.get_mut("rotationLock").and_then(Value::as_object_mut) {
             lock.remove("orientation");
         }
@@ -183,6 +185,8 @@ pub(super) fn shell_layer(value: Value) -> Result<Map<String, Value>, SettingsEr
         "shellDefaults",
         "rotationLock",
         "rotationLockSupported",
+        "alwaysOnBrightnessSupported",
+        "alwaysOnBrightnessDefault",
         "keyboard",
         "mouse",
         "touchpad",

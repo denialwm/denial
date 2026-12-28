@@ -1170,6 +1170,9 @@ fn commit_bytes_to_disk(
 pub(super) struct SettingsManager {
     persist_worker: Option<SettingsPersistWorker>,
     pub(super) rotation_lock_supported: bool,
+    /// Normalized `0.0..=1.0` default slider position when `/etc/denial/ambient-display.json`
+    /// declares a valid adjustable brightness range; `None` when unsupported.
+    pub(super) always_on_brightness_default: Option<f64>,
     pub(super) current_sensor_rotation: OutputTransform,
     path: PathBuf,
     document: Map<String, Value>,
@@ -1258,6 +1261,7 @@ impl SettingsManager {
         let empty = || Self {
             persist_worker: None,
             rotation_lock_supported: false,
+            always_on_brightness_default: None,
             current_sensor_rotation: OutputTransform::Normal,
             path: path.clone(),
             document: Map::new(),
@@ -1447,6 +1451,19 @@ impl SettingsManager {
     /// device has one. On by default.
     pub(super) fn always_on_display(&self) -> bool {
         self.lock_screen_flag("alwaysOnDisplay")
+    }
+
+    /// How bright the always-on display stays (`lockScreen.alwaysOnBrightness`),
+    /// normalized to `0.0..=1.0` across the panel profile's declared range;
+    /// `None` when unset so the profile's default `brightness` code applies.
+    pub(super) fn always_on_brightness(&self) -> Option<f64> {
+        self.document
+            .get("lockScreen")
+            .and_then(Value::as_object)
+            .and_then(|lock| lock.get("alwaysOnBrightness"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 1.0))
     }
 
     /// With the always-on display off, the dark phone still shows where its
@@ -1753,6 +1770,16 @@ impl SettingsManager {
             "rotationLockSupported".to_owned(),
             Value::Bool(self.rotation_lock_supported),
         );
+        document.insert(
+            "alwaysOnBrightnessSupported".to_owned(),
+            Value::Bool(self.always_on_brightness_default.is_some()),
+        );
+        if let Some(default_level) = self.always_on_brightness_default {
+            document.insert(
+                "alwaysOnBrightnessDefault".to_owned(),
+                Value::from(default_level),
+            );
+        }
         let bytes = render_document(&document)?;
         String::from_utf8(bytes)
             .map_err(|_| SettingsError::Document("settings JSON was not UTF-8".to_owned()))
@@ -1832,6 +1859,8 @@ impl SettingsManager {
         // captured from the applied native state, never from a sensor reading
         // waiting to be applied or an untrusted shell-provided transform.
         incoming.remove("rotationLockSupported");
+        incoming.remove("alwaysOnBrightnessSupported");
+        incoming.remove("alwaysOnBrightnessDefault");
         let locked_sensor_rotation = self.capture_rotation_lock(&mut incoming)?;
 
         // Native-owned fields can be echoed by Flutter but can never be
@@ -2073,6 +2102,8 @@ impl SettingsManager {
         // Live editor changes have the same freeze-current semantics as a
         // shell toggle. Only startup restores the persisted native orientation.
         document.remove("rotationLockSupported");
+        document.remove("alwaysOnBrightnessSupported");
+        document.remove("alwaysOnBrightnessDefault");
         typed.locked_sensor_rotation = self.capture_rotation_lock(&mut document)?;
         // Grammar validation is not enough for an external keymap edit. Do
         // the installed-XKB preflight before any live input state is changed.
