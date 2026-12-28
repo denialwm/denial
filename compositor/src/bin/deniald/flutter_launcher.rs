@@ -369,25 +369,19 @@ impl FlutterLauncher {
         // The old runtime is shut down before this method is reached; release
         // its library before loading the other runtime mode.
         self.factory = None;
-        self.factory = Some(
-            if let Some(engine) = jit_release_engine.as_deref() {
-                flutter_runtime::FlutterRuntimeFactory::with_jit_release_engine(
-                    &bundle,
-                    &official_bundle,
-                    engine,
-                )?
-            } else if requested == ui_development::UiRuntimeMode::CustomOptimized
-                && self.ui_development.uses_release_plugins()
-            {
-                flutter_runtime::FlutterRuntimeFactory::with_engine(
-                    &bundle,
-                    &official_bundle,
-                    runtime,
-                )?
-            } else {
-                flutter_runtime::FlutterRuntimeFactory::new(&bundle, runtime)?
-            },
-        );
+        self.factory = Some(if let Some(engine) = jit_release_engine.as_deref() {
+            flutter_runtime::FlutterRuntimeFactory::with_jit_release_engine(
+                &bundle,
+                &official_bundle,
+                engine,
+            )?
+        } else if requested == ui_development::UiRuntimeMode::CustomOptimized
+            && self.ui_development.uses_release_plugins()
+        {
+            flutter_runtime::FlutterRuntimeFactory::with_engine(&bundle, &official_bundle, runtime)?
+        } else {
+            flutter_runtime::FlutterRuntimeFactory::new(&bundle, runtime)?
+        });
         if let Some(fingerprint) = jit_engine_fingerprint {
             self.resident_jit_engine_fingerprint = Some(fingerprint);
         }

@@ -286,17 +286,14 @@ pub(super) fn jit_release_engine_path(official: &Path) -> Option<PathBuf> {
     {
         return Some(configured);
     }
-    for candidate in [
+    [
         official.join("lib/libflutter_engine_jit_release.so"),
         official.join("libflutter_engine_jit_release.so"),
         PathBuf::from("/usr/lib/denial/lib/libflutter_engine_jit_release.so"),
         PathBuf::from("/usr/lib/denial/plugin-build-kit/libflutter_engine_jit_release.so"),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 /// Whether [bundle] was compiled against an engine other than the session's.

@@ -249,6 +249,7 @@ impl FlutterRuntimeFactory {
             library,
         })
     }
+
     pub(super) fn with_jit_release_engine(
         bundle: &Path,
         engine_bundle: &Path,
@@ -261,9 +262,7 @@ impl FlutterRuntimeFactory {
         let assets = bundle.join("data/flutter_assets");
         let kernel = assets.join("kernel_blob.bin");
         if !kernel.is_file() {
-            return Err(
-                format!("JIT release kernel is missing at {}", kernel.display()).into(),
-            );
+            return Err(format!("JIT release kernel is missing at {}", kernel.display()).into());
         }
         let project = EngineProject {
             engine_library: engine_library.to_owned(),
