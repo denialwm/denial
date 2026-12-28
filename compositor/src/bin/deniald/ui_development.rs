@@ -638,7 +638,7 @@ impl UiDevelopmentController {
                 session_activity: None,
                 native_client_composition: None,
                 output_frame_delivery: None,
-                capabilities: vec!["pluginActionsV1", "pluginBundleV2"],
+                capabilities: vec!["pluginActionsV1", "pluginBundleV2", "pluginBundleJitV1"],
             },
             plugins: start.plugins,
         }
@@ -841,6 +841,12 @@ impl UiDevelopmentController {
 
     pub(super) fn uses_release_plugins(&self) -> bool {
         self.release_bundle.is_some()
+    }
+
+    pub(super) fn uses_jit_release_plugins(&self) -> bool {
+        self.release_bundle.as_deref().is_some_and(|bundle| {
+            plugin_bundle::bundle_mode(bundle) == plugin_bundle::BundleMode::JitRelease
+        })
     }
 
     /// When `poll_plugin_health` next has something to decide: the plugin

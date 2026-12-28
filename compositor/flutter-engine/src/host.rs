@@ -333,14 +333,15 @@ pub enum DartRuntimeMode {
     Aot,
     AotProfile,
     Jit,
+    JitRelease,
 }
 
 impl DartRuntimeMode {
-    fn runs_aot(self) -> bool {
+    pub fn runs_aot(self) -> bool {
         matches!(self, Self::Aot | Self::AotProfile)
     }
 
-    fn exposes_vm_service(self) -> bool {
+    pub fn exposes_vm_service(self) -> bool {
         matches!(self, Self::AotProfile | Self::Jit)
     }
 }
@@ -576,8 +577,14 @@ fn engine_command_line(project: &EngineProject) -> Vec<CString> {
             .expect("numeric Flutter cache threshold has no NUL"),
         );
     }
-    if project.runtime == DartRuntimeMode::Jit {
-        arguments.push(CString::new("--enable-checked-mode").expect("static argv has no NUL"));
+    match project.runtime {
+        DartRuntimeMode::Jit => {
+            arguments.push(CString::new("--enable-checked-mode").expect("static argv has no NUL"));
+        }
+        DartRuntimeMode::JitRelease => {
+            arguments.push(CString::new("--disable-dart-asserts").expect("static argv has no NUL"));
+        }
+        DartRuntimeMode::Aot | DartRuntimeMode::AotProfile => {}
     }
     if project.runtime.exposes_vm_service() {
         for argument in [
@@ -684,7 +691,7 @@ impl EngineHost {
                         .ok_or(HostError::MissingAotLibrary)?,
                 )?,
             ),
-            DartRuntimeMode::Jit => None,
+            DartRuntimeMode::Jit | DartRuntimeMode::JitRelease => None,
         };
         let assets = path_cstring("assets", &project.assets)?;
         let icu_data = path_cstring("ICU", &project.icu_data)?;

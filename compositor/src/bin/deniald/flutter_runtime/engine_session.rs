@@ -221,7 +221,7 @@ impl FlutterRuntime {
         let handler = prepared.into_handler(
             &expected,
             generation,
-            factory.project.runtime != DartRuntimeMode::Aot,
+            factory.project.runtime.exposes_vm_service(),
         )?;
         // The output pools are already built: an HDR output among them makes
         // the scene extended, and Impeller must keep its range.

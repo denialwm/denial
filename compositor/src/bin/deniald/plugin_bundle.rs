@@ -19,6 +19,12 @@ use super::atomic_file::{self, AtomicFileError};
 
 const MAX_PLUGIN_SELECTION_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BundleMode {
+    ReleaseAot,
+    JitRelease,
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     schema: u32,
@@ -28,7 +34,10 @@ struct Manifest {
     /// start; it never refuses one.
     #[serde(default)]
     engine_sha256: Option<String>,
-    app_sha256: String,
+    #[serde(default)]
+    app_sha256: Option<String>,
+    #[serde(default)]
+    kernel_sha256: Option<String>,
     assets_sha256: String,
     flutter_generation: String,
     #[serde(default)]
@@ -178,7 +187,16 @@ pub(super) fn validate_bundle(bundle: &Path, official: &Path) -> Result<PathBuf,
         "aarch64" => "linux-arm64",
         _ => "unsupported",
     };
-    if manifest.schema != 1 || manifest.mode != "release" || manifest.platform != platform {
+    let bundle_mode = match manifest.mode.as_str() {
+        "release" => BundleMode::ReleaseAot,
+        "jit_release" => BundleMode::JitRelease,
+        _ => {
+            return Err(
+                "plugin bundle mode, architecture, or Flutter generation is incompatible".into(),
+            );
+        }
+    };
+    if manifest.schema != 1 || manifest.platform != platform {
         return Err(
             "plugin bundle mode, architecture, or Flutter generation is incompatible".into(),
         );
@@ -208,8 +226,27 @@ pub(super) fn validate_bundle(bundle: &Path, official: &Path) -> Result<PathBuf,
     entries(&bundle, &mut all)?;
     // The engine is not compared: the session's engine runs every
     // composition, and starting it is the proof that it accepts this one.
-    if hash_file(&bundle.join("lib/libapp.so"))? != manifest.app_sha256 {
-        return Err("plugin bundle checksum mismatch: lib/libapp.so".into());
+    match bundle_mode {
+        BundleMode::ReleaseAot => {
+            let expected = manifest
+                .app_sha256
+                .as_deref()
+                .ok_or("plugin bundle manifest is missing app_sha256")?;
+            if hash_file(&bundle.join("lib/libapp.so"))? != expected {
+                return Err("plugin bundle checksum mismatch: lib/libapp.so".into());
+            }
+        }
+        BundleMode::JitRelease => {
+            let expected = manifest
+                .kernel_sha256
+                .as_deref()
+                .ok_or("plugin bundle manifest is missing kernel_sha256")?;
+            if hash_file(&bundle.join("data/flutter_assets/kernel_blob.bin"))? != expected {
+                return Err(
+                    "plugin bundle checksum mismatch: data/flutter_assets/kernel_blob.bin".into(),
+                );
+            }
+        }
     }
     if hash_tree(&bundle.join("data/flutter_assets"))? != manifest.assets_sha256 {
         return Err("plugin bundle assets checksum mismatch".into());
@@ -217,20 +254,64 @@ pub(super) fn validate_bundle(bundle: &Path, official: &Path) -> Result<PathBuf,
     Ok(bundle)
 }
 
+/// Returns the validated bundle's runtime mode.
+pub(super) fn bundle_mode(bundle: &Path) -> BundleMode {
+    File::open(bundle.join("denial-plugin-bundle.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, Manifest>(file).ok())
+        .map(|manifest| match manifest.mode.as_str() {
+            "jit_release" => BundleMode::JitRelease,
+            _ => BundleMode::ReleaseAot,
+        })
+        .unwrap_or(BundleMode::ReleaseAot)
+}
+
+/// Locates the optional `jit_release` Flutter engine used when a plugin bundle
+/// ships a `kernel_blob.bin` instead of an AOT `libapp.so`.
+pub(super) fn jit_release_engine_path(official: &Path) -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("DENIAL_JIT_RELEASE_ENGINE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        return Some(configured);
+    }
+    for candidate in [
+        official.join("lib/libflutter_engine_jit_release.so"),
+        official.join("libflutter_engine_jit_release.so"),
+        PathBuf::from("/usr/lib/denial/lib/libflutter_engine_jit_release.so"),
+        PathBuf::from("/usr/lib/denial/plugin-build-kit/libflutter_engine_jit_release.so"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Whether [bundle] was compiled against an engine other than the session's.
 /// False when either side cannot tell; this only explains a failed start.
 pub(super) fn built_for_another_engine(bundle: &Path, official: &Path) -> bool {
-    let built = File::open(bundle.join("denial-plugin-bundle.json"))
+    let manifest = File::open(bundle.join("denial-plugin-bundle.json"))
         .ok()
-        .and_then(|file| serde_json::from_reader::<_, Manifest>(file).ok())
-        .and_then(|manifest| manifest.engine_sha256);
-    let official_engine = if official.join("lib/libflutter_engine.so").is_file() {
+        .and_then(|file| serde_json::from_reader::<_, Manifest>(file).ok());
+    let Some(manifest) = manifest else {
+        return false;
+    };
+    let Some(built) = manifest.engine_sha256 else {
+        return false;
+    };
+    let session_engine = if manifest.mode == "jit_release" {
+        match jit_release_engine_path(official) {
+            Some(path) => path,
+            None => return false,
+        }
+    } else if official.join("lib/libflutter_engine.so").is_file() {
         official.join("lib/libflutter_engine.so")
     } else {
         official.join("libflutter_engine.so")
     };
-    match (built, hash_file(&official_engine)) {
-        (Some(built), Ok(running)) => built != running,
+    match hash_file(&session_engine) {
+        Ok(running) => built != running,
         _ => false,
     }
 }
@@ -688,5 +769,47 @@ mod tests {
         state.confirm().unwrap();
         assert!(state.begin(Path::new("/crashing"), true).is_err());
         assert_eq!(state.selected(), None);
+    }
+
+    #[test]
+    fn validates_sealed_jit_release_bundle_and_rejects_corrupt_kernel() {
+        let fixture = Fixture::new();
+        let bundle = fixture.0.join("jit-bundle");
+        let official = fixture.0.join("official");
+        fs::create_dir_all(bundle.join("data/flutter_assets")).unwrap();
+        fs::create_dir_all(official.join("lib")).unwrap();
+        fs::write(
+            official.join("lib/libflutter_engine_jit_release.so"),
+            b"jit-engine",
+        )
+        .unwrap();
+        let kernel = bundle.join("data/flutter_assets/kernel_blob.bin");
+        fs::write(&kernel, b"kernel-bytes").unwrap();
+        seal(&bundle.join("data/flutter_assets"));
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "mode": "jit_release",
+            "platform": if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" },
+            "flutter_generation": denial_core::FLUTTER_ENGINE_ABI,
+            "engine_sha256": hash_file(&official.join("lib/libflutter_engine_jit_release.so")).unwrap(),
+            "kernel_sha256": hash_file(&kernel).unwrap(),
+            "assets_sha256": hash_tree(&bundle.join("data/flutter_assets")).unwrap(),
+        });
+        fs::write(
+            bundle.join("denial-plugin-bundle.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        seal(&bundle);
+
+        assert_eq!(validate(&bundle, &official).unwrap(), bundle);
+        assert_eq!(bundle_mode(&bundle), BundleMode::JitRelease);
+        assert!(!built_for_another_engine(&bundle, &official));
+
+        unseal(&bundle);
+        fs::write(&kernel, b"corrupt-kernel").unwrap();
+        seal(&bundle);
+        let err = validate(&bundle, &official).unwrap_err();
+        assert!(err.contains("kernel_blob.bin"));
     }
 }
