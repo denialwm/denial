@@ -34,7 +34,12 @@ export 'src/widgets/window_backdrop_cache.dart'
         WindowBackdropSlice;
 export 'src/widgets/window_content_rect.dart' show WindowContentRect;
 export 'src/widgets/window_geometry.dart'
-    show kMaxPreviewAspect, kMinPreviewAspect, kPreviewAspect, windowAspect;
+    show
+        kMaxPreviewAspect,
+        kMinPreviewAspect,
+        kPreviewAspect,
+        windowAspect,
+        windowCoverSize;
 export 'src/widgets/window_plane.dart'
     show
         RenderWindowPlane,
