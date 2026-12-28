@@ -30,20 +30,45 @@ cp -a -- "$kit/." "$destination/usr/lib/denial/plugin-build-kit/"
 chmod -R u=rwX,go=rX "$destination/usr/lib/denial/plugin-build-kit"
 
 # The engine takes only what its own Dart compiles, so the kit brings that Dart
-# instead of using the distribution's. Compiling, Pub, formatting and analysis
-# need these parts; the web compilers stay out.
+# instead of using the distribution's. Compiling, Pub, formatting, analysis and
+# fast jit_release kernel builds need these parts; the web compilers stay out.
 staged_dart="$destination/usr/lib/denial/dart-sdk"
 install -d -m755 "$staged_dart"
+dart_snapshots=(
+    bin/snapshots/analysis_server_aot.dart.snapshot
+    bin/snapshots/dartdev_aot.dart.snapshot
+    bin/snapshots/frontend_server_aot.dart.snapshot
+    bin/snapshots/kernel-service.dart.snapshot
+)
+for optional_snapshot in \
+    bin/snapshots/gen_kernel_aot.dart.snapshot \
+    bin/snapshots/kernel_worker_aot.dart.snapshot; do
+    if [[ -f "$dart/$optional_snapshot" ]]; then
+        dart_snapshots+=("$optional_snapshot")
+    fi
+done
 tar -C "$dart" --exclude='lib/_internal/dart2*.dill' \
     --exclude='lib/_internal/ddc_*.dill' -cf - \
     LICENSE version revision lib \
     bin/dart bin/dartvm bin/dartaotruntime \
-    bin/snapshots/analysis_server_aot.dart.snapshot \
-    bin/snapshots/dartdev_aot.dart.snapshot \
-    bin/snapshots/frontend_server_aot.dart.snapshot \
-    bin/snapshots/kernel-service.dart.snapshot \
+    "${dart_snapshots[@]}" \
     | tar -C "$staged_dart" --no-same-owner -xf -
 chmod -R u=rwX,go=rX "$staged_dart"
+
+# Optional jit_release engine: shipped only with denial-plugin-manager so users
+# who never install plugins pay 0 bytes of disk or RAM for it.
+jit_engine="${DENIAL_PACKAGE_JIT_ENGINE:-}"
+if [[ -z "$jit_engine" && -f "$kit/libflutter_engine_jit_release.so" ]]; then
+    jit_engine="$kit/libflutter_engine_jit_release.so"
+fi
+if [[ -n "$jit_engine" ]]; then
+    [[ -f "$jit_engine" ]] || {
+        printf 'Missing jit_release Flutter engine: %s\n' "$jit_engine" >&2
+        exit 1
+    }
+    install -Dm755 "$jit_engine" \
+        "$destination/usr/lib/denial/lib/libflutter_engine_jit_release.so"
+fi
 install -Dm644 "$dart/LICENSE" \
     "$destination/usr/share/licenses/denial-plugin-manager/LICENSE.dart"
 install -Dm644 "$ROOT/LICENSE" \

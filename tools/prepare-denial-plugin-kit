@@ -216,6 +216,16 @@ def main():
         '--flutter-revision',
         help='Packager-attested Flutter revision when SDK metadata is synthetic',
     )
+    parser.add_argument(
+        '--jit-engine',
+        type=Path,
+        help='Optional libflutter_engine_jit_release.so to include in the plugin build kit',
+    )
+    parser.add_argument(
+        '--jit-base-dir',
+        type=Path,
+        help='Optional prebuilt jit-base directory (base_shell.dill, base_packages.json, discovery-pkg/)',
+    )
     args = parser.parse_args()
     if args.provenance == 'development' and (
             args.flutter_revision is not None or args.source_revision is not None or
@@ -386,6 +396,16 @@ exec "$dart" --packages="$packages" "$snapshot" \\
     for path in ['shader_lib', 'font-subset', 'impellerc', 'icudtl.dat']:
         link(target_engine / path,
              sdk / f'bin/cache/artifacts/engine/{args.platform}' / path)
+    if args.jit_engine is not None:
+        jit_engine = args.jit_engine.resolve()
+        if not jit_engine.is_file():
+            parser.error(f'jit_release engine is missing: {jit_engine}')
+        copy(jit_engine, output / 'libflutter_engine_jit_release.so')
+    if args.jit_base_dir is not None:
+        jit_base = args.jit_base_dir.resolve()
+        if not jit_base.is_dir():
+            parser.error(f'prebuilt jit-base directory is missing: {jit_base}')
+        copy(jit_base, output / 'jit-base')
     # Fingerprint the entire shipped input set, including dirty development inputs.
     files = {str(file.relative_to(output)): digest(file)
              for file in sorted(output.rglob('*')) if file.is_file() and not file.is_symlink()}

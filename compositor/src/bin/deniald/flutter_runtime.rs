@@ -261,8 +261,14 @@ impl FlutterRuntimeFactory {
         let official = project_from_bundle(engine_bundle, DartRuntimeMode::Aot)?;
         let assets = bundle.join("data/flutter_assets");
         let kernel = assets.join("kernel_blob.bin");
-        if !kernel.is_file() {
-            return Err(format!("JIT release kernel is missing at {}", kernel.display()).into());
+        let kernel_list = assets.join("kernel_blob.list");
+        if !kernel.is_file() && !kernel_list.is_file() {
+            return Err(format!(
+                "JIT release kernel is missing at {} (or {})",
+                kernel.display(),
+                kernel_list.display()
+            )
+            .into());
         }
         let project = EngineProject {
             engine_library: engine_library.to_owned(),
@@ -864,7 +870,9 @@ impl FlutterRuntime {
         let baseline = self
             .handler
             .capture_direct_bypass_baseline(direct, metadata_revision)?;
-        if !self.registered_external_textures.contains(&baseline.texture_id)
+        if !self
+            .registered_external_textures
+            .contains(&baseline.texture_id)
             || !self.texture_exclusive_to_output(baseline.texture_id, output)
         {
             return None;
@@ -896,7 +904,9 @@ impl FlutterRuntime {
             || self.fingerprint_scene.render_epoch(output) != 0
             || !self.handler.output_target_available(output)
             || self.handler.has_ready_frame_for(output)
-            || !self.registered_external_textures.contains(&baseline.texture_id)
+            || !self
+                .registered_external_textures
+                .contains(&baseline.texture_id)
             || !self.texture_exclusive_to_output(baseline.texture_id, output)
         {
             return None;
@@ -1067,7 +1077,8 @@ fn project_from_bundle(
         ),
         DartRuntimeMode::Jit | DartRuntimeMode::JitRelease => {
             let kernel = assets.join("kernel_blob.bin");
-            if !kernel.is_file() {
+            let kernel_list = assets.join("kernel_blob.list");
+            if !kernel.is_file() && !kernel_list.is_file() {
                 return Err(
                     format!("JIT Flutter kernel is missing at {}", kernel.display()).into(),
                 );
