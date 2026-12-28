@@ -190,8 +190,9 @@ class _Face {
 /// The size of the shape. A new target takes over from where it is, at the
 /// speed it has.
 ///
-/// To close, it gets narrower at the height of the pill until it is as wide as
-/// it is tall, and only that circle gets smaller.
+/// A pill opens and closes sideways: it is a circle that comes out of the camera,
+/// and gets wider at the height it has then. A card closes the same way, but opens
+/// in both directions at once.
 class _Growth extends ChangeNotifier {
   _Growth(TickerProvider vsync) {
     _ticker = vsync.createTicker(_tick);
@@ -200,7 +201,9 @@ class _Growth extends ChangeNotifier {
   late final Ticker _ticker;
   Size size = Size.zero;
   Size _target = Size.zero;
-  bool _closing = false;
+
+  /// The height is never more than the width.
+  bool _sideways = false;
   SpringSimulation? _width;
   SpringSimulation? _height;
   Duration _now = Duration.zero;
@@ -231,12 +234,21 @@ class _Growth extends ChangeNotifier {
       tolerance: Motion.pixelTolerance,
       snapToEnd: true,
     );
-    _closing = target.isEmpty;
+    final closing = target.isEmpty;
+    final low = size.height <= rest;
+    _sideways =
+        closing || low && target.height <= rest && target.width > target.height;
     final across = _springTo(target);
     _width = run(across, size.width, target.width, wider);
-    _height = _closing
-        ? run(_flatten, size.height, math.min(rest, size.height), taller)
-        : run(across, size.height, target.height, taller);
+    if (!_sideways) {
+      _height = run(across, size.height, target.height, taller);
+    } else if (low && size.width <= size.height) {
+      // A circle, or nothing yet: the width alone makes its size.
+      _height = run(_flatten, rest, rest, 0);
+    } else {
+      final height = closing ? math.min(rest, size.height) : target.height;
+      _height = run(_flatten, size.height, height, taller);
+    }
     if (moving) {
       _since = _now;
     } else {
@@ -257,7 +269,7 @@ class _Growth extends ChangeNotifier {
     final time = _seconds(_now - _since);
     final width = _width!, height = _height!;
     final wider = width.dx(time);
-    final round = _closing && width.x(time) < height.x(time);
+    final round = _sideways && width.x(time) < height.x(time);
     return (wider, round ? wider : height.dx(time));
   }
 
@@ -288,7 +300,7 @@ class _Growth extends ChangeNotifier {
     } else {
       final wide = math.max(0.0, width.x(time));
       final tall = math.max(0.0, height.x(time));
-      size = Size(wide, _closing ? math.min(wide, tall) : tall);
+      size = Size(wide, _sideways ? math.min(wide, tall) : tall);
     }
     notifyListeners();
   }
