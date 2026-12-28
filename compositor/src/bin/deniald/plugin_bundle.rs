@@ -84,6 +84,10 @@ fn entries(root: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
 
 // Same byte-level format as the manager's treeDigest, including directory names.
 fn hash_tree(root: &Path) -> Result<String, String> {
+    hash_tree_ignoring(root, None)
+}
+
+fn hash_tree_ignoring(root: &Path, ignored_top_file: Option<&str>) -> Result<String, String> {
     let mut paths = Vec::new();
     entries(root, &mut paths)?;
     paths.sort();
@@ -94,6 +98,9 @@ fn hash_tree(root: &Path) -> Result<String, String> {
             .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("bundle filenames must be UTF-8")?;
+        if ignored_top_file.is_some_and(|name| relative == name) {
+            continue;
+        }
         hash.update(relative.as_bytes());
         hash.update([0]);
         if path.is_file() {
@@ -248,7 +255,10 @@ pub(super) fn validate_bundle(bundle: &Path, official: &Path) -> Result<PathBuf,
             }
         }
     }
-    if hash_tree(&bundle.join("data/flutter_assets"))? != manifest.assets_sha256 {
+    let ignored_asset = (bundle_mode == BundleMode::JitRelease).then_some("kernel_blob.bin");
+    if hash_tree_ignoring(&bundle.join("data/flutter_assets"), ignored_asset)?
+        != manifest.assets_sha256
+    {
         return Err("plugin bundle assets checksum mismatch".into());
     }
     Ok(bundle)
@@ -784,7 +794,9 @@ mod tests {
         )
         .unwrap();
         let kernel = bundle.join("data/flutter_assets/kernel_blob.bin");
+        let manifest_asset = bundle.join("data/flutter_assets/AssetManifest.bin");
         fs::write(&kernel, b"kernel-bytes").unwrap();
+        fs::write(&manifest_asset, b"asset-bytes").unwrap();
         seal(&bundle.join("data/flutter_assets"));
         let manifest = serde_json::json!({
             "schema": 1,
@@ -793,7 +805,7 @@ mod tests {
             "flutter_generation": denial_core::FLUTTER_ENGINE_ABI,
             "engine_sha256": hash_file(&official.join("lib/libflutter_engine_jit_release.so")).unwrap(),
             "kernel_sha256": hash_file(&kernel).unwrap(),
-            "assets_sha256": hash_tree(&bundle.join("data/flutter_assets")).unwrap(),
+            "assets_sha256": hash_tree_ignoring(&bundle.join("data/flutter_assets"), Some("kernel_blob.bin")).unwrap(),
         });
         fs::write(
             bundle.join("denial-plugin-bundle.json"),
@@ -811,5 +823,12 @@ mod tests {
         seal(&bundle);
         let err = validate(&bundle, &official).unwrap_err();
         assert!(err.contains("kernel_blob.bin"));
+
+        unseal(&bundle);
+        fs::write(&kernel, b"kernel-bytes").unwrap();
+        fs::write(&manifest_asset, b"corrupt-asset").unwrap();
+        seal(&bundle);
+        let err = validate(&bundle, &official).unwrap_err();
+        assert!(err.contains("assets checksum mismatch"));
     }
 }
