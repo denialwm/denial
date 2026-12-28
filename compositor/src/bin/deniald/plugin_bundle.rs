@@ -83,6 +83,7 @@ fn entries(root: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
 }
 
 // Same byte-level format as the manager's treeDigest, including directory names.
+#[cfg(test)]
 fn hash_tree(root: &Path) -> Result<String, String> {
     hash_tree_ignoring(root, None)
 }
