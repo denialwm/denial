@@ -27,8 +27,8 @@ class IslandShape extends StatefulWidget {
   /// What is in the shape. Another key makes it another face.
   final Widget? face;
 
-  /// The height of the shape as a pill. Below it, the shape closes towards the
-  /// middle of the pill, where the camera is.
+  /// The height of the shape as a pill. A circle of that height is what closes
+  /// towards the middle of the pill, where the camera is.
   final double rest;
 
   /// The radius of the corners once the shape is tall enough for them.
@@ -189,6 +189,9 @@ class _Face {
 
 /// The size of the shape. A new target takes over from where it is, at the
 /// speed it has.
+///
+/// To close, it gets narrower at the height of the pill until it is as wide as
+/// it is tall, and only that circle gets smaller.
 class _Growth extends ChangeNotifier {
   _Growth(TickerProvider vsync) {
     _ticker = vsync.createTicker(_tick);
@@ -197,6 +200,7 @@ class _Growth extends ChangeNotifier {
   late final Ticker _ticker;
   Size size = Size.zero;
   Size _target = Size.zero;
+  bool _closing = false;
   SpringSimulation? _width;
   SpringSimulation? _height;
   Duration _now = Duration.zero;
@@ -204,7 +208,7 @@ class _Growth extends ChangeNotifier {
 
   bool get moving => _ticker.isActive;
 
-  void aim(Size target, {required bool still}) {
+  void aim(Size target, {required double rest, required bool still}) {
     if (target == _target && !(still && moving)) return;
     _target = target;
     if (still) {
@@ -213,25 +217,48 @@ class _Growth extends ChangeNotifier {
       size = target;
       return;
     }
-    final spring = Motion.scaledSpring(_springTo(target));
-    final time = _seconds(_now - _since);
-    SpringSimulation from(SpringSimulation? last, double now, double end) =>
-        SpringSimulation(
-          spring,
-          now,
-          end,
-          moving ? last?.dx(time) ?? 0 : 0,
-          tolerance: Motion.pixelTolerance,
-          snapToEnd: true,
-        );
-    _width = from(_width, size.width, target.width);
-    _height = from(_height, size.height, target.height);
+    final (wider, taller) = moving ? _speed : (0.0, 0.0);
+    SpringSimulation run(
+      SpringDescription spring,
+      double now,
+      double end,
+      double speed,
+    ) => SpringSimulation(
+      Motion.scaledSpring(spring),
+      now,
+      end,
+      speed,
+      tolerance: Motion.pixelTolerance,
+      snapToEnd: true,
+    );
+    _closing = target.isEmpty;
+    final across = _springTo(target);
+    _width = run(across, size.width, target.width, wider);
+    _height = _closing
+        ? run(_flatten, size.height, math.min(rest, size.height), taller)
+        : run(across, size.height, target.height, taller);
     if (moving) {
       _since = _now;
     } else {
       _now = _since = Duration.zero;
       _ticker.start();
     }
+  }
+
+  /// A card that closes is down to the height of the pill before its sides are
+  /// at the camera.
+  static final SpringDescription _flatten =
+      SpringDescription.withDurationAndBounce(
+        duration: const Duration(milliseconds: 200),
+      );
+
+  /// The speed of the width and of the height.
+  (double, double) get _speed {
+    final time = _seconds(_now - _since);
+    final width = _width!, height = _height!;
+    final wider = width.dx(time);
+    final round = _closing && width.x(time) < height.x(time);
+    return (wider, round ? wider : height.dx(time));
   }
 
   /// A pill comes up livelier than a card, whose way is long, and closing must
@@ -259,7 +286,9 @@ class _Growth extends ChangeNotifier {
       size = _target;
       _ticker.stop();
     } else {
-      size = Size(math.max(0, width.x(time)), math.max(0, height.x(time)));
+      final wide = math.max(0.0, width.x(time));
+      final tall = math.max(0.0, height.x(time));
+      size = Size(wide, _closing ? math.min(wide, tall) : tall);
     }
     notifyListeners();
   }
@@ -428,7 +457,7 @@ class _RenderIsland extends RenderBox
       data.offset = Offset((size.width - child.size.width) / 2, 0);
       child = data.nextSibling;
     }
-    _growth.aim(size, still: _still);
+    _growth.aim(size, rest: _rest, still: _still);
     if (_pane case final pane?) {
       pane.layout(BoxConstraints.tight(_growth.size));
       final data = pane.parentData! as _IslandParentData;
