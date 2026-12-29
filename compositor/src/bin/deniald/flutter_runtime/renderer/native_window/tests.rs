@@ -604,6 +604,87 @@ fn unrounded_app_scale_subsurfaces_map_one_to_one_without_upscale() {
 }
 
 #[test]
+fn fractional_app_scale_subsurfaces_snap_to_whole_pixels_and_unit_texel_scale() {
+    // Desktop 1x monitor with apps.scale = 1.1: Vector5 places Firefox at
+    // client y = 85 -> exact logical y = 93.5, exact size 1268.3 x 1331.0
+    // (or 1333.2 with a 1333 px buffer). Snapping keeps texel centers aligned
+    // to output pixel centers (du/dx = 1/w, dv/dy = 1/h, integer origin) even
+    // when linear sampling is active beside a YCbCr video layer.
+    let canvas = ClientRect::new(0.0, 0.0, 1268.0, 1424.0).unwrap();
+    let layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 1268.3, 1424.5).unwrap(),
+            [1268, 1425],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 93.5, 1268.3, 1331.0).unwrap(),
+            [1268, 1331],
+        ),
+    ];
+    let plan = NativeWindowPlan::new(1, canvas, 1.0, &layers).unwrap();
+
+    let root = plan.vertices(&plan.layers[0], [1268, 1425]).unwrap();
+    assert_eq!(root[0].position, [0.0, 0.0]);
+    assert_eq!(root[3].position, [1268.0, 1424.0]);
+    close(root[3].uv[0], 1.0);
+    close(root[3].uv[1], 1424.0 / 1425.0);
+
+    let firefox = plan.vertices(&plan.layers[1], [1268, 1331]).unwrap();
+    assert_eq!(firefox[0].position, [0.0, 94.0]);
+    assert_eq!(firefox[3].position, [1268.0, 1424.0]);
+    close(firefox[0].uv[0], 0.0);
+    close(firefox[0].uv[1], 0.0);
+    close(firefox[3].uv[0], 1.0);
+    close(firefox[3].uv[1], 1330.0 / 1331.0);
+
+    // When a client floors its fractional-scale buffer height (1337 px for
+    // 1337.6 px starting at y = 92.4 inside a 1430 px window), snapping picks
+    // y = 93 so the bottom edge stays flush at 1430 with exact 1:1 texels.
+    let floored_canvas = ClientRect::new(0.0, 0.0, 1268.0, 1430.0).unwrap();
+    let floored_layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 1268.3, 1430.0).unwrap(),
+            [1268, 1430],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 92.4, 1268.3, 1337.6).unwrap(),
+            [1268, 1337],
+        ),
+    ];
+    let floored_plan = NativeWindowPlan::new(2, floored_canvas, 1.0, &floored_layers).unwrap();
+    let floored_ff = floored_plan
+        .vertices(&floored_plan.layers[1], [1268, 1337])
+        .unwrap();
+    assert_eq!(floored_ff[0].position, [0.0, 93.0]);
+    assert_eq!(floored_ff[3].position, [1268.0, 1430.0]);
+    close(floored_ff[0].uv[1], 0.0);
+    close(floored_ff[3].uv[1], 1.0);
+
+    // A full-window buffer genuinely 1 px short of an integer canvas must not
+    // shrink short of the canvas edge and expose a 1 px transparent seam.
+    let short_canvas = ClientRect::new(0.0, 0.0, 1268.0, 1424.0).unwrap();
+    let short_layers = [
+        surface(1, short_canvas, [1268, 1423]),
+        surface(
+            2,
+            ClientRect::new(0.0, 100.0, 1268.0, 1324.0).unwrap(),
+            [1268, 1324],
+        ),
+    ];
+    let short_plan = NativeWindowPlan::new(3, short_canvas, 1.0, &short_layers).unwrap();
+    let short_root = short_plan
+        .vertices(&short_plan.layers[0], [1268, 1423])
+        .unwrap();
+    assert_eq!(short_root[0].position, [0.0, 0.0]);
+    assert_eq!(short_root[3].position, [1268.0, 1424.0]);
+    close(short_root[3].uv[1], 1.0);
+}
+
+#[test]
 fn registry_bounds_live_plans_and_never_wraps_geometry_revision() {
     let mut registry = NativeWindowRegistry::default();
     for id in 1..=MAX_NATIVE_WINDOW_PLANS as u64 {
