@@ -973,7 +973,7 @@ impl WaylandFrontend {
     ) -> PublishedSurfaceCommits {
         // A frozen window's commits wait, unpublished, for it to thaw: its
         // buffers are neither snapshotted nor released early meanwhile.
-        if !cursor_fast_path && self.has_potentially_frozen_windows() {
+        if !cursor_fast_path && self.mobile_shell && self.has_potentially_frozen_windows() {
             let resolved;
             let toplevel = match known_toplevel {
                 Some(toplevel) => toplevel,
@@ -1688,24 +1688,6 @@ impl WaylandFrontend {
         })
     }
 
-    /// Whether `surface_id` (belonging to `window_id`) is currently off screen
-    /// and should mailbox its newest buffer without dirtying any output.
-    fn window_texture_hidden(&self, window_id: u64, surface_id: u64) -> bool {
-        if !self.window_expects_sample(window_id) {
-            return true;
-        }
-        let minimized = self.window_is_minimized(window_id);
-        let covered = self.window_id_covered(window_id);
-        if !minimized && !covered {
-            return false;
-        }
-        crate::client_visibility::with_views(|views| {
-            !views.is_empty()
-                && !views.is_shown(surface_id as i64)
-                && !views.is_shown(window_id as i64)
-        })
-    }
-
     /// Build source updates only for surfaces whose already-published layout
     /// is unchanged. `None` requests a conservative full scene rebuild.
     pub fn flutter_dirty_textures(
@@ -1719,18 +1701,17 @@ impl WaylandFrontend {
                 self.scene_textures_scratch = textures;
                 return None;
             };
-            let hidden = if self.scene_surface_widgets.contains(&surface_id) {
-                !self.surface_expects_sample(surface_id)
-            } else if self.scene_layer_surface_roots.contains(&window_id) {
-                false
+            let expects_sample = if self.scene_surface_widgets.contains(&surface_id) {
+                self.surface_expects_sample(surface_id)
             } else {
-                self.window_texture_hidden(window_id, surface_id)
+                self.scene_layer_surface_roots.contains(&window_id)
+                    || self.window_expects_sample(window_id)
             };
-            let Some(mut frame) = self.external_texture_frame(surface_id, !hidden) else {
+            let Some(mut frame) = self.external_texture_frame(surface_id, expects_sample) else {
                 self.scene_textures_scratch = textures;
                 return None;
             };
-            frame.hidden = hidden;
+            frame.hidden = !expects_sample;
             textures.push(frame);
         }
         Some(textures)
@@ -1902,7 +1883,7 @@ impl WaylandFrontend {
         Box<dyn Error>,
     > {
         self.copy_uncovered_shm();
-        let has_potentially_frozen = self.has_potentially_frozen_windows();
+        let has_potentially_frozen = self.mobile_shell && self.has_potentially_frozen_windows();
         let use_previous_index = dirty_windows.is_some() || has_potentially_frozen;
         let mut previous_index = std::mem::take(&mut self.scene_previous_index_scratch);
         previous_index.clear();
@@ -1963,8 +1944,8 @@ impl WaylandFrontend {
                     .map(|&index| &previous_windows[index])
             {
                 // A frozen window keeps its last frame: the same layers and
-                // textures, with no new texture frames. Its placement and
-                // shell metadata still follow the window.
+                // textures, with no new texture frames. Only its minimized
+                // state follows the window.
                 for layer in &previous.surfaces {
                     if layer.texture_id > 0 {
                         surface_windows.insert(layer.surface_id, stable_id);
@@ -1976,58 +1957,18 @@ impl WaylandFrontend {
                 } else {
                     windows.push(previous.clone());
                 }
-                let minimized = self.surface_is_minimized(&surface.id());
+                windows[window_count].minimized = self.surface_is_minimized(&surface.id());
                 let split_group_id = self.mobile_split_group_id_for_surface(&surface.id());
-                let on_phone = self.root_on_phone(&surface.id());
-                let geometry = self.window_geometry_target(window);
-                let (monitor_id, workspace_id) = if !on_phone {
-                    let layout_space = self.managed_layout_space(window);
-                    let (output_id, workspace_id) = if let Some(space) = layout_space {
-                        (Some(space.output), i64::from(space.workspace))
-                    } else {
-                        let output = self.output_for_geometry(geometry).map(|entry| entry.id);
-                        let workspace = output
-                            .and_then(|output| {
-                                self.reconcile_workspace_assignment(stable_id, output, minimized)
-                            })
-                            .map_or(-1, |location| i64::from(location.workspace));
-                        (output, workspace)
-                    };
-                    let monitor_id = output_id
-                        .and_then(|output| i64::try_from(output.0).ok())
-                        .unwrap_or(-1);
-                    (monitor_id, workspace_id)
-                } else {
-                    (
-                        windows[window_count].monitor_id,
-                        windows[window_count].workspace_id,
-                    )
-                };
-                let presentation = (!on_phone).then(|| self.managed_window_presentation(window));
-                let pinned = (!on_phone).then(|| self.window_is_pinned(window));
-                let wants_attention = (!on_phone).then(|| self.wants_attention(window));
-                let description = &mut windows[window_count];
-                description.minimized = minimized;
-                description.split_group_id = split_group_id;
-                if (!on_phone || split_group_id != 0) && geometry.size.w > 0 && geometry.size.h > 0
-                {
-                    description.geometry_x = f64::from(geometry.loc.x) - self.atlas_origin.x;
-                    description.geometry_y = f64::from(geometry.loc.y) - self.atlas_origin.y;
-                    description.geometry_width = f64::from(geometry.size.w);
-                    description.geometry_height = f64::from(geometry.size.h);
-                }
-                if !on_phone {
-                    description.monitor_id = monitor_id;
-                    description.workspace_id = workspace_id;
-                    if let Some(presentation) = presentation {
-                        description.fullscreen = presentation.fullscreen;
-                        description.maximized = presentation.maximized;
-                    }
-                    if let Some(pinned) = pinned {
-                        description.pinned = pinned;
-                    }
-                    if let Some(wants_attention) = wants_attention {
-                        description.wants_attention = wants_attention;
+                windows[window_count].split_group_id = split_group_id;
+                if split_group_id != 0 {
+                    let geometry = self.window_geometry_target(window);
+                    if geometry.size.w > 0 && geometry.size.h > 0 {
+                        windows[window_count].geometry_x =
+                            f64::from(geometry.loc.x) - self.atlas_origin.x;
+                        windows[window_count].geometry_y =
+                            f64::from(geometry.loc.y) - self.atlas_origin.y;
+                        windows[window_count].geometry_width = f64::from(geometry.size.w);
+                        windows[window_count].geometry_height = f64::from(geometry.size.h);
                     }
                 }
                 window_count += 1;
@@ -2048,11 +1989,11 @@ impl WaylandFrontend {
                 for layer in &previous.surfaces {
                     if layer.texture_id > 0 {
                         surface_windows.insert(layer.surface_id, stable_id);
-                        let hidden = self.window_texture_hidden(stable_id, layer.surface_id);
+                        let shown = self.window_expects_sample(stable_id);
                         if let Some(mut frame) =
-                            self.external_texture_frame(layer.surface_id, !hidden)
+                            self.external_texture_frame(layer.surface_id, shown)
                         {
-                            frame.hidden = hidden;
+                            frame.hidden = !shown;
                             textures.push(frame);
                         }
                     }
@@ -2093,8 +2034,7 @@ impl WaylandFrontend {
             // sample so restore begins with the client's latest generation.
             // Until Dart publishes its first visibility snapshot, preserve
             // the conservative sampled-texture lifetime contract.
-            let hidden = self.window_texture_hidden(stable_id, stable_id);
-            let expects_sample = !hidden;
+            let expects_sample = self.window_expects_sample(stable_id);
             let first_texture = textures.len();
             self.append_surface_tree(
                 &surface,
@@ -2139,7 +2079,7 @@ impl WaylandFrontend {
                 );
             }
             for texture in &mut textures[first_texture..] {
-                texture.hidden = hidden;
+                texture.hidden = !expects_sample;
             }
 
             let window_opacity = protocol_facts.opacity;
@@ -2252,12 +2192,9 @@ impl WaylandFrontend {
                 && let Some(parent_id) = transient_parent_id
                 && let Some(parent_location) = self.workspace_location(parent_id)
             {
-                let record = self.window_registry.ensure(WindowId::new(stable_id));
-                let changed = record.workspace != Some(parent_location);
-                record.workspace = Some(parent_location);
-                if changed {
-                    self.sync_window_suspended(window);
-                }
+                self.window_registry
+                    .ensure(WindowId::new(stable_id))
+                    .workspace = Some(parent_location);
             }
             // A managed leaf's layout space owns output and workspace as one
             // value. In particular, a scrolling column may intentionally be

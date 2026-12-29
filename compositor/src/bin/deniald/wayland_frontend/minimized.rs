@@ -21,12 +21,11 @@
 //! seconds after a restore, each of the window's surfaces reports the
 //! commits it applied and the buffers it published to the scene.
 //!
-//! The session lock screen covers every window: all of them are suspended
+//! The phone's lock screen covers every window: all of them are suspended
 //! while the session is locked, so apps stay paused until it unlocks. One
-//! window may show over the phone's lock screen and keep running: the calls
-//! app's while its call stands, the clock app's while its alarm rings, or the
-//! camera's on the terms of `lock_camera`. Windows on inactive desktop
-//! workspaces are suspended the same way until their workspace becomes active.
+//! window may show over the lock screen and keep running: the calls app's
+//! while its call stands, the clock app's while its alarm rings, or the
+//! camera's on the terms of `lock_camera`.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -68,10 +67,6 @@ const RESIZE_WAKE_TIMEOUT: Duration = Duration::from_millis(750);
 /// allowing subsurfaces or multi-layer clients to finish painting cleanly.
 const RESIZE_WAKE_SETTLE: Duration = Duration::from_millis(120);
 
-/// Fallback ceiling for a thawing desktop window that committed while hidden
-/// and does not repaint immediately upon un-suspending.
-const DESKTOP_THAW_FALLBACK: Duration = Duration::from_millis(500);
-
 /// A minimized mobile window temporarily woken to render a new layout size in
 /// Recents without stealing focus or changing its minimized state.
 #[derive(Debug)]
@@ -106,9 +101,6 @@ struct RestoreWatch {
 #[derive(Debug)]
 struct Thaw {
     since: Instant,
-    /// Optional fallback deadline for desktop thaws so static clients that do
-    /// not redraw on un-suspend still publish any held frame.
-    deadline: Option<Instant>,
     /// Commits that reached Denial, before any blocker held them.
     arrived: u32,
     /// Commits Denial applied.
@@ -122,18 +114,10 @@ impl Thaw {
     fn new() -> Self {
         Self {
             since: Instant::now(),
-            deadline: None,
             arrived: 0,
             applied: 0,
             visual_while_minimized: 0,
             reported: false,
-        }
-    }
-
-    fn with_deadline(deadline: Instant) -> Self {
-        Self {
-            deadline: Some(deadline),
-            ..Self::new()
         }
     }
 }
@@ -142,10 +126,6 @@ impl Thaw {
 pub(super) struct MinimizedWindows {
     /// Paused windows that asked for a frame callback.
     parked: HashSet<ObjectId>,
-    /// Desktop windows whose kept frame is frozen while suspended so post-hide
-    /// blank commits (such as Steam/CEF on `_NET_WM_STATE_HIDDEN`) do not
-    /// overwrite Overview or workspace-transition textures.
-    frozen_suspended: HashSet<ObjectId>,
     /// Restored windows still showing their kept frame.
     thawing: HashMap<ObjectId, Thaw>,
     /// Minimized mobile windows briefly woken to paint a new layout size.
@@ -216,7 +196,9 @@ impl WaylandFrontend {
                 received_visual: false,
             },
         );
-        self.sync_window_suspended(window);
+        if let Some(managed) = ManagedWindow::new(window) {
+            managed.prepare_suspended(false);
+        }
         // Release any buffer held from while minimized so clients like
         // Chromium are never blocked waiting on an old buffer release.
         if self.publish_held_frames(&root)
@@ -265,8 +247,10 @@ impl WaylandFrontend {
             if self.pending_frame_callback_windows.remove(&root) {
                 self.minimized_windows.parked.insert(root.clone());
             }
-            if let Some(window) = self.window_for_object_id(&root) {
-                self.sync_window_suspended(&window);
+            if let Some(window) = self.window_for_object_id(&root)
+                && let Some(managed) = ManagedWindow::new(&window)
+            {
+                managed.prepare_suspended(true);
             }
         }
         true
@@ -382,146 +366,6 @@ impl WaylandFrontend {
         self.minimized_windows.covered && !self.window_over_lock(window)
     }
 
-    pub(super) fn window_id_covered(&self, window_id: u64) -> bool {
-        if !self.minimized_windows.covered {
-            return false;
-        }
-        let over_lock_id = self
-            .minimized_windows
-            .over_lock
-            .as_ref()
-            .and_then(|root| self.surfaces.stable_id(root));
-        over_lock_id != Some(window_id)
-    }
-
-    /// Whether `window` should currently be told it is suspended/hidden
-    /// (`xdg_toplevel::State::Suspended` on Wayland, `_NET_WM_STATE_HIDDEN`
-    /// and `WM_STATE = IconicState` on X11).
-    pub(super) fn window_should_suspend(&self, window: &Window) -> bool {
-        let root = self.window_root_surface(window);
-        let minimized = root
-            .as_ref()
-            .is_some_and(|root| self.surface_is_minimized(&root.id()));
-        let resize_wake = root
-            .as_ref()
-            .is_some_and(|root| self.resize_wake_active(&root.id()));
-        should_suspend_window(
-            self.window_covered(window),
-            minimized,
-            resize_wake,
-            self.window_on_inactive_workspace(window),
-        )
-    }
-
-    /// Synchronizes `window`'s protocol-level suspended/hidden state with its
-    /// current lock-cover, minimized, resize-wake, and workspace visibility.
-    /// On desktop, keeps the last pre-suspend frame frozen while suspended so
-    /// clients that clear their surface on suspend or `_NET_WM_STATE_HIDDEN`
-    /// do not overwrite Overview or workspace previews with a blank frame.
-    ///
-    /// Returns `true` when un-suspending a desktop window immediately
-    /// published held frames and the scene should be resynchronized.
-    pub(super) fn sync_window_suspended(&mut self, window: &Window) -> bool {
-        let should_suspend = self.window_should_suspend(window);
-        let managed = ManagedWindow::new(window);
-        let is_x11 = managed.as_ref().is_some_and(|managed| managed.facts().x11);
-        let mut published_held = false;
-        if let Some(root) = self.window_root_surface(window) {
-            let root_id = root.id();
-            if self.root_on_phone(&root_id) {
-                self.minimized_windows.frozen_suspended.remove(&root_id);
-            } else {
-                let was_frozen = self.minimized_windows.frozen_suspended.contains(&root_id);
-                let has_published = should_suspend
-                    && self.surfaces.stable_id(&root_id).is_some_and(|id| {
-                        self.scene_surface_windows.contains_key(&id)
-                            || self.scene_surface_windows.values().any(|&owner| owner == id)
-                    });
-                match desktop_freeze_transition(
-                    was_frozen,
-                    should_suspend,
-                    has_published,
-                    is_x11,
-                ) {
-                    DesktopFreezeTransition::NoChange => {}
-                    DesktopFreezeTransition::Freeze => {
-                        self.minimized_windows.thawing.remove(&root_id);
-                        self.minimized_windows.frozen_suspended.insert(root_id);
-                    }
-                    DesktopFreezeTransition::ThawOnNextVisual => {
-                        self.minimized_windows.frozen_suspended.remove(&root_id);
-                        self.minimized_windows.thawing.insert(
-                            root_id,
-                            Thaw::with_deadline(Instant::now() + DESKTOP_THAW_FALLBACK),
-                        );
-                    }
-                    DesktopFreezeTransition::PublishHeldOrThaw => {
-                        self.minimized_windows.frozen_suspended.remove(&root_id);
-                        if self.publish_held_frames(&root_id) {
-                            published_held = true;
-                        } else {
-                            self.minimized_windows.thawing.insert(
-                                root_id,
-                                Thaw::with_deadline(Instant::now() + DESKTOP_THAW_FALLBACK),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(managed) = managed {
-            managed.prepare_suspended(should_suspend);
-        }
-        published_held
-    }
-
-    /// Synchronizes every mapped managed window's suspended/hidden state.
-    pub(super) fn sync_all_windows_suspended(&mut self) -> bool {
-        let windows: Vec<Window> = self.space.elements().cloned().collect();
-        let mut published_held = false;
-        for window in &windows {
-            published_held |= self.sync_window_suspended(window);
-        }
-        published_held
-    }
-
-    /// Earliest fallback deadline for a thawing desktop window.
-    pub(crate) fn desktop_thaw_deadline(&self) -> Option<Instant> {
-        self.minimized_windows
-            .thawing
-            .values()
-            .filter_map(|thaw| thaw.deadline)
-            .min()
-    }
-
-    /// Releases desktop windows whose thaw fallback elapsed without a fresh
-    /// visual commit, publishing any commits held while suspended.
-    pub(crate) fn expire_desktop_thaws(&mut self, now: Instant) -> bool {
-        if self.minimized_windows.thawing.is_empty() {
-            return false;
-        }
-        let expired: Vec<ObjectId> = self
-            .minimized_windows
-            .thawing
-            .iter()
-            .filter_map(|(root, thaw)| {
-                thaw.deadline
-                    .is_some_and(|deadline| now >= deadline)
-                    .then(|| root.clone())
-            })
-            .collect();
-        if expired.is_empty() {
-            return false;
-        }
-        for root in expired {
-            self.minimized_windows.thawing.remove(&root);
-            if !self.window_frozen(&root) {
-                self.publish_held_frames(&root);
-            }
-        }
-        true
-    }
-
     pub(super) fn window_over_lock(&self, window: &Window) -> bool {
         self.minimized_windows
             .over_lock
@@ -594,9 +438,17 @@ impl WaylandFrontend {
         let previous = std::mem::replace(&mut self.minimized_windows.over_lock, root);
         self.charge_hold_dirty = true;
         if let Some(previous) = previous
-            && let Some(previous_window) = self.window_for_object_id(&previous)
+            && let Some(managed) = self
+                .space
+                .elements()
+                .find(|window| {
+                    self.window_root_surface(window)
+                        .is_some_and(|root| root.id() == previous)
+                })
+                .and_then(ManagedWindow::new)
         {
-            self.sync_window_suspended(&previous_window);
+            managed
+                .prepare_suspended(self.windows_covered() || self.surface_is_minimized(&previous));
         }
         let window = window?;
         if let Some(managed) = ManagedWindow::new(&window) {
@@ -605,11 +457,11 @@ impl WaylandFrontend {
         Some(window)
     }
 
-    /// Follows the session lock: suspends every window while the lock screen
-    /// covers it, and gives unlocked windows back their state.
-    pub(crate) fn set_windows_covered(&mut self, covered: bool) -> bool {
-        if self.minimized_windows.covered == covered {
-            return false;
+    /// Follows the phone's session lock: suspends every window while the
+    /// lock screen covers it, and gives unlocked windows back their state.
+    pub(crate) fn set_windows_covered(&mut self, covered: bool) {
+        if !self.mobile_shell || self.minimized_windows.covered == covered {
+            return;
         }
         self.minimized_windows.covered = covered;
         self.minimized_windows.over_lock = None;
@@ -617,37 +469,38 @@ impl WaylandFrontend {
             self.minimized_windows.resize_wakes.clear();
         }
         self.charge_hold_dirty = true;
-        self.sync_all_windows_suspended()
+        for window in self.space.elements() {
+            let Some(managed) = ManagedWindow::new(window) else {
+                continue;
+            };
+            let minimized = self
+                .window_root_surface(window)
+                .is_some_and(|root| self.surface_is_minimized(&root.id()));
+            managed.prepare_suspended(covered || minimized);
+        }
     }
 
     pub(crate) fn mobile_shell(&self) -> bool {
         self.mobile_shell
     }
 
-    /// Whether any window is currently frozen or thawing and therefore keeping
-    /// its last rendered frame.
+    /// Whether any window is currently minimized or thawing and could therefore
+    /// be frozen on mobile.
     pub(super) fn has_potentially_frozen_windows(&self) -> bool {
         !self.minimized_windows.thawing.is_empty()
-            || !self.minimized_windows.frozen_suspended.is_empty()
-            || (self.mobile_shell
-                && self
-                    .window_registry
-                    .iter()
-                    .any(|(_, record)| record.minimized))
+            || self.window_registry.iter().any(|(_, record)| record.minimized)
     }
 
     /// Whether the window rooted at `root` shows its kept frame instead of
     /// its committed buffers.
     pub(super) fn window_frozen(&self, root: &ObjectId) -> bool {
-        if self.root_on_phone(root) {
-            if let Some(wake) = self.minimized_windows.resize_wakes.get(root) {
-                return !wake.received_visual;
-            }
-            return self.surface_is_minimized(root)
-                || self.minimized_windows.thawing.contains_key(root);
+        if !self.root_on_phone(root) {
+            return false;
         }
-        self.minimized_windows.frozen_suspended.contains(root)
-            || self.minimized_windows.thawing.contains_key(root)
+        if let Some(wake) = self.minimized_windows.resize_wakes.get(root) {
+            return !wake.received_visual;
+        }
+        self.surface_is_minimized(root) || self.minimized_windows.thawing.contains_key(root)
     }
 
     /// A commit reached a surface, before any blocker holds it.
@@ -733,8 +586,7 @@ impl WaylandFrontend {
             return;
         };
         let root = root.id();
-        let still_frozen = self.surface_is_minimized(&root)
-            || self.minimized_windows.frozen_suspended.contains(&root);
+        let minimized = self.surface_is_minimized(&root);
         let Some(thaw) = self.minimized_windows.thawing.get_mut(&root) else {
             return;
         };
@@ -743,7 +595,7 @@ impl WaylandFrontend {
             self.report_long_thaw(&root);
             return;
         }
-        if still_frozen {
+        if minimized {
             thaw.visual_while_minimized += 1;
             self.report_long_thaw(&root);
             return;
@@ -859,102 +711,7 @@ impl WaylandFrontend {
 
     pub(super) fn forget_minimized_window(&mut self, root: &ObjectId) {
         self.minimized_windows.parked.remove(root);
-        self.minimized_windows.frozen_suspended.remove(root);
         self.minimized_windows.thawing.remove(root);
         self.minimized_windows.resize_wakes.remove(root);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DesktopFreezeTransition {
-    NoChange,
-    Freeze,
-    ThawOnNextVisual,
-    PublishHeldOrThaw,
-}
-
-fn desktop_freeze_transition(
-    was_frozen: bool,
-    should_suspend: bool,
-    has_published: bool,
-    is_x11: bool,
-) -> DesktopFreezeTransition {
-    if should_suspend {
-        if has_published {
-            DesktopFreezeTransition::Freeze
-        } else {
-            DesktopFreezeTransition::NoChange
-        }
-    } else if was_frozen {
-        if is_x11 {
-            DesktopFreezeTransition::ThawOnNextVisual
-        } else {
-            DesktopFreezeTransition::PublishHeldOrThaw
-        }
-    } else {
-        DesktopFreezeTransition::NoChange
-    }
-}
-
-fn should_suspend_window(
-    covered: bool,
-    minimized: bool,
-    resize_wake: bool,
-    inactive_workspace: bool,
-) -> bool {
-    covered || (minimized && !resize_wake) || inactive_workspace
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{DesktopFreezeTransition, desktop_freeze_transition, should_suspend_window};
-
-    #[test]
-    fn suspend_policy_combines_lock_minimize_resize_wake_and_workspace() {
-        // Active, visible, unlocked window runs normally.
-        assert!(!should_suspend_window(false, false, false, false));
-        // Lock screen suspends even when active or during a resize wake.
-        assert!(should_suspend_window(true, false, false, false));
-        assert!(should_suspend_window(true, true, true, false));
-        // Minimized suspends unless briefly woken for Recents resize.
-        assert!(should_suspend_window(false, true, false, false));
-        assert!(!should_suspend_window(false, true, true, false));
-        // Inactive workspace suspends even when not minimized.
-        assert!(should_suspend_window(false, false, false, true));
-    }
-
-    #[test]
-    fn desktop_freeze_protects_published_windows_and_thaws_cleanly() {
-        // Newly opened window on an inactive workspace has no kept frame yet.
-        assert_eq!(
-            desktop_freeze_transition(false, true, false, true),
-            DesktopFreezeTransition::NoChange
-        );
-        // Published window freezes before signaling suspend.
-        assert_eq!(
-            desktop_freeze_transition(false, true, true, true),
-            DesktopFreezeTransition::Freeze
-        );
-        assert_eq!(
-            desktop_freeze_transition(false, true, true, false),
-            DesktopFreezeTransition::Freeze
-        );
-        // X11 window waits for first fresh visual commit on restore so post-hide
-        // blank frames (such as Steam/CEF) never flash.
-        assert_eq!(
-            desktop_freeze_transition(true, false, false, true),
-            DesktopFreezeTransition::ThawOnNextVisual
-        );
-        // Wayland window publishes held frames immediately (releasing buffers
-        // for clients like Chromium) or waits in thaw if none were committed.
-        assert_eq!(
-            desktop_freeze_transition(true, false, false, false),
-            DesktopFreezeTransition::PublishHeldOrThaw
-        );
-        // Unfrozen active window stays untouched.
-        assert_eq!(
-            desktop_freeze_transition(false, false, true, true),
-            DesktopFreezeTransition::NoChange
-        );
     }
 }

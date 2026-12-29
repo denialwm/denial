@@ -413,9 +413,11 @@ pub(super) fn activate_window(
             resumed = frontend
                 .window_root_surface(window)
                 .is_some_and(|surface| frontend.set_surface_minimized(surface.id(), false));
+            if resumed && let Some(managed) = ManagedWindow::new(window) {
+                managed.prepare_minimized(false, frontend.window_covered(window));
+            }
             if resumed {
                 frontend.reconcile_window_layout(window);
-                frontend.sync_window_suspended(window);
             }
             frontend.restore_mobile_split_siblings(window);
         }
@@ -1167,11 +1169,6 @@ pub(super) fn move_window_to_workspace(
             release_window_focus(state, &window);
         }
     }
-    if let Some(frontend) = state.wayland.as_mut()
-        && let Some(window) = frontend.window_for_id(window_id)
-    {
-        frontend.sync_window_suspended(&window);
-    }
     state.scene_sync.mark_dirty();
     true
 }
@@ -1289,7 +1286,6 @@ pub(super) fn drop_window_on_workspace(
                 frontend.move_window_layout_to_workspace(&window, location);
             }
         }
-        frontend.sync_window_suspended(&window);
     }
     preview.windows.clear(state);
     if !state.frontend().window_is_on_active_workspace(window_id) {
@@ -1427,7 +1423,9 @@ fn restore_minimized_window_for_move(state: &mut RuntimeState, window_id: u64) {
     if !frontend.set_surface_minimized(root.id(), false) {
         return;
     }
-    frontend.sync_window_suspended(&window);
+    if let Some(managed) = ManagedWindow::new(&window) {
+        managed.prepare_minimized(false, frontend.window_covered(&window));
+    }
     state
         .window_events
         .pending
@@ -3276,16 +3274,18 @@ pub(super) fn apply_managed_minimize(
     window: &Window,
     minimized: bool,
 ) -> bool {
-    if ManagedWindow::new(window).is_none() {
-        return false;
-    }
-    let Some(root) = state
-        .wayland
-        .as_ref()
-        .and_then(|frontend| frontend.window_root_surface(window))
-    else {
+    let Some(managed) = ManagedWindow::new(window) else {
         return false;
     };
+    let Some((root, covered)) = state.wayland.as_ref().and_then(|frontend| {
+        Some((
+            frontend.window_root_surface(window)?,
+            frontend.window_covered(window),
+        ))
+    }) else {
+        return false;
+    };
+    managed.prepare_minimized(minimized, covered);
     state
         .frontend_mut()
         .set_surface_minimized(root.id(), minimized);
@@ -3293,12 +3293,10 @@ pub(super) fn apply_managed_minimize(
         state
             .frontend_mut()
             .remove_window_from_layout(window, false);
-        state.frontend_mut().sync_window_suspended(window);
         release_window_focus(state, window);
         queue_window_action_for_window(state, window, WindowAction::Minimize);
     } else {
         state.frontend_mut().reconcile_window_layout(window);
-        state.frontend_mut().sync_window_suspended(window);
         queue_window_action_for_window(state, window, WindowAction::Restore);
     }
     state.scene_sync.mark_dirty();
@@ -3353,10 +3351,12 @@ pub(crate) fn finalize_topology_window_reconciliation(
         else {
             continue;
         };
+        if let Some(managed) = ManagedWindow::new(&window) {
+            managed.prepare_suspended(true);
+        }
         let frontend = state.frontend_mut();
         changed |= frontend.set_surface_minimized(root.id(), true);
         changed |= frontend.detach_window_from_layout(&window, false);
-        frontend.sync_window_suspended(&window);
         release_window_focus(state, &window);
     }
 

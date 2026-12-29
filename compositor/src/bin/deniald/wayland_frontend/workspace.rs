@@ -6,7 +6,6 @@
 //! workspace.
 
 use denial_core::topology::OutputId;
-use smithay::desktop::Window;
 
 use super::super::settings::WorkspaceSettings;
 use super::WaylandFrontend;
@@ -140,30 +139,6 @@ impl WaylandFrontend {
             .is_some_and(|location| location.workspace == self.active_workspace(location.output))
     }
 
-    pub(super) fn window_workspace_location(&self, window: &Window) -> Option<WorkspaceLocation> {
-        if let Some(space) = self.managed_layout_space(window) {
-            return Some(WorkspaceLocation {
-                output: space.output,
-                workspace: space.workspace,
-            });
-        }
-        let root = self.window_root_surface(window)?;
-        let window_id = self.surface_id(&root)?;
-        self.workspace_location(window_id)
-    }
-
-    /// Whether `window` belongs to a workspace that is not currently active on
-    /// its output. Returns `false` when workspaces are disabled or when the
-    /// window has no workspace assignment (such as a newly mapped or minimized
-    /// window).
-    pub(super) fn window_on_inactive_workspace(&self, window: &Window) -> bool {
-        is_inactive_workspace(
-            self.workspaces_enabled,
-            self.window_workspace_location(window),
-            |output| self.active_workspace(output),
-        )
-    }
-
     pub(super) fn switch_workspace(&mut self, monitor_id: i64, workspace: u8) -> bool {
         if !self.workspaces_enabled || !(1..=self.workspace_count).contains(&workspace) {
             return false;
@@ -181,7 +156,6 @@ impl WaylandFrontend {
         }
         *active = workspace;
         self.invalidate_idle_inhibition();
-        self.sync_all_windows_suspended();
         true
     }
 
@@ -245,7 +219,6 @@ impl WaylandFrontend {
             }
         }
         self.invalidate_idle_inhibition();
-        self.sync_all_windows_suspended();
         true
     }
 
@@ -314,73 +287,5 @@ impl WaylandFrontend {
                 *output = fallback;
             }
         }
-        self.sync_all_windows_suspended();
-    }
-}
-
-fn is_inactive_workspace(
-    workspaces_enabled: bool,
-    location: Option<WorkspaceLocation>,
-    active_workspace: impl FnOnce(OutputId) -> u8,
-) -> bool {
-    workspaces_enabled
-        && location.is_some_and(|location| location.workspace != active_workspace(location.output))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inactive_workspace_check_respects_enabled_and_assignment() {
-        let out_a = OutputId(1);
-        let out_b = OutputId(2);
-        let active = |output| if output == out_a { 1 } else { 3 };
-
-        // Disabled workspaces never treat any window as inactive.
-        assert!(!is_inactive_workspace(
-            false,
-            Some(WorkspaceLocation {
-                output: out_a,
-                workspace: 2,
-            }),
-            active,
-        ));
-        // Unassigned (minimized or newly mapped) windows are not inactive-workspace.
-        assert!(!is_inactive_workspace(true, None, active));
-        // Active workspace on its own output is not inactive.
-        assert!(!is_inactive_workspace(
-            true,
-            Some(WorkspaceLocation {
-                output: out_a,
-                workspace: 1,
-            }),
-            active,
-        ));
-        assert!(!is_inactive_workspace(
-            true,
-            Some(WorkspaceLocation {
-                output: out_b,
-                workspace: 3,
-            }),
-            active,
-        ));
-        // Any other workspace on the window's output is inactive.
-        assert!(is_inactive_workspace(
-            true,
-            Some(WorkspaceLocation {
-                output: out_a,
-                workspace: 2,
-            }),
-            active,
-        ));
-        assert!(is_inactive_workspace(
-            true,
-            Some(WorkspaceLocation {
-                output: out_b,
-                workspace: 1,
-            }),
-            active,
-        ));
     }
 }
