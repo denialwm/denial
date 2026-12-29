@@ -324,6 +324,11 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     if events.fingerprint.active() || events.ambient_display.refresh_under_way() {
         return;
     }
+    let handheld = events
+        .wayland
+        .as_ref()
+        .is_some_and(wayland_frontend::WaylandFrontend::mobile_shell);
+    events.idle_policy.set_handheld(handheld);
     synchronize_phone_with_desk(events, now);
     if let Some(phone) = events.idle_policy.phone_output() {
         let inhibited = events.frontend_mut().phone_idle_inhibited();
@@ -340,6 +345,7 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     let motion_lapses = events.frontend().shown_motion(now).map(|(_, until)| until);
     events.idle_policy.inhibition_lapses_at(motion_lapses);
     events.update_sleep_hold();
+    events.idle_policy.follow_network(now, network_bytes);
     let idle_policy::IdlePolicyActions {
         power_requests,
         lock,
@@ -351,6 +357,7 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
             .iter()
             .map(|scanout| (scanout.output.id, scanout.powered)),
     );
+    events.idle_policy.follow_network(now, network_bytes);
     events.queue_idle_power_requests(power_requests);
     if lock {
         if let Some(authentication) = events.authentication.as_ref() {
@@ -373,6 +380,27 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
             warn!(?sleep, "could not request system sleep after inactivity");
         }
     }
+}
+
+/// How many bytes the network interfaces moved so far, both ways.
+fn network_bytes() -> Option<u64> {
+    Some(moved_bytes(&std::fs::read_to_string("/proc/net/dev").ok()?))
+}
+
+/// The received and sent bytes of every interface in `/proc/net/dev` but the
+/// loopback.
+fn moved_bytes(table: &str) -> u64 {
+    table
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(interface, _)| interface.trim() != "lo")
+        .flat_map(|(_, counters)| {
+            let mut counters = counters.split_ascii_whitespace();
+            [counters.next(), counters.nth(7)]
+        })
+        .flatten()
+        .filter_map(|bytes| bytes.parse::<u64>().ok())
+        .fold(0, u64::wrapping_add)
 }
 
 pub(super) fn synchronize_idle_dpms_configuration(

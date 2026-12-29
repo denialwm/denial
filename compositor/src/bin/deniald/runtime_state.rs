@@ -679,15 +679,20 @@ impl RuntimeState {
     }
 
     /// Sleep waits while an app asked for it, while a logind sleep block
-    /// inhibitor is active, or while sound plays or records: it would stop
-    /// what the user hears or interrupt an inhibited task.
+    /// inhibitor is active, while sound plays or records, or during a phone
+    /// call, whose voice may not pass the audio service: it would stop what
+    /// the user hears or interrupt an inhibited task.
     pub(super) fn update_sleep_hold(&mut self) {
-        self.idle_policy.set_suspend_inhibited(
-            self.portal_suspend_hold
-                || self.audio_activity.holds_sleep()
-                || self.logind_sleep_block_inhibited(),
-            Instant::now(),
-        );
+        let app = self.portal_suspend_hold;
+        let sound = self.audio_activity.holds_sleep();
+        let logind = self.logind_sleep_block_inhibited();
+        let call = self.phone_call_ringing() || self.phone_call_under_way();
+        if self
+            .idle_policy
+            .set_suspend_inhibited(app || sound || logind || call, Instant::now())
+        {
+            info!(app, sound, logind, call, "what holds sleep off changed");
+        }
     }
 
     /// What keeps the system awake without keeping the screen on.
@@ -721,6 +726,13 @@ impl RuntimeState {
         if self.logind_sleep_block_inhibited() {
             report.push(wayland_frontend::SleepHoldReport {
                 why: "logind",
+                app: None,
+                pid: None,
+            });
+        }
+        if self.phone_call_ringing() || self.phone_call_under_way() {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "call",
                 app: None,
                 pid: None,
             });

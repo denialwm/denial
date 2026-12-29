@@ -624,6 +624,14 @@ struct PhoneScreen {
 /// and nothing holds sleep off: Wi-Fi comes back and a message arrives.
 const UNATTENDED_SLEEP_DELAY: Duration = Duration::from_secs(20);
 
+/// How long a phone stays up once its user is done with it: its screen went
+/// dark and nothing holds sleep off.
+const DARK_SLEEP_DELAY: Duration = Duration::from_secs(30);
+
+/// A dark phone that moved this much over the network during
+/// `DARK_SLEEP_DELAY` still loads something, and stays up for another one.
+const BUSY_NETWORK_BYTES: u64 = 1 << 20;
+
 #[derive(Debug)]
 pub struct IdlePolicy {
     configuration: IdlePolicyConfiguration,
@@ -635,11 +643,14 @@ pub struct IdlePolicy {
     lock_triggered: bool,
     dpms_triggered: bool,
     suspend_triggered: bool,
-    /// The system woke from sleep and nobody has used it since.
-    unattended: bool,
-    /// Since when an unattended system is dark with nothing holding sleep
-    /// off.
+    /// The mobile shell runs: a dark screen means its user is done.
+    handheld: bool,
+    /// How long a dark handheld stays up. None leaves sleep to the timeout.
+    quiet_delay: Option<Duration>,
+    /// Since when such a system is dark with nothing holding sleep off.
     quiet_since: Option<Instant>,
+    /// The `quiet_since` the network's byte count was read for, and the count.
+    quiet_network: Option<(Instant, u64)>,
     blanked_outputs: BTreeSet<OutputId>,
     manually_blanked: bool,
     /// When the dark screen locks, while `lock_after_screen_off` counts.
@@ -663,8 +674,10 @@ impl Default for IdlePolicy {
             lock_triggered: false,
             dpms_triggered: false,
             suspend_triggered: false,
-            unattended: false,
+            handheld: false,
+            quiet_delay: None,
             quiet_since: None,
+            quiet_network: None,
             blanked_outputs: BTreeSet::new(),
             manually_blanked: false,
             screen_off_lock_at: None,
@@ -711,6 +724,21 @@ impl IdlePolicy {
         }
     }
 
+    /// Whether the mobile shell runs. A phone or tablet sleeps
+    /// `DARK_SLEEP_DELAY` after its screen went dark, if the timeout does not
+    /// come first; a PC, and a phone beside a desk, with the timeout alone.
+    pub fn set_handheld(&mut self, handheld: bool) {
+        if std::mem::replace(&mut self.handheld, handheld) != handheld {
+            self.note_used();
+        }
+    }
+
+    /// Someone uses the system.
+    fn note_used(&mut self) {
+        self.quiet_delay = self.handheld.then_some(DARK_SLEEP_DELAY);
+        self.quiet_since = None;
+    }
+
     /// Whether the phone's panel keeps its own idle clock.
     pub fn phone_output(&self) -> Option<OutputId> {
         self.phone.as_ref().map(|screen| screen.output)
@@ -718,7 +746,7 @@ impl IdlePolicy {
 
     /// A finger touched the phone's panel.
     pub fn note_phone_touch(&mut self, now: Instant) {
-        self.unattended = false;
+        self.note_used();
         if let Some(phone) = self.phone.as_mut() {
             phone.last_touch = now;
             phone.dpms_triggered = false;
@@ -765,7 +793,7 @@ impl IdlePolicy {
         outputs: impl IntoIterator<Item = (OutputId, bool)>,
         now: Instant,
     ) -> IdlePolicyActions {
-        self.unattended = false;
+        self.note_used();
         self.reset_idle_interval(now);
         let outputs = outputs.into_iter().collect::<Vec<_>>();
         if let Some(phone) = self.phone.as_mut() {
@@ -852,7 +880,7 @@ impl IdlePolicy {
     /// The wake key targets the built-in panel, including an externally
     /// blanked display. It can never toggle a lit display off or unlock.
     pub fn wake_output_now(&mut self, output: OutputId, now: Instant) -> IdlePowerRequest {
-        self.unattended = false;
+        self.note_used();
         self.reset_idle_interval(now);
         if let Some(phone) = self.phone.as_mut().filter(|phone| phone.output == output) {
             phone.last_touch = now;
@@ -879,10 +907,12 @@ impl IdlePolicy {
     ///
     /// An `unattended` system, a phone that nobody has woken yet, sleeps again
     /// `UNATTENDED_SLEEP_DELAY` after it is dark and nothing holds sleep off,
-    /// if the timeout does not come first. That ends when someone uses it.
+    /// if the timeout does not come first. After a sleep that failed the
+    /// timeout alone counts, so it is not tried again so soon. Both end when
+    /// someone uses the system.
     pub fn note_resume(&mut self, now: Instant, unattended: bool) {
         self.reset_idle_interval(now);
-        self.unattended = unattended;
+        self.quiet_delay = unattended.then_some(UNATTENDED_SLEEP_DELAY);
         self.quiet_since = unattended.then_some(now);
     }
 
@@ -894,10 +924,46 @@ impl IdlePolicy {
         self.inhibition_lapses_at = at;
     }
 
-    pub fn set_suspend_inhibited(&mut self, inhibited: bool, now: Instant) {
-        if std::mem::replace(&mut self.suspend_inhibited, inhibited) && !inhibited {
-            // An unattended system's delay counts again from here.
-            self.quiet_since = Some(now);
+    /// Returns whether that changed.
+    pub fn set_suspend_inhibited(&mut self, inhibited: bool, now: Instant) -> bool {
+        let changed = std::mem::replace(&mut self.suspend_inhibited, inhibited) != inhibited;
+        if changed
+            && !inhibited
+            && let Some(since) = self.quiet_since.as_mut()
+        {
+            // A dark phone's delay counts again from here.
+            *since = now;
+        }
+        changed
+    }
+
+    /// Keeps a dark phone up while it still loads something, though never past
+    /// the timeout. `count` reads how many bytes the network moved so far: once
+    /// when the phone goes dark, and once more when its delay is over. Called
+    /// around `evaluate`. A phone that woke by itself is left alone.
+    pub fn follow_network(&mut self, now: Instant, count: impl FnOnce() -> Option<u64>) {
+        let follows = self.quiet_delay == Some(DARK_SLEEP_DELAY)
+            && !self.suspend_inhibited
+            && !self.suspend_triggered;
+        let Some((since, due)) = self
+            .quiet_since
+            .zip(self.quiet_sleep_at())
+            .filter(|_| follows)
+        else {
+            self.quiet_network = None;
+            return;
+        };
+        match self.quiet_network {
+            Some((from, _)) if from == since && now < due => {}
+            Some((from, before)) if from == since => {
+                if let Some(bytes) = count()
+                    && bytes.saturating_sub(before) >= BUSY_NETWORK_BYTES
+                {
+                    self.quiet_since = Some(now);
+                    self.quiet_network = Some((now, bytes));
+                }
+            }
+            _ => self.quiet_network = count().map(|bytes| (since, bytes)),
         }
     }
 
@@ -911,12 +977,12 @@ impl IdlePolicy {
     }
 
     pub fn note_activity(&mut self, now: Instant) -> Vec<IdlePowerRequest> {
-        self.unattended = false;
+        self.note_used();
         self.light_screens(now)
     }
 
     /// A notification lights the screens for their usual timeout. Nobody may
-    /// be there to see it, so an unattended system stays unattended.
+    /// be there to see it, so an unattended phone stays unattended.
     pub fn light_screens(&mut self, now: Instant) -> Vec<IdlePowerRequest> {
         // Not to sleep on the way there.
         self.quiet_since = None;
@@ -983,14 +1049,19 @@ impl IdlePolicy {
             .configuration
             .dpms_timeout
             .is_some_and(|timeout| elapsed >= timeout);
-        self.follow_quiet(now, outputs.clone().any(|(_, powered)| powered));
+        // A screen this policy turned off counts as dark before, and also
+        // without, its KMS transition.
+        let lit = outputs
+            .clone()
+            .any(|(output, powered)| powered && !self.blanked_outputs.contains(&output));
+        self.follow_quiet(now, lit);
         let suspend_due = !self.suspend_inhibited
             && !self.suspend_triggered
             && (self
                 .effective_suspend_timeout()
                 .is_some_and(|timeout| elapsed >= timeout)
                 || self
-                    .unattended_sleep_at()
+                    .quiet_sleep_at()
                     .is_some_and(|deadline| now >= deadline));
         let can_suspend = suspend_due
             && (phone.is_none()
@@ -1064,30 +1135,36 @@ impl IdlePolicy {
             deadline = earlier(deadline, self.effective_suspend_timeout());
         }
         let deadline = deadline.map(|timeout| self.last_activity + timeout);
-        let unattended = (!self.suspend_triggered && !self.suspend_inhibited)
-            .then(|| self.unattended_sleep_at())
+        let quiet = (!self.suspend_triggered && !self.suspend_inhibited)
+            .then(|| self.quiet_sleep_at())
             .flatten();
-        [deadline, unattended].into_iter().flatten().min()
+        [deadline, quiet].into_iter().flatten().min()
     }
 
-    /// Follows how long an unattended system is dark. A display the timeout
-    /// already turned off counts as dark before, and also without, its KMS
-    /// transition.
+    /// Follows how long a phone is dark, `quiet_delay` allowing it to sleep
+    /// for that. Beside a desk only the timeout counts, unless the phone woke
+    /// by itself.
     fn follow_quiet(&mut self, now: Instant, lit: bool) {
-        if !self.unattended || (lit && !self.dpms_triggered) {
+        let timeout_alone = match self.quiet_delay {
+            None => true,
+            Some(delay) => delay == DARK_SLEEP_DELAY && self.phone.is_some(),
+        };
+        if timeout_alone || (lit && !self.dpms_triggered) {
             self.quiet_since = None;
         } else {
             self.quiet_since.get_or_insert(now);
         }
     }
 
-    /// When an unattended system sleeps again. Never with automatic sleep
-    /// off.
-    fn unattended_sleep_at(&self) -> Option<Instant> {
+    /// When a dark phone sleeps. Never with automatic sleep off, and not
+    /// before its lock delay is over: sleep locks the session.
+    fn quiet_sleep_at(&self) -> Option<Instant> {
         self.effective_suspend_timeout()?;
-        self.quiet_since
-            .filter(|_| self.unattended)
-            .map(|since| since + UNATTENDED_SLEEP_DELAY)
+        let sleep = self.quiet_since? + self.quiet_delay?;
+        Some(
+            self.screen_off_lock_at
+                .map_or(sleep, |lock| sleep.max(lock)),
+        )
     }
 
     pub fn limit_dispatch_timeout(&self, now: Instant, timeout: Duration) -> Duration {
