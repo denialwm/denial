@@ -83,6 +83,21 @@ void main() {
     expect(_show(container, 5), five);
   });
 
+  test(
+    'a height for another number of rows moves the bottom row alone',
+    () async {
+      final container = await _start(home);
+      final four = _show(container, 4);
+      final five = _show(container, 4, rows: 5);
+      expect(five.take(12), four.take(12));
+      expect(five.sublist(12), [
+        null, null, null, null, //
+        'app:d', 'app:e', null, 'app:f',
+      ]);
+      expect(_show(container, 4), four);
+    },
+  );
+
   test('a layout saved for other columns moves when home starts', () async {
     // The pager may lay out before the applications load.
     HomeGridLayout.columns = 5;

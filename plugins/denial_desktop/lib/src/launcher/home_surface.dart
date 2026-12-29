@@ -427,7 +427,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         (gridController.orientation == null ||
             gridController.arrangedFor(
               geometry.orientation,
-              geometry.columns,
+              geometry.gridSize,
             ))) {
       final bounds =
           <
@@ -928,7 +928,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (changed || !ref.read(homeWidgetsControllerProvider).initialSyncSent) {
       _scheduleWidgetSync();
     }
-    if (!gridController.arrangedFor(geometry.orientation, geometry.columns)) {
+    if (!gridController.arrangedFor(geometry.orientation, geometry.gridSize)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           gridController.arrange(geometry.orientation, geometry.pageSize);
@@ -936,7 +936,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       });
       return;
     }
-    gridController.noteGrid((columns: geometry.columns, rows: geometry.rows));
+    gridController.noteGrid(geometry.gridSize);
     final last =
         HomeGridLayout.pageCount(grid.slots, geometry.pageSize, grid.pages) - 1;
     if (grid.page > last) {

@@ -170,10 +170,10 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
   /// The grid each orientation's layout is for, the shown one's included.
   Map<HomeOrientation, HomeGridSize> _grids = {};
 
-  /// Layouts left for another choice of columns, until the shell restarts.
+  /// Layouts left for another grid, until the shell restarts.
   final _left =
       <
-        (HomeOrientation, int),
+        (HomeOrientation, HomeGridSize),
         ({List<HomeLayoutSlot?> slots, HomeGridSize grid, int pages})
       >{};
 
@@ -467,31 +467,29 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
   /// The orientation the grid shows, null before it first lays out.
   HomeOrientation? get orientation => _orientation;
 
-  /// Whether the slots are laid out for [orientation] in [columns].
-  bool arrangedFor(HomeOrientation orientation, int columns) =>
-      orientation == _orientation &&
-      columns == (_grids[orientation]?.columns ?? columns);
+  /// Whether the slots are laid out for [orientation] in [grid].
+  bool arrangedFor(HomeOrientation orientation, HomeGridSize grid) =>
+      orientation == _orientation && grid == (_grids[orientation] ?? grid);
 
-  /// Notes the grid the arranged slots show in. Its rows follow the height,
-  /// and a layout from before grids were kept is for the first one it shows
-  /// in.
+  /// Notes the grid the arranged slots show in: a layout from before grids
+  /// were kept is for the first one it shows in.
   void noteGrid(HomeGridSize grid) {
     final orientation = _orientation;
     if (orientation != null) _grids[orientation] = grid;
   }
 
   /// Lays the grid out for [orientation], in the grid's current columns and
-  /// pages of [pageSize]: its saved layout, moved into the new columns when
-  /// it was made for others, or the shown one reflowed into the new pages
+  /// pages of [pageSize]: its saved layout, moved into the new grid when it
+  /// was made for another, or the shown one reflowed into the new pages
   /// when it has none.
   void arrange(HomeOrientation orientation, int pageSize) {
     final current = state.asData?.value;
     final shown = _orientation;
     final columns = HomeGridLayout.columns;
-    if (current == null || arrangedFor(orientation, columns)) {
+    final grid = (columns: columns, rows: pageSize ~/ columns);
+    if (current == null || arrangedFor(orientation, grid)) {
       return;
     }
-    final grid = (columns: columns, rows: pageSize ~/ columns);
     _orientation = orientation;
     if (shown == null) {
       // The slots are this orientation's layout from now on.
@@ -508,15 +506,16 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
     _pages[shown] = current.pages;
     var saved = _layouts[orientation];
     HomeGridSize? from = _grids[orientation];
-    if (saved != null && from != null && from.columns != columns) {
-      // Another choice of columns. Going back to one finds its layout as it
-      // was left, as each orientation's is.
-      _left[(orientation, from.columns)] = (
+    if (saved != null && from != null && from != grid) {
+      // Another choice of columns, or a height that takes other rows. Going
+      // back to one finds its layout as it was left, as each orientation's
+      // is.
+      _left[(orientation, from)] = (
         slots: saved,
         grid: from,
         pages: _pages[orientation] ?? 0,
       );
-      if (_left.remove((orientation, columns)) case final left?) {
+      if (_left.remove((orientation, grid)) case final left?) {
         final placed = {
           for (final widget in allPlacedWidgets()) widget.widgetInstanceId,
         };
@@ -571,7 +570,8 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
       saved,
       offHome: _offHome.toSet(),
     );
-    if (from == null || from.columns == HomeGridLayout.columns) return read();
+    final shown = (columns: HomeGridLayout.columns, rows: HomeGridLayout.rows);
+    if (from == null || from == shown) return read();
     return HomeGridLayout.regrid(HomeGridLayout.inGrid(from, read), from);
   }
 

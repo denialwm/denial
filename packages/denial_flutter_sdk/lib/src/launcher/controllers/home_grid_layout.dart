@@ -362,15 +362,19 @@ class HomeGridLayout {
 
   /// [slots], laid out for [from], moved into the current grid. Every page
   /// keeps its items: those of its bottom row stay there, closing up when it
-  /// got too short, and the others follow each other in order above it. Items
-  /// that no longer fit go before the next page's.
+  /// got too short, and the others follow each other in order above it, or
+  /// stay in their cells when only the rows changed. Items that no longer fit
+  /// go before the next page's.
   static List<HomeGridItem?> regrid(
     List<HomeGridItem?> slots,
     HomeGridSize from,
   ) {
     final pageRows = math.max(1, rows);
+    final upperRows = pageRows < 2 ? pageRows : pageRows - 1;
     final pageSize = columns * pageRows;
     final fromPageSize = from.columns * from.rows;
+    final keepsCells = from.columns == columns;
+    final kept = <int, HomeGridItem>{};
     final pages = <({List<HomeGridItem> above, Map<int, HomeGridItem> bottom})>[
       for (var start = 0; start < slots.length; start += fromPageSize)
         (above: [], bottom: {}),
@@ -382,6 +386,8 @@ class HomeGridLayout {
       final row = index % fromPageSize ~/ from.columns;
       if (rows >= 2 && from.rows >= 2 && row == from.rows - 1) {
         page.bottom[index % from.columns] = item;
+      } else if (keepsCells && row < upperRows) {
+        kept[index ~/ fromPageSize * pageSize + index % fromPageSize] = item;
       } else {
         page.above.add(item);
       }
@@ -407,6 +413,13 @@ class HomeGridLayout {
         } else {
           above.add(item);
         }
+      }
+    }
+    for (final MapEntry(key: index, value: item) in kept.entries) {
+      if (canPlaceAt(next, index, item, pageSize, ignoreAnchors: const {})) {
+        put(index, item);
+      } else {
+        pages[index ~/ pageSize].above.add(item);
       }
     }
     var index = 0;

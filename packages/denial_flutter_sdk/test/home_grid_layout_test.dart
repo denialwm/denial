@@ -586,6 +586,35 @@ void main() {
       ]);
     });
 
+    test('another number of rows leaves the items in their cells', () {
+      HomeGridLayout.rows = 4;
+      final taller = HomeGridLayout.regrid(pages(), from);
+      expectWhole(taller);
+      expect(_ids(taller), [
+        'widget:clock', null, 'app:a', 'app:b', //
+        'app:c', null, null, 'app:d',
+        null, null, null, null,
+        'app:e', null, 'app:f', 'app:g',
+        'app:h', 'app:i', 'app:j', 'app:k',
+        'app:l', null, null, null,
+        null, null, null, null,
+        null, 'app:m',
+      ]);
+      HomeGridLayout.rows = 3;
+      final back = HomeGridLayout.regrid(taller, (columns: 4, rows: 4));
+      expect(_ids(back), _ids(pages()).take(22));
+
+      // A row less: its items take the free cells of their page, then the
+      // next page's.
+      HomeGridLayout.rows = 2;
+      final shorter = HomeGridLayout.regrid(pages(), from);
+      expectWhole(shorter);
+      expect(_ids(shorter).take(8), [
+        'widget:clock', null, 'app:a', 'app:b', //
+        'app:e', null, 'app:f', 'app:g',
+      ]);
+    });
+
     test('a chosen count holds as far as its cells stay wide enough', () {
       expect(HomeGridLayout.columnsForViewport(588), 4);
       expect(HomeGridLayout.columnsForViewport(588, chosen: 3), 3);
