@@ -566,14 +566,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                               // The cards fade their glass and content apart: in
                               // a snapshot their blur would have nothing behind
                               // it.
-                              WindowBackdropMotion(
-                                motion: _cards,
-                                child: _LockNotifications(
-                                  face: face,
-                                  scroll: _cards,
-                                  fade: _ambientHidden,
-                                  onOpen: _openAfterUnlock,
-                                ),
+                              _LockNotifications(
+                                face: face,
+                                scroll: _cards,
+                                fade: _ambientHidden,
+                                onOpen: _openAfterUnlock,
                               ),
                               // Their glass fades by itself, as the cards' does.
                               _LockShortcuts(

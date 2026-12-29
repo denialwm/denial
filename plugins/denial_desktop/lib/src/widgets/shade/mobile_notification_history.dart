@@ -63,7 +63,7 @@ class _MobileNotificationHistoryState
     with TickerProviderStateMixin {
   late final AnimationController _entrance;
   final ScrollController _scroll = ScrollController();
-  final _rowMotion = _RowMotion();
+  final _rowMotion = NotificationMotion();
   late final _gaps = NotificationGaps(
     vsync: this,
     onChanged: () => setState(() => _gapsRevision++),
@@ -427,10 +427,6 @@ class _MobileNotificationHistoryState
     _gaps.dispose();
     super.dispose();
   }
-}
-
-class _RowMotion extends ChangeNotifier {
-  void moved() => notifyListeners();
 }
 
 /// Separate notification rows reveal with alpha, scale, and negative vertical
