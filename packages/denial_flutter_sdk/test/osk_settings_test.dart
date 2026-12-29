@@ -68,6 +68,22 @@ void main() {
     });
   });
 
+  test('autoCapitals is on by default and survives a save', () {
+    expect(const ShellOskSettings().autoCapitals, isTrue);
+    expect(ShellOskSettings.fromJson({'autoCapitals': 0}).autoCapitals, isTrue);
+
+    final none = ShellOskSettings.fromJson({'autoCapitals': false});
+    expect(none.autoCapitals, isFalse);
+    expect(none.toJson()['autoCapitals'], isFalse);
+    expect(none.cyclePredictionLanguage().autoCapitals, isFalse);
+
+    const on = ShellSettings();
+    final off = on.copyWith(osk: on.osk.copyWith(autoCapitals: false));
+    expect(off.differenceFrom(on), {
+      'osk': {'autoCapitals': false},
+    });
+  });
+
   test('split is on by default and survives a save', () {
     expect(const ShellOskSettings().split, isTrue);
     expect(ShellOskSettings.fromJson({'split': 'no'}).split, isTrue);
