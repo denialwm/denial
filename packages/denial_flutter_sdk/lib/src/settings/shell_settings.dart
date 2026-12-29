@@ -1852,6 +1852,7 @@ class ShellSoundSettings {
 class ShellOskSettings {
   const ShellOskSettings({
     this.autocorrect = true,
+    this.autoCapitals = true,
     this.keyPopup = true,
     this.predictionLanguages = const <String>['en'],
     this.activePredictionLanguage,
@@ -1864,6 +1865,10 @@ class ShellOskSettings {
   static const double maximumHeight = 1.3;
 
   final bool autocorrect;
+
+  /// The keyboard turns Shift on by itself where a capital is due. Off, only
+  /// the user's own Shift does.
+  final bool autoCapitals;
   final bool keyPopup;
 
   /// A keyboard on a view wide enough for it parts in two halves, one under
@@ -1917,6 +1922,7 @@ class ShellOskSettings {
 
   ShellOskSettings copyWith({
     bool? autocorrect,
+    bool? autoCapitals,
     bool? keyPopup,
     List<String>? predictionLanguages,
     String? activePredictionLanguage,
@@ -1927,6 +1933,7 @@ class ShellOskSettings {
   }) {
     return ShellOskSettings(
       autocorrect: autocorrect ?? this.autocorrect,
+      autoCapitals: autoCapitals ?? this.autoCapitals,
       keyPopup: keyPopup ?? this.keyPopup,
       predictionLanguages: predictionLanguages ?? this.predictionLanguages,
       activePredictionLanguage: clearActivePredictionLanguage
@@ -1940,6 +1947,7 @@ class ShellOskSettings {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'autocorrect': autocorrect,
+    'autoCapitals': autoCapitals,
     'keyPopup': keyPopup,
     'predictionLanguages': predictionLanguages,
     'activePredictionLanguage': activePredictionLanguage,
@@ -1980,6 +1988,9 @@ class ShellOskSettings {
       autocorrect: json['autocorrect'] is bool
           ? json['autocorrect'] as bool
           : defaults.autocorrect,
+      autoCapitals: json['autoCapitals'] is bool
+          ? json['autoCapitals'] as bool
+          : defaults.autoCapitals,
       keyPopup: json['keyPopup'] is bool
           ? json['keyPopup'] as bool
           : defaults.keyPopup,
@@ -2002,6 +2013,7 @@ class ShellOskSettings {
   bool operator ==(Object other) {
     return other is ShellOskSettings &&
         other.autocorrect == autocorrect &&
+        other.autoCapitals == autoCapitals &&
         other.keyPopup == keyPopup &&
         listEquals(other.predictionLanguages, predictionLanguages) &&
         other.activePredictionLanguage == activePredictionLanguage &&
@@ -2013,6 +2025,7 @@ class ShellOskSettings {
   @override
   int get hashCode => Object.hash(
     autocorrect,
+    autoCapitals,
     keyPopup,
     Object.hashAll(predictionLanguages),
     activePredictionLanguage,

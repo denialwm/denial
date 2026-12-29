@@ -161,6 +161,7 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
       onKeyDown: vibrate ? haptics.tick : null,
       onSwipeKey: vibrate && swipeVibrate ? haptics.textureTick : null,
       autocorrect: osk.autocorrect,
+      autoCapitals: osk.autoCapitals,
       showKeyPopup: osk.keyPopup,
       split: shape.split,
       height: shape.height,
