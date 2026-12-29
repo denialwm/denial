@@ -151,6 +151,9 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
   /// where it was.
   Rect? _revealedDock;
 
+  /// The SIM the keypad is for, kept while the keypad fades out.
+  MobileSimLock? _revealedSim;
+
   /// What deniald last heard: the reader answers only on the fingerprint
   /// face. Null until this pane has said it, and again after a new lock.
   bool? _fingerprintOffered;
@@ -319,8 +322,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
       });
     }
     // A pending SIM PIN comes first and needs no swipe.
-    final simPending =
-        widget.authenticationEnabled && ref.watch(simPinPendingProvider);
+    final simLock = widget.authenticationEnabled
+        ? ref.watch(pendingSimLockProvider)
+        : null;
+    final simPending = simLock != null;
+    if (simPending) _revealedSim = simLock;
     if (widget.authenticationEnabled) {
       ref.listen<bool>(simPinPendingProvider, (_, pending) {
         if (pending) _cancelAuthentication();
@@ -639,12 +645,19 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       : null,
                   usingPin: pinMode,
                 ),
-              if (revealed == _LockCredential.sim)
+              if ((revealed, _revealedSim) case (
+                _LockCredential.sim,
+                final sim?,
+              ))
                 _MobileSimPinStage(
-                  key: const ValueKey<String>('mobile-sim-pin-stage'),
+                  // A keypad of its own for each SIM: nothing typed for one
+                  // goes to the other.
+                  key: ValueKey<String>('mobile-sim-pin-stage-${sim.slot}'),
+                  sim: sim,
                   reveal: _pinStageReveal,
                   interactive: credentialShown,
-                  onLater: ref.read(simPinDeferralProvider.notifier).defer,
+                  onLater: () =>
+                      ref.read(simPinDeferralProvider.notifier).defer(sim),
                 ),
               if (revealed == _LockCredential.pin)
                 _AmbientHidden(

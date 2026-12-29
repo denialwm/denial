@@ -45,7 +45,7 @@ import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart'
     show
         HapticsService,
-        MobileNetworkSnapshot,
+        MobileSimLock,
         hapticsServiceProvider,
         mediaPlaybackProvider,
         mobileNetworkProvider,

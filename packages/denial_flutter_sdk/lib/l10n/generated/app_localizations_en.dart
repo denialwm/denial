@@ -4437,6 +4437,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get simPinTitle => 'Unlock SIM';
 
   @override
+  String simPinTitleSlot(int slot) {
+    return 'Unlock SIM $slot';
+  }
+
+  @override
   String get simPinUnlock => 'Unlock SIM';
 
   @override

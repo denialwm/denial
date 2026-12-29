@@ -4242,6 +4242,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get simPinTitle => '解锁 SIM 卡';
 
   @override
+  String simPinTitleSlot(int slot) {
+    return '解锁 SIM 卡 $slot';
+  }
+
+  @override
   String get simPinUnlock => '解锁 SIM 卡';
 
   @override

@@ -7940,6 +7940,12 @@ abstract class AppLocalizations {
   /// **'Unlock SIM'**
   String get simPinTitle;
 
+  /// Title of the SIM keypad while the phone uses two SIMs.
+  ///
+  /// In en, this message translates to:
+  /// **'Unlock SIM {slot}'**
+  String simPinTitleSlot(int slot);
+
   /// Mobile connectivity and SIM authentication UI.
   ///
   /// In en, this message translates to:

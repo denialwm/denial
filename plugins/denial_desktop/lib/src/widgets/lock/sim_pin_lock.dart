@@ -7,47 +7,63 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/environment.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 
-/// "Later" on the SIM keypad: the lock screen stops asking until the SIM
-/// leaves its locked state, so a modem restart that locks it again asks again.
-final simPinDeferralProvider = NotifierProvider<SimPinDeferral, bool>(
+/// Which SIM a lock is on: its path, and its slot while the phone uses two.
+typedef SimKey = (String, int?);
+
+SimKey _keyOf(MobileSimLock lock) => (lock.simPath, lock.slot);
+
+/// "Later" on the SIM keypad: the lock screen stops asking for that SIM until
+/// it leaves its locked state, so a modem restart that locks it again asks
+/// again. Another locked SIM is still asked for.
+final simPinDeferralProvider = NotifierProvider<SimPinDeferral, Set<SimKey>>(
   SimPinDeferral.new,
 );
 
-class SimPinDeferral extends Notifier<bool> {
+class SimPinDeferral extends Notifier<Set<SimKey>> {
   @override
-  bool build() {
-    ref.listen<bool>(
-      mobileNetworkProvider.select((network) => network.value?.locked ?? false),
-      (_, locked) {
-        if (!locked) state = false;
-      },
-    );
-    return false;
+  Set<SimKey> build() {
+    ref.listen<AsyncValue<MobileNetworkSnapshot>>(mobileNetworkProvider, (
+      _,
+      network,
+    ) {
+      if (state.isEmpty) return;
+      final locked = {...?network.value?.simLocks.map(_keyOf)};
+      if (!locked.containsAll(state)) state = state.intersection(locked);
+    });
+    return const {};
   }
 
-  void defer() => state = true;
+  void defer(MobileSimLock lock) => state = {...state, _keyOf(lock)};
 }
 
-/// The mobile shell owes the modem a SIM PIN: the session stays on the lock
-/// screen, which shows the SIM keypad before any device credential.
+/// The SIM whose PIN the mobile shell owes the modem: the session stays on the
+/// lock screen, which shows its keypad before any device credential. With two
+/// SIMs the other one's turn comes when this one is unlocked or deferred.
 ///
 /// Setting `DENIAL_NO_SIM_PIN=1` (or starting Denial with `--no-sim-pin`)
 /// suppresses the SIM PIN prompt and prevents `MobileSimLockGuard` from
 /// locking the session on a locked SIM.
-final simPinPendingProvider = Provider<bool>((ref) {
+final pendingSimLockProvider = Provider<MobileSimLock?>((ref) {
   if (ref.watch(referenceShellProfileProvider) !=
       ReferenceShellProfile.mobile) {
-    return false;
+    return null;
   }
   if (ref.watch(startupEnvironmentProvider).flag('DENIAL_NO_SIM_PIN')) {
-    return false;
+    return null;
   }
-  final network = ref.watch(mobileNetworkProvider).value;
-  return network != null &&
-      network.locked &&
-      network.simPath != null &&
-      !ref.watch(simPinDeferralProvider);
+  final deferred = ref.watch(simPinDeferralProvider);
+  return ref
+      .watch(mobileNetworkProvider)
+      .value
+      ?.simLocks
+      .where((lock) => !deferred.contains(_keyOf(lock)))
+      .firstOrNull;
 });
+
+/// Whether a SIM keypad is due, see [pendingSimLockProvider].
+final simPinPendingProvider = Provider<bool>(
+  (ref) => ref.watch(pendingSimLockProvider) != null,
+);
 
 /// Locks the session whenever a SIM PIN is pending, including after a native
 /// fingerprint unlock: device authentication never answers or defers a SIM.

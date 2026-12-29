@@ -162,6 +162,7 @@ class MobileNetworkService {
     final data = await dmail
         .getAllProperties('$dmailName.Data1')
         .timeout(_timeout);
+    final sims = await _readDmailSims(dmail);
     final state = (modem['State'] as DBusString?)?.value ?? 'starting';
     return dmailNetworkSnapshot(
       state: state,
@@ -171,12 +172,35 @@ class MobileNetworkService {
       pinRetries: (modem['PinRetries'] as DBusUint32?)?.value ?? 0,
       dataEnabled: (data['Enabled'] as DBusBoolean?)?.value ?? false,
       dataState: (data['State'] as DBusString?)?.value ?? 'off',
+      sims: sims,
       radioPowered:
           (modem['RadioPowered'] as DBusBoolean?)?.value ?? (state != 'off'),
       previous: current.modemPath == dmailPath
           ? current.simPresence
           : MobileSimPresence.unknown,
     );
+  }
+
+  /// None from a dmail that runs one SIM at a time.
+  Future<List<DmailSim>> _readDmailSims(DBusRemoteObject dmail) async {
+    final Map<String, DBusValue> properties;
+    try {
+      properties = await dmail
+          .getAllProperties('$dmailName.Sims1')
+          .timeout(_timeout);
+    } on DBusMethodResponseException {
+      return const [];
+    }
+    final rows = (properties['Sims'] as DBusArray?)?.children ?? const [];
+    return [
+      for (final sim in rows.map((row) => row.asStringVariantDict()))
+        (
+          slot: (sim['Slot'] as DBusByte?)?.value ?? 0,
+          main: (sim['Main'] as DBusBoolean?)?.value ?? false,
+          state: (sim['State'] as DBusString?)?.value ?? 'starting',
+          pinRetries: (sim['PinRetries'] as DBusUint32?)?.value ?? 0,
+        ),
+    ];
   }
 
   Future<MobileNetworkSnapshot> _readModemManager() async {
@@ -322,7 +346,9 @@ class MobileNetworkService {
     }
   }
 
-  Future<void> sendPin(String simPath, String pin) async {
+  /// One attempt for the SIM at [simPath]; [slot] says which one when the
+  /// phone uses two, see [MobileSimLock.slot].
+  Future<void> sendPin(String simPath, String pin, {int? slot}) async {
     if (!RegExp(r'^[0-9]{4,8}$').hasMatch(pin)) {
       throw ArgumentError('PIN must contain 4–8 digits');
     }
@@ -330,16 +356,22 @@ class MobileNetworkService {
     _mutating = true;
     try {
       await refresh();
-      if (!current.pinRequired ||
-          current.simPath != simPath ||
-          current.pinRetries == 0) {
-        throw StateError('SIM lock state changed');
-      }
-      final (name, interface, method) = _dmail
+      final waits = current.simLocks.any(
+        (lock) =>
+            lock.simPath == simPath &&
+            lock.slot == slot &&
+            lock.pinRequired &&
+            lock.pinRetries != 0,
+      );
+      if (!waits) throw StateError('SIM lock state changed');
+      final (name, interface, method) = !_dmail
+          ? (modemManagerName, '$modemManagerName.Sim', 'SendPin')
+          : slot == null
           ? (dmailName, '$dmailName.Modem1', 'UnlockPin')
-          : (modemManagerName, '$modemManagerName.Sim', 'SendPin');
+          : (dmailName, '$dmailName.Sims1', 'UnlockPin');
       await _object(name, simPath)
           .callMethod(interface, method, [
+            if (_dmail && slot != null) DBusByte(slot),
             DBusString(pin),
           ], replySignature: DBusSignature(''))
           .timeout(const Duration(seconds: 25));

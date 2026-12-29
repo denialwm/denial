@@ -5929,6 +5929,15 @@
   "mobileUnavailable": "Mobile network unavailable",
   "mobileChangeFailed": "Unable to change mobile data",
   "simPinTitle": "Unlock SIM",
+  "simPinTitleSlot": "Unlock SIM {slot}",
+  "@simPinTitleSlot": {
+    "description": "Title of the SIM keypad while the phone uses two SIMs.",
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
   "simPinUnlock": "Unlock SIM",
   "simPinLater": "Later",
   "simPukRequired": "SIM requires a PUK. Contact your carrier.",

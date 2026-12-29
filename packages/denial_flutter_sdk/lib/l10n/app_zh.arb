@@ -1298,6 +1298,15 @@
   "mobileUnavailable": "移动网络不可用",
   "mobileChangeFailed": "无法更改移动数据",
   "simPinTitle": "解锁 SIM 卡",
+  "simPinTitleSlot": "解锁 SIM 卡 {slot}",
+  "@simPinTitleSlot": {
+    "description": "Title of the SIM keypad while the phone uses two SIMs.",
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
   "simPinUnlock": "解锁 SIM 卡",
   "simPinLater": "稍后",
   "simPukRequired": "SIM 卡需要 PUK。请联系运营商。",
