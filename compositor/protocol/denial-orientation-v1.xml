@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="denial_orientation_v1">
+  <copyright>
+    Copyright 2026 Denial contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+  <interface name="denial_orientation_manager_v1" version="1">
+    <description summary="per-surface display orientation lock">
+      Denial rotates internal panels with the orientation sensor. A client
+      whose surface draws its own orientation-aware UI (such as a camera
+      viewfinder) may lock its internal panel's orientation while that surface
+      is visible on screen, without changing the user's persistent rotation
+      lock setting.
+
+      Desktop layout, external monitors and split-screen views are unaffected.
+      Other compositors need not expose this interface; clients must remain
+      usable without it.
+    </description>
+    <enum name="error">
+      <entry name="lock_exists" value="1"
+             summary="the surface already has an orientation lock object"/>
+      <entry name="invalid_orientation" value="2"
+             summary="orientation value is not valid"/>
+    </enum>
+    <enum name="orientation">
+      <entry name="any" value="0"
+             summary="no preference; follow the user's rotation policy"/>
+      <entry name="natural" value="1"
+             summary="lock to the internal panel's natural orientation (0 degrees)"/>
+    </enum>
+    <request name="get_lock">
+      <description summary="create an orientation lock for one surface">
+        Create an orientation lock object for an application toplevel surface,
+        initially set to the requested orientation. The lock takes effect while
+        the surface's toplevel is mapped, visible, not minimized and not
+        covered by the lock screen on the internal panel. Destroying the lock
+        object releases the lock immediately.
+
+        A surface may have at most one orientation lock object; requesting
+        another raises lock_exists. Destroying this manager does not destroy
+        lock objects created from it.
+      </description>
+      <arg name="id" type="new_id" interface="denial_orientation_lock_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="orientation" type="uint" enum="orientation"/>
+    </request>
+    <request name="destroy" type="destructor">
+      <description summary="release this manager binding">
+        Existing lock objects remain in effect.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="denial_orientation_lock_v1" version="1">
+    <description summary="orientation lock for one surface">
+      Holds an orientation preference for a single toplevel surface. The object
+      becomes inert when its surface is destroyed.
+    </description>
+    <request name="set_orientation">
+      <description summary="update the surface's orientation preference">
+        Change the requested orientation immediately. Passing any releases the
+        lock without destroying the object.
+      </description>
+      <arg name="orientation" type="uint" enum="denial_orientation_manager_v1.orientation"/>
+    </request>
+    <request name="destroy" type="destructor">
+      <description summary="release the orientation lock"/>
+    </request>
+  </interface>
+</protocol>

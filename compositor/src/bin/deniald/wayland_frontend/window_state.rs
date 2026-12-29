@@ -1805,6 +1805,7 @@ impl WaylandFrontend {
         let removes_toplevel = self.window_for_root_surface(surface).is_some();
         self.remove_window_output_membership(surface);
         self.idle_inhibitors.remove_surface(surface);
+        self.orientation_locks.remove_surface(surface);
         self.invalidate_idle_inhibition();
         let stable_id = self.surfaces.stable_id(&object_id);
         let parent_surface = get_parent(surface);

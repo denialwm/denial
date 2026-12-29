@@ -180,6 +180,8 @@ pub(super) mod input_method;
 mod exact_placement;
 #[path = "wayland_frontend/insets.rs"]
 mod insets;
+#[path = "wayland_frontend/orientation_lock.rs"]
+mod orientation_lock;
 #[path = "wayland_frontend/managed_window.rs"]
 mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
@@ -770,6 +772,7 @@ pub(super) struct WaylandFrontend {
     text_input: TextInputManager,
     keyboard_insets: insets::KeyboardInsets,
     system_insets: insets::SystemInsets,
+    orientation_locks: orientation_lock::OrientationLocks,
     input_method: InputMethodManager,
     outputs: Vec<WaylandOutput>,
     scrolling_layout_axes: BTreeMap<String, ScrollingLayoutAxis>,

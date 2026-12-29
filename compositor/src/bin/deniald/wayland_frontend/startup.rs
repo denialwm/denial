@@ -62,6 +62,7 @@ impl WaylandFrontend {
         let presentation = presentation::PresentationTracker::new(&display_handle);
         let frame_timeline = frame_timeline::FrameTimelineManager::new(&display_handle);
         insets::init(&display_handle);
+        orientation_lock::init(&display_handle);
         exact_placement::init(&display_handle);
         pet::init(&display_handle);
         widget::init(&display_handle);
@@ -458,6 +459,7 @@ impl WaylandFrontend {
             text_input,
             keyboard_insets: Default::default(),
             system_insets: Default::default(),
+            orientation_locks: Default::default(),
             input_method,
             outputs,
             scrolling_layout_axes,
