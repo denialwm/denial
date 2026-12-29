@@ -681,18 +681,33 @@ impl RuntimeState {
     /// Sleep waits while an app asked for it, while a logind sleep block
     /// inhibitor is active, while sound plays or records, or during a phone
     /// call, whose voice may not pass the audio service: it would stop what
-    /// the user hears or interrupt an inhibited task.
+    /// the user hears or interrupt an inhibited task. A phone or tablet also
+    /// stays up while a charger is connected. Its drivers may run the
+    /// charging: a sleep would end the fast charging of some, and the checks
+    /// of temperature and current of others.
     pub(super) fn update_sleep_hold(&mut self) {
         let app = self.portal_suspend_hold;
         let sound = self.audio_activity.holds_sleep();
         let logind = self.logind_sleep_block_inhibited();
         let call = self.phone_call_ringing() || self.phone_call_under_way();
+        let charger = self.charger_holds_sleep();
         if self
             .idle_policy
-            .set_suspend_inhibited(app || sound || logind || call, Instant::now())
+            .set_suspend_inhibited(app || sound || logind || call || charger, Instant::now())
         {
-            info!(app, sound, logind, call, "what holds sleep off changed");
+            info!(
+                app,
+                sound, logind, call, charger, "what holds sleep off changed"
+            );
         }
+    }
+
+    fn charger_holds_sleep(&self) -> bool {
+        self.charge_hold.charger_connected()
+            && self
+                .wayland
+                .as_ref()
+                .is_some_and(wayland_frontend::WaylandFrontend::mobile_shell)
     }
 
     /// What keeps the system awake without keeping the screen on.
@@ -733,6 +748,13 @@ impl RuntimeState {
         if self.phone_call_ringing() || self.phone_call_under_way() {
             report.push(wayland_frontend::SleepHoldReport {
                 why: "call",
+                app: None,
+                pid: None,
+            });
+        }
+        if self.charger_holds_sleep() {
+            report.push(wayland_frontend::SleepHoldReport {
+                why: "charger",
                 app: None,
                 pid: None,
             });

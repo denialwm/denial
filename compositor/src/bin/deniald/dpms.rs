@@ -345,6 +345,7 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     let motion_lapses = events.frontend().shown_motion(now).map(|(_, until)| until);
     events.idle_policy.inhibition_lapses_at(motion_lapses);
     events.update_sleep_hold();
+    let sleeps_at = events.idle_policy.quiet_sleep_at();
     events.idle_policy.follow_network(now, network_bytes);
     let idle_policy::IdlePolicyActions {
         power_requests,
@@ -358,6 +359,15 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
             .map(|scanout| (scanout.output.id, scanout.powered)),
     );
     events.idle_policy.follow_network(now, network_bytes);
+    if let Some(at) = events.idle_policy.quiet_sleep_at()
+        && Some(at) != sleeps_at
+    {
+        info!(
+            in_ms = at.saturating_duration_since(now).as_millis(),
+            moved = sleeps_at.is_some(),
+            "a dark phone goes to sleep soon"
+        );
+    }
     events.queue_idle_power_requests(power_requests);
     if lock {
         if let Some(authentication) = events.authentication.as_ref() {

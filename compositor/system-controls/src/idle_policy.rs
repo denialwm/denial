@@ -640,6 +640,9 @@ pub struct IdlePolicy {
     /// An app holds automatic sleep off; the screen still turns off and
     /// locks on time.
     suspend_inhibited: bool,
+    /// When a handheld was last free to sleep again: what held it off may
+    /// have done so for longer than the timeout.
+    suspend_freed_at: Option<Instant>,
     lock_triggered: bool,
     dpms_triggered: bool,
     suspend_triggered: bool,
@@ -671,6 +674,7 @@ impl Default for IdlePolicy {
             last_activity: Instant::now(),
             inhibited: false,
             suspend_inhibited: false,
+            suspend_freed_at: None,
             lock_triggered: false,
             dpms_triggered: false,
             suspend_triggered: false,
@@ -916,23 +920,23 @@ impl IdlePolicy {
         self.quiet_since = unattended.then_some(now);
     }
 
-    /// Hold automatic sleep off, or let it come again. Sleep that the
-    /// inactivity already earned comes at the next evaluation once released.
     /// An inhibition holds only until `at` unless renewed, as a moving
     /// full-screen window's does: the policy looks again then.
     pub fn inhibition_lapses_at(&mut self, at: Option<Instant>) {
         self.inhibition_lapses_at = at;
     }
 
-    /// Returns whether that changed.
+    /// Hold automatic sleep off, or let it come again. Sleep that the
+    /// inactivity already earned comes at the next evaluation once released,
+    /// on a phone after `DARK_SLEEP_DELAY`. Returns whether that changed.
     pub fn set_suspend_inhibited(&mut self, inhibited: bool, now: Instant) -> bool {
         let changed = std::mem::replace(&mut self.suspend_inhibited, inhibited) != inhibited;
-        if changed
-            && !inhibited
-            && let Some(since) = self.quiet_since.as_mut()
-        {
-            // A dark phone's delay counts again from here.
-            *since = now;
+        if changed && !inhibited {
+            self.suspend_freed_at = self.handheld.then_some(now);
+            if let Some(since) = self.quiet_since.as_mut() {
+                // A dark phone's delay counts again from here.
+                *since = now;
+            }
         }
         changed
     }
@@ -1057,9 +1061,7 @@ impl IdlePolicy {
         self.follow_quiet(now, lit);
         let suspend_due = !self.suspend_inhibited
             && !self.suspend_triggered
-            && (self
-                .effective_suspend_timeout()
-                .is_some_and(|timeout| elapsed >= timeout)
+            && (self.suspend_timeout_at().is_some_and(|at| now >= at)
                 || self
                     .quiet_sleep_at()
                     .is_some_and(|deadline| now >= deadline));
@@ -1131,14 +1133,24 @@ impl IdlePolicy {
         if !self.dpms_triggered {
             deadline = earlier(deadline, self.configuration.dpms_timeout);
         }
-        if !self.suspend_triggered && !self.suspend_inhibited {
-            deadline = earlier(deadline, self.effective_suspend_timeout());
-        }
         let deadline = deadline.map(|timeout| self.last_activity + timeout);
-        let quiet = (!self.suspend_triggered && !self.suspend_inhibited)
-            .then(|| self.quiet_sleep_at())
+        let sleep = (!self.suspend_triggered && !self.suspend_inhibited)
+            .then(|| [self.suspend_timeout_at(), self.quiet_sleep_at()])
+            .into_iter()
+            .flatten()
             .flatten();
-        [deadline, quiet].into_iter().flatten().min()
+        deadline.into_iter().chain(sleep).min()
+    }
+
+    /// When the timeout puts the system to sleep. A phone whose charger is
+    /// pulled after hours has `DARK_SLEEP_DELAY` first: someone has it in
+    /// hand.
+    fn suspend_timeout_at(&self) -> Option<Instant> {
+        let at = self.last_activity + self.effective_suspend_timeout()?;
+        Some(
+            self.suspend_freed_at
+                .map_or(at, |freed| at.max(freed + DARK_SLEEP_DELAY)),
+        )
     }
 
     /// Follows how long a phone is dark, `quiet_delay` allowing it to sleep
@@ -1158,7 +1170,7 @@ impl IdlePolicy {
 
     /// When a dark phone sleeps. Never with automatic sleep off, and not
     /// before its lock delay is over: sleep locks the session.
-    fn quiet_sleep_at(&self) -> Option<Instant> {
+    pub fn quiet_sleep_at(&self) -> Option<Instant> {
         self.effective_suspend_timeout()?;
         let sleep = self.quiet_since? + self.quiet_delay?;
         Some(

@@ -1512,6 +1512,8 @@ fn print_windows(result: &Value) {
         match hold["why"].as_str() {
             Some("sound") => println!("  {app}{pid}: plays sound"),
             Some("recording") => println!("  {app}{pid}: records"),
+            Some("call") => println!("  a phone call"),
+            Some("charger") => println!("  the charger"),
             Some(why) => println!("  {app}{pid} through {why}"),
             None => {}
         }

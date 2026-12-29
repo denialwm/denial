@@ -1650,3 +1650,28 @@ fn a_dark_phone_stays_up_while_the_network_is_busy_until_the_timeout() {
     assert_eq!(second, 300);
     assert!(reads <= 11, "{reads}");
 }
+
+#[test]
+fn a_phone_unplugged_after_hours_sleeps_after_the_usual_delay() {
+    let started = Instant::now();
+    let at = |seconds| started + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+
+    let mut policy = handheld(started, Duration::ZERO);
+    policy.set_suspend_inhibited(true, at(5));
+    policy.toggle_now([(output(1), true)], at(10));
+    assert!(!policy.evaluate(at(7200), false, dark).suspend);
+    assert!(policy.set_suspend_inhibited(false, at(7200)));
+    assert_eq!(policy.next_deadline(), Some(at(7230)));
+    assert!(!policy.evaluate(at(7229), false, dark).suspend);
+    assert!(policy.evaluate(at(7230), false, dark).suspend);
+
+    // A PC sleeps as soon as nothing holds it off any more.
+    let mut computer = handheld(started, Duration::ZERO);
+    computer.set_handheld(false);
+    computer.set_suspend_inhibited(true, at(5));
+    computer.toggle_now([(output(1), true)], at(10));
+    assert!(!computer.evaluate(at(7200), false, dark).suspend);
+    computer.set_suspend_inhibited(false, at(7200));
+    assert!(computer.evaluate(at(7200), false, dark).suspend);
+}
