@@ -946,9 +946,7 @@ impl IdlePolicy {
     /// when the phone goes dark, and once more when its delay is over. Called
     /// around `evaluate`. A phone that woke by itself is left alone.
     pub fn follow_network(&mut self, now: Instant, count: impl FnOnce() -> Option<u64>) {
-        let follows = self.quiet_delay == Some(DARK_SLEEP_DELAY)
-            && !self.suspend_inhibited
-            && !self.suspend_triggered;
+        let follows = self.quiet_delay == Some(DARK_SLEEP_DELAY) && !self.suspend_triggered;
         let Some((since, due)) = self
             .quiet_since
             .zip(self.quiet_sleep_at())
@@ -1168,9 +1166,12 @@ impl IdlePolicy {
         }
     }
 
-    /// When a dark phone sleeps. Never with automatic sleep off, and not
-    /// before its lock delay is over: sleep locks the session.
+    /// When a dark phone sleeps. Never with automatic sleep off or held off,
+    /// and not before its lock delay is over: sleep locks the session.
     pub fn quiet_sleep_at(&self) -> Option<Instant> {
+        if self.suspend_inhibited {
+            return None;
+        }
         self.effective_suspend_timeout()?;
         let sleep = self.quiet_since? + self.quiet_delay?;
         Some(

@@ -1661,7 +1661,9 @@ fn a_phone_unplugged_after_hours_sleeps_after_the_usual_delay() {
     policy.set_suspend_inhibited(true, at(5));
     policy.toggle_now([(output(1), true)], at(10));
     assert!(!policy.evaluate(at(7200), false, dark).suspend);
+    assert_eq!(policy.quiet_sleep_at(), None);
     assert!(policy.set_suspend_inhibited(false, at(7200)));
+    assert_eq!(policy.quiet_sleep_at(), Some(at(7230)));
     assert_eq!(policy.next_deadline(), Some(at(7230)));
     assert!(!policy.evaluate(at(7229), false, dark).suspend);
     assert!(policy.evaluate(at(7230), false, dark).suspend);
