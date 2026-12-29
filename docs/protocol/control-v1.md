@@ -533,8 +533,10 @@ windows, built when asked: nothing is kept or counted per frame for it.
   process the window names) and may be null. `output` is the connector the
   window is on.
 - `frames` is how often the window gets frame callbacks: `output` on every
-  frame of its output, `once_a_second` while the composer hides all of it,
-  `none` while it is minimized on the phone, until it is restored. `paused`
+  frame of its output, `throttled` while it sits on an inactive workspace
+  outside workspace overview (`layout.offWorkspaceFrameRate`, 30 Hz by default),
+  `once_a_second` while the composer hides all of it, `none` while it is
+  minimized on the phone, until it is restored. `paused`
   is `frames == "none"`: minimized windows on the desktop and on a desk next
   to the phone keep drawing. `locked` means the lock screen covers the window
   and keeps it suspended.

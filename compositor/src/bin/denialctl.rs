@@ -1455,6 +1455,7 @@ fn print_windows(result: &Value) {
         state.push(match window["frames"].as_str() {
             Some("none") => "paused",
             Some("once_a_second") => "hidden, a frame a second",
+            Some("throttled") => "off workspace, throttled",
             _ => "drawing",
         });
         let pid = window["pid"]

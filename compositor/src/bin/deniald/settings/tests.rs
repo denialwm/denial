@@ -2137,3 +2137,51 @@ fn ring_volume_defaults_clamps_and_publishes_runtime_immediately() {
     assert_eq!(manager.ringing_volume(Ringing::Alarm), 0.15);
     assert_eq!(manager.ringing_volume(Ringing::Call), 1.0);
 }
+
+#[test]
+fn off_workspace_frame_rate_defaults_clamps_disables_and_paces_cleanly() {
+    let temporary = TemporaryDirectory::new("settings-off-workspace-rate");
+    let (manager, _) = defaults_manager(&temporary, serde_json::json!({}), None);
+    assert_eq!(
+        manager.off_workspace_frame_rate(),
+        Some(DEFAULT_OFF_WORKSPACE_FRAME_RATE)
+    );
+
+    let (disabled, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({ "layout": { "offWorkspaceFrameRate": 0 } }),
+        None,
+    );
+    assert_eq!(disabled.off_workspace_frame_rate(), None);
+
+    let (clamped, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({ "layout": { "offWorkspaceFrameRate": 999 } }),
+        None,
+    );
+    assert_eq!(clamped.off_workspace_frame_rate(), Some(240));
+
+    let (custom, _) = defaults_manager(
+        &temporary,
+        serde_json::json!({ "layout": { "offWorkspaceFrameRate": 15 } }),
+        None,
+    );
+    assert_eq!(custom.off_workspace_frame_rate(), Some(15));
+
+    // Disabled or output slower/equal to target does not throttle.
+    let hz60 = Duration::from_nanos(1_000_000_000 / 60);
+    let hz240 = Duration::from_nanos(1_000_000_000 / 240);
+    let hz30 = Duration::from_nanos(1_000_000_000 / 30);
+    assert_eq!(off_workspace_frame_interval(None, hz240), None);
+    assert_eq!(off_workspace_frame_interval(Some(30), hz30), None);
+
+    // 30 Hz on 60 Hz skips tick 1 (16.7 ms) and fires on tick 2 (33.3 ms).
+    let interval60 = off_workspace_frame_interval(Some(30), hz60).unwrap();
+    assert!(hz60 < interval60);
+    assert!(hz60 * 2 >= interval60);
+
+    // 30 Hz on 240 Hz skips ticks 1..7 and fires on tick 8 (33.3 ms).
+    let interval240 = off_workspace_frame_interval(Some(30), hz240).unwrap();
+    assert!(hz240 * 7 < interval240);
+    assert!(hz240 * 8 >= interval240);
+}

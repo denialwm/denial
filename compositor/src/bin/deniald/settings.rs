@@ -1495,6 +1495,24 @@ impl SettingsManager {
             .unwrap_or(false)
     }
 
+    /// Maximum frame-callback rate in Hz for windows on an inactive workspace
+    /// while not shown in workspace overview (`layout.offWorkspaceFrameRate`).
+    /// Defaults to 30 Hz; 0 disables throttling (`None`).
+    pub(super) fn off_workspace_frame_rate(&self) -> Option<u32> {
+        let value = self
+            .document
+            .get("layout")
+            .and_then(Value::as_object)
+            .and_then(|layout| layout.get("offWorkspaceFrameRate"))
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(DEFAULT_OFF_WORKSPACE_FRAME_RATE));
+        if value == 0 {
+            None
+        } else {
+            Some(value.clamp(1, u64::from(MAX_OFF_WORKSPACE_FRAME_RATE)) as u32)
+        }
+    }
+
     fn lock_screen_flag(&self, key: &str) -> bool {
         self.document
             .get("lockScreen")
@@ -2420,6 +2438,27 @@ impl Default for ScrollingLayoutWheelSettings {
             up_direction: ScrollingLayoutWheelUpDirection::Left,
         }
     }
+}
+
+pub(super) const DEFAULT_OFF_WORKSPACE_FRAME_RATE: u32 = 30;
+const MAX_OFF_WORKSPACE_FRAME_RATE: u32 = 240;
+
+/// Minimum elapsed time between frame callbacks for an off-workspace window
+/// capped at `rate_hz` on an output ticking every `nominal_interval`.
+/// Returns `None` when throttling is disabled or the output already refreshes
+/// at or below `rate_hz`.
+pub(super) fn off_workspace_frame_interval(
+    rate_hz: Option<u32>,
+    nominal_interval: Duration,
+) -> Option<Duration> {
+    let hz = rate_hz?;
+    let target = Duration::from_nanos(1_000_000_000 / u64::from(hz.max(1)));
+    if nominal_interval >= target {
+        return None;
+    }
+    // Subtract half a refresh period so small deadline jitter never skips a
+    // target beat (e.g. 30 Hz hits every 2/4/8 ticks on 60/120/240 Hz outputs).
+    Some(target.saturating_sub(nominal_interval / 2))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

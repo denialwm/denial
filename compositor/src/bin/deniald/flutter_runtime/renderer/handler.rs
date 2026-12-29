@@ -1173,15 +1173,15 @@ impl FlutterGlHandler {
                 slot.reset_cursor_queue();
             }
             let latest_only = slot.latest_only;
-            let queued = slot.queue(
+            if slot.stage(
                 source,
                 expects_sample,
+                hidden,
                 presentation,
                 layer,
                 damage.as_ref(),
                 now,
-            );
-            if queued | (hidden && slot.keep_newest()) {
+            ) {
                 changed.push(texture_id);
             }
             if slot.latest_only != latest_only {
