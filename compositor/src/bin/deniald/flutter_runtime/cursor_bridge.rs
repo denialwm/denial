@@ -201,8 +201,10 @@ mod tests {
 
     #[test]
     fn cursor_textures_retire_only_after_their_presented_epoch() {
-        let mut retirements =
-            BTreeMap::from([(2, HashSet::from_iter([11, 12])), (3, HashSet::from_iter([12, 13]))]);
+        let mut retirements = BTreeMap::from([
+            (2, HashSet::from_iter([11, 12])),
+            (3, HashSet::from_iter([12, 13])),
+        ]);
 
         let (acknowledged, retained_later) =
             take_acknowledged_cursor_retirements(&mut retirements, 1);
@@ -214,6 +216,9 @@ mod tests {
             take_acknowledged_cursor_retirements(&mut retirements, 2);
         assert_eq!(acknowledged, HashSet::from_iter([11, 12]));
         assert_eq!(retained_later, HashSet::from_iter([12, 13]));
-        assert_eq!(retirements, BTreeMap::from([(3, HashSet::from_iter([12, 13]))]));
+        assert_eq!(
+            retirements,
+            BTreeMap::from([(3, HashSet::from_iter([12, 13]))])
+        );
     }
 }

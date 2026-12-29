@@ -48,7 +48,12 @@ export 'src/launcher/models/home_clock_info.dart'
 export 'src/platform/bridge/weather_client.dart'
     show ShellWeatherCondition, ShellWeatherSnapshot;
 export 'src/launcher/models/home_grid_item.dart'
-    show HomeGridItem, HomeGridItemType, HomeLayoutSlot, HomeOrientation;
+    show
+        HomeGridItem,
+        HomeGridItemType,
+        HomeGridSize,
+        HomeLayoutSlot,
+        HomeOrientation;
 export 'src/launcher/repositories/application_recents_repository.dart'
     show
         ApplicationRecentsRepository,

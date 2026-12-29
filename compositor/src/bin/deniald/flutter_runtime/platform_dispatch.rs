@@ -297,6 +297,11 @@ impl FlutterRuntime {
                 Ok(request) => self.pending_display_power = Some(request),
                 Err(error) => warn!(%error, "rejected Denial display-power request from Flutter"),
             }
+        } else if message.channel.as_bytes() == idle_policy::STAY_AWAKE_CHANNEL.to_bytes() {
+            match idle_policy::decode_stay_awake(&message.data) {
+                Some(hold) => self.pending_stay_awake = Some(hold),
+                None => warn!("rejected a malformed stay awake request from Flutter"),
+            }
         } else if message.channel.as_bytes() == ambient_display::CHANNEL.to_bytes() {
             if ambient_display::decode_ready(&message.data) {
                 self.pending_ambient_display_ready = true;

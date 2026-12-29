@@ -348,6 +348,7 @@ class WindowBackdropCache extends InheritedWidget {
     super.key,
     required this.backdrop,
     required this.motion,
+    this.frame,
     this.overlayColor = const Color(0x00000000),
     this.overlayOpacity,
     required super.child,
@@ -355,6 +356,11 @@ class WindowBackdropCache extends InheritedWidget {
 
   final FrostedBackdrop? backdrop;
   final Listenable motion;
+
+  /// Overrides [FrostedBackdrop.frame] so a sibling surface displaying the same
+  /// static backdrop (such as the lock screen sharing the home wallpaper)
+  /// anchors its frosted slices in its own coordinate frame.
+  final GlobalKey? frame;
 
   /// Drawn over the backdrop, such as a scrim between the scene and windows.
   final Color overlayColor;
@@ -376,6 +382,7 @@ class WindowBackdropCache extends InheritedWidget {
   bool updateShouldNotify(WindowBackdropCache oldWidget) =>
       backdrop != oldWidget.backdrop ||
       motion != oldWidget.motion ||
+      frame != oldWidget.frame ||
       overlayColor != oldWidget.overlayColor ||
       overlayOpacity != oldWidget.overlayOpacity;
 }
@@ -420,6 +427,7 @@ class _WindowBackdropMotionState extends State<WindowBackdropMotion> {
     return WindowBackdropCache(
       backdrop: scope.backdrop,
       motion: _mergedMotion(scope.motion),
+      frame: scope.frame,
       overlayColor: scope.overlayColor,
       overlayOpacity: scope.overlayOpacity,
       child: widget.child,
@@ -460,6 +468,7 @@ class WindowBackdropSlice extends LeafRenderObjectWidget {
   RenderObject createRenderObject(BuildContext context) => _RenderBackdropSlice(
     cache.backdrop!,
     cache.motion,
+    cache.frame,
     cache.overlayColor,
     cache.overlayOpacity,
     borderRadius,
@@ -474,6 +483,7 @@ class WindowBackdropSlice extends LeafRenderObjectWidget {
     (renderObject as _RenderBackdropSlice)
       ..backdrop = cache.backdrop!
       ..motion = cache.motion
+      ..frame = cache.frame
       ..overlayColor = cache.overlayColor
       ..overlayOpacity = cache.overlayOpacity
       ..borderRadius = borderRadius
@@ -488,6 +498,7 @@ class _RenderBackdropSlice extends RenderBox {
   _RenderBackdropSlice(
     this._backdrop,
     this._motion,
+    this._frame,
     this._overlayColor,
     this._overlayOpacity,
     this._borderRadius,
@@ -499,6 +510,7 @@ class _RenderBackdropSlice extends RenderBox {
 
   FrostedBackdrop _backdrop;
   Listenable _motion;
+  GlobalKey? _frame;
   Color _overlayColor;
   ValueListenable<double>? _overlayOpacity;
   BorderRadius _borderRadius;
@@ -507,6 +519,12 @@ class _RenderBackdropSlice extends RenderBox {
   bool _fadeOverlay;
   double _devicePixelRatio;
   ui.FragmentShader? _shader;
+
+  set frame(GlobalKey? value) {
+    if (identical(value, _frame)) return;
+    _frame = value;
+    markNeedsPaint();
+  }
 
   set backdrop(FrostedBackdrop value) {
     if (identical(value, _backdrop)) return;
@@ -601,7 +619,9 @@ class _RenderBackdropSlice extends RenderBox {
   @override
   void paint(PaintingContext context, Offset offset) {
     if (size.isEmpty) return;
-    final frameObject = _backdrop.frameObject;
+    final frameObject = _frame != null
+        ? _frameObjectOf(_frame)
+        : _backdrop.frameObject;
     final toFrame = getTransformTo(frameObject);
     // Cards scrolled past the scene still move with it, and repaint when
     // they come back into view.

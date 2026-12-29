@@ -225,7 +225,9 @@ impl SettingsDocumentPublisher {
 
     fn publish(&self, revision: u64, document: String) -> bool {
         let mut state = self.lock();
-        if revision <= state.snapshot.revision {
+        if revision < state.snapshot.revision
+            || (revision == state.snapshot.revision && document == state.snapshot.document)
+        {
             return false;
         }
         state.snapshot = SettingsDocumentSnapshot { revision, document };
@@ -3234,12 +3236,14 @@ fn stream_settings_documents(
     let mut wake = publisher.settings_documents.subscribe()?;
     let initial = publisher.settings_documents.snapshot();
     write_response(stream, &success_response(request_id, &initial))?;
-    let mut revision = initial.revision;
+    let mut last = initial;
     loop {
         let snapshot = publisher.settings_documents.snapshot();
-        if snapshot.revision > revision {
+        if snapshot.revision > last.revision
+            || (snapshot.revision == last.revision && snapshot.document != last.document)
+        {
             write_response(stream, &success_response(request_id, &snapshot))?;
-            revision = snapshot.revision;
+            last = snapshot;
         }
         if stopping.load(Ordering::Acquire) || !wait_for_publication(stream, &mut wake)? {
             return Ok(());
@@ -3349,5 +3353,39 @@ mod shortcut_recording_tests {
         drop(client);
         worker.join().unwrap().unwrap();
         assert!(pending.abandoned());
+    }
+
+    #[test]
+    fn settings_publisher_wakes_on_same_revision_metadata_change() {
+        use std::io::Read;
+
+        let publisher = super::SettingsDocumentPublisher::new(
+            3,
+            r#"{"alwaysOnBrightnessSupported":false}"#.to_owned(),
+        );
+        let mut wake = publisher.subscribe().unwrap();
+
+        // Identical document at the same revision does not wake subscribers.
+        assert!(!publisher.publish(3, r#"{"alwaysOnBrightnessSupported":false}"#.to_owned()));
+        assert!(!publisher.publish(2, r#"{"alwaysOnBrightnessSupported":true}"#.to_owned()));
+        let mut buf = [0_u8; 4];
+        assert_eq!(
+            wake.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Runtime capability update at the same revision publishes and wakes.
+        assert!(publisher.publish(
+            3,
+            r#"{"alwaysOnBrightnessSupported":true,"alwaysOnBrightnessDefault":0.1618}"#.to_owned(),
+        ));
+        assert!(wake.read(&mut buf).unwrap() >= 1);
+        assert_eq!(publisher.snapshot().revision, 3);
+        assert!(
+            publisher
+                .snapshot()
+                .document
+                .contains("\"alwaysOnBrightnessSupported\":true")
+        );
     }
 }

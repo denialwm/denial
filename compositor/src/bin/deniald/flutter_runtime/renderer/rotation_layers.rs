@@ -277,9 +277,8 @@ mod tests {
         let end = RotationTurn::new(-1).unwrap().sample(TURN_90);
         let (width, height) = (3048.0, 2032.0);
         let at = |[u, v]: [[f32; 3]; 2], x: f64, row: f64| {
-            [u, v].map(|line| {
-                f64::from(line[0]) * x + f64::from(line[1]) * row + f64::from(line[2])
-            })
+            [u, v]
+                .map(|line| f64::from(line[0]) * x + f64::from(line[1]) * row + f64::from(line[2]))
         };
         // The middle of the old frame's top edge ends left of the centre.
         let [u, v] = at(

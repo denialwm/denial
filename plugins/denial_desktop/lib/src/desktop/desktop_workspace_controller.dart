@@ -30,6 +30,9 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
       <int, _NativeWindowRevisions>{};
   final Map<int, ({Rect frame, int z})> _overviewDragOrigins =
       <int, ({Rect frame, int z})>{};
+  // Live dragged overview preview rectangles, updated without emitting
+  // workspace state rebuilds while the pointer moves.
+  final Map<int, Rect> _overviewLiveFrames = <int, Rect>{};
   // Workspace overview drops are presented before the compositor echoes
   // them. A snapshot encoded before Rust received the move must not briefly
   // return the window to its previous card.
@@ -566,6 +569,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
         }
       }
       _overviewDragOrigins.clear();
+      _overviewLiveFrames.clear();
     }
     state = state.copyWith(
       placements: next,
@@ -633,6 +637,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     }
 
     _overviewDragOrigins.clear();
+    _overviewLiveFrames.clear();
     final settledPlacements = <int, DesktopWindowPlacement>{
       for (final placement in state.placements.values)
         placement.objectId: placement.dragging
@@ -690,6 +695,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
       return;
     }
     _overviewDragOrigins.clear();
+    _overviewLiveFrames.clear();
     _clearOverviewDropPreview();
     final settledPlacements = <int, DesktopWindowPlacement>{
       for (final placement in state.placements.values)
@@ -817,11 +823,16 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     );
   }
 
+  /// Live dragged preview rectangle for [objectId] during an overview drag,
+  /// falling back to the settled overview frame.
+  Rect? overviewDragFrame(int objectId) =>
+      _overviewLiveFrames[objectId] ?? state.overview?.frames[objectId];
+
   /// Resolves the workspace card under [objectId]'s dragged preview and the
   /// preview centre in that workspace's own scene coordinates. The native
   /// layout preview answering this plan is presented on that card.
   ({int workspaceId, Offset point})? planOverviewDrop(int objectId) {
-    final preview = state.overview?.frames[objectId];
+    final preview = overviewDragFrame(objectId);
     final dragging = state.placements[objectId]?.dragging ?? false;
     final card = preview == null || !dragging
         ? null
@@ -949,6 +960,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
       return true;
     }
     final origin = _overviewDragOrigins.remove(objectId);
+    _overviewLiveFrames.remove(objectId);
     final next = Map<int, DesktopWindowPlacement>.of(state.placements);
     next[objectId] = placement.copyWith(
       z: origin?.z,
@@ -1021,6 +1033,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
             : placement,
     };
     _overviewDragOrigins.clear();
+    _overviewLiveFrames.clear();
     _clearOverviewDropPreview();
     state = state.copyWith(placements: next, clearOverview: true);
   }
@@ -1036,6 +1049,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
       return;
     }
     _overviewDragOrigins[objectId] = (frame: previewFrame, z: placement.z);
+    _overviewLiveFrames[objectId] = previewFrame;
     _overviewDropSlot = null;
     _overviewDropWorkspace = null;
     _overviewDragStart = overview.workspaces;
@@ -1047,7 +1061,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
   void moveOverviewBy(int objectId, Offset delta) {
     final overview = state.overview;
     final placement = state.placements[objectId];
-    final previewFrame = overview?.frames[objectId];
+    final previewFrame = overviewDragFrame(objectId);
     if (overview == null ||
         placement == null ||
         !placement.dragging ||
@@ -1055,9 +1069,30 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
         delta == Offset.zero) {
       return;
     }
+    final nextFrame = _clampFrame(previewFrame.shift(delta), state.viewSize);
+    _overviewLiveFrames[objectId] = nextFrame;
     final frames = Map<int, Rect>.of(overview.frames);
-    frames[objectId] = _clampFrame(previewFrame.shift(delta), state.viewSize);
+    frames[objectId] = nextFrame;
     state = state.copyWith(overview: overview.copyWith(frames: frames));
+  }
+
+  /// Advances a dragged overview preview without emitting a workspace rebuild,
+  /// returning the scene-coordinate offset from its retained baseline frame.
+  Offset? moveOverviewLiveBy(int objectId, Offset delta) {
+    final overview = state.overview;
+    final placement = state.placements[objectId];
+    final baseFrame = overview?.frames[objectId];
+    if (overview == null ||
+        placement == null ||
+        !placement.dragging ||
+        baseFrame == null ||
+        delta == Offset.zero) {
+      return null;
+    }
+    final current = _overviewLiveFrames[objectId] ?? baseFrame;
+    final nextFrame = _clampFrame(current.shift(delta), state.viewSize);
+    _overviewLiveFrames[objectId] = nextFrame;
+    return nextFrame.topLeft - baseFrame.topLeft;
   }
 
   bool endOverviewDrag(
@@ -1067,12 +1102,13 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
   }) {
     final overview = state.overview;
     final placement = state.placements[objectId];
-    final previewFrame = overview?.frames[objectId];
+    final previewFrame = overviewDragFrame(objectId);
     if (overview == null ||
         placement == null ||
         !placement.dragging ||
         previewFrame == null) {
       _overviewDragOrigins.remove(objectId);
+      _overviewLiveFrames.remove(objectId);
       return false;
     }
 
@@ -1134,6 +1170,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     next[objectId] = transferred;
     _pendingFlutterProposedFrames[objectId] = destinationFrame;
     _overviewDragOrigins.clear();
+    _overviewLiveFrames.clear();
     state = state.copyWith(placements: next, clearOverview: true);
     return true;
   }
@@ -1143,6 +1180,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
     final placement = state.placements[objectId];
     if (overview == null || placement == null || !placement.dragging) {
       _overviewDragOrigins.remove(objectId);
+      _overviewLiveFrames.remove(objectId);
       return;
     }
     _restoreOverviewDrag(objectId, placement, overview);
@@ -1155,6 +1193,7 @@ class DesktopWorkspaceController extends Notifier<DesktopWorkspaceState> {
   ) {
     final frames = Map<int, Rect>.of(overview.frames);
     final origin = _overviewDragOrigins.remove(objectId);
+    _overviewLiveFrames.remove(objectId);
     if (origin != null) {
       frames[objectId] = origin.frame;
     }

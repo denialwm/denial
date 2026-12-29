@@ -19,8 +19,6 @@ pub(in crate::flutter_runtime) use denial_stagecraft::native_window::{
     NATIVE_WINDOW_TEXTURE_NAMESPACE, is_native_window_texture, warn_window_copied,
 };
 
-
-
 const MAX_NATIVE_WINDOW_PLANS: usize = 32;
 const MAX_NATIVE_WINDOW_LAYERS: usize = 32;
 const MAX_NATIVE_WINDOW_DIMENSION: u32 = 8192;
@@ -146,11 +144,20 @@ impl NativeWindowLayer {
     /// matching the existing Wayland buffer-transform contract. Crops remain
     /// in buffer coordinates even when the destination axes are swapped.
     pub(super) fn uv_at(&self, point: [f64; 2], buffer_size: [u32; 2]) -> Option<[f32; 2]> {
+        self.uv_in_rect(self.destination, point, buffer_size)
+    }
+
+    fn uv_in_rect(
+        &self,
+        rect: ClientRect,
+        point: [f64; 2],
+        buffer_size: [u32; 2],
+    ) -> Option<[f32; 2]> {
         if buffer_size.contains(&0) {
             return None;
         }
-        let mut u = (point[0] - self.destination.x) / self.destination.width;
-        let v = (point[1] - self.destination.y) / self.destination.height;
+        let mut u = (point[0] - rect.x) / rect.width;
+        let v = (point[1] - rect.y) / rect.height;
         if self.transform & 4 != 0 {
             u = 1.0 - u;
         }
@@ -580,6 +587,38 @@ impl NativeWindowPlan {
         buffer_size: [u32; 2],
     ) -> Option<[ClientVertex; 4]> {
         let visible = layer.destination.intersection(self.canvas)?;
+        let canvas_px = ClientRect::new(
+            0.0,
+            0.0,
+            self.canvas.width * self.scale,
+            self.canvas.height * self.scale,
+        )?;
+        let raw = [
+            (layer.destination.x - self.canvas.x) * self.scale,
+            (layer.destination.y - self.canvas.y) * self.scale,
+            layer.destination.width * self.scale,
+            layer.destination.height * self.scale,
+        ];
+        if let Some(dest_px) =
+            snapped_unit_pixel_rect(layer, buffer_size, raw, [canvas_px.width, canvas_px.height])
+        {
+            let visible_px = dest_px.intersection(canvas_px)?;
+            let points = [
+                [visible_px.x, visible_px.y],
+                [visible_px.right(), visible_px.y],
+                [visible_px.x, visible_px.bottom()],
+                [visible_px.right(), visible_px.bottom()],
+            ];
+            let mut vertices = [ClientVertex {
+                position: [0.0; 2],
+                uv: [0.0; 2],
+            }; 4];
+            for (vertex, point) in vertices.iter_mut().zip(points) {
+                vertex.position = [point[0] as f32, point[1] as f32];
+                vertex.uv = layer.uv_in_rect(dest_px, point, buffer_size)?;
+            }
+            return Some(vertices);
+        }
         let points = [
             [visible.x, visible.y],
             [visible.right(), visible.y],
@@ -601,6 +640,81 @@ impl NativeWindowPlan {
     }
 }
 
+fn is_integral_texel(value: f64) -> bool {
+    value.is_finite() && (value - value.round()).abs() <= 1e-4
+}
+
+/// True when a layer's physical extent matches an integral source texel count
+/// within the <= 1 px rounding window of fractional-scale Wayland buffers.
+fn is_unit_pixel_extent(raw_extent: f64, source_extent: f64) -> bool {
+    is_integral_texel(source_extent)
+        && source_extent >= 2.0
+        && raw_extent > 0.0
+        && (raw_extent - source_extent).abs() <= 1.0 + 1e-3
+        && (source_extent / raw_extent - 1.0).abs() <= 0.02
+}
+
+/// Snaps a 1:1 layer's physical origin along one axis to a whole output pixel
+/// without pulling away from a canvas edge the unsnapped layer covered.
+fn snap_unit_axis_origin(
+    raw_origin: f64,
+    raw_extent: f64,
+    source_extent: f64,
+    canvas_extent: f64,
+) -> Option<f64> {
+    let nearest = raw_origin.round();
+    let covers_start = raw_origin <= 1e-3;
+    let covers_end = raw_origin + raw_extent >= canvas_extent - 1e-3;
+    let target_end = canvas_extent.round();
+    let accepts = |origin: f64| {
+        (!covers_start || origin <= 1e-3)
+            && (!covers_end || origin + source_extent >= target_end - 1e-3)
+    };
+    if (raw_origin - nearest).abs() <= 1e-6 {
+        return accepts(nearest).then_some(nearest);
+    }
+    let floor = raw_origin.floor();
+    let ceil = raw_origin.ceil();
+    let other = if nearest == ceil { floor } else { ceil };
+    [nearest, other].into_iter().find(|&origin| accepts(origin))
+}
+
+/// When `layer` maps 1:1 texels to physical pixels (within fractional-scale
+/// rounding), returns its canvas-relative physical rectangle snapped to whole
+/// pixels with its exact integer source extent. This keeps texel centers on
+/// output pixel centers even when linear sampling is active (for example, an
+/// RGB page layer composited beside a YCbCr video layer or in a merge pass).
+fn snapped_unit_pixel_rect(
+    layer: &NativeWindowLayer,
+    buffer_size: [u32; 2],
+    raw: [f64; 4],
+    canvas: [f64; 2],
+) -> Option<ClientRect> {
+    if buffer_size.contains(&0)
+        || !is_integral_texel(layer.source.x)
+        || !is_integral_texel(layer.source.y)
+        || layer.source.x < -1e-4
+        || layer.source.y < -1e-4
+        || layer.source.right() > f64::from(buffer_size[0]) + 1e-4
+        || layer.source.bottom() > f64::from(buffer_size[1]) + 1e-4
+    {
+        return None;
+    }
+    let rotated = (layer.transform & 1) != 0;
+    let (src_w, src_h) = if rotated {
+        (layer.source.height, layer.source.width)
+    } else {
+        (layer.source.width, layer.source.height)
+    };
+    if !is_unit_pixel_extent(raw[2], src_w) || !is_unit_pixel_extent(raw[3], src_h) {
+        return None;
+    }
+    let width = src_w.round();
+    let height = src_h.round();
+    let x = snap_unit_axis_origin(raw[0], raw[2], width, canvas[0])?;
+    let y = snap_unit_axis_origin(raw[1], raw[3], height, canvas[1])?;
+    ClientRect::new(x, y, width, height)
+}
 
 #[derive(Debug)]
 pub(super) struct VersionedWindowPlan {

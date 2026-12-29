@@ -19,6 +19,7 @@ class HomePager extends StatefulWidget {
     required this.hasError,
     required this.pages,
     required this.sharedBottomRow,
+    required this.iconsPerRow,
     required this.controller,
     required this.viewportKey,
     required this.onLayout,
@@ -35,6 +36,7 @@ class HomePager extends StatefulWidget {
 
   /// The first page's bottom row stays put while the pages move.
   final bool sharedBottomRow;
+  final HomeIconsPerRow iconsPerRow;
   final PageController controller;
 
   /// Marks the grid viewport, whose coordinates [HomeGridGeometry] uses.
@@ -113,6 +115,7 @@ class _HomePagerState extends State<HomePager> {
           inset: HomePager.inset,
           rowGap: HomePager.dotsReservedHeight,
           sharedBottomRow: widget.sharedBottomRow,
+          iconsPerRow: widget.iconsPerRow,
         );
         HomeGridLayout.columns = geometry.columns;
         HomeGridLayout.rows = geometry.rows;

@@ -90,6 +90,7 @@ pub(super) fn synchronize_authentication_boundary(events: &mut RuntimeState) {
     }
     events.frontend_mut().set_windows_covered(locked);
     if locked {
+        events.end_stay_awake();
         events.pending_shell_actions.clear();
         events.plugin_actions.pending.clear();
     } else {

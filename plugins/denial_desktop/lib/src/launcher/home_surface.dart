@@ -13,6 +13,7 @@ import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/rendering.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
@@ -20,6 +21,7 @@ import '../desktop/settings_application.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
 import '../state/reference_shell_metrics.dart';
+import '../widgets/shade/shade_progress.dart' show homeDrawerProgressProvider;
 import 'home_arrival.dart';
 import 'home_drag_controller.dart';
 import 'home_grid_geometry.dart';
@@ -35,6 +37,7 @@ import 'widgets/home_drag_layer.dart';
 import 'widgets/home_folder_panel.dart';
 import 'widgets/home_grid_page.dart';
 import 'widgets/home_page_editor.dart';
+import 'widgets/home_remove_pill.dart';
 import 'widgets/home_resize_frame.dart';
 import 'widgets/home_widget_picker.dart';
 
@@ -138,11 +141,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   /// Read while mounted: dispose clears the regions, where `ref` throws.
   late final HomeWidgetRegionsNotifier _widgetRegions;
+  late final ProxyAnimation _sharedDrawer;
 
   @override
   void initState() {
     super.initState();
     _widgetRegions = ref.read(homeWidgetRegionsProvider.notifier);
+    _sharedDrawer = ref.read(homeDrawerProgressProvider)..parent = _drawer;
     _locator.attach(_iconFor);
     drag.drag.addListener(_scheduleWidgetSync);
     resize.target.addListener(_scheduleWidgetSync);
@@ -180,6 +185,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     resize.target.removeListener(_scheduleWidgetSync);
     folders.open.removeListener(_scheduleWidgetSync);
     _drawer.removeStatusListener(_drawerStatusChanged);
+    if (identical(_sharedDrawer.parent, _drawer)) {
+      _sharedDrawer.parent = const AlwaysStoppedAnimation(0.0);
+    }
     _backgroundHold?.dispose();
     _drawer.dispose();
     drag.dispose();
@@ -417,7 +425,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (catalog != null &&
         currentWidgets.isNotEmpty &&
         (gridController.orientation == null ||
-            gridController.orientation == geometry.orientation)) {
+            gridController.arrangedFor(
+              geometry.orientation,
+              geometry.gridSize,
+            ))) {
       final bounds =
           <
             String,
@@ -906,12 +917,18 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final changed = _geometry != geometry;
     _geometry = geometry;
     _geometryByOrientation[geometry.orientation] = geometry;
+    if (changed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref.read(homeTileWidthProvider.notifier).show(geometry.tileSize.width);
+      });
+    }
     final grid = this.grid;
     if (grid == null || drag.active) return;
     if (changed || !ref.read(homeWidgetsControllerProvider).initialSyncSent) {
       _scheduleWidgetSync();
     }
-    if (geometry.orientation != gridController.orientation) {
+    if (!gridController.arrangedFor(geometry.orientation, geometry.gridSize)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           gridController.arrange(geometry.orientation, geometry.pageSize);
@@ -919,6 +936,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       });
       return;
     }
+    gridController.noteGrid(geometry.gridSize);
     final last =
         HomeGridLayout.pageCount(grid.slots, geometry.pageSize, grid.pages) - 1;
     if (grid.page > last) {
@@ -1226,14 +1244,14 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   Widget? _content;
   List<HomeGridItem?>? _contentSlots;
   bool? _contentError;
-  ({int pages, bool shared})? _contentPages;
+  ({int pages, bool shared, HomeIconsPerRow perRow})? _contentPages;
 
   /// The same grid widget while its slots hold: visibility, interactivity and
   /// opacity changes then rebuild only the wrappers above it, not each tile.
   Widget _contentFor(
     List<HomeGridItem?>? slots,
     bool hasError,
-    ({int pages, bool shared}) pages,
+    ({int pages, bool shared, HomeIconsPerRow perRow}) pages,
   ) {
     if (_content == null ||
         !identical(slots, _contentSlots) ||
@@ -1254,6 +1272,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                 hasError: hasError,
                 pages: pages.pages,
                 sharedBottomRow: pages.shared,
+                iconsPerRow: pages.perRow,
                 controller: _pages,
                 viewportKey: _viewportKey,
                 onLayout: _layout,
@@ -1269,6 +1288,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
             ),
             const Positioned.fill(child: HomeFolderPanel()),
             const Positioned.fill(child: HomeAppMenuLayer()),
+            const Positioned.fill(child: HomeRemovePill()),
             const Positioned.fill(child: HomeDragLayer()),
           ],
         ),
@@ -1288,6 +1308,14 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
           shared: value.asData?.value.sharedBottomRow ?? false,
           drawer: value.asData?.value.drawer ?? false,
           offHome: value.asData?.value.offHome ?? const <HomeGridItem>[],
+        ),
+      ),
+    );
+    final iconsPerRow = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => (
+          portrait: settings.appearance.homeColumns,
+          landscape: settings.appearance.homeColumnsLandscape,
         ),
       ),
     );
@@ -1312,6 +1340,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final grid = _contentFor(contents.slots, contents.hasError, (
       pages: contents.pages,
       shared: contents.shared,
+      perRow: iconsPerRow,
     ));
     // The editor shows the pages itself.
     final shown = AnimatedOpacity(

@@ -68,6 +68,14 @@ double desktopWindowBorderRadius(double radius, double width) =>
 /// Only the shadow picture is marked complex. Applying the hint to a single
 /// [CustomPaint] with both a background and foreground painter would also
 /// force a full-window cache for the inexpensive focus border.
+///
+/// When [frameMargins] is zero, the window content (and any compositor-drawn
+/// plane border within [shadowHoleOutset]) lies strictly inside the shadow's
+/// punched-out hole. Painting the shadow after [child] and before
+/// [_DesktopWindowBorderLayer] keeps this window's shadow ahead of higher
+/// windows while preventing its own drop shadow from bleeding into its own
+/// frosted backdrop, unblocking Stagecraft whole-output frost reuse for the
+/// lowest window and keeping each continuation pass tightly scoped.
 class DesktopWindowFrameLayers extends StatelessWidget {
   const DesktopWindowFrameLayers({
     required this.windowId,
@@ -78,6 +86,7 @@ class DesktopWindowFrameLayers extends StatelessWidget {
     required this.child,
     this.frameMargins = EdgeInsets.zero,
     this.borderWidth = 0.0,
+    this.shadowHoleOutset = 0.0,
     super.key,
   });
 
@@ -102,22 +111,30 @@ class DesktopWindowFrameLayers extends StatelessWidget {
   /// its window's plane draw it instead.
   final double borderWidth;
 
+  /// Extra outward inset punched out of the shadow hole when the window's own
+  /// compositor plane draws the border outside [child]'s box.
+  final double shadowHoleOutset;
+
   @override
   Widget build(BuildContext context) {
+    final shadowAfterChild = frameMargins == EdgeInsets.zero;
+    final shadow = DesktopWindowRepaintBoundary(
+      outset: DesktopWindowShadowPainter.shadowOutset,
+      child: _DesktopWindowShadowLayer(
+        windowId: windowId,
+        radius: radius,
+        frameMargins: frameMargins,
+        devicePixelRatio: devicePixelRatio,
+        holeOutset: shadowAfterChild ? shadowHoleOutset : 0.0,
+      ),
+    );
     return Stack(
       fit: StackFit.expand,
       clipBehavior: Clip.none,
       children: [
-        DesktopWindowRepaintBoundary(
-          outset: DesktopWindowShadowPainter.shadowOutset,
-          child: _DesktopWindowShadowLayer(
-            windowId: windowId,
-            radius: radius,
-            frameMargins: frameMargins,
-            devicePixelRatio: devicePixelRatio,
-          ),
-        ),
+        if (!shadowAfterChild) shadow,
         child,
+        if (shadowAfterChild) shadow,
         if (borderWidth > 0.0)
           _DesktopWindowBorderLayer(
             windowId: windowId,
@@ -141,12 +158,14 @@ class _DesktopWindowShadowLayer extends StatelessWidget {
     required this.radius,
     required this.frameMargins,
     required this.devicePixelRatio,
+    this.holeOutset = 0.0,
   });
 
   final int windowId;
   final double radius;
   final EdgeInsets frameMargins;
   final double devicePixelRatio;
+  final double holeOutset;
 
   @override
   Widget build(BuildContext context) {
@@ -160,6 +179,7 @@ class _DesktopWindowShadowLayer extends StatelessWidget {
           opacity: opacity,
           frameMargins: frameMargins,
           devicePixelRatio: devicePixelRatio,
+          holeOutset: holeOutset,
         ),
         isComplex: true,
         willChange: false,
@@ -303,6 +323,7 @@ class DesktopWindowShadowPainter extends CustomPainter {
     this.opacity = 1.0,
     this.frameMargins = EdgeInsets.zero,
     this.devicePixelRatio,
+    this.holeOutset = 0.0,
   });
 
   final int windowId;
@@ -311,6 +332,7 @@ class DesktopWindowShadowPainter extends CustomPainter {
   final double opacity;
   final EdgeInsets frameMargins;
   final double? devicePixelRatio;
+  final double holeOutset;
 
   static const double shadowOutset = 64;
 
@@ -323,30 +345,41 @@ class DesktopWindowShadowPainter extends CustomPainter {
     DesktopWindowRenderTelemetry.recordShadowPaint(windowId, size);
 
     final frame = Offset.zero & size;
-    final outer = frame.inflate(shadowOutset);
-    // Every hard clip edge next to the frame lies on a pixel line.
-    final hole = desktopWindowShadowHole(
+    // Every hard clip edge next to the frame lies on a pixel line. When the
+    // window's plane draws an opaque border outside the content box, expand
+    // the punched-out hole by [holeOutset] (already rounded to whole physical
+    // pixels) so the shadow never paints over the border.
+    final baseHole = desktopWindowShadowHole(
       size: size,
       frameMargins: frameMargins,
       devicePixelRatio: devicePixelRatio,
     );
+    final hole = holeOutset > 0.0 ? baseHole.inflate(holeOutset) : baseHole;
+    final holeRadius = holeOutset > 0.0
+        ? desktopWindowBorderRadius(radius, holeOutset)
+        : radius;
+    // The blurred shadow (sigma 16.5, shifted +12 y, inflated +2) falls below
+    // 0.3/255 beyond 46 logical px from its edges. Tightening the drawn bands
+    // inside [shadowOutset] avoids shading pure-zero overdraw while keeping
+    // the visible drop shadow bit-identical in 8-bit output.
+    final outer = Rect.fromLTRB(
+      math.min(frame.left - 48, hole.left),
+      math.min(frame.top - 38, hole.top),
+      math.max(frame.right + 48, hole.right),
+      math.max(frame.bottom + 60, hole.bottom),
+    );
     final scale = devicePixelRatio;
-    double pixelLine(double value, {required bool up}) {
+    double pixelLine(double origin, double value, {required bool up}) {
       if (scale == null || !scale.isFinite || scale <= 0.0) {
         return value;
       }
-      final pixels = (value - hole.top) * scale;
+      final pixels = (value - origin) * scale;
       final line = up
           ? (pixels - 1e-3).ceilToDouble()
           : (pixels + 1e-3).floorToDouble();
-      return hole.top + line / scale;
+      return origin + line / scale;
     }
 
-    final frameShape = RRect.fromRectAndRadius(hole, Radius.circular(radius));
-    final outsideFrame = Path()
-      ..fillType = PathFillType.evenOdd
-      ..addRect(outer)
-      ..addRRect(frameShape);
     final shadowRect = frame.shift(const Offset(0, 12)).inflate(2);
     final shadow = RRect.fromRectAndRadius(
       shadowRect,
@@ -358,20 +391,31 @@ class DesktopWindowShadowPainter extends CustomPainter {
           : shadowColor.withValues(alpha: shadowColor.a * effectiveOpacity)
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 16.5);
 
-    // The shadow is visible only around the frame. Painting it in four
-    // disjoint bands keeps its recorded bounds a ring instead of the whole
-    // window, so a retained layer does not carry and blend the transparent
-    // area under the window. Beside the straight edges the frame boundary is
-    // the band edge itself; only the bands with the rounded corners need the
-    // path clip. Aliased band clips give every pixel to exactly one band.
-    final corner = math.min(radius, size.shortestSide / 2);
-    final cornersEnd = pixelLine(hole.top + corner, up: true);
-    final cornersStart = pixelLine(hole.bottom - corner, up: false);
+    // The shadow is visible only outside the window frame. Emit four pure
+    // unclipped rectangular strips around [hole] so none of the wide outer
+    // shadow pixels evaluate the even-odd path clip, and isolate the path
+    // clip to at most four small corner squares where the rounded corners
+    // curve inward. Aliased band clips give every pixel to exactly one band.
+    final corner = math.min(holeRadius, hole.shortestSide / 2);
+    Path? outsideFrame;
+    if (corner > 0.0) {
+      final frameShape = RRect.fromRectAndRadius(
+        hole,
+        Radius.circular(holeRadius),
+      );
+      outsideFrame = Path()
+        ..fillType = PathFillType.evenOdd
+        ..addRect(outer)
+        ..addRRect(frameShape);
+    }
     void band(Rect bounds, {required bool corners}) {
+      if (bounds.isEmpty) {
+        return;
+      }
       canvas
         ..save()
         ..clipRect(bounds, doAntiAlias: false);
-      if (corners) {
+      if (corners && outsideFrame != null) {
         canvas.clipPath(outsideFrame);
       }
       canvas
@@ -380,22 +424,90 @@ class DesktopWindowShadowPainter extends CustomPainter {
     }
 
     band(
-      Rect.fromLTRB(outer.left, outer.top, outer.right, cornersEnd),
-      corners: true,
+      Rect.fromLTRB(outer.left, outer.top, outer.right, hole.top),
+      corners: false,
     );
     band(
-      Rect.fromLTRB(outer.left, cornersStart, outer.right, outer.bottom),
-      corners: true,
+      Rect.fromLTRB(outer.left, hole.bottom, outer.right, outer.bottom),
+      corners: false,
     );
-    if (cornersStart > cornersEnd) {
-      band(
-        Rect.fromLTRB(outer.left, cornersEnd, hole.left, cornersStart),
-        corners: false,
+    band(
+      Rect.fromLTRB(outer.left, hole.top, hole.left, hole.bottom),
+      corners: false,
+    );
+    band(
+      Rect.fromLTRB(hole.right, hole.top, outer.right, hole.bottom),
+      corners: false,
+    );
+
+    if (corner > 0.0) {
+      final topCornersEnd = math.min(
+        hole.bottom,
+        pixelLine(hole.top, hole.top + corner, up: true),
       );
-      band(
-        Rect.fromLTRB(hole.right, cornersEnd, outer.right, cornersStart),
-        corners: false,
+      final bottomCornersStart = math.max(
+        hole.top,
+        pixelLine(hole.top, hole.bottom - corner, up: false),
       );
+      final leftCornersEnd = math.min(
+        hole.right,
+        pixelLine(hole.left, hole.left + corner, up: true),
+      );
+      final rightCornersStart = math.max(
+        hole.left,
+        pixelLine(hole.left, hole.right - corner, up: false),
+      );
+      if (bottomCornersStart >= topCornersEnd) {
+        if (rightCornersStart >= leftCornersEnd) {
+          band(
+            Rect.fromLTRB(hole.left, hole.top, leftCornersEnd, topCornersEnd),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              rightCornersStart,
+              hole.top,
+              hole.right,
+              topCornersEnd,
+            ),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              hole.left,
+              bottomCornersStart,
+              leftCornersEnd,
+              hole.bottom,
+            ),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              rightCornersStart,
+              bottomCornersStart,
+              hole.right,
+              hole.bottom,
+            ),
+            corners: true,
+          );
+        } else {
+          band(
+            Rect.fromLTRB(hole.left, hole.top, hole.right, topCornersEnd),
+            corners: true,
+          );
+          band(
+            Rect.fromLTRB(
+              hole.left,
+              bottomCornersStart,
+              hole.right,
+              hole.bottom,
+            ),
+            corners: true,
+          );
+        }
+      } else {
+        band(hole, corners: true);
+      }
     }
   }
 
@@ -406,7 +518,8 @@ class DesktopWindowShadowPainter extends CustomPainter {
         shadowColor != oldDelegate.shadowColor ||
         opacity != oldDelegate.opacity ||
         frameMargins != oldDelegate.frameMargins ||
-        devicePixelRatio != oldDelegate.devicePixelRatio;
+        devicePixelRatio != oldDelegate.devicePixelRatio ||
+        holeOutset != oldDelegate.holeOutset;
   }
 }
 

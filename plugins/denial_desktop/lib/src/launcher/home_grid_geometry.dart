@@ -17,8 +17,12 @@ abstract final class HomeTileMetrics {
   /// Two lines of a name at its usual size.
   static const double label = 28;
 
-  /// Width over height of a cell on a phone.
+  /// Width over height of a cell on a phone, about.
   static const double cellAspectRatio = 0.78;
+
+  /// How much of that height a cell keeps at least when it gets shorter for
+  /// one more row.
+  static const double tightestCell = 0.9;
 
   /// Corner radius of a folder plate, and of the window that grows from or
   /// shrinks into an icon, relative to the icon's size.
@@ -32,16 +36,35 @@ abstract final class HomeTileMetrics {
   );
 }
 
-/// The size home and its drawer draw an app's or folder's icon at.
+/// The size home and its drawer draw an app's or folder's icon at: the
+/// chosen one, or its cell's width when many icons share a row.
 final homeIconSizeProvider = Provider<double>(
-  (ref) =>
-      HomeTileMetrics.icon *
-      ref.watch(
-        shellSettingsProvider.select(
-          (settings) => settings.appearance.homeIconScale,
+  (ref) => math.min(
+    HomeTileMetrics.icon *
+        ref.watch(
+          shellSettingsProvider.select(
+            (settings) => settings.appearance.homeIconScale,
+          ),
         ),
-      ),
+    ref.watch(homeTileWidthProvider),
+  ),
 );
+
+/// The width of the shown home grid's cells; infinite before home shows.
+final homeTileWidthProvider = NotifierProvider<HomeTileWidth, double>(
+  HomeTileWidth.new,
+);
+
+class HomeTileWidth extends Notifier<double> {
+  @override
+  double build() => double.infinity;
+
+  void show(double width) => state = width;
+}
+
+/// The icons in a row chosen for each orientation; 0 leaves it to the
+/// screen's width.
+typedef HomeIconsPerRow = ({int portrait, int landscape});
 
 /// Where the home grid's cells are for one layout of the pager.
 ///
@@ -61,55 +84,58 @@ class HomeGridGeometry {
   }) : bottomRowTop = bottomRowTop ?? (rows - 1) * (tileSize.height + gap);
 
   /// The grid for a pager of [size]. Wide panels get more columns and rows
-  /// rather than larger cells; rows fill the height but [rowGap] above the
-  /// bottom row, which sits at the bottom of [size] with any height left
-  /// over above it.
+  /// rather than larger cells; rows share the height but [rowGap] above the
+  /// bottom row, which sits at the bottom of [size]. [iconsPerRow] sets the
+  /// columns instead, as far as they fit.
   factory HomeGridGeometry.forViewport(
     Size size, {
     required double inset,
     double rowGap = 0,
     bool sharedBottomRow = false,
+    HomeIconsPerRow iconsPerRow = (portrait: 0, landscape: 0),
   }) {
     final width = size.width - inset * 2;
-    final columns = HomeGridLayout.columnsForViewport(width);
+    final orientation = size.width > size.height
+        ? HomeOrientation.landscape
+        : HomeOrientation.portrait;
+    final columns = HomeGridLayout.columnsForViewport(
+      width,
+      chosen: switch (orientation) {
+        HomeOrientation.portrait => iconsPerRow.portrait,
+        HomeOrientation.landscape => iconsPerRow.landscape,
+      },
+    );
     const gap = HomeGridLayout.gridGap;
     final tileWidth = (width - gap * (columns - 1)) / columns;
-    // Cell content is fixed-size. Phone cells keep the tuned aspect, and a
-    // short panel shrinks them until its rows fit, down to the icon and
-    // label; cells that aspect would make taller than the cap are a
-    // tablet's, which takes rows of icon and label instead.
+    // Cell content is fixed-size. Phone cells keep close to the tuned
+    // aspect, and a short panel shrinks them until its rows fit, down to the
+    // icon and label; cells that aspect would make taller than the cap are a
+    // tablet's, which takes rows of icon and label instead. As many rows as
+    // the height takes share what is left over: a screen a few pixels short
+    // of one more row would otherwise show its height as a gap.
     final rowsHeight = size.height - rowGap;
     final phoneHeight = tileWidth / HomeTileMetrics.cellAspectRatio;
-    final double tileHeight;
-    final int rows;
-    if (phoneHeight > HomeGridLayout.maxTileHeight) {
-      // As many rows as the height takes, sharing what is left over.
-      rows = HomeGridLayout.rowsForHeight(
-        rowsHeight,
-        HomeGridLayout.minTileHeight,
-      );
-      tileHeight = math.max(
-        HomeGridLayout.minTileHeight,
-        (rowsHeight - gap * (rows - 1)) / rows,
-      );
-    } else {
+    var shortest = HomeGridLayout.minTileHeight;
+    if (phoneHeight <= HomeGridLayout.maxTileHeight) {
       final fittingHeight =
           (rowsHeight - gap * (HomeGridLayout.minRows - 1)) /
           HomeGridLayout.minRows;
-      tileHeight = math.max(
-        HomeGridLayout.minTileHeight,
-        math.min(phoneHeight, fittingHeight),
+      shortest = math.max(
+        shortest,
+        math.min(phoneHeight, fittingHeight) * HomeTileMetrics.tightestCell,
       );
-      rows = HomeGridLayout.rowsForHeight(rowsHeight, tileHeight);
     }
+    final rows = HomeGridLayout.rowsForHeight(rowsHeight, shortest);
+    final tileHeight = math.max(
+      HomeGridLayout.minTileHeight,
+      (rowsHeight - gap * (rows - 1)) / rows,
+    );
     return HomeGridGeometry(
       columns: columns,
       rows: rows,
       tileSize: Size(tileWidth, tileHeight),
       inset: inset,
-      orientation: size.width > size.height
-          ? HomeOrientation.landscape
-          : HomeOrientation.portrait,
+      orientation: orientation,
       bottomRowTop: rows < 2
           ? 0
           : math.max(
@@ -139,6 +165,8 @@ class HomeGridGeometry {
   final bool sharedBottomRow;
 
   int get pageSize => columns * rows;
+
+  HomeGridSize get gridSize => (columns: columns, rows: rows);
   double get stepX => tileSize.width + gap;
   double get stepY => tileSize.height + gap;
   double get width =>

@@ -222,6 +222,10 @@ fn process_flutter_event_batch(
     if events.home_unlock_pending {
         read_unlocked_home(runtime, events);
     }
+    if let Some(hold) = runtime.take_stay_awake_request() {
+        events.request_stay_awake(hold);
+    }
+    runtime.publish_stay_awake(events.frontend().stay_awake())?;
     if let Some(request) = runtime.take_lock_camera_request() {
         serve_lock_camera_request(runtime, events, request);
     }
@@ -1248,7 +1252,13 @@ pub(super) fn run_flutter_event_loop(
             warn!(%error, path = %path.display(), "could not watch the system settings defaults");
         }
     }
-    if let Err(error) = crate::charge_hold::watch(&event_loop.handle()) {
+    let ambient_profile = Path::new(crate::ambient_display::PROFILE_PATH);
+    if ambient_profile.parent().is_some_and(Path::is_dir)
+        && let Err(error) = settings_watch::install(&event_loop.handle(), ambient_profile)
+    {
+        warn!(%error, path = %ambient_profile.display(), "could not watch the always-on display profile");
+    }
+    if let Err(error) = crate::charge_hold::watch(&event_loop.handle(), &mut events.charge_hold) {
         warn!(%error, "could not watch the power supplies for bypass charging");
     }
     let initial_weather = events.frontend().settings.weather();

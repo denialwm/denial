@@ -717,8 +717,9 @@ fn dispatch_application_launch(
     let sender = if let Some(sender) = LAUNCHER.get() {
         sender
     } else {
-        let (tx, rx) =
-            mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(MAX_PENDING_APPLICATION_LAUNCHES);
+        let (tx, rx) = mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(
+            MAX_PENDING_APPLICATION_LAUNCHES,
+        );
         thread::Builder::new()
             .name("denial-app-launcher".into())
             .spawn(move || {
@@ -801,9 +802,8 @@ fn launch_application(
         .desktop_file_id
         .unwrap_or(&launch.arguments[0])
         .to_owned();
-    let strip_internal_mesa_shader_cache =
-        std::env::var_os("DENIAL_INTERNAL_MESA_SHADER_CACHE")
-            .is_some_and(|value| !value.is_empty() && value != "0");
+    let strip_internal_mesa_shader_cache = std::env::var_os("DENIAL_INTERNAL_MESA_SHADER_CACHE")
+        .is_some_and(|value| !value.is_empty() && value != "0");
     let mut command = application_command(
         launch,
         session,
@@ -1010,19 +1010,16 @@ mod startup_launch_tests {
             activation_token: None,
         };
 
-        let internal = application_command(
-            ApplicationLaunch { ..launch },
-            &session,
-            None,
-            None,
-            true,
-        );
+        let internal =
+            application_command(ApplicationLaunch { ..launch }, &session, None, None, true);
         let internal_envs = internal
             .get_envs()
             .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
             .collect::<Vec<_>>();
         assert!(internal_envs.contains(&(OsString::from("DENIAL_GPU_CACHE_DIR"), None)));
-        assert!(internal_envs.contains(&(OsString::from("DENIAL_INTERNAL_MESA_SHADER_CACHE"), None)));
+        assert!(
+            internal_envs.contains(&(OsString::from("DENIAL_INTERNAL_MESA_SHADER_CACHE"), None))
+        );
         assert!(internal_envs.contains(&(OsString::from("MESA_SHADER_CACHE_DIR"), None)));
 
         let explicit = application_command(launch, &session, None, None, false);
@@ -1031,8 +1028,14 @@ mod startup_launch_tests {
             .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
             .collect::<Vec<_>>();
         assert!(explicit_envs.contains(&(OsString::from("DENIAL_GPU_CACHE_DIR"), None)));
-        assert!(explicit_envs.contains(&(OsString::from("DENIAL_INTERNAL_MESA_SHADER_CACHE"), None)));
-        assert!(!explicit_envs.iter().any(|(key, _)| key == "MESA_SHADER_CACHE_DIR"));
+        assert!(
+            explicit_envs.contains(&(OsString::from("DENIAL_INTERNAL_MESA_SHADER_CACHE"), None))
+        );
+        assert!(
+            !explicit_envs
+                .iter()
+                .any(|(key, _)| key == "MESA_SHADER_CACHE_DIR")
+        );
     }
 }
 

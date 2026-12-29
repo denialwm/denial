@@ -112,10 +112,11 @@ void main() {
       expect(resolvedEnabled.hidden, <String>[MobileQuickTileIds.bluetooth]);
     });
 
-    test('the saturation tile starts hidden, for new and saved layouts', () {
+    test('some tiles start hidden, for new and saved layouts', () {
       const available = <String>[
         MobileQuickTileIds.brightness,
         MobileQuickTileIds.saturation,
+        MobileQuickTileIds.stayAwake,
       ];
       for (final saved in <MobileQuickTileLayout?>[
         null,
@@ -130,7 +131,10 @@ void main() {
           defaultHiddenIds: MobileQuickTileIds.defaultHidden,
         );
         expect(resolved.visible, <String>[MobileQuickTileIds.brightness]);
-        expect(resolved.hidden, <String>[MobileQuickTileIds.saturation]);
+        expect(resolved.hidden, <String>[
+          MobileQuickTileIds.saturation,
+          MobileQuickTileIds.stayAwake,
+        ]);
       }
     });
 

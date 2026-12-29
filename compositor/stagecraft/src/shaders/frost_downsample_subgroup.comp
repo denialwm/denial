@@ -10,8 +10,10 @@ precision highp int;
 // contiguous quadrants (16 textureLods/thread for 8x8, 4 textureLods/thread
 // for 4x4), then reduces across the quad in registers via subgroupQuadSwap
 // Horizontal/Vertical before lane 0 writes dst.
-// Dispatched only when VK_SUBGROUP_FEATURE_QUAD_BIT is supported, strip is
-// absent, and taps.x/taps.y are even.
+// Dispatched when VK_SUBGROUP_FEATURE_QUAD_BIT is supported and taps.x/taps.y
+// are even (>= 4). When FROST_FLAG_STRIP is set, quads whose tap box is
+// disjoint from `pass.strip` (~95% of tiles) take the unrolled branchless fast
+// path; only tiles overlapping the inset strip run the 4-lane strip loop.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -57,19 +59,61 @@ void main() {
 
   const uint flags = (kFrostFlags == 0xffffffffu) ? pass.flags : kFrostFlags;
   const bool do_clamp = (flags & 1u) != 0u;
+  const bool do_strip = (flags & 2u) != 0u;
   const bool do_opaque = (flags & 4u) != 0u;
+  const bool do_swap = (flags & 8u) != 0u;
 
   const uint lane_x = lane & 1u;
   const uint lane_y = lane >> 1u;
-  const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
+  const vec2 base =
+      pass.origin + (do_swap ? vec2(coord.yx) : vec2(coord)) * pass.pixel_step;
   const vec2 step = pass.tap_step;
   const vec2 lo = pass.uv_limits.xy;
   const vec2 hi = pass.uv_limits.zw;
 
+  // Quad-uniform overlap test against `pass.strip`: all 4 lanes share `base`
+  // and `taps`, so quads outside the inset strip stay on the branchless path.
+  bool box_hits_strip = false;
+  if (do_strip) {
+    const float u_end = base.x + float(pass.taps.x - 1u) * step.x;
+    const float v_end = base.y + float(pass.taps.y - 1u) * step.y;
+    const float u_min = min(base.x, u_end);
+    const float u_max = max(base.x, u_end);
+    const float v_min = min(base.y, v_end);
+    const float v_max = max(base.y, v_end);
+    box_hits_strip = (v_max >= pass.strip.y && v_min < pass.strip.w &&
+                      u_max >= pass.strip.x && u_min < pass.strip.z);
+  }
+
   mediump vec4 sum;
   mediump float scale;
 
-  if (pass.taps.x == 8u && pass.taps.y == 8u) {
+  if (box_hits_strip) {
+    const uint half_x = pass.taps.x >> 1u;
+    const uint half_y = pass.taps.y >> 1u;
+    const vec2 sub_base = base + vec2(float(lane_x * half_x), float(lane_y * half_y)) * step;
+    sum = vec4(0.0);
+    uint strip_hits = 0u;
+    for (uint iy = 0u; iy < half_y; ++iy) {
+      const float v = sub_base.y + float(iy) * step.y;
+      const bool row_in_strip = (v >= pass.strip.y && v < pass.strip.w);
+      const float vc = do_clamp ? clamp(v, lo.y, hi.y) : v;
+      for (uint ix = 0u; ix < half_x; ++ix) {
+        const float u = sub_base.x + float(ix) * step.x;
+        if (row_in_strip && u >= pass.strip.x && u < pass.strip.z) {
+          strip_hits += 1u;
+        } else {
+          const float uc = do_clamp ? clamp(u, lo.x, hi.x) : u;
+          sum += textureLod(source, vec2(uc, vc), 0.0);
+        }
+      }
+    }
+    if (strip_hits > 0u) {
+      const mediump float hits = float(strip_hits);
+      sum += textureLod(source, pass.strip_texel, 0.0) * hits;
+    }
+    scale = pass.inv_count;
+  } else if (pass.taps.x == 8u && pass.taps.y == 8u) {
     // 4x4 sub-box per lane (16 bilinear taps/thread instead of 64).
     const vec2 sub_base = base + vec2(float(lane_x * 4u), float(lane_y * 4u)) * step;
     vec4 xs = sub_base.x + step.x * vec4(0.0, 1.0, 2.0, 3.0);

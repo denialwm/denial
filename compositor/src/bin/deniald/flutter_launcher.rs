@@ -319,7 +319,9 @@ impl FlutterLauncher {
                 denial_flutter_engine::DartRuntimeMode::Aot
             }
             ui_development::UiRuntimeMode::CustomOptimized => {
-                if self.ui_development.uses_release_plugins() {
+                if self.ui_development.uses_jit_release_plugins() {
+                    denial_flutter_engine::DartRuntimeMode::JitRelease
+                } else if self.ui_development.uses_release_plugins() {
                     denial_flutter_engine::DartRuntimeMode::Aot
                 } else {
                     denial_flutter_engine::DartRuntimeMode::AotProfile
@@ -332,9 +334,30 @@ impl FlutterLauncher {
                 return Err("cannot launch an unavailable Flutter runtime".into());
             }
         };
-        let jit_engine_fingerprint = (requested == ui_development::UiRuntimeMode::LiveDevelopment)
-            .then(|| flutter_runtime::bundle_engine_fingerprint(&bundle))
-            .transpose()?;
+        let official_bundle = self
+            .ui_development
+            .bundle_for(ui_development::UiRuntimeMode::OfficialOptimized)
+            .expect("packaged recovery bundle")
+            .to_owned();
+        let jit_release_engine = if runtime == denial_flutter_engine::DartRuntimeMode::JitRelease {
+            Some(
+                super::plugin_bundle::jit_release_engine_path(&official_bundle).ok_or_else(
+                    || {
+                        "JIT release Flutter engine (libflutter_engine_jit_release.so) is not installed"
+                            .to_owned()
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+        let jit_engine_fingerprint = if let Some(engine) = jit_release_engine.as_deref() {
+            Some(flutter_runtime::engine_file_fingerprint(engine)?)
+        } else if requested == ui_development::UiRuntimeMode::LiveDevelopment {
+            Some(flutter_runtime::bundle_engine_fingerprint(&bundle)?)
+        } else {
+            None
+        };
         if let Some(prepared) = jit_engine_fingerprint.as_ref() {
             ensure_resident_jit_engine_matches(
                 self.resident_jit_engine_fingerprint.as_ref(),
@@ -346,21 +369,19 @@ impl FlutterLauncher {
         // The old runtime is shut down before this method is reached; release
         // its library before loading the other runtime mode.
         self.factory = None;
-        self.factory = Some(
-            if requested == ui_development::UiRuntimeMode::CustomOptimized
-                && self.ui_development.uses_release_plugins()
-            {
-                flutter_runtime::FlutterRuntimeFactory::with_engine(
-                    &bundle,
-                    self.ui_development
-                        .bundle_for(ui_development::UiRuntimeMode::OfficialOptimized)
-                        .expect("packaged recovery bundle"),
-                    runtime,
-                )?
-            } else {
-                flutter_runtime::FlutterRuntimeFactory::new(&bundle, runtime)?
-            },
-        );
+        self.factory = Some(if let Some(engine) = jit_release_engine.as_deref() {
+            flutter_runtime::FlutterRuntimeFactory::with_jit_release_engine(
+                &bundle,
+                &official_bundle,
+                engine,
+            )?
+        } else if requested == ui_development::UiRuntimeMode::CustomOptimized
+            && self.ui_development.uses_release_plugins()
+        {
+            flutter_runtime::FlutterRuntimeFactory::with_engine(&bundle, &official_bundle, runtime)?
+        } else {
+            flutter_runtime::FlutterRuntimeFactory::new(&bundle, runtime)?
+        });
         if let Some(fingerprint) = jit_engine_fingerprint {
             self.resident_jit_engine_fingerprint = Some(fingerprint);
         }

@@ -267,6 +267,7 @@ void main() {
       int retries = 3,
       String data = 'connected',
       MobileSimPresence previous = MobileSimPresence.unknown,
+      List<DmailSim> sims = const [],
     }) => dmailNetworkSnapshot(
       state: state,
       technology: '4g',
@@ -275,6 +276,7 @@ void main() {
       pinRetries: retries,
       dataEnabled: true,
       dataState: data,
+      sims: sims,
       previous: previous,
     );
 
@@ -294,6 +296,49 @@ void main() {
       final blocked = dmail('locked', retries: 0, data: 'connecting');
       expect(blocked.locked, isTrue);
       expect(blocked.pinRequired, isFalse);
+    });
+
+    DmailSim sim(int slot, String state, {bool main = false, int tries = 3}) =>
+        (slot: slot, main: main, state: state, pinRetries: tries);
+
+    test(
+      'each locked SIM of two waits for its own PIN, the main one first',
+      () {
+        final both = dmail(
+          'locked',
+          sims: [sim(1, 'locked'), sim(2, 'locked', main: true)],
+        );
+        expect(both.simLocks.map((lock) => lock.slot), [2, 1]);
+        expect(both.simLocks.every((lock) => lock.pinRequired), isTrue);
+
+        // As the Xiaomi 17 reported on 2026-12-29, its main SIM unlocked.
+        final second = dmail(
+          'registered',
+          sims: [sim(1, 'registered', main: true), sim(2, 'locked')],
+        );
+        expect(second.locked, isFalse);
+        expect(second.cellularWorking, isTrue);
+        expect(second.simLocks.single.slot, 2);
+        expect(second.simLocks.single.pinRetries, 3);
+        expect(second, isNot(dmail('registered')));
+
+        final blocked = dmail(
+          'registered',
+          sims: [sim(1, 'registered', main: true), sim(2, 'locked', tries: 0)],
+        );
+        expect(blocked.simLocks.single.pinRequired, isFalse);
+        expect(second.unavailable().simLocks, isEmpty);
+      },
+    );
+
+    test('a SIM alone, or beside an unused one, goes without a slot', () {
+      expect(dmail('locked').simLocks.single.slot, isNull);
+      final unused = dmail(
+        'locked',
+        sims: [sim(1, 'locked', main: true), sim(2, 'disabled')],
+      );
+      expect(unused.simLocks.single.slot, isNull);
+      expect(dmail('registered').simLocks, isEmpty);
     });
 
     test('no SIM hides cellular; starting keeps what was known', () {

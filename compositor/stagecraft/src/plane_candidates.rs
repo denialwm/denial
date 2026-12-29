@@ -1696,11 +1696,25 @@ fn place(
     Ok(PlaneBuffer {
         dmabuf: dmabuf.clone(),
         guard: None,
-        source: [left, top, right, bottom],
+        source: [left, top, right, bottom].map(whole_pixel),
         target: clipped.map(|value| value.round() as i32),
         ycbcr: yuv(dmabuf.format().code)
             .then(|| Ycbcr::of((dmabuf.width(), dmabuf.height()), matrix)),
     })
+}
+
+/// `edge`, in buffer pixels, on the whole pixel it misses by floating-point
+/// error only. A plane counts whole pixels and drops the rest: 2399.99976
+/// rows become 2399, scaled up to the 2400 they cover (#564). The error stays
+/// under a thousandth of a pixel on an 8K output; the smallest crop a client
+/// can ask for is `wl_fixed`'s 1/256.
+fn whole_pixel(edge: f32) -> f32 {
+    let whole = edge.round();
+    if (edge - whole).abs() < 1.0 / 512.0 {
+        whole
+    } else {
+        edge
+    }
 }
 
 /// The map from target pixels to buffer pixels that takes the target
@@ -3168,6 +3182,20 @@ mod tests {
             Some([0.0, 0.0, 720.0, 1280.0])
         );
         assert_eq!(even_source([3.2, 0.0, 4.4, 8.0], (720, 1280)), None);
+    }
+
+    #[test]
+    fn a_source_edge_drops_float_error_but_keeps_a_crop() {
+        // A 3392x2400 game over a 3392x2400 output at 160%: one step of an
+        // f32 short, which cost a row.
+        assert_eq!(whole_pixel(2399.999_8), 2400.0);
+        assert_eq!(whole_pixel(3392.000_2), 3392.0);
+        assert_eq!(whole_pixel(-0.000_1), 0.0);
+        // A 24.8 fixed-point crop, and one a layout made.
+        assert_eq!(whole_pixel(2400.0 - 1.0 / 256.0), 2400.0 - 1.0 / 256.0);
+        assert_eq!(whole_pixel(1.0 / 256.0), 1.0 / 256.0);
+        assert_eq!(whole_pixel(2399.646_5), 2399.646_5);
+        assert_eq!(whole_pixel(70.47266), 70.47266);
     }
 
     #[test]

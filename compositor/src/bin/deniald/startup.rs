@@ -253,6 +253,7 @@ pub(super) fn run(options: Options) -> Result<(), Box<dyn Error>> {
         .transpose()?;
     if let Some(settings) = settings.as_mut() {
         settings.rotation_lock_supported = options.flutter_bundle.is_some();
+        settings.always_on_brightness_default = crate::ambient_display::default_brightness_level();
         if let Some(rotation) = settings.locked_sensor_rotation() {
             output_configuration.sensor_rotation = rotation;
         }

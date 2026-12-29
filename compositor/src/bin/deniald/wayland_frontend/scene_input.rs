@@ -362,31 +362,74 @@ impl WaylandFrontend {
             || !self.pending_layer_frame_callback_roots.is_empty()
         {
             let pause_wallpaper_under_apps = self.settings.pause_wallpaper_under_apps();
+            let off_workspace_hz = self.settings.off_workspace_frame_rate();
             crate::client_visibility::with_views(|views| {
                 if !self.pending_frame_callback_windows.is_empty() {
                     for window in self.output_window_membership.windows(tick.output) {
                         let Some(root) = window.wl_surface() else {
                             continue;
                         };
-                        if !self.pending_frame_callback_windows.contains(&root.id()) {
+                        let root_id = root.id();
+                        if !self.pending_frame_callback_windows.contains(&root_id) {
                             continue;
                         }
-                        // A window the composer hides whole draws frames nobody sees:
-                        // it gets one a second, as long as it stays hidden, unless
-                        // briefly woken to paint a new Recents layout size.
-                        if !self.resize_wake_active(&root.id())
+                        // A window the composer hides whole gets one callback a
+                        // second; a window on an inactive workspace gets the
+                        // configured off-workspace cadence until Overview
+                        // (Super+A) or a workspace switch shows it again.
+                        let resize_wake = self.resize_wake_active(&root_id);
+                        let occluded = !resize_wake
                             && surfaces_hidden_in(&views, &self.surfaces, |each| {
                                 window.with_surfaces(|surface, _| each(surface))
-                            })
-                            && self.surfaces.hidden_frame_waits(
-                                root.id(),
-                                tick.render_deadline,
-                                HIDDEN_FRAME_INTERVAL,
-                            )
-                        {
-                            continue;
+                            });
+                        let inactive_workspace = self.window_on_inactive_workspace(window);
+                        let shown_in_shell = self.input_visibility_known
+                            && self
+                                .surfaces
+                                .stable_id(&root_id)
+                                .is_some_and(|id| self.window_id_is_visible(id));
+                        let shown_on_output = inactive_workspace
+                            && !shown_in_shell
+                            && surfaces_seen_in(&views, &self.surfaces, |each| {
+                                window.with_surfaces(|surface, _| each(surface))
+                            });
+                        match resolve_window_frame_cadence(
+                            resize_wake,
+                            occluded,
+                            inactive_workspace,
+                            shown_in_shell,
+                            shown_on_output,
+                            off_workspace_hz,
+                        ) {
+                            WindowFrameCadence::Output => {
+                                self.surfaces.clear_hidden_frame(&root_id);
+                            }
+                            WindowFrameCadence::OnceASecond => {
+                                if self.surfaces.hidden_frame_waits(
+                                    root_id.clone(),
+                                    tick.render_deadline,
+                                    HIDDEN_FRAME_INTERVAL,
+                                ) {
+                                    continue;
+                                }
+                            }
+                            WindowFrameCadence::OffWorkspace(hz) => {
+                                if let Some(interval) =
+                                    super::super::settings::off_workspace_frame_interval(
+                                        Some(hz),
+                                        tick.nominal_interval,
+                                    )
+                                    && self.surfaces.hidden_frame_waits(
+                                        root_id.clone(),
+                                        tick.render_deadline,
+                                        interval,
+                                    )
+                                {
+                                    continue;
+                                }
+                            }
                         }
-                        self.pending_frame_callback_windows.remove(&root.id());
+                        self.pending_frame_callback_windows.remove(&root_id);
                         sent = sent.saturating_add(presentation::send_window_frame_callbacks(
                             window,
                             callback_time,
@@ -640,14 +683,73 @@ fn surfaces_seen_in(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WindowFrameCadence {
+    /// Every tick of the output it is on.
+    Output,
+    /// On an inactive workspace and not shown in workspace overview/preview:
+    /// capped at the configured rate in Hz.
+    OffWorkspace(u32),
+    /// Occluded whole by opaque draws above it: one callback a second.
+    OnceASecond,
+}
+
+fn resolve_window_frame_cadence(
+    resize_wake: bool,
+    occluded_on_output: bool,
+    inactive_workspace: bool,
+    shown_in_shell: bool,
+    shown_on_output: bool,
+    off_workspace_hz: Option<u32>,
+) -> WindowFrameCadence {
+    if resize_wake {
+        return WindowFrameCadence::Output;
+    }
+    if occluded_on_output {
+        return WindowFrameCadence::OnceASecond;
+    }
+    if inactive_workspace
+        && !shown_in_shell
+        && !shown_on_output
+        && let Some(hz) = off_workspace_hz
+    {
+        return WindowFrameCadence::OffWorkspace(hz);
+    }
+    WindowFrameCadence::Output
+}
+
 impl WaylandFrontend {
-    /// Whether the composer hides every surface of `window`: it then gets
-    /// one frame callback a second.
-    pub(super) fn window_hidden_whole(&self, window: &Window) -> bool {
+    /// Current frame-callback cadence of `window`, matching `frame_tick`.
+    pub(super) fn window_frame_cadence(&self, window: &Window) -> WindowFrameCadence {
+        let off_workspace_hz = self.settings.off_workspace_frame_rate();
+        let root = self.window_root_surface(window);
+        let resize_wake = root
+            .as_ref()
+            .is_some_and(|root| self.resize_wake_active(&root.id()));
+        let inactive_workspace = self.window_on_inactive_workspace(window);
+        let shown_in_shell = self.input_visibility_known
+            && root
+                .as_ref()
+                .and_then(|root| self.surface_id(root))
+                .is_some_and(|id| self.window_id_is_visible(id));
         crate::client_visibility::with_views(|views| {
-            surfaces_hidden_in(&views, &self.surfaces, |each| {
-                window.with_surfaces(|surface, _| each(surface));
-            })
+            let occluded = !resize_wake
+                && surfaces_hidden_in(&views, &self.surfaces, |each| {
+                    window.with_surfaces(|surface, _| each(surface));
+                });
+            let shown_on_output = inactive_workspace
+                && !shown_in_shell
+                && surfaces_seen_in(&views, &self.surfaces, |each| {
+                    window.with_surfaces(|surface, _| each(surface));
+                });
+            resolve_window_frame_cadence(
+                resize_wake,
+                occluded,
+                inactive_workspace,
+                shown_in_shell,
+                shown_on_output,
+                off_workspace_hz,
+            )
         })
     }
 }
@@ -772,5 +874,44 @@ mod adjacent_output_tests {
             None
         );
         assert_eq!(adjacent_output(&[], None, false), None);
+    }
+
+    #[test]
+    fn off_workspace_cadence_throttles_hidden_and_unthrottles_in_overview() {
+        // Active workspace window runs at output rate.
+        assert_eq!(
+            resolve_window_frame_cadence(false, false, false, true, true, Some(30)),
+            WindowFrameCadence::Output
+        );
+        // Occluded active window keeps OnceASecond.
+        assert_eq!(
+            resolve_window_frame_cadence(false, true, false, true, false, Some(30)),
+            WindowFrameCadence::OnceASecond
+        );
+        // Off-workspace window throttles to configured rate when off screen.
+        assert_eq!(
+            resolve_window_frame_cadence(false, false, true, false, false, Some(30)),
+            WindowFrameCadence::OffWorkspace(30)
+        );
+        // Opening workspace overview (Super+A) puts it in visibleSurfaceIds -> unthrottled.
+        assert_eq!(
+            resolve_window_frame_cadence(false, false, true, true, false, Some(30)),
+            WindowFrameCadence::Output
+        );
+        // Departing overview / workspace slide still shown on output -> unthrottled.
+        assert_eq!(
+            resolve_window_frame_cadence(false, false, true, false, true, Some(30)),
+            WindowFrameCadence::Output
+        );
+        // Disabling off-workspace throttling (0 -> None) keeps full output rate.
+        assert_eq!(
+            resolve_window_frame_cadence(false, false, true, false, false, None),
+            WindowFrameCadence::Output
+        );
+        // Resize wake overrides throttling.
+        assert_eq!(
+            resolve_window_frame_cadence(true, true, true, false, false, Some(30)),
+            WindowFrameCadence::Output
+        );
     }
 }

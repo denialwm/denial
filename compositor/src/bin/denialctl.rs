@@ -1455,6 +1455,7 @@ fn print_windows(result: &Value) {
         state.push(match window["frames"].as_str() {
             Some("none") => "paused",
             Some("once_a_second") => "hidden, a frame a second",
+            Some("throttled") => "off workspace, throttled",
             _ => "drawing",
         });
         let pid = window["pid"]
@@ -1487,6 +1488,10 @@ fn print_windows(result: &Value) {
         } else {
             ", not now: its window is hidden"
         };
+        if inhibitor["why"] == "user" {
+            println!("  the user, with the stay awake tile");
+            continue;
+        }
         let why = match inhibitor["why"].as_str() {
             Some("motion") => "full screen in motion",
             Some(why) => why,
@@ -1508,6 +1513,8 @@ fn print_windows(result: &Value) {
         match hold["why"].as_str() {
             Some("sound") => println!("  {app}{pid}: plays sound"),
             Some("recording") => println!("  {app}{pid}: records"),
+            Some("call") => println!("  a phone call"),
+            Some("charger") => println!("  the charger"),
             Some(why) => println!("  {app}{pid} through {why}"),
             None => {}
         }

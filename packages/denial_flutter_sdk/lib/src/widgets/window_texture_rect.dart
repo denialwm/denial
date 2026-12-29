@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:flutter/widgets.dart';
 
 import '../models/denial_window.dart';
@@ -7,6 +5,7 @@ import '../theme/glass_configuration.dart';
 import '../theme/shell_theme.dart';
 
 import 'window_backdrop_cache.dart';
+import 'window_geometry.dart';
 import 'window_plane.dart';
 import 'window_surface_tree.dart';
 
@@ -78,13 +77,9 @@ class WindowTextureRect extends StatelessWidget {
         final drawnAspect = fitWidth ? heightPerWidth : null;
         final size = drawnAspect != null
             ? Size(parent.width, parent.width * drawnAspect)
-            : windowSize *
-                  (fitWidth
-                      ? widthScale
-                      : math.max(
-                          widthScale,
-                          parent.height / windowSize.height,
-                        ));
+            : fitWidth
+            ? windowSize * widthScale
+            : windowCoverSize(windowSize, parent);
         final radius = borderRadius.topLeft.x;
         final backdrop = glass && cache == null
             ? theme.backdropFilterConfigAt(
@@ -100,7 +95,7 @@ class WindowTextureRect extends StatelessWidget {
             texture: texture,
             radius: radius,
             backdrop: backdrop,
-            filterQuality: FilterQuality.low,
+            filterQuality: FilterQuality.none,
             presentationScale: devicePixelRatio,
           );
           if (popups.isEmpty) {
@@ -118,7 +113,7 @@ class WindowTextureRect extends StatelessWidget {
                     rect: window.mapSurfaceRect(layer, targetRect),
                     child: SurfaceLayerTexture(
                       layer: layer,
-                      filterQuality: FilterQuality.low,
+                      filterQuality: FilterQuality.none,
                       presentationScale: devicePixelRatio,
                     ),
                   ),
@@ -138,7 +133,7 @@ class WindowTextureRect extends StatelessWidget {
           final tree = WindowSurfaceTree(
             window: window,
             includePopups: true,
-            filterQuality: FilterQuality.low,
+            filterQuality: FilterQuality.none,
             presentationScale: devicePixelRatio,
           );
           plane = radius > 0
@@ -154,7 +149,7 @@ class WindowTextureRect extends StatelessWidget {
             child: WindowSurfaceTree(
               window: window,
               includePopups: true,
-              filterQuality: FilterQuality.low,
+              filterQuality: FilterQuality.none,
               presentationScale: devicePixelRatio,
             ),
           );

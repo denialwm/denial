@@ -97,3 +97,16 @@ fn recovery_cancellation_removes_all_dpms_exceptions() {
         None,
     );
 }
+
+#[test]
+fn moved_bytes_adds_both_ways_of_every_interface_but_the_loopback() {
+    let table = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 5000      10    0    0    0     0          0         0     5000      10    0    0    0     0       0          0
+ wlp1s0:1200      12    1    2    3     4          5         6      300       7    0    0    0     0       0          0
+rmnet_ipa0:   40       1    0    0    0     0          0         0        2       1    0    0    0     0       0          0
+";
+    assert_eq!(super::moved_bytes(table), 1542);
+    assert_eq!(super::moved_bytes(""), 0);
+}

@@ -533,21 +533,25 @@ windows, built when asked: nothing is kept or counted per frame for it.
   process the window names) and may be null. `output` is the connector the
   window is on.
 - `frames` is how often the window gets frame callbacks: `output` on every
-  frame of its output, `once_a_second` while the composer hides all of it,
-  `none` while it is minimized on the phone, until it is restored. `paused`
+  frame of its output, `throttled` while it sits on an inactive workspace
+  outside workspace overview (`layout.offWorkspaceFrameRate`, 30 Hz by default),
+  `once_a_second` while the composer hides all of it, `none` while it is
+  minimized on the phone, until it is restored. `paused`
   is `frames == "none"`: minimized windows on the desktop and on a desk next
   to the phone keep drawing. `locked` means the lock screen covers the window
   and keeps it suspended.
 - `idle_inhibitors` lists every idle inhibitor: `why` is `wayland` for a
   surface's inhibitor, with its window and process, and `dbus` for apps that
-  asked through the inhibit portal, which names neither, and `motion` for the
-  focused full-screen window while what it shows moves. A Wayland inhibitor
-  is `active` only while its window is shown and not minimized.
+  asked through the inhibit portal, which names neither, `motion` for the
+  focused full-screen window while what it shows moves, and `user` while the
+  user holds the screen on with the "Stay awake" quick tile. A Wayland
+  inhibitor is `active` only while its window is shown and not minimized.
 - `sleep_holds` lists what keeps the system awake while the screen still goes
   dark and locks: `sound` for each stream that plays to the user, `recording`
   for each that records from a microphone, with its app and process, `dbus`
-  for apps that hold suspend through the inhibit portal, and `logind` while a
-  systemd-logind `sleep` block inhibitor is active.
+  for apps that hold suspend through the inhibit portal, `logind` while a
+  systemd-logind `sleep` block inhibitor is active, and on a phone or tablet
+  `call` during a phone call and `charger` while a charger is connected.
 - `game` is the focused fullscreen window the CPU floors treat as a game, or
   null. `floors` are the `sched_util_min` and `sched_util_max` its threads
   have now; empty while the CPU hints are off or have set none.

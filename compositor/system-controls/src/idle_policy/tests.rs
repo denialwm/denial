@@ -201,6 +201,15 @@ fn held_power_button_is_a_long_press_only_while_its_toggle_waits() {
 }
 
 #[test]
+fn stay_awake_packet_is_one_known_byte() {
+    assert_eq!(decode_stay_awake(&[0]), Some(false));
+    assert_eq!(decode_stay_awake(&[1]), Some(true));
+    for packet in [&[][..], &[2], &[1, 0]] {
+        assert_eq!(decode_stay_awake(packet), None);
+    }
+}
+
+#[test]
 fn display_power_packet_is_one_known_byte() {
     assert_eq!(decode_display_power(&[1]), Ok(DisplayPowerRequest::Off));
     assert_eq!(decode_display_power(&[2]), Ok(DisplayPowerRequest::On));
@@ -395,6 +404,26 @@ fn idle_inhibitor_cannot_undo_a_power_button_blank() {
 }
 
 #[test]
+fn a_hold_that_ends_on_a_dark_screen_still_lets_the_system_sleep() {
+    let now = Instant::now();
+    let timeout = Duration::from_secs(300);
+    let mut policy = IdlePolicy::default();
+    policy.configure(configuration(None, None, Some(timeout)), now);
+    policy.evaluate(now, true, [(output(1), true)]);
+    policy.toggle_now([(output(1), true)], now);
+    assert_eq!(policy.next_deadline(), None);
+
+    policy.note_inhibition_ended(now);
+    let due = now + timeout;
+    assert_eq!(policy.next_deadline(), Some(due));
+    // An app that still inhibits is asked when the sleep is due.
+    assert!(!policy.evaluate(due, true, [(output(1), false)]).suspend);
+    policy.note_inhibition_ended(due);
+    let due = due + timeout;
+    assert!(policy.evaluate(due, false, [(output(1), false)]).suspend);
+}
+
+#[test]
 fn power_button_locks_when_blanking_but_does_not_relock_on_wake() {
     let now = Instant::now();
     let mut policy = IdlePolicy::default();
@@ -548,7 +577,7 @@ fn resume_without_input_suspends_again_after_a_fresh_interval() {
 
     // An alarm wakes the system; `Instant` did not advance during sleep.
     let resumed = started + Duration::from_secs(16);
-    policy.note_resume(resumed);
+    policy.note_resume(resumed, false);
     assert_eq!(
         policy.next_deadline(),
         Some(resumed + Duration::from_secs(5))
@@ -1114,7 +1143,7 @@ fn a_suspend_inhibitor_lets_the_screen_go_dark_but_holds_sleep() {
         ),
         started,
     );
-    policy.set_suspend_inhibited(true);
+    policy.set_suspend_inhibited(true, started);
 
     assert!(
         policy
@@ -1146,7 +1175,7 @@ fn a_suspend_inhibitor_lets_the_screen_go_dark_but_holds_sleep() {
     );
 
     // The sleep the inactivity earned comes once nothing holds it.
-    policy.set_suspend_inhibited(false);
+    policy.set_suspend_inhibited(false, started);
     assert!(
         policy
             .evaluate(
@@ -1213,7 +1242,7 @@ fn suspend_without_dpms_blanks_first_and_stays_dark_across_resume() {
     // An alarm wakes the SoC from s2idle without user input: the display stays
     // dark and the next idle interval suspends immediately without re-blanking.
     let resumed = started + Duration::from_secs(305);
-    policy.note_resume(resumed);
+    policy.note_resume(resumed, false);
     assert_eq!(policy.next_deadline(), Some(resumed + suspend_timeout));
 
     let mid_wake = policy.evaluate(
@@ -1292,7 +1321,7 @@ fn suspend_without_dpms_resumes_after_suspend_inhibitor_releases() {
     let suspend_timeout = Duration::from_secs(15);
     let mut policy = IdlePolicy::default();
     policy.configure(configuration(None, None, Some(suspend_timeout)), started);
-    policy.set_suspend_inhibited(true);
+    policy.set_suspend_inhibited(true, started);
 
     assert_eq!(policy.next_deadline(), None);
     assert_eq!(
@@ -1306,7 +1335,7 @@ fn suspend_without_dpms_resumes_after_suspend_inhibitor_releases() {
 
     // Releasing the sleep hold lets the overdue idle suspend blank first, then
     // suspend on the next evaluation.
-    policy.set_suspend_inhibited(false);
+    policy.set_suspend_inhibited(false, started);
     assert_eq!(policy.next_deadline(), Some(started + suspend_timeout));
 
     let blank = policy.evaluate(
@@ -1371,4 +1400,280 @@ fn suspend_without_dpms_beside_a_desk_waits_for_phone_panel_then_blanks_desk() {
     );
     assert!(suspend.suspend);
     assert!(suspend.power_requests.is_empty());
+}
+
+/// A phone that slept with its screen dark: 30 s to dark, 300 s to sleep.
+fn phone_asleep(started: Instant) -> IdlePolicy {
+    let mut policy = IdlePolicy::default();
+    policy.configure(
+        configuration(
+            None,
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(300)),
+        ),
+        started,
+    );
+    policy.evaluate(
+        started + Duration::from_secs(30),
+        false,
+        [(output(1), true)],
+    );
+    assert!(
+        policy
+            .evaluate(
+                started + Duration::from_secs(300),
+                false,
+                [(output(1), false)]
+            )
+            .suspend
+    );
+    policy
+}
+
+#[test]
+fn an_unattended_wake_sleeps_again_soon_unless_used_or_held() {
+    let started = Instant::now();
+    let woke = started + Duration::from_secs(301);
+    let at = |seconds| woke + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+
+    let mut alone = phone_asleep(started);
+    alone.note_resume(woke, true);
+    assert_eq!(alone.next_deadline(), Some(at(20)));
+    assert!(!alone.evaluate(at(19), false, dark).suspend);
+    assert!(alone.evaluate(at(20), false, dark).suspend);
+    assert!(!alone.evaluate(at(21), false, dark).suspend);
+
+    // Sound or an app holds sleep off; the delay counts again from its end.
+    let mut held = phone_asleep(started);
+    held.note_resume(woke, true);
+    held.set_suspend_inhibited(true, at(5));
+    assert!(!held.evaluate(at(35), false, dark).suspend);
+    held.set_suspend_inhibited(false, at(40));
+    assert_eq!(held.next_deadline(), Some(at(60)));
+    assert!(!held.evaluate(at(59), false, dark).suspend);
+    assert!(held.evaluate(at(60), false, dark).suspend);
+
+    // Used: the usual timeouts.
+    let mut used = phone_asleep(started);
+    used.note_resume(woke, true);
+    used.note_activity(at(5));
+    used.evaluate(at(35), false, [(output(1), true)]);
+    assert_eq!(used.next_deadline(), Some(at(305)));
+    assert!(!used.evaluate(at(304), false, dark).suspend);
+
+    // Automatic sleep off.
+    let mut never = phone_asleep(started);
+    never.note_resume(woke, true);
+    never.configure(
+        configuration(None, Some(Duration::from_secs(30)), None),
+        at(1),
+    );
+    never.evaluate(at(31), false, dark);
+    assert_eq!(never.next_deadline(), None);
+    assert!(!never.evaluate(at(400), false, dark).suspend);
+}
+
+#[test]
+fn a_notification_lights_an_unattended_phone_for_the_screen_timeout() {
+    let started = Instant::now();
+    let woke = started + Duration::from_secs(301);
+    let at = |seconds| woke + Duration::from_secs(seconds);
+    let mut policy = phone_asleep(started);
+    policy.note_resume(woke, true);
+
+    assert_eq!(
+        policy.light_screens(at(19)),
+        [IdlePowerRequest {
+            output: output(1),
+            powered: true,
+        }]
+    );
+    // The panel is still on its way up when the first delay would end.
+    assert!(!policy.evaluate(at(20), false, [(output(1), false)]).suspend);
+    let lit = policy.evaluate(at(48), false, [(output(1), true)]);
+    assert_eq!(lit, IdlePolicyActions::default());
+
+    let off = policy.evaluate(at(49), false, [(output(1), true)]);
+    assert!(!off.suspend);
+    assert_eq!(
+        off.power_requests,
+        [IdlePowerRequest {
+            output: output(1),
+            powered: false,
+        }]
+    );
+    assert_eq!(policy.next_deadline(), Some(at(69)));
+    assert!(!policy.evaluate(at(68), false, [(output(1), false)]).suspend);
+    assert!(policy.evaluate(at(69), false, [(output(1), false)]).suspend);
+}
+
+/// A phone in use: 60 s to dark, 300 s to sleep, locking `lock` after dark.
+fn handheld(started: Instant, lock: Duration) -> IdlePolicy {
+    let mut policy = IdlePolicy::default();
+    policy.configure(
+        IdlePolicyConfiguration {
+            lock_after_screen_off: Some(lock),
+            ..configuration(
+                None,
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(300)),
+            )
+        },
+        started,
+    );
+    policy.set_handheld(true);
+    policy
+}
+
+#[test]
+fn a_phone_sleeps_soon_after_its_screen_goes_dark() {
+    let started = Instant::now();
+    let at = |seconds| started + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+    let lit = [(output(1), true)];
+
+    // The power button, before the panel is off and after.
+    let mut button = handheld(started, Duration::ZERO);
+    button.toggle_now(lit, at(10));
+    assert!(!button.evaluate(at(10), false, lit).suspend);
+    assert_eq!(button.next_deadline(), Some(at(40)));
+    assert!(!button.evaluate(at(39), false, dark).suspend);
+    assert!(button.evaluate(at(40), false, dark).suspend);
+    assert!(!button.evaluate(at(41), false, dark).suspend);
+
+    // The screen's own timeout.
+    let mut idle = handheld(started, Duration::ZERO);
+    assert_eq!(idle.evaluate(at(60), false, lit).power_requests.len(), 1);
+    assert_eq!(idle.next_deadline(), Some(at(90)));
+    assert!(idle.evaluate(at(90), false, dark).suspend);
+
+    // Woken just before: the panel is still dark on its way up.
+    let mut woken = handheld(started, Duration::ZERO);
+    woken.toggle_now(lit, at(10));
+    woken.evaluate(at(10), false, dark);
+    woken.toggle_now(dark, at(39));
+    assert!(!woken.evaluate(at(40), false, dark).suspend);
+    assert!(!woken.evaluate(at(41), false, lit).suspend);
+    assert_eq!(woken.next_deadline(), Some(at(99)));
+
+    // Sound holds sleep off; the delay counts again from its end.
+    let mut held = handheld(started, Duration::ZERO);
+    held.set_suspend_inhibited(true, at(5));
+    held.toggle_now(lit, at(10));
+    assert!(!held.evaluate(at(100), false, dark).suspend);
+    assert!(held.set_suspend_inhibited(false, at(120)));
+    assert!(!held.evaluate(at(149), false, dark).suspend);
+    assert!(held.evaluate(at(150), false, dark).suspend);
+
+    // A sleep that failed waits for the timeout.
+    let mut failed = handheld(started, Duration::ZERO);
+    failed.toggle_now(lit, at(10));
+    failed.evaluate(at(10), false, dark);
+    assert!(failed.evaluate(at(40), false, dark).suspend);
+    failed.note_resume(at(41), false);
+    assert!(!failed.evaluate(at(340), false, dark).suspend);
+    assert!(failed.evaluate(at(341), false, dark).suspend);
+
+    // Automatic sleep off.
+    let mut never = handheld(started, Duration::ZERO);
+    never.configure(
+        configuration(None, Some(Duration::from_secs(60)), None),
+        started,
+    );
+    never.toggle_now(lit, at(10));
+    assert!(!never.evaluate(at(1000), false, dark).suspend);
+
+    // A PC waits for the timeout.
+    let mut computer = handheld(started, Duration::ZERO);
+    computer.set_handheld(false);
+    computer.toggle_now(lit, at(10));
+    assert!(!computer.evaluate(at(309), false, dark).suspend);
+    assert!(computer.evaluate(at(310), false, dark).suspend);
+}
+
+#[test]
+fn a_dark_phone_does_not_sleep_before_its_lock_delay() {
+    let started = Instant::now();
+    let at = |seconds| started + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+    let mut policy = handheld(started, Duration::from_secs(120));
+    policy.toggle_now([(output(1), true)], started);
+    policy.evaluate(started, false, dark);
+    assert_eq!(
+        policy.evaluate(at(119), false, dark),
+        IdlePolicyActions::default()
+    );
+    let due = policy.evaluate(at(120), false, dark);
+    assert!(due.lock);
+    assert!(due.suspend);
+}
+
+#[test]
+fn a_dark_phone_beside_a_desk_sleeps_with_the_timeout() {
+    let started = Instant::now();
+    let at = |seconds| started + Duration::from_secs(seconds);
+    let mut policy = phone_beside_desk(started);
+    policy.set_handheld(true);
+    let dark = [(output(1), false), (output(2), false)];
+    assert!(!policy.evaluate(at(599), false, dark).suspend);
+    assert!(policy.evaluate(at(600), false, dark).suspend);
+}
+
+#[test]
+fn a_dark_phone_stays_up_while_the_network_is_busy_until_the_timeout() {
+    let started = Instant::now();
+    let at = |seconds| started + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+    let sleeps_at = |bytes_per_second: u64| {
+        let mut policy = handheld(started, Duration::ZERO);
+        let reads = std::cell::Cell::new(0);
+        policy.toggle_now([(output(1), true)], started);
+        for second in 0..=400 {
+            let now = at(second);
+            let count = || {
+                reads.set(reads.get() + 1);
+                Some(second * bytes_per_second)
+            };
+            policy.follow_network(now, count);
+            let suspend = policy.evaluate(now, false, dark).suspend;
+            policy.follow_network(now, count);
+            if suspend {
+                return (second, reads.get());
+            }
+        }
+        panic!("the phone never slept");
+    };
+    assert_eq!(sleeps_at(0), (30, 2));
+    assert_eq!(sleeps_at(20_000), (30, 2));
+    let (second, reads) = sleeps_at(100_000);
+    assert_eq!(second, 300);
+    assert!(reads <= 11, "{reads}");
+}
+
+#[test]
+fn a_phone_unplugged_after_hours_sleeps_after_the_usual_delay() {
+    let started = Instant::now();
+    let at = |seconds| started + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+
+    let mut policy = handheld(started, Duration::ZERO);
+    policy.set_suspend_inhibited(true, at(5));
+    policy.toggle_now([(output(1), true)], at(10));
+    assert!(!policy.evaluate(at(7200), false, dark).suspend);
+    assert_eq!(policy.quiet_sleep_at(), None);
+    assert!(policy.set_suspend_inhibited(false, at(7200)));
+    assert_eq!(policy.quiet_sleep_at(), Some(at(7230)));
+    assert_eq!(policy.next_deadline(), Some(at(7230)));
+    assert!(!policy.evaluate(at(7229), false, dark).suspend);
+    assert!(policy.evaluate(at(7230), false, dark).suspend);
+
+    // A PC sleeps as soon as nothing holds it off any more.
+    let mut computer = handheld(started, Duration::ZERO);
+    computer.set_handheld(false);
+    computer.set_suspend_inhibited(true, at(5));
+    computer.toggle_now([(output(1), true)], at(10));
+    assert!(!computer.evaluate(at(7200), false, dark).suspend);
+    computer.set_suspend_inhibited(false, at(7200));
+    assert!(computer.evaluate(at(7200), false, dark).suspend);
 }

@@ -17,6 +17,20 @@ void main() {
       ),
       const FrontCamera(center: Offset(0.5, 0.04025), underDisplay: true),
     );
+    expect(
+      FrontCamera.parse(
+        '{"panel_width": 1000, "panel_height": 2000, "center_x": 100, '
+        '"center_y": 80, "radius": 30}',
+      ),
+      const FrontCamera(center: Offset(0.1, 0.04), radius: 0.03),
+    );
+    expect(
+      FrontCamera.parse(
+        '{"panel_width": 1000, "panel_height": 2000, "center_x": 100, '
+        '"center_y": 80, "radius": "30"}',
+      ),
+      const FrontCamera(center: Offset(0.1, 0.04)),
+    );
   });
 
   test('anything else is no camera', () {

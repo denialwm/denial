@@ -28,7 +28,8 @@ layout(push_constant) uniform FrostDownsamplePass {
   uvec2 taps;
   // 1.0 / float(taps.x * taps.y).
   float inv_count;
-  // Bit 0: clamp UVs to uv_limits; bit 1: inset strip fill; bit 2: force opaque alpha.
+  // Bit 0: clamp UVs to uv_limits; bit 1: inset strip fill; bit 2: force opaque alpha;
+  // bit 3: swap coord.xy -> coord.yx for quarter-turn rotated direct sources.
   uint flags;
   // Clamp bounds [min_u, min_v, max_u, max_v] when (flags & 1u) != 0u.
   vec4 uv_limits;
@@ -49,8 +50,10 @@ void main() {
   const bool do_clamp = (flags & 1u) != 0u;
   const bool do_strip = (flags & 2u) != 0u;
   const bool do_opaque = (flags & 4u) != 0u;
+  const bool do_swap = (flags & 8u) != 0u;
 
-  const vec2 base = pass.origin + vec2(coord) * pass.pixel_step;
+  const vec2 base =
+      pass.origin + (do_swap ? vec2(coord.yx) : vec2(coord)) * pass.pixel_step;
   const vec2 step = pass.tap_step;
   const vec2 lo = pass.uv_limits.xy;
   const vec2 hi = pass.uv_limits.zw;

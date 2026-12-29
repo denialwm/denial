@@ -66,6 +66,12 @@ class NotificationGaps {
   }
 }
 
+/// Tells the glass of a list's cards that they moved: it is a slice of a frost
+/// made once, and shows the part behind the card only when it paints again.
+class NotificationMotion extends ChangeNotifier {
+  void moved() => notifyListeners();
+}
+
 class NotificationGap {
   NotificationGap._(this._index, this._height, this._controller);
 

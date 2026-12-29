@@ -180,6 +180,8 @@ pub(super) mod input_method;
 mod exact_placement;
 #[path = "wayland_frontend/insets.rs"]
 mod insets;
+#[path = "wayland_frontend/orientation_lock.rs"]
+mod orientation_lock;
 #[path = "wayland_frontend/managed_window.rs"]
 mod managed_window;
 pub(super) use focus::{restore_shell_keyboard_focus, suspend_keyboard_focus_for_shell};
@@ -631,9 +633,9 @@ pub(super) struct WaylandFrontend {
     /// The latest contact the shell holds: what a move or resize started from
     /// the shell's chrome by touch takes over.
     flutter_touch_press: Option<FlutterTouchPress>,
-    /// The contact that drives a shell-started move or resize. Its motion
-    /// moves the pointer grab and its lift releases it; the shell's own view
-    /// of the contact was cancelled when the grab began.
+    /// The contact that drives a move or resize the shell or a client started.
+    /// Its motion moves the pointer grab and its lift releases it; whoever
+    /// held the contact saw it cancelled when the grab began.
     shell_touch_grab_slot: Option<i32>,
     /// The frames the shell draws around decorated windows.
     shell_frames: ShellFrames,
@@ -684,6 +686,9 @@ pub(super) struct WaylandFrontend {
     /// observed by Flutter's gesture arena (`slot -> widget_id`).
     flutter_observed_touch_slots: HashMap<i32, u64>,
     client_touch_routes: HashMap<i32, ClientInputRoute>,
+    /// Where each finger on a client went down. An entry counts only while its
+    /// slot has a route in `client_touch_routes`.
+    client_touch_presses: HashMap<i32, ClientTouchPress>,
     /// Client contacts that started in a shell edge-swipe region and may
     /// still be claimed by Flutter.
     edge_swipe_candidates: HashMap<i32, input::edge_swipe::EdgeSwipeCandidate>,
@@ -752,6 +757,8 @@ pub(super) struct WaylandFrontend {
     /// An app holds idling off through the ScreenSaver or Inhibit portal
     /// interfaces, which name no window.
     portal_idle_inhibit: bool,
+    /// The user holds idling off with the "stay awake" quick tile.
+    stay_awake: bool,
     idle_notifier: smithay::wayland::idle_notify::IdleNotifierState<RuntimeState>,
     output_power: OutputPowerManager,
     shortcuts_inhibit: shortcuts_inhibit::ShortcutsInhibit,
@@ -765,6 +772,7 @@ pub(super) struct WaylandFrontend {
     text_input: TextInputManager,
     keyboard_insets: insets::KeyboardInsets,
     system_insets: insets::SystemInsets,
+    orientation_locks: orientation_lock::OrientationLocks,
     input_method: InputMethodManager,
     outputs: Vec<WaylandOutput>,
     scrolling_layout_axes: BTreeMap<String, ScrollingLayoutAxis>,
@@ -796,6 +804,15 @@ struct FlutterPointerPress {
 #[derive(Clone, Copy, Debug)]
 struct FlutterTouchPress {
     slot: i32,
+    time: InputTime,
+    location: Point<f64, Logical>,
+}
+
+/// A finger a client was given, where it went down.
+#[derive(Clone, Copy, Debug)]
+struct ClientTouchPress {
+    slot: i32,
+    serial: Serial,
     time: InputTime,
     location: Point<f64, Logical>,
 }

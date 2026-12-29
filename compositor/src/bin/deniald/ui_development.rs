@@ -22,7 +22,7 @@ const MAX_DIAGNOSTICS: usize = 64;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// A compiled plugin that draws a frame and keeps running this long is kept.
-const PLUGIN_CONFIRM_DELAY: Duration = Duration::from_secs(3);
+const PLUGIN_CONFIRM_DELAY: Duration = Duration::from_millis(1500);
 /// A compiled plugin without a first frame by then is replaced.
 const PLUGIN_START_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -599,6 +599,10 @@ impl UiDevelopmentController {
         } else {
             UiRuntimeMode::OfficialOptimized
         };
+        let mut capabilities = vec!["pluginActionsV1", "pluginBundleV2", "pluginBundleJitV1"];
+        if plugin_bundle::jit_release_engine_supports_split(official_bundle) {
+            capabilities.push("pluginBundleJitSplitV1");
+        }
         Self {
             official_bundle: official_bundle.to_owned(),
             debug_bundle,
@@ -638,7 +642,7 @@ impl UiDevelopmentController {
                 session_activity: None,
                 native_client_composition: None,
                 output_frame_delivery: None,
-                capabilities: vec!["pluginActionsV1", "pluginBundleV2"],
+                capabilities,
             },
             plugins: start.plugins,
         }
@@ -843,8 +847,14 @@ impl UiDevelopmentController {
         self.release_bundle.is_some()
     }
 
+    pub(super) fn uses_jit_release_plugins(&self) -> bool {
+        self.release_bundle.as_deref().is_some_and(|bundle| {
+            plugin_bundle::bundle_mode(bundle) == plugin_bundle::BundleMode::JitRelease
+        })
+    }
+
     /// When `poll_plugin_health` next has something to decide: the plugin
-    /// confirms after 3 s with a frame, and fails after 20 s without one.
+    /// confirms after 1.5 s with a frame, and fails after 20 s without one.
     pub(super) fn plugin_health_deadline(&self, now: Instant) -> Option<Instant> {
         let started = self.plugin_start?;
         if self.state.plugin_waits_for_screen {

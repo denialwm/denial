@@ -624,6 +624,11 @@ impl Session<'_, '_> {
                     .settings
                     .locked_sensor_rotation()
                     .is_none()
+                && self
+                    .events
+                    .frontend()
+                    .surface_locked_rotation()
+                    .is_none()
             {
                 self.events.wake_orientation.begin(Instant::now());
             }
@@ -641,6 +646,10 @@ impl Session<'_, '_> {
     /// turns first, as an automatic turn does: saving the lock and telling
     /// the shell of it wait until it has turned.
     pub(super) fn synchronize_rotation_offer(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.events.frontend().surface_locked_rotation().is_some() {
+            self.taken_rotation = None;
+            return self.flutter.publish_rotation_offer(0);
+        }
         let applied = self.output_configuration.sensor_rotation;
         let held = self.pending_sensor_rotation;
         let accepted = self.flutter.take_accepted_rotation_offer();
@@ -694,13 +703,16 @@ impl Session<'_, '_> {
             ..
         } = self;
         let pending_sensor_rotation = *pending_sensor_rotation;
+        let surface_locked = events.frontend().surface_locked_rotation();
         let requested_rotation = orientation_sensor::select_rotation(
             pending_sensor_rotation,
-            events
-                .frontend()
-                .settings
-                .locked_sensor_rotation()
-                .map(|locked| taken_rotation.unwrap_or(locked)),
+            surface_locked.or_else(|| {
+                events
+                    .frontend()
+                    .settings
+                    .locked_sensor_rotation()
+                    .map(|locked| taken_rotation.unwrap_or(locked))
+            }),
         );
         let wake_answered = events.wake_orientation.answered();
         if requested_rotation == output_configuration.sensor_rotation {

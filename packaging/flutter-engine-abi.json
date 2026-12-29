@@ -1,5 +1,5 @@
 {
   "capability": "3.50.3.denial1",
-  "denial_embedder_header_sha256": "d0e3ba3aa5ec4028eb8a82ca34ed07449ad20031a088fa03363daa12506adf6d",
+  "denial_embedder_header_sha256": "b835fd3140b07bbe275489dbcbaa2bc9d4442c69cc407f0fd6bcfadc18225b0e",
   "generated_rust_bindings_sha256": "8449e81a53e91ac337f11ba5932a15be0bda4006acd57f4984582b252d75a379"
 }

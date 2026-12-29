@@ -45,7 +45,12 @@ import 'package:denial_flutter_sdk/rendering.dart'
 
 import 'shade/shade_backdrop_scene.dart';
 import 'shade/status_bar.dart'
-    show StatusBarReach, statusBarLine, statusBarReachProvider, statusBarRoom;
+    show
+        StatusBarReach,
+        statusBarLine,
+        statusBarReachProvider,
+        statusBarRoom,
+        statusBarRow;
 import '../state/phone_desk.dart';
 
 part 'notification_card.dart';

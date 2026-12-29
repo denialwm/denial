@@ -298,8 +298,7 @@ class _IslandState extends ConsumerState<_Island> {
     final metrics = IslandMetrics(_height * Island.size.watch(ref) / 100);
     final bar = facts.statusBar.center;
     // A camera in a corner is not in the island, which stays with the clock.
-    final around =
-        upright && camera != null && (camera.center.dx - 0.5).abs() < 0.1;
+    final around = upright && camera != null && camera.centered;
     final center = Offset(
       bar.dx,
       (around ? camera.center.dy * screen.height : bar.dy) + down,

@@ -21,6 +21,7 @@ import 'package:flutter/gestures.dart'
         PointerUpEvent,
         TapGestureRecognizer,
         VerticalDragGestureRecognizer;
+import 'package:flutter/rendering.dart' show RenderImage, RenderRepaintBoundary;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -33,6 +34,7 @@ import 'package:denial_flutter_sdk/lock_screen.dart' show ShellLockWidget;
 
 import '../../features/default_shell/panel_composition.dart';
 import '../burn_in_shift.dart';
+import '../shade/status_row_place.dart';
 import '../../launcher/widgets/home_tiles.dart';
 
 import 'package:denial_flutter_sdk/localization.dart';
@@ -43,7 +45,7 @@ import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/system_services.dart'
     show
         HapticsService,
-        MobileNetworkSnapshot,
+        MobileSimLock,
         hapticsServiceProvider,
         mediaPlaybackProvider,
         mobileNetworkProvider,
@@ -55,11 +57,13 @@ import 'package:denial_flutter_sdk/theme.dart' show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/wallpaper.dart'
     show
+        WallpaperResource,
         WallpaperResourceKind,
         lockWallpaper,
         wallpaperControllerProvider,
         wallpaperDepthDirectory,
         wallpaperDepthProvider,
+        wallpaperImageProvider,
         wallpaperSourceRect;
 
 import '../../state/notification_groups.dart';
@@ -78,6 +82,8 @@ import '../shade/status_glyphs.dart';
 
 import 'lock_card_edges.dart';
 import 'sim_pin_lock.dart';
+import '../../features/mobile/mobile_application_scene.dart'
+    show mobileWallpaperGlassProvider;
 import '../../features/mobile/mobile_wallpaper_client.dart';
 import '../../launcher/widgets/app_icon_slot.dart';
 import '../../state/phone_desk.dart';
@@ -182,6 +188,9 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     value: widget.ambientOnly ? 0.0 : 1.0,
   )..addStatusListener(_revealStatusChanged);
 
+  /// Whether the desktop-only entrance animation has been started.
+  bool _desktopEntranceStarted = false;
+
   /// Whether this layer has been on screen. Until then a request for the
   /// always-on picture is the phone turning off as it locks: the lock
   /// screen comes up already dark over what was shown, and its face shows
@@ -198,13 +207,25 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
   _AmbientLook _look = _AmbientLook.picture;
   StreamSubscription<bool>? _ambientChanges;
 
-  /// How an app's always-on picture is presented.
-  final _AmbientPictureTuning _tuning = _AmbientPictureTuning();
+  /// Anchors shared frosted wallpaper slices to the mobile lock stack so
+  /// sliding the entire lock screen during unlock needs zero live blur passes.
+  final GlobalKey _lockFrameKey = GlobalKey(debugLabel: 'lock scene');
+
+  /// How an app's always-on picture is presented (created lazily only when
+  /// an ambient app surface is active, avoiding synchronous directory stat and
+  /// inotify setup on every normal lock).
+  _AmbientPictureTuning? _tuning;
+
+  _AmbientPictureTuning _ensureTuning() {
+    final existing = _tuning;
+    if (existing != null) return existing;
+    final created = _AmbientPictureTuning()..addListener(_tuningChanged);
+    return _tuning = created;
+  }
 
   @override
   void initState() {
     super.initState();
-    _tuning.addListener(_tuningChanged);
     ref.listenManual<int?>(
       shellControllerProvider.select(
         (state) => state.ambientSurface?.ambientFrame,
@@ -215,9 +236,6 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
       vsync: this,
       duration: Motion.scaled(const Duration(milliseconds: 360)),
     );
-    if (widget.animateDesktopEntrance) {
-      _entrance.forward();
-    }
     // The ambient-only picture is always dark, with its subject's halo.
     if (widget.ambientOnly) {
       _ambientShown = true;
@@ -317,11 +335,38 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
     });
   }
 
+  bool _desktopPresentation(BuildContext context) {
+    final shellProfile = ref.read(effectiveShellPresentationProvider);
+    if (shellProfile == ReferenceShellProfile.desktop) {
+      return true;
+    }
+    final outputs = ref
+        .read(sceneDisplayLayoutProvider(ShellPart.of(context)))
+        ?.outputs;
+    return (outputs?.length ?? 0) > 1;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_desktopEntranceStarted &&
+        widget.animateDesktopEntrance &&
+        _desktopPresentation(context) &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      _desktopEntranceStarted = true;
+      _entrance.forward();
+    }
+  }
+
   @override
   void didUpdateWidget(covariant LockScreenLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!oldWidget.animateDesktopEntrance && widget.animateDesktopEntrance) {
-      _entrance.forward(from: 0.0);
+      if (_desktopPresentation(context) &&
+          !MediaQuery.disableAnimationsOf(context)) {
+        _desktopEntranceStarted = true;
+        _entrance.forward(from: 0.0);
+      }
     } else if (oldWidget.animateDesktopEntrance &&
         !widget.animateDesktopEntrance) {
       _entrance.stop();
@@ -366,8 +411,8 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
 
   @override
   void dispose() {
-    _tuning.removeListener(_tuningChanged);
-    _tuning.dispose();
+    _tuning?.removeListener(_tuningChanged);
+    _tuning?.dispose();
     _ambientChanges?.cancel();
     _ambient.dispose();
     _reveal.dispose();
@@ -423,6 +468,7 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
           late final Widget scene;
           if (outputs.length <= 1) {
             scene = Stack(
+              key: _lockFrameKey,
               fit: StackFit.expand,
               children: [
                 _LockBackdrop(
@@ -442,40 +488,48 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
                     offstage: !_ambientShown || _look != _AmbientLook.clock,
                     child: FadeTransition(
                       opacity: _ambient,
-                      child: _AmbientPicture(
-                        size: Size(
-                          ambientSurface.width.toDouble(),
-                          ambientSurface.height.toDouble(),
-                        ),
-                        picture: WindowSurfaceTree(window: ambientSurface),
-                        fade: _tuning.fade,
-                        corner: _tuning.corner,
-                        widthShare: _tuning.width,
-                        brightness: _tuning.brightness,
+                      child: Builder(
+                        builder: (_) {
+                          final tuning = _ensureTuning();
+                          return _AmbientPicture(
+                            size: Size(
+                              ambientSurface.width.toDouble(),
+                              ambientSurface.height.toDouble(),
+                            ),
+                            picture: WindowSurfaceTree(window: ambientSurface),
+                            fade: tuning.fade,
+                            corner: tuning.corner,
+                            widthShare: tuning.width,
+                            brightness: tuning.brightness,
+                          );
+                        },
                       ),
                     ),
                   ),
                 // The scene comes back through the veil near the subject's
-                // outline, so the cut meets light rather than black. It is
-                // laid out while hidden, so its mask is ready when the veil
-                // falls.
-                if (!desktop)
-                  Offstage(
-                    offstage: !_ambientShown || _look != _AmbientLook.picture,
-                    child: _LockDepthForeground(
-                      spread: _ambientHaloSpread,
-                      ambient: _ambient,
-                    ),
+                // outline, so the cut meets light rather than black. Its mask
+                // is already warmed in _LockDepthMaskCache by
+                // UnlockedAmbientDisplay, so only mount the live halo layer
+                // while ambient is actually active.
+                if (!desktop && _ambientShown && _look == _AmbientLook.picture)
+                  _LockDepthForeground(
+                    spread: _ambientHaloSpread,
+                    ambient: _ambient,
                   ),
-                _LockScreenPane(
-                  unlockProgress: widget.unlockProgress,
-                  authenticationEnabled: !ambientOnly,
-                  ambientOnly: ambientOnly,
-                  desktop: desktop,
-                  ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
-                  fingerprintOnly:
-                      !desktop && _look == _AmbientLook.fingerprint,
-                  subjectFalloff: !desktop && _look == _AmbientLook.picture,
+                _LockWallpaperBackdropScope(
+                  frame: _lockFrameKey,
+                  frameSize: constraints.biggest,
+                  enabled: !desktop && !ambientOnly && !_ambientShown,
+                  child: _LockScreenPane(
+                    unlockProgress: widget.unlockProgress,
+                    authenticationEnabled: !ambientOnly,
+                    ambientOnly: ambientOnly,
+                    desktop: desktop,
+                    ambient: desktop ? kAlwaysDismissedAnimation : _ambient,
+                    fingerprintOnly:
+                        !desktop && _look == _AmbientLook.fingerprint,
+                    subjectFalloff: !desktop && _look == _AmbientLook.picture,
+                  ),
                 ),
               ],
             );
@@ -547,6 +601,65 @@ class _LockScreenLayerState extends ConsumerState<LockScreenLayer>
           return _DesktopLockEntrance(animation: _entrance, child: scene);
         },
       ),
+    );
+  }
+}
+
+/// Shares the mobile scene's pre-frosted static wallpaper with mobile lock
+/// cards and corner shortcuts when the lock screen displays that same
+/// wallpaper with uniform dim and no live veil or wallpaper client.
+class _LockWallpaperBackdropScope extends ConsumerWidget {
+  const _LockWallpaperBackdropScope({
+    required this.frame,
+    required this.frameSize,
+    required this.enabled,
+    required this.child,
+  });
+
+  final GlobalKey frame;
+  final Size frameSize;
+  final bool enabled;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final settings = ref.watch(
+      shellSettingsProvider.select((value) => value.lockScreen),
+    );
+    final wallpaperState = ref.watch(
+      wallpaperControllerProvider.select(
+        (state) =>
+            (assignment: state.assignment, outgoing: state.outgoingAssignment),
+      ),
+    );
+    final picture = lockWallpaper(settings, wallpaperState.assignment, null);
+    final hasClient = ref.watch(lockWallpaperClientProvider) != null;
+    final shareFrost =
+        enabled &&
+        !picture.own &&
+        settings.blurRadius <= 0 &&
+        wallpaperState.outgoing == null &&
+        !hasClient;
+    final overlayColor = settings.dimAmount > 0.0
+        ? ShellMediaColors.darkness.withValues(alpha: settings.dimAmount)
+        : const Color(0x00000000);
+    return ValueListenableBuilder<FrostedBackdrop?>(
+      valueListenable: ref.watch(mobileWallpaperGlassProvider),
+      builder: (context, backdrop, content) {
+        final usable =
+            shareFrost &&
+            backdrop != null &&
+            (backdrop.rect.width - frameSize.width).abs() <= 1.0 &&
+            (backdrop.rect.height - frameSize.height).abs() <= 1.0;
+        return WindowBackdropCache(
+          backdrop: usable ? backdrop : null,
+          motion: const AlwaysStoppedAnimation<double>(0),
+          frame: frame,
+          overlayColor: overlayColor,
+          child: content!,
+        );
+      },
+      child: child,
     );
   }
 }

@@ -1398,6 +1398,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsNightLightSun => '日落到日出';
 
   @override
+  String get quickSettingsStayAwake => '保持唤醒';
+
+  @override
+  String get quickSettingsStayAwakeOn => '直到锁定';
+
+  @override
   String get quickSettingsSilent => '静音';
 
   @override
@@ -4236,6 +4242,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get simPinTitle => '解锁 SIM 卡';
 
   @override
+  String simPinTitleSlot(int slot) {
+    return '解锁 SIM 卡 $slot';
+  }
+
+  @override
   String get simPinUnlock => '解锁 SIM 卡';
 
   @override
@@ -5506,6 +5517,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get setupRecoveryDone => '我已写下';
+
+  @override
+  String get setupRecoveryRest => '显示其余部分';
 
   @override
   String setupEncryptionReason(String reason) {

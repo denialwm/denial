@@ -2589,6 +2589,18 @@ abstract class AppLocalizations {
   /// **'Sunset to sunrise'**
   String get quickSettingsNightLightSun;
 
+  /// Title of the quick settings tile that keeps the screen on until it is tapped again or the device locks.
+  ///
+  /// In en, this message translates to:
+  /// **'Stay awake'**
+  String get quickSettingsStayAwake;
+
+  /// Stay awake tile subtitle while it keeps the screen on: it ends when the device locks.
+  ///
+  /// In en, this message translates to:
+  /// **'Until locked'**
+  String get quickSettingsStayAwakeOn;
+
   /// English UI text for quickSettingsSilent.
   ///
   /// In en, this message translates to:
@@ -7928,6 +7940,12 @@ abstract class AppLocalizations {
   /// **'Unlock SIM'**
   String get simPinTitle;
 
+  /// Title of the SIM keypad while the phone uses two SIMs.
+  ///
+  /// In en, this message translates to:
+  /// **'Unlock SIM {slot}'**
+  String simPinTitleSlot(int slot);
+
   /// Mobile connectivity and SIM authentication UI.
   ///
   /// In en, this message translates to:
@@ -10350,6 +10368,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'I wrote it down'**
   String get setupRecoveryDone;
+
+  /// First-boot setup: button under the recovery key while the screen has not shown all its digits; scrolls to the others.
+  ///
+  /// In en, this message translates to:
+  /// **'Show the rest'**
+  String get setupRecoveryRest;
 
   /// First-boot setup: under the encryption question; reason is the helper's message.
   ///

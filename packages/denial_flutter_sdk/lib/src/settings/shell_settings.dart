@@ -359,6 +359,8 @@ class ShellAppearanceSettings {
     this.windowTransparencyAccepted = false,
     this.homeLabelSize = defaultHomeLabelSize,
     this.homeIconScale = 1,
+    this.homeColumns = 0,
+    this.homeColumnsLandscape = 0,
     this.focusedWindowBorderEnabled = true,
     this.focusedWindowBorderWidth = defaultFocusedWindowBorderWidth,
     this.focusedWindowOpacity = 1,
@@ -396,8 +398,9 @@ class ShellAppearanceSettings {
   /// Whether a phone hides the pills that mark its gesture areas: the home
   /// pill, the keyboard's swipe pill beside it, the open keyboard's pill
   /// that swipes it closed and the lock screen's swipe pill
-  /// (`appearance.hideGesturePills`). The gestures stay where they are. Off
-  /// by default.
+  /// (`appearance.hideGesturePills`). The desktop hides the keyboard's swipe
+  /// pill, which it shows on a touch screen. The gestures stay where they
+  /// are. Off by default.
   final bool hideGesturePills;
 
   /// Whether translucent apps on a phone, in front and in recents, show
@@ -425,6 +428,18 @@ class ShellAppearanceSettings {
   /// their full size (`appearance.homeIconScale`). The grid and the names
   /// stay as they are.
   final double homeIconScale;
+
+  /// Icons in a row on a phone's home screen and drawer while it is upright
+  /// (`appearance.homeColumns`); 0 picks them from the screen's width. A
+  /// narrow screen takes no more than fit.
+  final int homeColumns;
+
+  /// [homeColumns] while the phone lies on its side
+  /// (`appearance.homeColumnsLandscape`).
+  final int homeColumnsLandscape;
+
+  static const int minHomeColumns = 3;
+  static const int maxHomeColumns = 12;
   final bool focusedWindowBorderEnabled;
 
   /// How wide the focused window's border is, in logical pixels. The desktop
@@ -466,6 +481,8 @@ class ShellAppearanceSettings {
     bool? windowTransparencyAccepted,
     double? homeLabelSize,
     double? homeIconScale,
+    int? homeColumns,
+    int? homeColumnsLandscape,
     bool? focusedWindowBorderEnabled,
     double? focusedWindowBorderWidth,
     double? focusedWindowOpacity,
@@ -502,6 +519,8 @@ class ShellAppearanceSettings {
           windowTransparencyAccepted ?? this.windowTransparencyAccepted,
       homeLabelSize: homeLabelSize ?? this.homeLabelSize,
       homeIconScale: homeIconScale ?? this.homeIconScale,
+      homeColumns: homeColumns ?? this.homeColumns,
+      homeColumnsLandscape: homeColumnsLandscape ?? this.homeColumnsLandscape,
       focusedWindowBorderEnabled:
           focusedWindowBorderEnabled ?? this.focusedWindowBorderEnabled,
       focusedWindowBorderWidth:
@@ -540,6 +559,8 @@ class ShellAppearanceSettings {
       'windowTransparencyAccepted': windowTransparencyAccepted,
       'homeLabelSize': homeLabelSize,
       'homeIconScale': homeIconScale,
+      'homeColumns': homeColumns,
+      'homeColumnsLandscape': homeColumnsLandscape,
       'focusedWindowBorderEnabled': focusedWindowBorderEnabled,
       'focusedWindowBorderWidth': focusedWindowBorderWidth,
       'focusedWindowOpacity': focusedWindowOpacity,
@@ -574,6 +595,8 @@ class ShellAppearanceSettings {
         other.windowTransparencyAccepted == windowTransparencyAccepted &&
         other.homeLabelSize == homeLabelSize &&
         other.homeIconScale == homeIconScale &&
+        other.homeColumns == homeColumns &&
+        other.homeColumnsLandscape == homeColumnsLandscape &&
         other.focusedWindowBorderEnabled == focusedWindowBorderEnabled &&
         other.focusedWindowBorderWidth == focusedWindowBorderWidth &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
@@ -607,6 +630,8 @@ class ShellAppearanceSettings {
       windowTransparencyAccepted,
       homeLabelSize,
       homeIconScale,
+      homeColumns,
+      homeColumnsLandscape,
     ),
     Object.hash(focusedWindowBorderEnabled, focusedWindowBorderWidth),
     focusedWindowOpacity,
@@ -2608,6 +2633,14 @@ class ShellSettings {
           0.7,
           1,
         ),
+        homeColumns: _homeColumns(
+          appearanceJson['homeColumns'],
+          defaults.appearance.homeColumns,
+        ),
+        homeColumnsLandscape: _homeColumns(
+          appearanceJson['homeColumnsLandscape'],
+          defaults.appearance.homeColumnsLandscape,
+        ),
         focusedWindowBorderEnabled:
             appearanceJson['focusedWindowBorderEnabled'] is bool
             ? appearanceJson['focusedWindowBorderEnabled'] as bool
@@ -3241,6 +3274,16 @@ int _integer(Object? value, int fallback, int minimum, int maximum) {
   }
   return value.round().clamp(minimum, maximum).toInt();
 }
+
+/// Icons in a row on home, or 0 to pick them from the screen's width.
+int _homeColumns(Object? value, int fallback) => value == 0
+    ? 0
+    : _integer(
+        value,
+        fallback,
+        ShellAppearanceSettings.minHomeColumns,
+        ShellAppearanceSettings.maxHomeColumns,
+      );
 
 String _cursorThemeId(Object? value, String fallback) {
   if (value is! String) {

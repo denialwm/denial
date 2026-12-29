@@ -2043,6 +2043,14 @@
   "@quickSettingsNightLightSun": {
     "description": "Night light tile subtitle while it is on and follows sunset and sunrise."
   },
+  "quickSettingsStayAwake": "Stay awake",
+  "@quickSettingsStayAwake": {
+    "description": "Title of the quick settings tile that keeps the screen on until it is tapped again or the device locks."
+  },
+  "quickSettingsStayAwakeOn": "Until locked",
+  "@quickSettingsStayAwakeOn": {
+    "description": "Stay awake tile subtitle while it keeps the screen on: it ends when the device locks."
+  },
   "quickSettingsSilent": "Silent",
   "@quickSettingsSilent": {
     "description": "English UI text for quickSettingsSilent."
@@ -5921,6 +5929,15 @@
   "mobileUnavailable": "Mobile network unavailable",
   "mobileChangeFailed": "Unable to change mobile data",
   "simPinTitle": "Unlock SIM",
+  "simPinTitleSlot": "Unlock SIM {slot}",
+  "@simPinTitleSlot": {
+    "description": "Title of the SIM keypad while the phone uses two SIMs.",
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
   "simPinUnlock": "Unlock SIM",
   "simPinLater": "Later",
   "simPukRequired": "SIM requires a PUK. Contact your carrier.",
@@ -7479,6 +7496,8 @@
   "@setupRecoveryCreate": {"description": "First-boot setup: button that makes the recovery key."},
   "setupRecoveryDone": "I wrote it down",
   "@setupRecoveryDone": {"description": "First-boot setup: button under the shown recovery key that goes on."},
+  "setupRecoveryRest": "Show the rest",
+  "@setupRecoveryRest": {"description": "First-boot setup: button under the recovery key while the screen has not shown all its digits; scrolls to the others."},
   "setupEncryptionReason": "What went wrong: {reason}",
   "@setupEncryptionReason": {"description": "First-boot setup: under the encryption question; reason is the helper's message.", "placeholders": {"reason": {"type": "String"}}},
   "setupRecoveryFailed": "The recovery key was not made: {reason}",

@@ -23,6 +23,23 @@ import '../widgets/shell_posed.dart';
 
 import 'package:denial_flutter_sdk/rendering.dart';
 
+/// Lab benchmark-only preview state for driving [UnlockTransitionHost] through
+/// its lock-layer staging and unlock animation without locking the Wayland
+/// session. Null outside active benchmark runs.
+class BenchmarkUnlockPreviewNotifier
+    extends Notifier<({bool locked, bool visible})?> {
+  @override
+  ({bool locked, bool visible})? build() => null;
+
+  void setPreview(({bool locked, bool visible})? value) => state = value;
+}
+
+final benchmarkUnlockPreviewProvider =
+    NotifierProvider<
+      BenchmarkUnlockPreviewNotifier,
+      ({bool locked, bool visible})?
+    >(BenchmarkUnlockPreviewNotifier.new);
+
 /// Applies Denial's secure lock surface and transition to a feature scene.
 ///
 /// Feature code supplies ordinary [scene] and [chrome] widgets. Lock state,
@@ -46,11 +63,14 @@ class ShellSecureStage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final lock = ref.watch(
-      referenceShellProvider.select(
-        (state) => (locked: state.locked, visible: state.lockLayerVisible),
-      ),
-    );
+    final preview = ref.watch(benchmarkUnlockPreviewProvider);
+    final ({bool locked, bool visible}) lock =
+        preview ??
+        ref.watch(
+          referenceShellProvider.select(
+            (state) => (locked: state.locked, visible: state.lockLayerVisible),
+          ),
+        );
     final animateLock = useConfiguredLockAnimation
         ? ref.watch(
             shellSettingsProvider.select(
@@ -75,9 +95,13 @@ class ShellSecureStage extends ConsumerWidget {
           : const UnlockMotion(),
       onUnlocked: themedUnlock ? () => _homeArrives(context, ref) : null,
       onLocked: themedUnlock ? ref.read(homeArrivalProvider).finish : null,
-      onUnlockComplete: ref
-          .read(referenceShellProvider.notifier)
-          .completeUnlockTransition,
+      onUnlockComplete: () {
+        if (ref.read(benchmarkUnlockPreviewProvider) != null) {
+          ref.read(benchmarkUnlockPreviewProvider.notifier).setPreview(null);
+          return;
+        }
+        ref.read(referenceShellProvider.notifier).completeUnlockTransition();
+      },
       scene: scene,
       chrome: chrome,
       overLock: overLockWindow == null

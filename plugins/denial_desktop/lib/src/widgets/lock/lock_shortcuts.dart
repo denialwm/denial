@@ -321,6 +321,58 @@ class _LockShortcutButtonState extends ConsumerState<_LockShortcutButton>
     final colors = context.shellColors;
     final radius = BorderRadius.circular(_LockShortcuts._size / 2);
     final glass = theme.transparencyMode == ShellTransparencyMode.glass;
+    final cache = theme.effectivePanelOpacity < 1.0
+        ? WindowBackdropCache.maybeOf(context)
+        : null;
+    final surface = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        border: glass || widget.active
+            ? null
+            : Border.all(color: colors.hairline),
+        color: widget.active
+            ? ShellMediaColors.lightForeground
+            : theme.panelColor(colors.panelBackground),
+      ),
+      child: IconTheme.merge(
+        data: IconThemeData(
+          size: 38,
+          color: widget.active
+              ? ShellMediaColors.darkSurface
+              : colors.panelText,
+        ),
+        child: Center(child: widget.child),
+      ),
+    );
+    final button = cache == null
+        ? ShellBackdropBlur(
+            grouped: true,
+            separateChild: true,
+            blur: theme.effectivePanelOpacity < 1.0,
+            opacity: widget.fade,
+            borderRadius: radius,
+            child: surface,
+          )
+        : Stack(
+            fit: StackFit.passthrough,
+            children: [
+              Positioned.fill(
+                child: WindowBackdropMotion(
+                  motion: _scale,
+                  child: Builder(
+                    builder: (context) => WindowBackdropSlice(
+                      cache: WindowBackdropCache.maybeOf(context) ?? cache,
+                      borderRadius: radius,
+                      glass: theme.windowGlassShading,
+                      opacity: widget.fade,
+                      fadeOverlay: true,
+                    ),
+                  ),
+                ),
+              ),
+              FadeTransition(opacity: widget.fade, child: surface),
+            ],
+          );
     return Semantics(
       container: true,
       excludeSemantics: true,
@@ -349,35 +401,7 @@ class _LockShortcutButtonState extends ConsumerState<_LockShortcutButton>
                 (recognizer) => recognizer.onTap = _tapped,
               ),
         },
-        child: ScaleTransition(
-          scale: _scale,
-          child: ShellBackdropBlur(
-            separateChild: true,
-            blur: theme.effectivePanelOpacity < 1.0,
-            opacity: widget.fade,
-            borderRadius: radius,
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                border: glass || widget.active
-                    ? null
-                    : Border.all(color: colors.hairline),
-                color: widget.active
-                    ? ShellMediaColors.lightForeground
-                    : theme.panelColor(colors.panelBackground),
-              ),
-              child: IconTheme.merge(
-                data: IconThemeData(
-                  size: 38,
-                  color: widget.active
-                      ? ShellMediaColors.darkSurface
-                      : colors.panelText,
-                ),
-                child: Center(child: widget.child),
-              ),
-            ),
-          ),
-        ),
+        child: ScaleTransition(scale: _scale, child: button),
       ),
     );
   }

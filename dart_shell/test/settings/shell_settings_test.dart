@@ -52,6 +52,8 @@ void main() {
         cursorSize: 44,
         homeLabelSize: 16,
         homeIconScale: 0.8,
+        homeColumns: 5,
+        homeColumnsLandscape: 8,
         cursorThemeId: 'imported-theme-sha256',
         allowClientCursorSurfaces: false,
       ),
@@ -179,6 +181,8 @@ void main() {
         'cursorSize': 400,
         'homeLabelSize': 400,
         'homeIconScale': 0.1,
+        'homeColumns': 1,
+        'homeColumnsLandscape': 'many',
         'cursorThemeId': '\u0000invalid',
         'allowClientCursorSurfaces': 'sometimes',
       },
@@ -213,6 +217,8 @@ void main() {
     expect(settings.appearance.cursorSize, shellCursorMaximumSize);
     expect(settings.appearance.homeLabelSize, 18);
     expect(settings.appearance.homeIconScale, 0.7);
+    expect(settings.appearance.homeColumns, 3);
+    expect(settings.appearance.homeColumnsLandscape, 0);
     expect(settings.appearance.cursorThemeId, 'bibata_modern_ice');
     expect(settings.appearance.allowClientCursorSurfaces, isTrue);
     expect(settings.layout.windowLayout, DesktopWindowLayout.stacking);

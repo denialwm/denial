@@ -43,7 +43,7 @@ void main() {
 #else
   const mediump vec4 texel = textureLod(tex_sampler, uv, 0.0);
 #endif
-  const uint mode = q.flags.x;
+  const uint mode = q.flags.x & 3u;
   if (mode == kModeImage) {
     const float ox = max(0.0, min(v_scene.x + 0.5, q.quad.z) - max(v_scene.x - 0.5, q.quad.x));
     const float oy = max(0.0, min(v_scene.y + 0.5, q.quad.w) - max(v_scene.y - 0.5, q.quad.y));

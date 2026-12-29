@@ -75,7 +75,7 @@ denial_flutter_engine_target() {
   local mode="${1:-}"
 
   case "$mode" in
-    debug | profile | release) ;;
+    debug | profile | release | jit_release) ;;
     *)
       printf 'unsupported Flutter engine mode: %s\n' "${mode:-<empty>}" >&2
       return 1

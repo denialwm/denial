@@ -10,8 +10,17 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/shell_secure_stage.dart' show benchmarkUnlockPreviewProvider;
 import '../desktop/desktop_overview_target.dart';
 import '../desktop/desktop_workspace.dart';
+import '../state/reference_shell_controller.dart';
+import '../state/reference_shell_profile.dart';
+import '../widgets/shade/shade_progress.dart'
+    show
+        homeDrawerProgressProvider,
+        shadeActivePageProvider,
+        shadeProgressProvider,
+        shadeSheetProvider;
 
 /// Lab automation only. A private runtime marker opts in before bundle load.
 /// No timers, frame callbacks, or sockets are installed in ordinary sessions.
@@ -138,18 +147,37 @@ class _DesktopBenchmarkBindingState
 
   Map<String, Object?> _snapshot() {
     final shell = ref.read(shellControllerProvider);
+    final mobile = ref.read(referenceShellProvider);
     final workspace = ref.read(desktopWorkspaceProvider);
     final settings = ref.read(shellSettingsProvider);
+    final preview = ref.read(benchmarkUnlockPreviewProvider);
+    final notifications = ref.read(desktopNotificationsProvider);
     return {
       'version': 1,
       'pid': pid,
       'clock_us': developer.Timeline.now,
+      'profile': ref.read(referenceShellProfileProvider).name,
       'locked': shell.locked,
       'recording': _start != null,
       'workspaces_enabled': workspace.workspacesEnabled,
       'workspace_count': workspace.workspaceCount,
       'window_layout': settings.layout.windowLayout.name,
       'overview': workspace.overviewActive,
+      'mobile_overview': mobile.overviewVisible,
+      'mobile_shade_visible': mobile.quickSettingsVisible,
+      'mobile_shade_drag': mobile.quickSettingsDragActive,
+      'mobile_shade_progress': ref.read(shadeProgressProvider).value,
+      'mobile_shade_page': ref.read(shadeActivePageProvider).value,
+      'mobile_shade_sheet': ref.read(shadeSheetProvider),
+      'mobile_keyboard_visible': mobile.edgePanelVisible,
+      'mobile_keyboard_field_rides': mobile.keyboardFieldRides,
+      'mobile_drawer_progress': ref.read(homeDrawerProgressProvider).value,
+      'notification_count': notifications.history.length,
+      'unlock_preview': preview == null
+          ? null
+          : preview.locked
+          ? 'staged'
+          : 'unlocking',
       'active_workspaces': {
         for (final entry in workspace.activeWorkspaces.entries)
           '${entry.key}': entry.value,
@@ -300,6 +328,20 @@ class _DesktopBenchmarkBindingState
               selectedObjectId: shell.foregroundObjectId,
             );
           }
+        }
+        return {'accepted_us': developer.Timeline.now, 'state': _snapshot()};
+      case 'unlock.preview':
+        final phase = request['phase'] as String?;
+        final notifier = ref.read(benchmarkUnlockPreviewProvider.notifier);
+        switch (phase) {
+          case 'stage':
+            notifier.setPreview((locked: true, visible: true));
+          case 'unlock':
+            notifier.setPreview((locked: false, visible: true));
+          case 'cancel':
+            notifier.setPreview(null);
+          default:
+            throw ArgumentError('Unknown unlock.preview phase: $phase');
         }
         return {'accepted_us': developer.Timeline.now, 'state': _snapshot()};
       case 'frames.begin':

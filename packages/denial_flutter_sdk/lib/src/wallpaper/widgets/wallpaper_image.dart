@@ -155,11 +155,14 @@ class ScreenWallpaperKey {
 @internal
 Future<ui.Image> drawScreenWallpaper(
   ui.Image source,
-  ScreenWallpaperKey key,
-) async {
+  ScreenWallpaperKey key, {
+  Color backgroundColor = const Color(0xFF000000),
+}) async {
   final screen = Size(key.width.toDouble(), key.height.toDouble());
   final recorder = ui.PictureRecorder();
-  Canvas(recorder).drawImageRect(
+  final canvas = Canvas(recorder);
+  canvas.drawColor(backgroundColor.withValues(alpha: 1.0), BlendMode.src);
+  canvas.drawImageRect(
     source,
     wallpaperSourceRect(
       imageSize: Size(source.width.toDouble(), source.height.toDouble()),

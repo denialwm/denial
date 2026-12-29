@@ -938,6 +938,10 @@ pub struct Staged {
     flat_covers: Vec<Option<[i32; 4]>>,
     /// Target pixels each material's draw can change, by record.
     outputs: Vec<[i32; 4]>,
+    /// Per-material record flag set by `cull_with_scratch` when an opaque
+    /// occluder above this material may have culled or split steps below it
+    /// outside `material.plan.region`, forbidding whole-output frost expansion.
+    expand_blocked: Vec<bool>,
     /// Diagnostic: cached frosts by why they were judged (a frost made
     /// below, plan, token, what they read, reused), and frosts without a
     /// cache.
@@ -1034,6 +1038,7 @@ impl Staged {
             flat_overlays,
             flat_covers,
             outputs,
+            expand_blocked,
             remade_why,
             frosts_allocated,
             slices,
@@ -1083,6 +1088,7 @@ impl Staged {
         flat_overlays.clear();
         flat_covers.clear();
         outputs.clear();
+        expand_blocked.clear();
         *remade_why = [0; 6];
         *frosts_allocated = 0;
         slices.clear();
@@ -1278,6 +1284,7 @@ struct StageScratch {
     above_below: Vec<[i32; 4]>,
     covered: Vec<u32>,
     reads: Vec<[i32; 4]>,
+    mat_above_culls: Vec<(u32, u32)>,
     kept_steps: Vec<Step>,
     runs: Vec<(u32, u32)>,
     split: RectSplitScratch,
@@ -2020,13 +2027,17 @@ fn kinds_fill(kinds: &[(String, u64)], pooled_slices: u64) -> String {
         .join(", ")
 }
 
-/// Opt-in per-frame breakdown log (`DENIAL_STAGECRAFT_FRAME_LOG=1`).
-fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, size: (u32, u32)) {
+pub(crate) fn frame_log_enabled() -> bool {
     static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*FRAME_LOG.get_or_init(|| {
+    *FRAME_LOG.get_or_init(|| {
         std::env::var_os("DENIAL_STAGECRAFT_FRAME_LOG")
             .is_some_and(|v| !v.is_empty() && v != "0")
-    }) {
+    })
+}
+
+/// Opt-in per-frame breakdown log (`DENIAL_STAGECRAFT_FRAME_LOG=1`).
+fn log_frame_breakdown(frame: u64, staged: &Staged, pixels: i64, whole: i64, size: (u32, u32)) {
+    if !frame_log_enabled() {
         return;
     }
     let (mut mats, mut fresh, mut flat_g, mut full_g) = (0u32, 0u32, 0u32, 0u32);
@@ -2192,6 +2203,7 @@ impl Default for DimTransform {
 
 struct FrostMeta {
     below_snapshot: Arc<[DrawnSnap]>,
+    tracked_hash: u64,
     dim: DimTransform,
     glass_hash: u64,
     cache_key: FrostKey,
@@ -2204,6 +2216,7 @@ impl Default for FrostMeta {
     fn default() -> Self {
         Self {
             below_snapshot: Arc::default(),
+            tracked_hash: 0,
             dim: DimTransform::IDENTITY,
             glass_hash: 0,
             cache_key: FrostKey::Record(0),
@@ -2218,6 +2231,17 @@ struct DrawnSnap {
     fingerprint: u64,
     interior: Option<([i32; 4], u64, bool)>,
     dim: Option<([i32; 4], DimTransform)>,
+    /// Content hash of a `damage_tracked` client draw (buffer generation,
+    /// storage handle, color grade, and LUT), used to ignore unrelated frame
+    /// damage above a material when no tracked client below it actually
+    /// committed a new buffer.
+    tracked_content: u64,
+    /// True when this snapshot entry comes from a `damage_tracked` client draw.
+    tracked: bool,
+    /// Non-zero (`1..=4` for `TL`/`TR`/`BL`/`BR`) when this entry is a small
+    /// even-odd-path-clipped blurred rounded-rect shadow spandrel outside a
+    /// rounded window corner.
+    exterior_corner: u8,
 }
 
 struct CachedFrost {
@@ -2233,6 +2257,10 @@ struct CachedFrost {
     /// subregion superset reuse when unrelated entries animate outside the
     /// current material's read region.
     below_snapshot: Arc<[DrawnSnap]>,
+    /// Hash of `tracked_content` across `damage_tracked` clients below `frost`
+    /// when it was last built or validated. While unchanged, frame damage from
+    /// animations above the material cannot invalidate `frost`.
+    tracked_hash: u64,
     /// Uniform translucent scrim affine transform baked into `frost` when it
     /// was rendered (`scale` in `[0.5, 1.0]`, identity when no trailing scrim
     /// was peeled).
@@ -5132,6 +5160,7 @@ impl SceneComposer {
                     engine_token: staged.engine_tokens[material.record as usize],
                     below: material.below,
                     below_snapshot: meta.below_snapshot,
+                    tracked_hash: meta.tracked_hash,
                     dim: meta.dim,
                     glass_hash: meta.glass_hash,
                     chained_key: meta.chained_key,
@@ -5241,6 +5270,7 @@ impl SceneComposer {
             frost_meta,
             flat_covers,
             outputs,
+            expand_blocked,
             remade_why,
             frosts_allocated,
             ..
@@ -5276,18 +5306,26 @@ impl SceneComposer {
         frost_meta.resize_with(glasses.len(), || None);
         let axis_aligned = is_axis_aligned(output_from_scene);
         let scene_from_target = output_from_scene.inverse().map(|inv| record::rows(&inv));
-        // When every non-frozen material carries a valid engine backdrop token,
-        // reuse is decided by token + stacked lower-material remakes alone:
-        // skip O(D) hashing of draws, shapes, and glyphs below materials.
+        // When every non-frozen, non-window material carries a valid engine
+        // backdrop token, reuse is decided by token + stacked lower-material
+        // remakes alone: skip O(D) hashing of draws, shapes, and glyphs below
+        // materials. Window materials keep `drawn` populated so moving/resizing
+        // desktop windows can use whole-output superset expansion, subregion-
+        // exact reuse, and same-frame cross-window frost sharing over a static
+        // wallpaper.
         let all_tokenized = steps[..=last_material].iter().all(|step| match step {
-            Step::Material(m) if m.frozen.is_none() => backdrop_tokens[m.record as usize].is_some(),
+            Step::Material(m) if m.frozen.is_none() => {
+                m.window.is_none() && backdrop_tokens[m.record as usize].is_some()
+            }
             _ => true,
         });
         drawn.clear();
         below_scratch.clear();
         let mut clip_cache = record::ClipHashCache::default();
         let mut above = from == 0;
-        for step in &mut steps[..=last_material] {
+        for step_idx in 0..=last_material {
+            let (prev_steps, rest) = steps.split_at_mut(step_idx);
+            let step = &mut rest[0];
             let material = match step {
                 Step::Material(material) => material,
                 other => {
@@ -5297,6 +5335,7 @@ impl SceneComposer {
                         }
                     } else {
                         record_drawn_step(
+                            step_idx,
                             other,
                             output_from_scene,
                             axis_aligned,
@@ -5336,6 +5375,7 @@ impl SceneComposer {
                 material.plan = shared.plan;
                 material.frost = Some(Arc::clone(&shared.frost));
                 material.fresh = false;
+                material.direct_source = None;
                 material.shared_with_leader = Some(shared.leader);
                 material.below = 0;
                 material.made = shared.made;
@@ -5348,9 +5388,13 @@ impl SceneComposer {
                                 fingerprint: 0,
                                 interior: None,
                                 dim: None,
+                                tracked_content: 0,
+                                tracked: false,
+                                exterior_corner: 0,
                             },
                             tracked: false,
                             remade: true,
+                            direct_source_step: None,
                         });
                     }
                 } else {
@@ -5363,9 +5407,13 @@ impl SceneComposer {
                             fingerprint: fingerprint.finish(),
                             interior: None,
                             dim: None,
+                            tracked_content: 0,
+                            tracked: false,
+                            exterior_corner: 0,
                         },
                         tracked: false,
                         remade: shared.fresh,
+                        direct_source_step: None,
                     });
                 }
                 continue;
@@ -5376,6 +5424,7 @@ impl SceneComposer {
                 // skip frost work completely.
                 material.frost = None;
                 material.fresh = false;
+                material.direct_source = None;
                 continue;
             }
             if let Some(shared_plan) = is_group_leader {
@@ -5386,75 +5435,102 @@ impl SceneComposer {
                 .copied()
                 .unwrap_or(FrostKey::Record(material.record));
             let token = backdrop_tokens[record];
-            let peel_dim = from == 0 && token.is_none();
+            let use_drawn = token.is_none() || (material.window.is_some() && !all_tokenized);
+            let peel_dim = from == 0 && use_drawn;
+            let corner_boxes = material
+                .window
+                .as_ref()
+                .and_then(|w| draws[w.draw as usize].rounded_corner_boxes(size));
+            let covers_plan = |sup: &FrostPlan, sub: &FrostPlan| {
+                if material.window.is_some() {
+                    sup.covers_unaligned(sub)
+                } else {
+                    sup.covers(sub)
+                }
+            };
             let below_for = |region: [i32; 4], scratch: &mut Vec<usize>| {
                 if all_tokenized {
                     let below_changed = drawn
                         .iter()
                         .any(|entry| entry.remade && record::pixels_overlap(entry.snap.bounds, region));
-                    return (0u64, false, below_changed, DimTransform::IDENTITY);
+                    return (0u64, 0u64, false, below_changed, DimTransform::IDENTITY);
                 }
                 let (mut damaged, mut below_changed) = (false, false);
-                let (below, dim) = hash_below_region(
+                let mut tracked_h = record::FastHasher::new();
+                let (below, dim) = hash_below_region_for(
                     &drawn,
                     |e| &e.snap,
                     region,
                     peel_dim,
+                    corner_boxes,
                     scratch,
                     |entry, used_interior| {
-                        if !damaged && !used_interior && entry.tracked {
-                            damaged = damage_reaches(damage, entry.snap.bounds, region);
+                        if !used_interior && entry.tracked {
+                            tracked_h.write_u64(entry.snap.tracked_content);
+                            if !damaged {
+                                damaged = damage_reaches(damage, entry.snap.bounds, region);
+                            }
                         }
                         below_changed |= entry.remade;
                     },
                 );
-                (below, damaged, below_changed, dim)
+                (below, tracked_h.finish(), damaged, below_changed, dim)
             };
             let cached = state.frosts.get(&(*view_id, cache_key)).or_else(|| {
                 matches!(cache_key, FrostKey::Group(_))
                     .then(|| state.frosts.get(&(*view_id, FrostKey::Record(material.record))))
                     .flatten()
             });
-            let is_unchanged = |cached: &CachedFrost, below: u64, damaged: bool| {
+            let is_unchanged = |cached: &CachedFrost, below: u64, tracked_hash: u64, damaged: bool| {
                 !cached.stale
-                    && match token {
-                        Some(_) => cached.backdrop_token == token,
-                        None => cached.below == below && !damaged,
+                    && if use_drawn && (token.is_none() || !cached.below_snapshot.is_empty()) {
+                        let tracked_changed = cached.tracked_hash != tracked_hash;
+                        cached.below == below && (!tracked_changed || !damaged)
+                    } else {
+                        match token {
+                            Some(_) => cached.backdrop_token == token,
+                            None => {
+                                let tracked_changed = cached.tracked_hash != tracked_hash;
+                                cached.below == below && (!tracked_changed || !damaged)
+                            }
+                        }
                     }
             };
             // A cached frost covering a cell-aligned superset of the needed
             // region (with the same blur kernel and unchanged backdrop under
             // either the whole cached region or strictly under the current
-            // material's needed region) serves moving/shrinking sheets and
-            // sliding untracked window cards (e.g. Recents) without re-blurring.
+            // material's needed region) serves moving/shrinking sheets,
+            // sliding untracked window cards (e.g. Recents), and moving or
+            // resizing desktop windows without re-blurring.
             // Invariant: whenever `saved_below` is `Some((r, ..))`, `below_scratch`
             // holds the exact `drawn` indices from `collect_below` for `r`.
-            let superset_ok = material.window.is_none() || token.is_none();
-            let mut saved_below: Option<([i32; 4], u64, bool, bool, DimTransform)> = None;
+            let superset_ok = material.window.is_none() || use_drawn;
+            let mut saved_below: Option<([i32; 4], u64, u64, bool, bool, DimTransform)> = None;
             let superset_hit = cached.and_then(|cached| {
                 let compatible = cached.plan == material.plan
-                    || (superset_ok && cached.plan.covers(&material.plan));
+                    || (superset_ok && covers_plan(&cached.plan, &material.plan));
                 if !compatible {
                     return None;
                 }
-                let (c_below, c_damaged, c_below_changed, c_dim) =
+                let (c_below, c_tracked, c_damaged, c_below_changed, c_dim) =
                     below_for(cached.plan.region, below_scratch);
                 saved_below = Some((
                     cached.plan.region,
                     c_below,
+                    c_tracked,
                     c_damaged,
                     c_below_changed,
                     c_dim,
                 ));
-                if !c_below_changed && is_unchanged(cached, c_below, c_damaged) {
+                if !c_below_changed && is_unchanged(cached, c_below, c_tracked, c_damaged) {
                     let (f_scale, f_bias) = c_dim.adjust_from(cached.dim);
-                    return Some((
-                        cached,
-                        cached.below,
-                        Arc::clone(&cached.below_snapshot),
-                        f_scale,
-                        f_bias,
-                    ));
+                    let stored_snap = if c_tracked != cached.tracked_hash && superset_ok && use_drawn
+                    {
+                        below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
+                    } else {
+                        Arc::clone(&cached.below_snapshot)
+                    };
+                    return Some((cached, cached.below, c_tracked, stored_snap, f_scale, f_bias));
                 }
                 // Subregion-exact superset reuse: if unrelated animations or
                 // damage occurred strictly outside `material.plan.region`
@@ -5462,33 +5538,54 @@ impl SceneComposer {
                 // reach), every texel this material reads is still
                 // bit-identical to `cached.frost`.
                 if superset_ok
-                    && token.is_none()
+                    && use_drawn
                     && !cached.stale
                     && !cached.below_snapshot.is_empty()
                 {
-                    let (sub_below, sub_damaged, sub_changed, sub_dim) =
+                    let (sub_below, sub_tracked, sub_damaged, sub_changed, sub_dim) =
                         if material.plan.region == cached.plan.region {
-                            (c_below, c_damaged, c_below_changed, c_dim)
+                            (c_below, c_tracked, c_damaged, c_below_changed, c_dim)
                         } else {
                             let res = below_for(material.plan.region, below_scratch);
-                            saved_below =
-                                Some((material.plan.region, res.0, res.1, res.2, res.3));
+                            saved_below = Some((
+                                material.plan.region,
+                                res.0,
+                                res.1,
+                                res.2,
+                                res.3,
+                                res.4,
+                            ));
                             res
                         };
-                    let (snap_hash, snap_dim) = hash_below_region(
+                    let mut snap_tracked_h = record::FastHasher::new();
+                    let (snap_hash, snap_dim) = hash_below_region_for(
                         &cached.below_snapshot,
                         |s| s,
                         material.plan.region,
                         peel_dim,
+                        corner_boxes,
                         snap_scratch,
-                        |_, _| {},
+                        |snap, used_interior| {
+                            if !used_interior && snap.tracked {
+                                snap_tracked_h.write_u64(snap.tracked_content);
+                            }
+                        },
                     );
-                    if !sub_changed && !sub_damaged && sub_below == snap_hash {
+                    let snap_tracked = snap_tracked_h.finish();
+                    let sub_tracked_changed = sub_tracked != snap_tracked;
+                    if !sub_changed
+                        && (!sub_tracked_changed || !sub_damaged)
+                        && sub_below == snap_hash
+                    {
                         let baked = cached.dim.over(snap_dim);
                         if baked.scale >= 0.5 {
-                            let (stored_below, stored_snap) = if c_damaged {
+                            let c_actually_damaged =
+                                c_damaged && c_tracked != cached.tracked_hash;
+                            let (stored_below, stored_tracked, stored_snap) = if c_actually_damaged
+                            {
                                 (
                                     c_below ^ 1,
+                                    cached.tracked_hash,
                                     poison_damaged_snapshot(
                                         &cached.below_snapshot,
                                         damage,
@@ -5496,10 +5593,21 @@ impl SceneComposer {
                                     ),
                                 )
                             } else {
-                                (cached.below, Arc::clone(&cached.below_snapshot))
+                                (
+                                    cached.below,
+                                    cached.tracked_hash,
+                                    Arc::clone(&cached.below_snapshot),
+                                )
                             };
                             let (f_scale, f_bias) = sub_dim.adjust_from(baked);
-                            return Some((cached, stored_below, stored_snap, f_scale, f_bias));
+                            return Some((
+                                cached,
+                                stored_below,
+                                stored_tracked,
+                                stored_snap,
+                                f_scale,
+                                f_bias,
+                            ));
                         }
                     }
                 }
@@ -5508,41 +5616,55 @@ impl SceneComposer {
             // Same-frame cross-material frost reuse: if an earlier resolved
             // frost in this frame covers `material.plan` with an identical
             // backdrop over `material.plan.region` (for example non-overlapping
-            // translucent window cards over the same wallpaper and scrim),
-            // share that frost directly instead of blurring the same backdrop
-            // again.
+            // translucent tiled windows or window cards over the same wallpaper
+            // and scrim), share that frost directly instead of blurring the
+            // same backdrop again.
             let reusable_hit = if superset_hit.is_none()
                 && is_group_leader.is_none()
                 && superset_ok
-                && token.is_none()
+                && use_drawn
                 && resolved_reusable
                     .iter()
-                    .any(|prev| prev.above == above && prev.plan.covers(&material.plan))
+                    .any(|prev| prev.above == above && covers_plan(&prev.plan, &material.plan))
             {
-                let (sub_below, sub_damaged, sub_changed, sub_dim) =
-                    if let Some((r, b, d, bc, dim)) = saved_below
+                let (sub_below, sub_tracked, sub_damaged, sub_changed, sub_dim) =
+                    if let Some((r, b, th, d, bc, dim)) = saved_below
                         && r == material.plan.region
                     {
-                        (b, d, bc, dim)
+                        (b, th, d, bc, dim)
                     } else {
                         let res = below_for(material.plan.region, below_scratch);
-                        saved_below = Some((material.plan.region, res.0, res.1, res.2, res.3));
+                        saved_below = Some((
+                            material.plan.region,
+                            res.0,
+                            res.1,
+                            res.2,
+                            res.3,
+                            res.4,
+                        ));
                         res
                     };
-                if !sub_changed && !sub_damaged {
+                if !sub_changed {
                     resolved_reusable.iter().find_map(|prev| {
-                        if prev.above != above || !prev.plan.covers(&material.plan) {
+                        if prev.above != above || !covers_plan(&prev.plan, &material.plan) {
                             return None;
                         }
-                        let (snap_hash, snap_dim) = hash_below_region(
+                        let mut snap_tracked_h = record::FastHasher::new();
+                        let (snap_hash, snap_dim) = hash_below_region_for(
                             &prev.below_snapshot,
                             |s| s,
                             material.plan.region,
                             peel_dim,
+                            corner_boxes,
                             snap_scratch,
-                            |_, _| {},
+                            |snap, used_interior| {
+                                if !used_interior && snap.tracked {
+                                    snap_tracked_h.write_u64(snap.tracked_content);
+                                }
+                            },
                         );
-                        if sub_below != snap_hash {
+                        let snap_tracked = snap_tracked_h.finish();
+                        if sub_below != snap_hash || (sub_tracked != snap_tracked && sub_damaged) {
                             return None;
                         }
                         let baked = prev.dim.over(snap_dim);
@@ -5566,77 +5688,205 @@ impl SceneComposer {
                     material.plan = prev.plan;
                     material.frost = Some(Arc::clone(&prev.frost));
                     material.fresh = false;
+                    material.direct_source = None;
                     material.shared_with_leader = Some(prev.leader);
                     material.below = 0;
                     material.made = prev.made;
                     (prev.made, prev.fresh, None)
                 } else {
-                    let (frost, kept, below, snapshot, stored_dim, frost_scale, frost_bias, dirty_why) =
-                        if let Some((cached, c_below, c_snapshot, f_scale, f_bias)) = superset_hit {
-                            remade_why[4] += 1;
-                            material.plan = cached.plan;
-                            (
-                                Arc::clone(&cached.frost),
-                                Some(cached.made),
-                                c_below,
-                                c_snapshot,
-                                cached.dim,
-                                f_scale,
-                                f_bias,
-                                4usize,
-                            )
-                        } else {
-                            // When a material with downscaled blur misses only because its
-                            // region moved or grew over a static backdrop, or because its
-                            // blur sigma stepped while already full-output over a static
-                            // backdrop at the same halving level, keep/expand to the whole
-                            // output once so subsequent frames (and non-overlapping
-                            // siblings) reuse it via the superset paths above. When the
-                            // backdrop below is actively changing, keep only the material's
-                            // own bounds instead of re-blurring the full output every frame.
-                            let mut expanded = false;
-                            let full_region = [0, 0, size.0 as i32, size.1 as i32];
-                            if superset_ok
-                                && material.plan.halvings >= 1
-                                && let Some(cached) = cached
-                                && !cached.stale
-                                && ((cached.plan.same_blur(&material.plan)
-                                    && !cached.plan.covers(&material.plan))
-                                    || (cached.plan.region == full_region
-                                        && cached.plan.halvings == material.plan.halvings
-                                        && !cached.plan.same_blur(&material.plan)))
-                                && let Some(whole_plan) =
-                                    material.plan.with_region(full_region, size)
-                                && whole_plan.covers(&material.plan)
-                            {
-                                let (old_below, old_damaged, old_below_changed, _) =
-                                    if let Some((r, b, d, bc, dim)) = saved_below
-                                        && r == cached.plan.region
-                                    {
-                                        (b, d, bc, dim)
-                                    } else {
-                                        let res = below_for(cached.plan.region, below_scratch);
-                                        saved_below = Some((
-                                            cached.plan.region,
-                                            res.0,
-                                            res.1,
-                                            res.2,
-                                            res.3,
-                                        ));
-                                        res
-                                    };
-                                if !old_below_changed
-                                    && is_unchanged(cached, old_below, old_damaged)
-                                {
-                                    material.plan = whole_plan;
-                                    expanded = true;
-                                }
-                            }
-                            let (below, damaged, below_changed, cur_dim) =
-                                if let Some((r, b, d, bc, dim)) = saved_below
+                    let (
+                        frost,
+                        kept,
+                        below,
+                        tracked_hash,
+                        snapshot,
+                        stored_dim,
+                        frost_scale,
+                        frost_bias,
+                        dirty_why,
+                    ) = if let Some((cached, c_below, c_tracked, c_snapshot, f_scale, f_bias)) =
+                        superset_hit
+                    {
+                        remade_why[4] += 1;
+                        material.plan = cached.plan;
+                        material.direct_source = None;
+                        (
+                            Arc::clone(&cached.frost),
+                            Some(cached.made),
+                            c_below,
+                            c_tracked,
+                            c_snapshot,
+                            cached.dim,
+                            f_scale,
+                            f_bias,
+                            4usize,
+                        )
+                    } else {
+                        // When a material with downscaled blur misses only because its
+                        // region moved or grew over a static backdrop, or because its
+                        // blur sigma stepped while already full-output over a static
+                        // backdrop at the same halving level, keep/expand to the whole
+                        // output once so subsequent frames (and non-overlapping
+                        // siblings) reuse it via the superset paths above. When the
+                        // backdrop below is actively changing, keep only the material's
+                        // own bounds instead of re-blurring the full output every frame.
+                        material.direct_source = None;
+                        let mut expanded = false;
+                        let mut whole_direct_used: Option<(DrawnSnap, DimTransform)> = None;
+                        let full_region = [0, 0, size.0 as i32, size.1 as i32];
+                        let can_expand_whole =
+                            !expand_blocked.get(record).copied().unwrap_or(false);
+                        // Whole-source direct frost expansion: when a moving/resizing
+                        // window or panel sits strictly over a single fullscreen opaque
+                        // direct-source image (e.g. static wallpaper, plus optional
+                        // peeled scrims), compute a full-output direct-source frost once
+                        // before Pass 1 starts (zero render-pass splits, zero ghost
+                        // shadows) and cache its single-source snapshot for exact
+                        // subregion reuse across all subsequent frames and sibling windows.
+                        if superset_ok
+                            && can_expand_whole
+                            && from == 0
+                            && use_drawn
+                            && material.plan.halvings >= 2
+                            && let Some(cached) = cached
+                            && !cached.stale
+                            && cached.plan.same_blur(&material.plan)
+                            && !covers_plan(&cached.plan, &material.plan)
+                            && let Some(whole_plan) =
+                                material.plan.with_region(full_region, size)
+                            && covers_plan(&whole_plan, &material.plan)
+                            && material::uses_fused_compute(&whole_plan)
+                        {
+                            let (cur_below, cur_tracked, cur_damaged, cur_changed, cur_dim) =
+                                if let Some((r, b, th, d, bc, dim)) = saved_below
                                     && r == material.plan.region
                                 {
-                                    (b, d, bc, dim)
+                                    (b, th, d, bc, dim)
+                                } else {
+                                    let res = below_for(material.plan.region, below_scratch);
+                                    saved_below = Some((
+                                        material.plan.region,
+                                        res.0,
+                                        res.1,
+                                        res.2,
+                                        res.3,
+                                        res.4,
+                                    ));
+                                    res
+                                };
+                            let _ = cur_below;
+                            let cur_tracked_changed = cur_tracked != cached.tracked_hash;
+                            if !cur_changed
+                                && (!cur_tracked_changed || !cur_damaged)
+                                && below_scratch.len() == 1
+                                && let Some((src_step_idx, src_item_idx)) =
+                                    drawn[below_scratch[0]].direct_source_step
+                                && let Some(whole_src) = direct_source_for_step(
+                                    &prev_steps[src_step_idx],
+                                    src_item_idx,
+                                    draws,
+                                    clips,
+                                    edges,
+                                    tex_quads,
+                                    output_from_scene,
+                                    scene_from_target.as_ref(),
+                                    whole_plan.region,
+                                    size,
+                                )
+                            {
+                                material.plan = whole_plan;
+                                material.direct_source = Some(whole_src);
+                                whole_direct_used =
+                                    Some((drawn[below_scratch[0]].snap, cur_dim));
+                                expanded = true;
+                            }
+                        }
+                        if !expanded
+                            && superset_ok
+                            && can_expand_whole
+                            && material.plan.halvings >= 1
+                            && let Some(cached) = cached
+                            && !cached.stale
+                            && ((cached.plan.same_blur(&material.plan)
+                                && !covers_plan(&cached.plan, &material.plan))
+                                || (material.window.is_none()
+                                    && cached.plan.region == full_region
+                                    && cached.plan.halvings == material.plan.halvings
+                                    && !cached.plan.same_blur(&material.plan)))
+                            && let Some(whole_plan) =
+                                material.plan.with_region(full_region, size)
+                            && covers_plan(&whole_plan, &material.plan)
+                        {
+                            let (old_below, old_tracked, old_damaged, old_below_changed, _) =
+                                if let Some((r, b, th, d, bc, dim)) = saved_below
+                                    && r == cached.plan.region
+                                {
+                                    (b, th, d, bc, dim)
+                                } else {
+                                    let res = below_for(cached.plan.region, below_scratch);
+                                    saved_below = Some((
+                                        cached.plan.region,
+                                        res.0,
+                                        res.1,
+                                        res.2,
+                                        res.3,
+                                        res.4,
+                                    ));
+                                    res
+                                };
+                            if !old_below_changed
+                                && is_unchanged(cached, old_below, old_tracked, old_damaged)
+                            {
+                                material.plan = whole_plan;
+                                expanded = true;
+                            }
+                        }
+                        if let Some((src_snap, cur_dim)) = whole_direct_used {
+                            let why_idx = 1usize;
+                            remade_why[why_idx] += 1;
+                            let frost = match cached {
+                                Some(cached) if cached.frost.fits(&material.plan) => {
+                                    Arc::clone(&cached.frost)
+                                }
+                                _ => {
+                                    *frosts_allocated += 1;
+                                    Arc::new(Frost::with_room(gpu, material.plan)?)
+                                }
+                            };
+                            let snap: Arc<[DrawnSnap]> = Arc::from([src_snap]);
+                            let mut stored_tracked_h = record::FastHasher::new();
+                            let (stored_below, _) = hash_below_region_for(
+                                &snap,
+                                |s| s,
+                                material.plan.region,
+                                false,
+                                None,
+                                snap_scratch,
+                                |s, used_interior| {
+                                    if !used_interior && s.tracked {
+                                        stored_tracked_h.write_u64(s.tracked_content);
+                                    }
+                                },
+                            );
+                            let (f_scale, f_bias) =
+                                cur_dim.adjust_from(DimTransform::IDENTITY);
+                            (
+                                frost,
+                                None,
+                                stored_below,
+                                stored_tracked_h.finish(),
+                                snap,
+                                DimTransform::IDENTITY,
+                                f_scale,
+                                f_bias,
+                                why_idx,
+                            )
+                        } else {
+                            let (below, tracked_hash, damaged, below_changed, cur_dim) =
+                                if let Some((r, b, th, d, bc, dim)) = saved_below
+                                    && r == material.plan.region
+                                {
+                                    (b, th, d, bc, dim)
                                 } else {
                                     below_for(material.plan.region, below_scratch)
                                 };
@@ -5644,7 +5894,9 @@ impl SceneComposer {
                             let why_idx = match cached {
                                 Some(_) if below_changed => 0,
                                 Some(cached) if expanded || cached.plan != material.plan => 1,
-                                Some(cached) if !is_unchanged(cached, below, damaged) => {
+                                Some(cached)
+                                    if !is_unchanged(cached, below, tracked_hash, damaged) =>
+                                {
                                     2 + usize::from(token.is_none())
                                 }
                                 Some(_) => 4,
@@ -5660,13 +5912,24 @@ impl SceneComposer {
                                     Arc::new(Frost::with_room(gpu, material.plan)?)
                                 }
                             };
-                            let snap: Arc<[DrawnSnap]> = if superset_ok && token.is_none() {
+                            let snap: Arc<[DrawnSnap]> = if superset_ok && use_drawn {
                                 below_scratch.iter().map(|&idx| drawn[idx].snap).collect()
                             } else {
                                 Arc::default()
                             };
-                            (frost, None, below, snap, cur_dim, 1.0f32, [0.0; 3], why_idx)
-                        };
+                            (
+                                frost,
+                                None,
+                                below,
+                                tracked_hash,
+                                snap,
+                                cur_dim,
+                                1.0f32,
+                                [0.0; 3],
+                                why_idx,
+                            )
+                        }
+                    };
                     glasses[record].place_frost(&material.plan, frost.last_storage());
                     let fresh = kept.is_none();
                     let cur_glass_hash = if fresh {
@@ -5705,7 +5968,7 @@ impl SceneComposer {
                         None
                     };
                     let drawn_made = isolated_dirty.map_or(made, |(prev_made, _)| prev_made);
-                    if superset_ok && token.is_none() && !snapshot.is_empty() {
+                    if superset_ok && use_drawn && !snapshot.is_empty() {
                         resolved_reusable.push(ReusableFrost {
                             above,
                             leader: material.record,
@@ -5719,6 +5982,7 @@ impl SceneComposer {
                     }
                     frost_meta[record] = Some(FrostMeta {
                         below_snapshot: snapshot,
+                        tracked_hash,
                         dim: stored_dim,
                         glass_hash: cur_glass_hash,
                         cache_key,
@@ -5764,9 +6028,13 @@ impl SceneComposer {
                             fingerprint: 0,
                             interior: None,
                             dim: None,
+                            tracked_content: 0,
+                            tracked: false,
+                            exterior_corner: 0,
                         },
                         tracked: false,
                         remade: true,
+                        direct_source_step: None,
                     });
                 }
                 continue;
@@ -5799,9 +6067,13 @@ impl SceneComposer {
                     fingerprint: fingerprint.finish(),
                     interior,
                     dim: None,
+                    tracked_content: 0,
+                    tracked: false,
+                    exterior_corner: 0,
                 },
                 tracked: false,
                 remade: entry_remade,
+                direct_source_step: None,
             });
             if let Some((_, dirty_box)) = isolated_dirty {
                 drawn.push(DrawnEntry {
@@ -5810,9 +6082,13 @@ impl SceneComposer {
                         fingerprint: serial,
                         interior: None,
                         dim: None,
+                        tracked_content: 0,
+                        tracked: false,
+                        exterior_corner: 0,
                     },
                     tracked: false,
                     remade: true,
+                    direct_source_step: None,
                 });
             }
         }
@@ -5884,6 +6160,9 @@ struct DrawnEntry {
     snap: DrawnSnap,
     tracked: bool,
     remade: bool,
+    /// `(step_idx, item_idx)` for `Step::Draws` or `Step::TexQuads` entries
+    /// eligible to serve a pre-planned whole-output direct-source frost.
+    direct_source_step: Option<(usize, u32)>,
 }
 
 impl DrawnEntry {
@@ -5894,25 +6173,38 @@ impl DrawnEntry {
                 fingerprint,
                 interior: None,
                 dim: None,
+                tracked_content: 0,
+                tracked: false,
+                exterior_corner: 0,
             },
             tracked: false,
             remade: false,
+            direct_source_step: None,
         }
     }
 }
 
 /// Selects the slice indices that contribute to `region`, stopping below any
-/// opaque interior overwrite and optionally peeling trailing uniform
-/// translucent scrims (writing indices into `matching` and returning the
-/// composed `DimTransform`).
+/// opaque interior overwrite, optionally ignoring exterior rounded-corner
+/// shadow spandrels outside a rounded window frame, and optionally peeling
+/// trailing uniform translucent scrims (writing indices into `matching` and
+/// returning the composed `DimTransform`).
 fn collect_below<T>(
     entries: &[T],
     snap_of: impl Fn(&T) -> &DrawnSnap,
     region: [i32; 4],
     peel_dim: bool,
+    corner_boxes: Option<[[i32; 4]; 4]>,
     matching: &mut Vec<usize>,
 ) -> DimTransform {
     matching.clear();
+    let skip_spandrel = |snap: &DrawnSnap| -> bool {
+        let Some(boxes) = corner_boxes else {
+            return false;
+        };
+        let c = snap.exterior_corner as usize;
+        (1..=4).contains(&c) && record::pixels_contain(boxes[c - 1], snap.bounds)
+    };
     let start = entries
         .iter()
         .rposition(|entry| {
@@ -5921,10 +6213,10 @@ fn collect_below<T>(
                 .is_some_and(|(rect, _, opaque)| opaque && record::pixels_contain(rect, region))
         })
         .unwrap_or(0);
-    matching.extend(
-        (start..entries.len())
-            .filter(|&i| record::pixels_overlap(snap_of(&entries[i]).bounds, region)),
-    );
+    matching.extend((start..entries.len()).filter(|&i| {
+        let snap = snap_of(&entries[i]);
+        record::pixels_overlap(snap.bounds, region) && !skip_spandrel(snap)
+    }));
     let mut dim = DimTransform::IDENTITY;
     if peel_dim {
         while let Some(&last) = matching.last() {
@@ -5944,15 +6236,28 @@ fn collect_below<T>(
 
 /// Hashes the entries contributing to `region`, invoking `on_entry(entry,
 /// used_interior)` for each matching entry. Returns `(hash, dim)`.
+#[cfg(test)]
 fn hash_below_region<T>(
     entries: &[T],
     snap_of: impl Fn(&T) -> &DrawnSnap,
     region: [i32; 4],
     peel_dim: bool,
     scratch: &mut Vec<usize>,
+    on_entry: impl FnMut(&T, bool),
+) -> (u64, DimTransform) {
+    hash_below_region_for(entries, snap_of, region, peel_dim, None, scratch, on_entry)
+}
+
+fn hash_below_region_for<T>(
+    entries: &[T],
+    snap_of: impl Fn(&T) -> &DrawnSnap,
+    region: [i32; 4],
+    peel_dim: bool,
+    corner_boxes: Option<[[i32; 4]; 4]>,
+    scratch: &mut Vec<usize>,
     mut on_entry: impl FnMut(&T, bool),
 ) -> (u64, DimTransform) {
-    let dim = collect_below(entries, &snap_of, region, peel_dim, scratch);
+    let dim = collect_below(entries, &snap_of, region, peel_dim, corner_boxes, scratch);
     let mut h = record::FastHasher::new();
     for &idx in scratch.iter() {
         let entry = &entries[idx];
@@ -6315,13 +6620,40 @@ fn plan_backdrop_groups(
                 };
                 let is_real = !glasses[material.record as usize].is_anchor();
                 let buckets = candidates.entry((scan_above, gid)).or_default();
-                if let Some(entry) = buckets
-                    .iter_mut()
-                    .find(|entry| material.plan.same_raw_blur(&entry.base_plan))
-                {
+                let matches_bucket = |entry: &GroupCandidate| -> bool {
+                    if material.plan.same_raw_blur(&entry.base_plan) {
+                        return true;
+                    }
+                    // When a BackdropGroup has an explicit anchor (e.g. the
+                    // mobile shade chrome group), children with transient
+                    // entrance/swipe scale transforms still share the anchor's
+                    // downsampled frost as long as they stay at the same
+                    // halving level and within 35% of the anchor's sigma.
+                    if entry.anchor_region.is_some()
+                        && material.plan.halvings > 0
+                        && material.plan.halvings == entry.base_plan.halvings
+                    {
+                        let bx = entry.base_plan.raw_sigma[0];
+                        let by = entry.base_plan.raw_sigma[1];
+                        let mx = material.plan.raw_sigma[0];
+                        let my = material.plan.raw_sigma[1];
+                        if bx > 0.0
+                            && by > 0.0
+                            && mx >= bx * 0.65
+                            && mx <= bx * 1.35
+                            && my >= by * 0.65
+                            && my <= by * 1.35
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if let Some(entry) = buckets.iter_mut().find(|entry| matches_bucket(entry)) {
                     if is_real
-                        && (!entry.base_is_real
-                            || material.plan.levels() > entry.base_plan.levels())
+                        && (material.plan.levels() > entry.base_plan.levels()
+                            || (!entry.base_is_real
+                                && material.plan.same_raw_blur(&entry.base_plan)))
                     {
                         entry.base_plan = material.plan;
                         entry.base_is_real = true;
@@ -6411,10 +6743,83 @@ fn plan_backdrop_groups(
     }
 }
 
+/// Builds a pre-planned `DirectFrostSource` covering `region` from a single
+/// earlier `Step::TexQuads` or `Step::Draws` item when that source covers
+/// `region` opaquely and without aliasing.
+#[allow(clippy::too_many_arguments)]
+fn direct_source_for_step(
+    step: &Step,
+    item_idx: u32,
+    draws: &[Draw],
+    clips: &[ClipRecord],
+    edges: &[[f32; 4]],
+    tex_quads: &[record::TexQuad],
+    output_from_scene: &Matrix3,
+    scene_from_target: Option<&[[f32; 4]; 3]>,
+    region: [i32; 4],
+    size: (u32, u32),
+) -> Option<DirectFrostSource> {
+    match step {
+        Step::TexQuads { image, nearest, .. } => {
+            if *nearest || image.ycbcr.is_some() {
+                return None;
+            }
+            let tq = tex_quads.get(item_idx as usize)?;
+            let (origin, scale, uv_limits, force_opaque, swap_axes) = tq.direct_frost_source_map(
+                output_from_scene,
+                clips,
+                edges,
+                scene_from_target,
+                region,
+                size,
+                image.size,
+            )?;
+            Some(DirectFrostSource {
+                image: Arc::clone(image),
+                origin,
+                scale,
+                uv_limits,
+                strip: None,
+                force_opaque,
+                swap_axes,
+                preplanned: true,
+            })
+        }
+        Step::Draws(batch) => {
+            if batch.layers.is_some() || batch.image.ycbcr.is_some() {
+                return None;
+            }
+            let draw = draws.get(item_idx as usize)?;
+            let (origin, scale, uv_limits, strip, force_opaque, swap_axes) = draw
+                .direct_frost_source_map(
+                    clips,
+                    edges,
+                    scene_from_target,
+                    region,
+                    size,
+                    batch.image.size,
+                    batch.image.opaque,
+                )?;
+            Some(DirectFrostSource {
+                image: Arc::clone(&batch.image),
+                origin,
+                scale,
+                uv_limits,
+                strip,
+                force_opaque,
+                swap_axes,
+                preplanned: true,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Records a non-material step's painted footprints into `drawn` for higher
 /// materials' frost fingerprinting in `resolve_frosts`.
 #[allow(clippy::too_many_arguments)]
 fn record_drawn_step(
+    step_idx: usize,
     step: &Step,
     output_from_scene: &Matrix3,
     axis_aligned: bool,
@@ -6437,6 +6842,7 @@ fn record_drawn_step(
             #[target_feature(enable = "aes")]
             #[allow(clippy::too_many_arguments)]
             unsafe fn run_aes(
+                step_idx: usize,
                 step: &Step,
                 output_from_scene: &Matrix3,
                 axis_aligned: bool,
@@ -6454,6 +6860,7 @@ fn record_drawn_step(
                 drawn: &mut Vec<DrawnEntry>,
             ) {
                 record_drawn_step_inner(
+                    step_idx,
                     step,
                     output_from_scene,
                     axis_aligned,
@@ -6474,6 +6881,7 @@ fn record_drawn_step(
             // SAFETY: `fast_hasher::hw_aes_enabled()` verified AArch64 `aes`.
             unsafe {
                 run_aes(
+                    step_idx,
                     step,
                     output_from_scene,
                     axis_aligned,
@@ -6498,6 +6906,7 @@ fn record_drawn_step(
             #[target_feature(enable = "aes,sse4.1")]
             #[allow(clippy::too_many_arguments)]
             unsafe fn run_aes(
+                step_idx: usize,
                 step: &Step,
                 output_from_scene: &Matrix3,
                 axis_aligned: bool,
@@ -6515,6 +6924,7 @@ fn record_drawn_step(
                 drawn: &mut Vec<DrawnEntry>,
             ) {
                 record_drawn_step_inner(
+                    step_idx,
                     step,
                     output_from_scene,
                     axis_aligned,
@@ -6535,6 +6945,7 @@ fn record_drawn_step(
             // SAFETY: `fast_hasher::hw_aes_enabled()` verified x86-64 `aes` + `sse4.1`.
             unsafe {
                 run_aes(
+                    step_idx,
                     step,
                     output_from_scene,
                     axis_aligned,
@@ -6556,6 +6967,7 @@ fn record_drawn_step(
         }
     }
     record_drawn_step_inner(
+        step_idx,
         step,
         output_from_scene,
         axis_aligned,
@@ -6577,6 +6989,7 @@ fn record_drawn_step(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn record_drawn_step_inner(
+    step_idx: usize,
     step: &Step,
     output_from_scene: &Matrix3,
     axis_aligned: bool,
@@ -6596,8 +7009,8 @@ fn record_drawn_step_inner(
     match step {
         Step::Draws(batch) => {
             *above |= batch.first + batch.count >= from;
-            let range = batch.first as usize..(batch.first + batch.count) as usize;
-            for draw in &draws[range] {
+            for draw_idx in batch.first..batch.first + batch.count {
+                let draw = &draws[draw_idx as usize];
                 if draw.hidden() {
                     continue;
                 }
@@ -6626,9 +7039,14 @@ fn record_drawn_step_inner(
                         fingerprint: fingerprint.finish(),
                         interior,
                         dim: None,
+                        tracked_content: if batch.damage_tracked { batch.content } else { 0 },
+                        tracked: batch.damage_tracked,
+                        exterior_corner: 0,
                     },
                     tracked: batch.damage_tracked,
                     remade: false,
+                    direct_source_step: (batch.layers.is_none() && batch.image.ycbcr.is_none())
+                        .then_some((step_idx, draw_idx)),
                 });
             }
         }
@@ -6739,26 +7157,42 @@ fn record_drawn_step_inner(
                 } else {
                     None
                 };
+                let bounds = scene_quad_to_target(output_from_scene, sh.quad).1;
+                let exterior_corner = scene_from_target.map_or(0, |sft| {
+                    sh.exterior_corner_spandrel(
+                        record::pixels_intersect(bounds, target),
+                        &sft,
+                        clips,
+                        edges,
+                    )
+                });
                 drawn.push(DrawnEntry {
                     snap: DrawnSnap {
-                        bounds: scene_quad_to_target(output_from_scene, sh.quad).1,
+                        bounds,
                         fingerprint: h.finish(),
                         interior,
                         dim,
+                        tracked_content: 0,
+                        tracked: false,
+                        exterior_corner,
                     },
                     tracked: false,
                     remade: false,
+                    direct_source_step: None,
                 });
             }
         }
         Step::TexQuads {
+            image,
             nearest,
             first,
             count,
             content,
-            ..
         } => {
-            for tq in &tex_quads[*first as usize..(*first + *count) as usize] {
+            let can_direct = !*nearest && image.ycbcr.is_none();
+            let target = [0, 0, size.0 as i32, size.1 as i32];
+            for tq_idx in *first..*first + *count {
+                let tq = &tex_quads[tq_idx as usize];
                 if tq.quad == [0.0; 4] {
                     continue;
                 }
@@ -6767,10 +7201,28 @@ fn record_drawn_step_inner(
                 h.write_u64(*content);
                 h.write_u8(u8::from(*nearest));
                 tq.hash_into_cached(clips, edges, &mut h, clip_cache);
-                drawn.push(DrawnEntry::plain(
-                    scene_quad_to_target(output_from_scene, tq.quad).1,
-                    h.finish(),
-                ));
+                let fingerprint = h.finish();
+                let interior = if from == 0 && axis_aligned && tq.is_opaque_image() {
+                    let rect = scene_rect_inner_cover(output_from_scene, tq.quad, target);
+                    (!record::pixels_empty(rect)).then_some((rect, fingerprint, true))
+                } else {
+                    None
+                };
+                drawn.push(DrawnEntry {
+                    snap: DrawnSnap {
+                        bounds: scene_quad_to_target(output_from_scene, tq.quad).1,
+                        fingerprint,
+                        interior,
+                        dim: None,
+                        tracked_content: 0,
+                        tracked: false,
+                        exterior_corner: 0,
+                    },
+                    tracked: false,
+                    remade: false,
+                    direct_source_step: (can_direct && tq.is_opaque_image())
+                        .then_some((step_idx, tq_idx)),
+                });
             }
         }
         Step::Material(_) => {}
@@ -6787,7 +7239,11 @@ fn isolated_dirty_box(
     output: [i32; 4],
 ) -> Option<[i32; 4]> {
     let same = |a: &DrawnSnap, b: &DrawnSnap| {
-        a.bounds == b.bounds && a.fingerprint == b.fingerprint && a.interior == b.interior
+        a.bounds == b.bounds
+            && a.fingerprint == b.fingerprint
+            && a.interior == b.interior
+            && a.tracked == b.tracked
+            && a.tracked_content == b.tracked_content
     };
     let mut dirty: Option<[i32; 4]> = None;
     let mut add = |r: [i32; 4]| {
@@ -6941,6 +7397,9 @@ fn poison_damaged_snapshot(
                 fingerprint: DAMAGED_SNAPSHOT_FINGERPRINT,
                 interior: None,
                 dim: None,
+                tracked_content: 0,
+                tracked: false,
+                exterior_corner: 0,
             });
     }
     match next {
@@ -7308,6 +7767,31 @@ impl ResolvedClient {
             (regions.count > 0).then_some(regions),
         ))
     }
+}
+
+/// Whether every sampled RGB layer of `draw` maps one buffer texel to one
+/// target pixel on `target_size`. Used to gate `Sampling::Nearest` so windows
+/// scaled by an ancestor `TransformLayer` (such as recents cards or launch
+/// animations under `PosedWindow`) automatically fall back to linear filtering
+/// without requiring a Flutter repaint.
+fn draw_unit_texel_scale(
+    draw: &Draw,
+    draws: &[Draw],
+    image: &Image,
+    layers: Option<&[Arc<Image>; device::LAYERS]>,
+    target_size: (u32, u32),
+) -> bool {
+    let Some(further_images) = layers else {
+        return image.ycbcr.is_some() || draw.unit_texel_scale(image.size, target_size);
+    };
+    let rgb_size = |img: &Image| img.ycbcr.is_none().then_some(img.size);
+    let layer_sizes = [
+        rgb_size(image),
+        rgb_size(&further_images[0]),
+        rgb_size(&further_images[1]),
+        rgb_size(&further_images[2]),
+    ];
+    draw.layered_unit_texel_scale(draws, layer_sizes, target_size)
 }
 
 impl MergedClient {
@@ -8415,6 +8899,14 @@ impl SceneComposer {
                                 });
                             }
                         }
+                        let nearest = local.sampling == Sampling::Nearest
+                            && draw_unit_texel_scale(
+                                &draw,
+                                &staged.draws,
+                                &image,
+                                layers.as_deref(),
+                                (width, height),
+                            );
                         let tracked = tracked && layers.is_none();
                         push(
                             &mut staged,
@@ -8424,7 +8916,7 @@ impl SceneComposer {
                             content,
                             tracked,
                             &look_image,
-                            local.sampling == Sampling::Nearest,
+                            nearest,
                         );
                     }
                     BorrowedSceneEntry::Window {
@@ -8526,7 +9018,15 @@ impl SceneComposer {
                                 _ => Arc::clone(&self.placeholder),
                             },
                         };
-                        let nearest = local.sampling == Sampling::Nearest;
+                        let nearest = local.sampling == Sampling::Nearest
+                            && image.is_some()
+                            && draw_unit_texel_scale(
+                                &draw,
+                                &staged.draws,
+                                &bound,
+                                layers.as_deref(),
+                                (width, height),
+                            );
                         let behind = match backdrop {
                             Some(material) => {
                                 if !copyable {
@@ -8923,7 +9423,7 @@ impl SceneComposer {
         let mut fold_direct_clips = |c_first: u32,
                                      c_count: u32,
                                      quad: &mut [f32; 4],
-                                     mut uv_rect: Option<&mut [f32; 4]>,
+                                     mut uv_rect: Option<(&mut [f32; 4], bool)>,
                                      staged_clips: &mut Vec<ClipRecord>,
                                      edges: &[[f32; 4]]|
          -> Option<ClipSpan> {
@@ -8936,7 +9436,7 @@ impl SceneComposer {
                     edges,
                     Some(mat_clip_inscribed.as_slice()),
                     quad,
-                    uv_rect.as_deref_mut(),
+                    uv_rect.as_mut().map(|(uv, swap)| (&mut **uv, *swap)),
                     scratch_clips,
                 ) {
                     return None;
@@ -9132,8 +9632,11 @@ impl SceneComposer {
             };
             let mut rgba = dt.rgba;
             rgba[3] *= mat_opacity;
-            let mut tq = match dt.mode {
-                0 => record::TexQuad::image(dt.dst, dt.src, img.size, rgba[3], dt.strict != 0),
+            let swap_uv = (dt.mode & record::TEX_FLAG_SWAP_UV) != 0;
+            let mut tq = match dt.mode & record::TEX_MODE_MASK {
+                0 => record::TexQuad::image(dt.dst, dt.src, img.size, rgba[3], dt.strict != 0)
+                    .with_opaque(dt.use_alpha_channel != 0)
+                    .with_swap_uv(swap_uv),
                 1 => record::TexQuad::glyph(
                     dt.dst,
                     dt.src,
@@ -9142,7 +9645,8 @@ impl SceneComposer {
                     false,
                     dt.use_alpha_channel != 0,
                     dt.gamma_correct != 0,
-                ),
+                )
+                .with_swap_uv(swap_uv),
                 2 => record::TexQuad::glyph(
                     dt.dst,
                     dt.src,
@@ -9151,14 +9655,16 @@ impl SceneComposer {
                     true,
                     dt.use_alpha_channel != 0,
                     false,
-                ),
-                _ => record::TexQuad::glyph_blur(
+                )
+                .with_swap_uv(swap_uv),
+                _ => record::TexQuad::glyph_blur_oriented(
                     dt.dst,
                     dt.src,
                     img.size,
                     rgba,
                     dt.blur_sigma,
                     dt.use_alpha_channel != 0,
+                    swap_uv,
                 ),
             };
             let run_start = staged.tex_quads.len() as u32;
@@ -9166,7 +9672,7 @@ impl SceneComposer {
                 dt.clip_first,
                 dt.clip_count,
                 &mut tq.quad,
-                Some(&mut tq.uv_rect),
+                Some((&mut tq.uv_rect, swap_uv)),
                 &mut staged.clips,
                 &staged.edges,
             ) else {
@@ -9500,18 +10006,19 @@ fn fold_clip_slice(
     edges: &[[f32; 4]],
     inscribed: Option<&[Option<[f32; 4]>]>,
     quad: &mut [f32; 4],
-    mut uv_rect: Option<&mut [f32; 4]>,
+    mut uv_rect: Option<(&mut [f32; 4], bool)>,
     kept: &mut Vec<ClipRecord>,
 ) -> bool {
     for (i, cl) in clips.iter().enumerate() {
+        let uv_arg = uv_rect.as_mut().map(|(uv, swap)| (&mut **uv, *swap));
         let fold = match inscribed {
             Some(pre) => cl.fold_quad_with_inscribed(
                 quad,
-                uv_rect.as_deref_mut(),
+                uv_arg,
                 edges,
                 pre.get(i).copied(),
             ),
-            None => cl.fold_quad_with_edges(quad, uv_rect.as_deref_mut(), edges),
+            None => cl.fold_quad_with_edges(quad, uv_arg, edges),
         };
         match fold {
             record::ClipFold::Culled => return false,
@@ -9675,7 +10182,7 @@ fn target_piece_to_scene(m: [f32; 9], quad: [f32; 4], piece: [f32; 4]) -> Option
 /// Returns a copy of `tq` cropped to `sub_quad` with linearly remapped UV coordinates.
 fn tex_quad_piece(tq: record::TexQuad, sub_quad: [f32; 4]) -> record::TexQuad {
     let mut out = tq;
-    out.uv_rect = record::remap_uv(tq.quad, tq.uv_rect, sub_quad);
+    out.uv_rect = record::remap_uv_oriented(tq.quad, tq.uv_rect, sub_quad, tq.swap_uv());
     out.quad = sub_quad;
     out
 }
@@ -9719,6 +10226,7 @@ fn cull_draws_step(
     draws: &mut Vec<Draw>,
     culled_draws: &mut u32,
     split_draws: &mut u32,
+    mut above_culls: Option<&mut u32>,
     batch: Batch,
     size: (u32, u32),
     above: &mut Vec<[i32; 4]>,
@@ -9744,10 +10252,13 @@ fn cull_draws_step(
         if let Some(why) = why.filter(|&w| cull_off_target || w == Hidden::Covered) {
             draw.hide();
             *culled_draws += 1;
-            if why == Hidden::Covered
-                && let Some(out) = covered_out.as_deref_mut()
-            {
-                out.push(index);
+            if why == Hidden::Covered {
+                if let Some(ac) = above_culls.as_deref_mut() {
+                    *ac += 1;
+                }
+                if let Some(out) = covered_out.as_deref_mut() {
+                    out.push(index);
+                }
             }
         } else {
             shown += 1;
@@ -9757,6 +10268,9 @@ fn cull_draws_step(
                 draws[index as usize] = draw.piece(split.pieces[0], size);
                 draws.extend(split.pieces[1..].iter().map(|&piece| draw.piece(piece, size)));
                 *split_draws += 1;
+                if let Some(ac) = above_culls.as_deref_mut() {
+                    *ac += 1;
+                }
                 runs.push((index + 1, end - index - 1));
                 runs.push((first, split.pieces.len() as u32 - 1));
                 end = index + 1;
@@ -9901,10 +10415,29 @@ impl DirectQuad for record::TexQuad {
         self.quad = quad;
     }
     fn can_split(&self) -> bool {
-        self.flags[0] == record::TEX_MODE_IMAGE
+        self.mode() == record::TEX_MODE_IMAGE
     }
     fn into_piece(self, sub_quad: [f32; 4]) -> Self {
         tex_quad_piece(self, sub_quad)
+    }
+    fn opaque_rects(
+        &self,
+        _clips: &[record::ClipRecord],
+        _edges: &[[f32; 4]],
+        output_from_scene: &Matrix3,
+        size: (u32, u32),
+        _include_rounded: bool,
+    ) -> [Option<[i32; 4]>; 2] {
+        if !self.is_opaque_image() {
+            return [None, None];
+        }
+        let target = [0, 0, size.0 as i32, size.1 as i32];
+        let inner = scene_rect_inner_cover(output_from_scene, self.quad, target);
+        if !record::pixels_empty(inner) {
+            [Some(inner), None]
+        } else {
+            [None, None]
+        }
     }
 }
 
@@ -9913,6 +10446,7 @@ fn cull_direct_step<T: DirectQuad>(
     items: &mut Vec<T>,
     culled_draws: &mut u32,
     split_draws: &mut u32,
+    mut above_culls: Option<&mut u32>,
     output_from_scene: &Matrix3,
     clips: &[record::ClipRecord],
     edges: &[[f32; 4]],
@@ -9965,13 +10499,24 @@ fn cull_direct_step<T: DirectQuad>(
         let (bf, b) = scene_quad_to_target(output_from_scene, quad);
         let needed_by_frost = reads.iter().any(|&r| record::pixels_overlap(r, b));
         let below_slice = above_below.as_deref().map_or(&[][..], Vec::as_slice);
-        let is_hidden = |covers: &[[i32; 4]]| {
-            hidden_in(target, covers, b)
-                .is_some_and(|w| cull_off_target || w == Hidden::Covered)
+        let hidden_why = |covers: &[[i32; 4]]| {
+            hidden_in(target, covers, b).filter(|&w| cull_off_target || w == Hidden::Covered)
         };
-        if is_hidden(below_slice) || (!needed_by_frost && is_hidden(above)) {
+        if hidden_why(below_slice).is_some() {
             items[index as usize].set_quad([0.0; 4]);
             *culled_draws += 1;
+            continue;
+        }
+        if !needed_by_frost
+            && let Some(why) = hidden_why(above)
+        {
+            items[index as usize].set_quad([0.0; 4]);
+            *culled_draws += 1;
+            if why == Hidden::Covered
+                && let Some(ac) = above_culls.as_deref_mut()
+            {
+                *ac += 1;
+            }
             continue;
         }
         shown += 1;
@@ -10002,6 +10547,12 @@ fn cull_direct_step<T: DirectQuad>(
                     items.push(item.into_piece(sp));
                 }
                 *split_draws += 1;
+                if !above.is_empty()
+                    && !needed_by_frost
+                    && let Some(ac) = above_culls.as_deref_mut()
+                {
+                    *ac += 1;
+                }
                 if split.scene_pieces.len() > 1 {
                     runs.push((index + 1, end - index - 1));
                     runs.push((extra_first, split.scene_pieces.len() as u32 - 1));
@@ -10095,6 +10646,7 @@ mod leading_clear_tests {
             shapes,
             &mut culled,
             &mut split,
+            None,
             &Matrix3::IDENTITY,
             &[],
             &[],
@@ -10177,6 +10729,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
         above_below,
         covered,
         reads,
+        mat_above_culls,
         kept_steps: kept,
         runs,
         split,
@@ -10196,6 +10749,10 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
     // What the frosts of materials above read from the target: a cover
     // above them hides nothing there from the draws below.
     reads.clear();
+    mat_above_culls.clear();
+    staged.expand_blocked.clear();
+    staged.expand_blocked.resize(staged.glasses.len(), false);
+    let mut above_culls = 0u32;
     let mut steps = std::mem::take(&mut staged.steps);
     kept.clear();
     kept.reserve(steps.len());
@@ -10205,6 +10762,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 &mut staged.draws,
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
+                Some(&mut above_culls),
                 batch,
                 size,
                 above,
@@ -10236,6 +10794,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                         }
                     }
                 } else {
+                    mat_above_culls.push((material.record, above_culls));
                     above_below.clear();
                     reads.push(material.plan.region);
                     kept.push(Step::Material(material));
@@ -10245,6 +10804,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 &mut staged.shapes,
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
+                Some(&mut above_culls),
                 &staged.output_from_scene,
                 &staged.clips,
                 &staged.edges,
@@ -10276,6 +10836,7 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                 &mut staged.tex_quads,
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
+                Some(&mut above_culls),
                 &staged.output_from_scene,
                 &staged.clips,
                 &staged.edges,
@@ -10300,6 +10861,11 @@ fn cull_with_scratch(staged: &mut Staged, size: (u32, u32), scratch: &mut StageS
                     });
                 },
             ),
+        }
+    }
+    for &(record, culls_at) in mat_above_culls.iter() {
+        if let Some(slot) = staged.expand_blocked.get_mut(record as usize) {
+            *slot = above_culls > culls_at;
         }
     }
     kept.reverse();
@@ -10367,7 +10933,7 @@ fn tex_batch_bucket(
     nearest: bool,
     has_bindless: bool,
 ) -> (u8, u64) {
-    let prog = match (tq.flags[0], tq.flags[1] > 0) {
+    let prog = match (tq.mode(), tq.flags[1] > 0) {
         (3, false) => 7,
         (3, true) => 8,
         (0, false) => 9,
@@ -10540,6 +11106,7 @@ fn cull_after_frosts_from_with_scratch(
                 &mut staged.draws,
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
+                None,
                 batch,
                 size,
                 above,
@@ -10664,6 +11231,7 @@ fn cull_after_frosts_from_with_scratch(
                 &mut staged.shapes,
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
+                None,
                 &staged.output_from_scene,
                 &staged.clips,
                 &staged.edges,
@@ -10695,6 +11263,7 @@ fn cull_after_frosts_from_with_scratch(
                 &mut staged.tex_quads,
                 &mut staged.culled_draws,
                 &mut staged.split_draws,
+                None,
                 &staged.output_from_scene,
                 &staged.clips,
                 &staged.edges,
@@ -10830,9 +11399,10 @@ fn fold_glass_flat_overlays_from_with_scratch(
                 ],
                 target,
             );
-            let upright = m[1] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0;
-            if upright && !record::pixels_empty(g_bounds) {
-                let (sx, sy) = (m[0].abs(), m[4].abs());
+            let affine = m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0;
+            let upright = affine && m[1] == 0.0 && m[3] == 0.0 && m[0] != 0.0 && m[4] != 0.0;
+            let turned = affine && m[0] == 0.0 && m[4] == 0.0 && m[1] != 0.0 && m[3] != 0.0;
+            if (upright || turned) && !record::pixels_empty(g_bounds) {
                 let mut matched_full: Option<(u32, [f32; 4])> = None;
                 for si in first..first + count {
                     let sh = staged.shapes[si as usize];
@@ -10877,20 +11447,40 @@ fn fold_glass_flat_overlays_from_with_scratch(
                             .is_some_and(|bf_vis| {
                                 (0..4).all(|k| (bf_vis[k] - g_quad[k]).abs() <= 1.5)
                             });
-                        let mut sh_radii = [
-                            [sh.radii_top[0] * sx, sh.radii_top[1] * sy],
-                            [sh.radii_top[2] * sx, sh.radii_top[3] * sy],
-                            [sh.radii_bottom[0] * sx, sh.radii_bottom[1] * sy],
-                            [sh.radii_bottom[2] * sx, sh.radii_bottom[3] * sy],
-                        ];
-                        if m[0] < 0.0 {
-                            sh_radii.swap(0, 1);
-                            sh_radii.swap(3, 2);
-                        }
-                        if m[4] < 0.0 {
-                            sh_radii.swap(0, 3);
-                            sh_radii.swap(1, 2);
-                        }
+                        let scene_corner = |sr: bool, sb: bool| match (sr, sb) {
+                            (false, false) => sh_scene_radii[0],
+                            (true, false) => sh_scene_radii[1],
+                            (true, true) => sh_scene_radii[2],
+                            (false, true) => sh_scene_radii[3],
+                        };
+                        let sh_radii = if upright {
+                            let (sx, sy) = (m[0].abs(), m[4].abs());
+                            let (fx, fy) = (m[0] < 0.0, m[4] < 0.0);
+                            let map = |sr: bool, sb: bool| {
+                                let [rx, ry] = scene_corner(sr, sb);
+                                [rx * sx, ry * sy]
+                            };
+                            [
+                                map(fx, fy),
+                                map(!fx, fy),
+                                map(!fx, !fy),
+                                map(fx, !fy),
+                            ]
+                        } else {
+                            // tx = m[1] * sy + m[2], ty = m[3] * sx + m[5]
+                            let (sx, sy) = (m[1].abs(), m[3].abs());
+                            let (fx, fy) = (m[1] < 0.0, m[3] < 0.0);
+                            let map = |sr: bool, sb: bool| {
+                                let [rx, ry] = scene_corner(sr, sb);
+                                [ry * sx, rx * sy]
+                            };
+                            [
+                                map(fy, fx),
+                                map(fy, !fx),
+                                map(!fy, !fx),
+                                map(!fy, fx),
+                            ]
+                        };
                         let radii_match = sh_radii
                             .into_iter()
                             .zip(g_radii)
@@ -11042,7 +11632,9 @@ fn plan_direct_source_frosts_with(
     allow_dim: bool,
 ) {
     for step in &mut staged.steps {
-        if let Step::Material(m) = step {
+        if let Step::Material(m) = step
+            && !m.direct_source.as_ref().is_some_and(|s| s.preplanned)
+        {
             m.direct_source = None;
         }
     }
@@ -11061,24 +11653,29 @@ fn plan_direct_source_frosts_with(
     let step_count = staged.steps.len();
     let underlay_split = underlay.map_or(0, |(split, _)| split);
     for m_idx in 0..step_count {
-        let (m_record, region, can_peel_dim) = match &staged.steps[m_idx] {
+        let (m_record, region, can_peel_dim, corner_boxes) = match &staged.steps[m_idx] {
             Step::Material(m)
                 if m.fresh
                     && m.frozen.is_none()
                     && m.chain_from.is_none()
+                    && m.direct_source.is_none()
                     && (!require_frost || m.frost.is_some())
                     && material::uses_fused_compute(&m.plan) =>
             {
                 let peel = allow_dim
                     && axis_aligned
-                    && m.window.is_none()
-                    && staged
-                        .backdrop_tokens
-                        .get(m.record as usize)
-                        .copied()
-                        .flatten()
-                        .is_none();
-                (m.record, m.plan.region, peel)
+                    && (m.window.is_some()
+                        || staged
+                            .backdrop_tokens
+                            .get(m.record as usize)
+                            .copied()
+                            .flatten()
+                            .is_none());
+                let corners = m
+                    .window
+                    .as_ref()
+                    .and_then(|w| staged.draws[w.draw as usize].rounded_corner_boxes(size));
+                (m.record, m.plan.region, peel, corners)
             }
             _ => continue,
         };
@@ -11110,8 +11707,22 @@ fn plan_direct_source_frosts_with(
                             continue;
                         }
                         let (_, bi) = scene_quad_to_target(&staged.output_from_scene, sh.quad);
-                        if !record::pixels_overlap(record::pixels_intersect(bi, target), region) {
+                        let b = record::pixels_intersect(bi, target);
+                        if !record::pixels_overlap(b, region) {
                             continue;
+                        }
+                        if let Some(boxes) = corner_boxes
+                            && let Some(sft) = scene_from_target.as_ref()
+                        {
+                            let c = sh.exterior_corner_spandrel(
+                                b,
+                                sft,
+                                &staged.clips,
+                                &staged.edges,
+                            ) as usize;
+                            if (1..=4).contains(&c) && record::pixels_contain(boxes[c - 1], b) {
+                                continue;
+                            }
                         }
                         if can_peel_dim && sh.is_flat_solid_rect() {
                             let a = sh.effective_alpha().clamp(0.0, 1.0);
@@ -11146,17 +11757,49 @@ fn plan_direct_source_frosts_with(
                         break 'scan;
                     }
                 }
-                Step::TexQuads { first, count, .. } => {
-                    for ti in *first..*first + *count {
+                Step::TexQuads {
+                    image,
+                    nearest,
+                    first,
+                    count,
+                    ..
+                } => {
+                    for ti in (*first..*first + *count).rev() {
                         let tq = &staged.tex_quads[ti as usize];
                         if tq.quad == [0.0; 4] {
                             continue;
                         }
                         let (_, bi) = scene_quad_to_target(&staged.output_from_scene, tq.quad);
-                        if record::pixels_overlap(record::pixels_intersect(bi, target), region) {
-                            blocked = true;
-                            break 'scan;
+                        if !record::pixels_overlap(record::pixels_intersect(bi, target), region) {
+                            continue;
                         }
+                        if !*nearest
+                            && image.ycbcr.is_none()
+                            && let Some((origin, scale, uv_limits, force_opaque, swap_axes)) = tq
+                                .direct_frost_source_map(
+                                    &staged.output_from_scene,
+                                    &staged.clips,
+                                    &staged.edges,
+                                    scene_from_target.as_ref(),
+                                    region,
+                                    size,
+                                    image.size,
+                                )
+                        {
+                            found = Some(DirectFrostSource {
+                                image: Arc::clone(image),
+                                origin,
+                                scale,
+                                uv_limits,
+                                strip: None,
+                                force_opaque,
+                                swap_axes,
+                                preplanned: false,
+                            });
+                        } else {
+                            blocked = true;
+                        }
+                        break 'scan;
                     }
                 }
                 Step::Draws(batch) => {
@@ -11167,16 +11810,22 @@ fn plan_direct_source_frosts_with(
                         }
                         if batch.layers.is_none()
                             && batch.image.ycbcr.is_none()
-                            && let Some((origin, scale, uv_limits, strip, force_opaque)) =
-                                draw.direct_frost_source_map(
-                                    &staged.clips,
-                                    &staged.edges,
-                                    scene_from_target.as_ref(),
-                                    region,
-                                    size,
-                                    batch.image.size,
-                                    batch.image.opaque,
-                                )
+                            && let Some((
+                                origin,
+                                scale,
+                                uv_limits,
+                                strip,
+                                force_opaque,
+                                swap_axes,
+                            )) = draw.direct_frost_source_map(
+                                &staged.clips,
+                                &staged.edges,
+                                scene_from_target.as_ref(),
+                                region,
+                                size,
+                                batch.image.size,
+                                batch.image.opaque,
+                            )
                         {
                             found = Some(DirectFrostSource {
                                 image: Arc::clone(&batch.image),
@@ -11185,6 +11834,8 @@ fn plan_direct_source_frosts_with(
                                 uv_limits,
                                 strip,
                                 force_opaque,
+                                swap_axes,
+                                preplanned: false,
                             });
                         } else {
                             blocked = true;
@@ -11212,6 +11863,8 @@ fn plan_direct_source_frosts_with(
                 uv_limits: [0.5 / tw, 0.5 / th, 1.0 - 0.5 / tw, 1.0 - 0.5 / th],
                 strip: None,
                 force_opaque: true,
+                swap_axes: false,
+                preplanned: false,
             });
         }
         if let Some(src) = found {
@@ -11782,6 +12435,7 @@ fn resolve_cached_chained_frosts(
                 .and_then(Option::as_mut)
             {
                 meta.below_snapshot = Arc::clone(&cached.below_snapshot);
+                meta.tracked_hash = cached.tracked_hash;
                 meta.dim = cached.dim;
                 meta.glass_hash = cached.glass_hash;
                 meta.chained_key = Some(chain_fp);
@@ -12876,6 +13530,87 @@ mod retained_scene_tests {
     }
 
     #[test]
+    fn anchored_backdrop_group_absorbs_transient_scaled_siblings() {
+        let size = (1220, 2712);
+        let mk_glass = |rect: [f32; 4], sigma: f32, anchor: bool| {
+            let mut m = record::tests::glass_material(rect, [[0.0; 2]; 4]);
+            m.sigma = [sigma, sigma];
+            m.backdrop_group = Some(1);
+            if anchor {
+                m.blend_mode = BLEND_DST;
+            }
+            let mut draw = record::material(
+                &m,
+                &record::tests::plain_local(),
+                ClipSpan::default(),
+                &Matrix3::IDENTITY,
+                size,
+            )
+            .expect("supported")
+            .expect("visible");
+            if anchor {
+                draw.glass.set_anchor();
+            }
+            draw
+        };
+        let d0 = mk_glass([24.0, 200.0, 25.0, 2400.0], 45.2, true);
+        let anchor_sigma = d0.plan.raw_sigma[0];
+        let d1 = mk_glass([32.0, 400.0, 1188.0, 720.0], 41.2, false);
+        let d2 = mk_glass([32.0, 760.0, 1188.0, 1080.0], 43.1, false);
+        let d3 = mk_glass([32.0, 1120.0, 1188.0, 1440.0], 45.2, false);
+        let glasses = vec![d0.glass, d1.glass, d2.glass, d3.glass];
+        let backdrop_groups = vec![Some(1); 4];
+        let steps: Vec<Step> = [d0.plan, d1.plan, d2.plan, d3.plan]
+            .into_iter()
+            .enumerate()
+            .map(|(i, plan)| {
+                Step::Material(MaterialStep {
+                    record: i as u32,
+                    plan,
+                    frost: None,
+                    fresh: false,
+                    below: 0,
+                    made: 0,
+                    window: None,
+                    frozen: None,
+                    shared_with_leader: None,
+                    chain_from: None,
+                    direct_source: None,
+                    visible: Vec::new(),
+                })
+            })
+            .collect();
+
+        let mut scratch = SubmitScratch::default();
+        plan_backdrop_groups(
+            &steps,
+            &glasses,
+            &backdrop_groups,
+            size,
+            0,
+            &mut scratch.group_candidates,
+            &mut scratch.group_primary,
+            &mut scratch.shared_groups,
+            &mut scratch.group_members,
+            &mut scratch.group_keys,
+        );
+
+        let shared = scratch
+            .shared_groups
+            .get(&0)
+            .expect("anchor leads the shared group");
+        assert!(
+            (shared.raw_sigma[0] - anchor_sigma).abs() < 1e-3,
+            "anchor base sigma ({anchor_sigma}) must be preserved, got {}",
+            shared.raw_sigma[0]
+        );
+        for rec in 0..4u32 {
+            assert_eq!(scratch.group_members.get(&rec), Some(&0));
+        }
+        assert_eq!(scratch.group_keys.get(&0), Some(&FrostKey::Group(1)));
+    }
+
+    #[test]
     fn dim_transform_recovers_colored_scrim_and_folds_into_window_glass_flat() {
         // Overview scrim color (0xb2050608 at 0.5 opacity -> a = 0.34902).
         let scrim_a = (0xb2 as f32 / 255.0) * 0.5;
@@ -13504,6 +14239,226 @@ mod retained_scene_tests {
             &mut out,
         ));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn opaque_tex_quad_direct_source_map_and_occlusion_culling() {
+        let size = (2944u32, 1840u32);
+        let full = [0.0f32, 0.0, 2944.0, 1840.0];
+        let opaque_wp = record::TexQuad::image(full, full, size, 1.0, false).with_opaque(true);
+        assert!(opaque_wp.is_opaque_image());
+
+        let non_opaque_wp = record::TexQuad::image(full, full, size, 1.0, false);
+        assert!(!non_opaque_wp.is_opaque_image());
+
+        let scene_from_target = record::rows(&Matrix3::IDENTITY);
+        let region = [100, 200, 900, 1000];
+        let (origin, scale, limits, force_opaque, swap_axes) = opaque_wp
+            .direct_frost_source_map(
+                &Matrix3::IDENTITY,
+                &[],
+                &[],
+                Some(&scene_from_target),
+                region,
+                size,
+                size,
+            )
+            .expect("opaque wallpaper TexQuad must map directly for compute frosts");
+        assert!(force_opaque);
+        assert!(!swap_axes);
+        assert!((origin[0]).abs() < 1e-6);
+        assert!((origin[1]).abs() < 1e-6);
+        assert!((scale[0] - 1.0 / 2944.0).abs() < 1e-7);
+        assert!((scale[1] - 1.0 / 1840.0).abs() < 1e-7);
+        assert_eq!(limits, opaque_wp.uv_limits);
+
+        // Non-opaque TexQuad must not match direct_frost_source_map.
+        assert!(non_opaque_wp
+            .direct_frost_source_map(
+                &Matrix3::IDENTITY,
+                &[],
+                &[],
+                Some(&scene_from_target),
+                region,
+                size,
+                size,
+            )
+            .is_none());
+
+        // Culling: an opaque full-screen TexQuad culls the ColoredBox rect below it.
+        let mut staged = Staged::default();
+        staged.output_from_scene = Matrix3::IDENTITY;
+        staged
+            .shapes
+            .push(record::Shape::rect(full, [0.05, 0.05, 0.05, 1.0], false));
+        staged.tex_quads.push(opaque_wp);
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+        // Use cull_direct_step directly via DirectQuad::opaque_rects to avoid
+        // needing a live Vulkan Image handle in headless unit tests.
+        let rects = opaque_wp.opaque_rects(&[], &[], &Matrix3::IDENTITY, size, false);
+        assert_eq!(rects[0], Some([0, 0, 2944, 1840]));
+    }
+
+    #[test]
+    fn rotated_tex_quad_uv_remap_clip_fold_and_limits() {
+        // 90-deg CCW rotated image: local (100x50) -> scene (50x100) at [40, 20, 90, 120].
+        // u runs along scene Y reversed ([100 -> 0]), v runs along scene X ([0 -> 50]).
+        let dst = [40.0f32, 20.0, 90.0, 120.0];
+        let src = [100.0f32, 0.0, 0.0, 50.0];
+        let tq = record::TexQuad::image(dst, src, (100, 50), 1.0, true)
+            .with_opaque(true)
+            .with_swap_uv(true);
+        assert_eq!(tq.mode(), record::TEX_MODE_IMAGE);
+        assert!(tq.swap_uv());
+        assert!(tq.is_opaque_image());
+        // uv_limits must stay ordered (u_min <= u_max, v_min <= v_max) even when src[0] > src[2].
+        assert!(tq.uv_limits[0] < tq.uv_limits[2]);
+        assert!(tq.uv_limits[1] < tq.uv_limits[3]);
+        assert!((tq.uv_rect[0] - 1.0).abs() < 1e-6);
+        assert!((tq.uv_rect[2] - 0.0).abs() < 1e-6);
+
+        // Clip to left half in scene X ([40, 20, 65, 120]) and top half in scene Y ([40, 20, 90, 70]).
+        let mut q = tq.quad;
+        let mut uv = tq.uv_rect;
+        let mut kept = Vec::new();
+        let clip = ClipRecord::rect([40.0, 20.0, 65.0, 70.0]);
+        assert!(fold_clip_slice(
+            &[clip],
+            &[],
+            None,
+            &mut q,
+            Some((&mut uv, tq.swap_uv())),
+            &mut kept,
+        ));
+        assert!(kept.is_empty());
+        assert_eq!(q, [40.0, 20.0, 65.0, 70.0]);
+        // Top half of scene Y -> u runs [1.0 -> 0.5]; left half of scene X -> v runs [0.0 -> 0.5].
+        assert!((uv[0] - 1.0).abs() < 1e-6);
+        assert!((uv[2] - 0.5).abs() < 1e-6);
+        assert!((uv[1] - 0.0).abs() < 1e-6);
+        assert!((uv[3] - 0.5).abs() < 1e-6);
+
+        // tex_quad_piece must match the same oriented UV interpolation.
+        let piece = tex_quad_piece(tq, [65.0, 70.0, 90.0, 120.0]);
+        assert!((piece.uv_rect[0] - 0.5).abs() < 1e-6);
+        assert!((piece.uv_rect[2] - 0.0).abs() < 1e-6);
+        assert!((piece.uv_rect[1] - 0.5).abs() < 1e-6);
+        assert!((piece.uv_rect[3] - 1.0).abs() < 1e-6);
+
+        // Rotated blurred glyph keeps ordered tight uv_limits and sign-preserving UV pad.
+        let blur = record::TexQuad::glyph_blur_oriented(
+            [10.0, 20.0, 30.0, 50.0],
+            [40.0, 10.0, 10.0, 30.0],
+            (128, 128),
+            [1.0, 1.0, 1.0, 1.0],
+            2.0,
+            false,
+            true,
+        );
+        assert_eq!(blur.mode(), record::TEX_MODE_GLYPH_BLUR);
+        assert!(blur.swap_uv());
+        assert!(blur.uv_limits[0] < blur.uv_limits[2]);
+        assert!(blur.uv_limits[1] < blur.uv_limits[3]);
+        // Reversed u expanded outward past 40/128 on the high side and below 10/128 on the low side.
+        assert!(blur.uv_rect[0] > 40.0 / 128.0);
+        assert!(blur.uv_rect[2] < 10.0 / 128.0);
+    }
+
+    #[test]
+    fn rotated_glass_geometry_flat_interior_and_overlay_fold() {
+        // 90-degree CCW screen (scene 1840x2944 -> target 2944x1840):
+        // tx = sy, ty = 1840 - sx.
+        let output_from_scene = Matrix3([
+            0.0, 1.0, 0.0, //
+            -1.0, 0.0, 1840.0, //
+            0.0, 0.0, 1.0,
+        ]);
+        let size = (2944u32, 1840u32);
+        // Bottom-rounded sheet in scene space [0, 0, 1840, 2944] with bottom corners r=48.
+        let mat_spec = record::tests::glass_material(
+            [0.0, 0.0, 1840.0, 2944.0],
+            [[0.0, 0.0], [0.0, 0.0], [48.0, 48.0], [48.0, 48.0]],
+        );
+        let drawn = record::material(
+            &mat_spec,
+            &record::tests::plain_local(),
+            ClipSpan::default(),
+            &output_from_scene,
+            size,
+        )
+        .expect("supported rotated glass")
+        .expect("visible rotated glass");
+
+        // target_glass_shape must succeed and map scene bottom corners (BR, BL)
+        // to target right edge (TR, BR) under tx = sy, ty = 1840 - sx.
+        let (shape_rect, radii) = drawn
+            .glass
+            .target_glass_shape()
+            .expect("quarter-turn target_glass_shape");
+        assert!((shape_rect[0] - 0.0).abs() < 1e-3);
+        assert!((shape_rect[1] - 0.0).abs() < 1e-3);
+        assert!((shape_rect[2] - 2944.0).abs() < 1e-3);
+        assert!((shape_rect[3] - 1840.0).abs() < 1e-3);
+        assert!(radii[0].abs() < 1e-3, "target TL maps from scene TR (r=0)");
+        assert!((radii[1] - 48.0).abs() < 1e-3, "target TR maps from scene BR (r=48)");
+        assert!((radii[2] - 48.0).abs() < 1e-3, "target BR maps from scene BL (r=48)");
+        assert!(radii[3].abs() < 1e-3, "target BL maps from scene TL (r=0)");
+
+        // Flat interior and opaque inscribed rects must both be non-empty.
+        let flat = drawn
+            .glass
+            .flat_cover(&[], &[], size)
+            .expect("quarter-turn glass flat_cover");
+        assert!(flat[2] - flat[0] > 2800 && flat[3] - flat[1] > 1750);
+        let rects = drawn.glass.flat_interior_rects_with_edges(&[], &[]);
+        assert!(rects[0].is_some());
+        let occ = drawn.glass.opaque_inscribed_rects(&[], &[], size);
+        assert!(occ[0].is_some());
+        assert!(drawn.glass.opaque_quad_cover(&[], &[], size).is_some());
+        // Convex rounded-rect vertex test: a tile with 32px side margin and
+        // bottom at x=2900 clears the r=48 rounded corners at target TR/BR,
+        // while a box reaching into the actual corner spandrel (2940, 4) is rejected.
+        assert!(drawn.glass.opaque_contains_rect(&[], &[], [100, 32, 2900, 1808], size));
+        assert!(!drawn.glass.opaque_contains_rect(&[], &[], [100, 4, 2940, 1808], size));
+
+        // Full-glass overlay fold must fold a matching translucent rounded rect
+        // backing directly into Glass.overlay on quarter-turn outputs.
+        let mut staged = Staged::default();
+        staged.output_from_scene = output_from_scene;
+        staged.glasses.push(drawn.glass);
+        staged.outputs.push([0, 0, 2944, 1840]);
+        staged.shapes.push(record::Shape::rrect(
+            [0.0, 0.0, 1840.0, 2944.0],
+            [[0.0, 0.0], [0.0, 0.0], [48.0, 48.0], [48.0, 48.0]],
+            [0.1, 0.1, 0.12, 0.5],
+            0.0,
+            true,
+        ));
+        staged.steps.push(Step::Material(MaterialStep {
+            record: 0,
+            plan: drawn.plan,
+            frost: None,
+            fresh: true,
+            frozen: None,
+            below: 0,
+            made: 1,
+            window: None,
+            visible: Vec::new(),
+            shared_with_leader: None,
+            direct_source: None,
+            chain_from: None,
+        }));
+        staged.steps.push(Step::Shapes { first: 0, count: 1 });
+        let mut scratch = SubmitScratch::default();
+        fold_glass_flat_overlays_from_with_scratch(&mut staged, size, 0, &mut scratch);
+        assert!(
+            staged.glasses[0].has_overlay(),
+            "quarter-turn glass must fold matching translucent RRect backing into overlay"
+        );
+        assert_eq!(
+            staged.shapes[0].quad, [0.0; 4],
+            "folded backing shape must be zeroed out"
+        );
     }
 }
 

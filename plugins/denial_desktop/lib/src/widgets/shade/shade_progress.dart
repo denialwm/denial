@@ -16,6 +16,21 @@ final shadeProgressProvider = Provider<ProxyAnimation>((ref) {
   return progress;
 });
 
+/// Shares the mobile shade's current page name for lab benchmark verification.
+final shadeActivePageProvider = Provider<ValueNotifier<String>>((ref) {
+  final page = ValueNotifier<String>('quickSettings');
+  ref.onDispose(page.dispose);
+  return page;
+});
+
+/// Shares the mobile app drawer's openness animation without adding listeners
+/// or rebuilds in ordinary sessions.
+final homeDrawerProgressProvider = Provider<ProxyAnimation>((ref) {
+  final progress = ProxyAnimation();
+  ref.onDispose(() => progress.parent = null);
+  return progress;
+});
+
 /// Whether the shade's material is fully established over the scene, from a
 /// third of its travel on, open or moving. It notifies only when that
 /// changes, not on every frame of the shade's motion.

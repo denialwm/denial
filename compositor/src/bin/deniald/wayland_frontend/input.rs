@@ -16,12 +16,13 @@ use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface}
 use smithay::backend::session::Session;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::desktop::{WindowSurfaceType, utils::under_from_surface_tree};
+use smithay::input::Seat;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, Keycode};
 use smithay::input::keyboard::{XkbConfig, xkb};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, MotionEvent, PointerHandle, RelativeMotionEvent,
 };
-use smithay::input::pointer::{CursorImageStatus, Focus, GrabStartData};
+use smithay::input::pointer::{CursorImageStatus, Focus, GrabStartData, PointerGrab};
 use smithay::input::touch::{DownEvent, MotionEvent as TouchMotionEvent, UpEvent};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -46,7 +47,7 @@ use super::super::settings::KeyboardSettings;
 use super::super::settings::{MouseSettings, TouchpadSettings};
 use super::super::window_grab::{
     LocalFlutterWindowGrab, MoveSurfaceGrab, ResizeEdges, ResizeSurfaceGrab, TileMoveGrab,
-    TileResizeGrab,
+    TileResizeGrab, checked_pointer_grab,
 };
 use super::super::window_layout::{LayoutDirection, LayoutResizeEdges};
 use super::super::wire::{
@@ -56,6 +57,7 @@ use super::super::{
     RuntimeState, V120_UNITS_PER_WHEEL_STEP, WHEEL_ANGLE_PER_STEP, logical_axis_scroll_delta,
 };
 use super::ClientSurface;
+use super::ClientTouchPress;
 use super::FastRectHit;
 use super::FlutterPointerPress;
 use super::FlutterTouchPress;
@@ -1382,6 +1384,183 @@ impl WaylandFrontend {
             button: press.button,
             location: press.location,
         })
+    }
+}
+
+/// What a client holds its own title bar or border with when it asks for its
+/// window to be moved or resized.
+pub(super) enum WindowPress {
+    Pointer(GrabStartData<RuntimeState>),
+    Touch(ClientTouchPress),
+}
+
+impl WindowPress {
+    /// The press `serial` names, while the client of `surface` holds it.
+    pub(super) fn from_serial(
+        state: &mut RuntimeState,
+        seat: &Seat<RuntimeState>,
+        surface: &WlSurface,
+        serial: Serial,
+    ) -> Option<Self> {
+        state
+            .frontend_mut()
+            .take_client_pointer_press(surface, serial)
+            .or_else(|| checked_pointer_grab(seat, surface, serial))
+            .map(Self::Pointer)
+            .or_else(|| {
+                client_touch_press(state, |press, route| {
+                    press.serial == serial
+                        && route.window.is_some()
+                        && route.surface.id().same_client_as(&surface.id())
+                })
+                .map(Self::Touch)
+            })
+    }
+
+    /// The press an X11 client means, which it does not name: the button that
+    /// holds the pointer, or failing that a finger on `window` itself.
+    #[cfg(feature = "xwayland")]
+    pub(super) fn on_window(
+        state: &RuntimeState,
+        window: &smithay::desktop::Window,
+    ) -> Option<Self> {
+        state
+            .frontend()
+            .seat
+            .get_pointer()?
+            .grab_start_data()
+            .map(Self::Pointer)
+            .or_else(|| {
+                client_touch_press(state, |_, route| route.window.as_ref() == Some(window))
+                    .map(Self::Touch)
+            })
+    }
+
+    pub(super) fn location(&self) -> Point<f64, Logical> {
+        match self {
+            Self::Pointer(start_data) => start_data.location,
+            Self::Touch(press) => press.location,
+        }
+    }
+
+    /// Starts the grab `grab` makes from this press.
+    pub(super) fn start_grab<G>(
+        self,
+        state: &mut RuntimeState,
+        serial: Serial,
+        grab: impl FnOnce(GrabStartData<RuntimeState>) -> G,
+    ) where
+        G: PointerGrab<RuntimeState> + 'static,
+    {
+        match self {
+            Self::Pointer(start_data) => {
+                let pointer = state
+                    .frontend()
+                    .seat
+                    .get_pointer()
+                    .expect("seat has no pointer");
+                pointer.set_grab(state, grab(start_data), serial, Focus::Clear);
+            }
+            Self::Touch(press) => {
+                let start_data = GrabStartData {
+                    focus: None,
+                    button: BTN_LEFT,
+                    location: press.location,
+                };
+                flutter_route::start_client_touch_grab(state, press, grab(start_data));
+            }
+        }
+    }
+}
+
+/// The finger on a client that `accept` takes, unless the session is locked or
+/// something else holds the pointer a window grab runs on.
+fn client_touch_press(
+    state: &RuntimeState,
+    accept: impl Fn(&ClientTouchPress, &ClientInputRoute) -> bool,
+) -> Option<ClientTouchPress> {
+    let frontend = state.frontend();
+    if state.secure_session_locked()
+        || frontend.clipboard_drag_active
+        || frontend.client_drag_active
+        || frontend.shell_window_grab_active
+        || frontend.seat.get_pointer()?.is_grabbed()
+    {
+        return None;
+    }
+    held_touch_press(
+        &frontend.client_touch_presses,
+        &frontend.client_touch_routes,
+        accept,
+    )
+}
+
+/// The press `accept` takes among those whose finger is still routed.
+fn held_touch_press<R>(
+    presses: &HashMap<i32, ClientTouchPress>,
+    routes: &HashMap<i32, R>,
+    accept: impl Fn(&ClientTouchPress, &R) -> bool,
+) -> Option<ClientTouchPress> {
+    routes.iter().find_map(|(slot, route)| {
+        presses
+            .get(slot)
+            .copied()
+            .filter(|press| accept(press, route))
+    })
+}
+
+#[cfg(test)]
+mod held_touch_press_tests {
+    use super::*;
+
+    const APP: &str = "app";
+    const OTHER: &str = "other";
+
+    fn press(slot: i32, serial: u32) -> (i32, ClientTouchPress) {
+        let press = ClientTouchPress {
+            slot,
+            serial: serial.into(),
+            time: InputTime::from_micros(0),
+            location: Point::from((f64::from(slot), 0.0)),
+        };
+        (slot, press)
+    }
+
+    fn slot_of(
+        presses: &HashMap<i32, ClientTouchPress>,
+        routes: &HashMap<i32, &str>,
+        client: &str,
+        serial: u32,
+    ) -> Option<i32> {
+        held_touch_press(presses, routes, |press, route| {
+            press.serial == serial.into() && *route == client
+        })
+        .map(|press| press.slot)
+    }
+
+    #[test]
+    fn the_serial_picks_the_finger_of_the_client_that_got_it() {
+        let presses = HashMap::from([press(0, 10), press(1, 11)]);
+        let routes = HashMap::from([(0, APP), (1, OTHER)]);
+        assert_eq!(slot_of(&presses, &routes, APP, 10), Some(0));
+        assert_eq!(slot_of(&presses, &routes, OTHER, 11), Some(1));
+        assert_eq!(slot_of(&presses, &routes, APP, 11), None);
+        assert_eq!(slot_of(&presses, &routes, APP, 9), None);
+    }
+
+    #[test]
+    fn a_lifted_finger_moves_nothing() {
+        let presses = HashMap::from([press(0, 10)]);
+        assert_eq!(slot_of(&presses, &HashMap::new(), APP, 10), None);
+    }
+
+    #[test]
+    fn a_new_finger_in_the_slot_retires_the_old_serial() {
+        let mut presses = HashMap::from([press(0, 10)]);
+        presses.extend([press(0, 12)]);
+        let routes = HashMap::from([(0, APP)]);
+        assert_eq!(slot_of(&presses, &routes, APP, 10), None);
+        assert_eq!(slot_of(&presses, &routes, APP, 12), Some(0));
     }
 }
 
@@ -3229,18 +3408,89 @@ fn dispatch_flutter_repeat(state: &mut RuntimeState, keycode: u32) -> bool {
     true
 }
 
-fn start_system_control_repeat(state: &mut RuntimeState, keycode: u32) {
+/// How long a volume or brightness key is held before it repeats, and how
+/// often it then does.
+const LEVEL_KEY_REPEAT_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
+const LEVEL_KEY_REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// The delay and interval a held shortcut repeats at, `None` when it does
+/// not. The keyboard's repeat settings are for typing: a long delay, or no
+/// repeat at all, must not hold up a phone's volume buttons.
+fn shortcut_repeat_timing(
+    disposition: &ShortcutDisposition,
+    keyboard: &KeyboardSettings,
+) -> Option<(std::time::Duration, std::time::Duration)> {
+    if disposition.repeats_system_control() {
+        return Some((LEVEL_KEY_REPEAT_DELAY, LEVEL_KEY_REPEAT_INTERVAL));
+    }
+    (disposition.repeats_with_timer() && keyboard.repeat_rate_hz != 0).then(|| {
+        (
+            std::time::Duration::from_millis(u64::from(keyboard.repeat_delay_ms)),
+            std::time::Duration::from_secs_f64(1.0 / f64::from(keyboard.repeat_rate_hz)),
+        )
+    })
+}
+
+#[cfg(test)]
+mod shortcut_repeat_timing_tests {
+    use std::time::Duration;
+
+    use super::super::super::keyboard_resize::KeyboardResize;
+    use super::*;
+
+    #[test]
+    fn volume_and_brightness_keys_ignore_the_typing_repeat() {
+        let mut keyboard = KeyboardSettings::default();
+        for (delay, rate) in [(4_650, 81), (600, 0)] {
+            keyboard.repeat_delay_ms = delay;
+            keyboard.repeat_rate_hz = rate;
+            for key in [
+                ShortcutDisposition::RequestVolumeUp,
+                ShortcutDisposition::RequestVolumeDown,
+                ShortcutDisposition::RequestBrightnessUp,
+                ShortcutDisposition::RequestBrightnessDown,
+            ] {
+                assert_eq!(
+                    shortcut_repeat_timing(&key, &keyboard),
+                    Some((Duration::from_millis(600), Duration::from_millis(40)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_shortcuts_repeat_as_typing_does() {
+        let resize = ShortcutDisposition::RequestResize(KeyboardResize::GrowWidth);
+        let mut keyboard = KeyboardSettings::default();
+        keyboard.repeat_delay_ms = 300;
+        keyboard.repeat_rate_hz = 50;
+        assert_eq!(
+            shortcut_repeat_timing(&resize, &keyboard),
+            Some((Duration::from_millis(300), Duration::from_millis(20)))
+        );
+        keyboard.repeat_rate_hz = 0;
+        assert_eq!(shortcut_repeat_timing(&resize, &keyboard), None);
+        keyboard.repeat_rate_hz = 50;
+        assert_eq!(
+            shortcut_repeat_timing(&ShortcutDisposition::RequestMute, &keyboard),
+            None
+        );
+    }
+}
+
+fn start_shortcut_repeat(
+    state: &mut RuntimeState,
+    keycode: u32,
+    disposition: &ShortcutDisposition,
+) {
     cancel_flutter_repeat(state);
     let Some(frontend) = state.wayland.as_mut() else {
         return;
     };
-    let rate = frontend.settings.keyboard().repeat_rate_hz;
-    if rate == 0 {
+    let Some((delay, interval)) = shortcut_repeat_timing(disposition, frontend.settings.keyboard())
+    else {
         return;
-    }
-    let delay =
-        std::time::Duration::from_millis(u64::from(frontend.settings.keyboard().repeat_delay_ms));
-    let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(rate));
+    };
     frontend.flutter_repeat_generation = frontend.flutter_repeat_generation.wrapping_add(1);
     let generation = frontend.flutter_repeat_generation;
     frontend.flutter_repeat_key = Some(keycode);
@@ -3250,7 +3500,7 @@ fn start_system_control_repeat(state: &mut RuntimeState, keycode: u32) {
             frontend.flutter_repeat_generation == generation
                 && frontend.flutter_repeat_key == Some(keycode)
         });
-        if !current || !dispatch_system_control_repeat(state, keycode) {
+        if !current || !dispatch_shortcut_repeat(state, keycode) {
             return TimeoutAction::Drop;
         }
         TimeoutAction::ToDuration(interval)
@@ -3259,13 +3509,13 @@ fn start_system_control_repeat(state: &mut RuntimeState, keycode: u32) {
             state.frontend_mut().flutter_repeat_token = Some(token);
         }
         Err(error) => {
-            warn!(%error, "could not schedule system-control keyboard repeat");
+            warn!(%error, "could not schedule shortcut repeat");
             cancel_flutter_repeat(state);
         }
     }
 }
 
-fn dispatch_system_control_repeat(state: &mut RuntimeState, xkb_keycode: u32) -> bool {
+fn dispatch_shortcut_repeat(state: &mut RuntimeState, xkb_keycode: u32) -> bool {
     let Some(evdev_keycode) = xkb_keycode.checked_sub(8) else {
         return false;
     };
@@ -3371,7 +3621,7 @@ fn intercept_native_escape(
     if locked {
         if adjust_locked_call(state, &disposition) {
             if key_state == KeyState::Pressed {
-                start_system_control_repeat(state, xkb_keycode);
+                start_shortcut_repeat(state, xkb_keycode, &disposition);
             }
             return true;
         }
@@ -3412,13 +3662,14 @@ fn intercept_native_escape(
             }
         }
     }
-    let repeats_system_control = key_state == KeyState::Pressed && disposition.repeats_with_timer();
+    let repeats = (key_state == KeyState::Pressed && disposition.repeats_with_timer())
+        .then(|| disposition.clone());
     let handled = execute_shortcut_disposition(state, disposition);
     if !handled && key_state == KeyState::Pressed {
         state.native_escape_shortcut.pass_through_key(evdev_keycode);
     }
-    if handled && repeats_system_control {
-        start_system_control_repeat(state, xkb_keycode);
+    if handled && let Some(disposition) = repeats {
+        start_shortcut_repeat(state, xkb_keycode, &disposition);
     }
     handled
 }

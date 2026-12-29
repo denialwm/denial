@@ -123,6 +123,10 @@ final class DrmGpuBusyMeter {
 
   Map<int, int>? _previousClients;
   int? _previousMicroseconds;
+  List<({String fdLink, String fdinfoPath})>? _cachedDrmFds;
+  int _samplesSinceScan = 0;
+
+  static const int _rescanInterval = 5;
 
   /// The busy share since the previous sample, or null on the first sample
   /// and when no client lived through both.
@@ -156,6 +160,45 @@ final class DrmGpuBusyMeter {
   }
 
   Map<int, int>? _readClients() {
+    final cached = _cachedDrmFds;
+    if (cached != null &&
+        cached.isNotEmpty &&
+        _samplesSinceScan < _rescanInterval) {
+      final fast = _readCachedClients(cached);
+      if (fast != null) {
+        _samplesSinceScan++;
+        return fast;
+      }
+    }
+    _samplesSinceScan = 1;
+    return _scanAllClients();
+  }
+
+  Map<int, int>? _readCachedClients(
+    List<({String fdLink, String fdinfoPath})> cached,
+  ) {
+    final clients = <int, int>{};
+    for (final entry in cached) {
+      try {
+        if (!Link(entry.fdLink).targetSync().startsWith('/dev/dri/')) {
+          return null;
+        }
+      } on FileSystemException {
+        return null;
+      }
+      final info = _readFileSync(entry.fdinfoPath);
+      if (info == null) return null;
+      final client = parseDrmFdinfo(info);
+      if (client == null) return null;
+      final known = clients[client.clientId];
+      if (known == null || client.engineNs > known) {
+        clients[client.clientId] = client.engineNs;
+      }
+    }
+    return clients;
+  }
+
+  Map<int, int>? _scanAllClients() {
     final List<FileSystemEntity> processes;
     try {
       processes = Directory(procRoot).listSync(followLinks: false);
@@ -163,6 +206,7 @@ final class DrmGpuBusyMeter {
       return null;
     }
     final clients = <int, int>{};
+    final discovered = <({String fdLink, String fdinfoPath})>[];
     for (final process in processes) {
       if (!_isAllDigits(_basename(process.path))) continue;
       final List<FileSystemEntity> descriptors;
@@ -180,18 +224,20 @@ final class DrmGpuBusyMeter {
         } on FileSystemException {
           continue;
         }
-        final info = _readFileSync(
-          '${process.path}/fdinfo/${_basename(descriptor.path)}',
-        );
+        final fdinfoPath =
+            '${process.path}/fdinfo/${_basename(descriptor.path)}';
+        final info = _readFileSync(fdinfoPath);
         if (info == null) continue;
         final client = parseDrmFdinfo(info);
         if (client == null) continue;
+        discovered.add((fdLink: descriptor.path, fdinfoPath: fdinfoPath));
         final known = clients[client.clientId];
         if (known == null || client.engineNs > known) {
           clients[client.clientId] = client.engineNs;
         }
       }
     }
+    _cachedDrmFds = discovered;
     return clients;
   }
 }

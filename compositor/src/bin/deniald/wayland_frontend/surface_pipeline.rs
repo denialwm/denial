@@ -297,6 +297,18 @@ fn exact_rect(
     {
         return rect.place(origin, size);
     }
+    let factor = super::app_scale::factor(surface);
+    if factor > 1.0 {
+        let offset = if surface == root {
+            view.offset.to_f64()
+        } else {
+            super::app_scale::exact_logical_point(view.offset, factor)
+        };
+        return (
+            origin + offset,
+            super::app_scale::exact_logical_size(view.dst, factor),
+        );
+    }
     (origin + view.offset.to_f64(), view.dst.to_f64())
 }
 

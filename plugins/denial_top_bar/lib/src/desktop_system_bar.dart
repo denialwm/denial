@@ -26,7 +26,7 @@ part 'desktop_workspace_indicator.dart';
 const systemBarBatteryButtonKey = ValueKey<String>('system-bar-battery-button');
 const systemBarClockButtonKey = ValueKey<String>('system-bar-clock-button');
 
-class _DesktopSystemBarContent extends ConsumerWidget {
+class _DesktopSystemBarContent extends ConsumerStatefulWidget {
   const _DesktopSystemBarContent({
     required this.monitorId,
     required this.side,
@@ -44,7 +44,23 @@ class _DesktopSystemBarContent extends ConsumerWidget {
   final VoidCallback onOpenDashboard;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_DesktopSystemBarContent> createState() =>
+      _DesktopSystemBarContentState();
+}
+
+class _DesktopSystemBarContentState
+    extends ConsumerState<_DesktopSystemBarContent> {
+  // Keep one stable BackdropKey across rebuilds so overview toggles and
+  // telemetry updates do not churn BackdropGroup IDs and invalidate the
+  // shared top-bar frost cache.
+  final BackdropKey _backdropKey = BackdropKey();
+
+  @override
+  Widget build(BuildContext context) {
+    final monitorId = widget.monitorId;
+    final side = widget.side;
+    final onOpenPowerSettings = widget.onOpenPowerSettings;
+    final onOpenDashboard = widget.onOpenDashboard;
     final accent = WallpaperAccent(
       ref.watch(context.presentationServices.accent),
     );
@@ -98,8 +114,12 @@ class _DesktopSystemBarContent extends ConsumerWidget {
             horizontal: horizontal,
             child: Padding(
               padding: horizontal
-                  ? const EdgeInsets.only(right: _cardGap)
-                  : const EdgeInsets.only(bottom: _cardGap),
+                  ? const EdgeInsets.only(
+                      right: _DesktopSystemBarContent._cardGap,
+                    )
+                  : const EdgeInsets.only(
+                      bottom: _DesktopSystemBarContent._cardGap,
+                    ),
               child: _SystemBarCard(
                 accent: accent,
                 child: _MediaStatusProviderModule(accent: accent, side: side),
@@ -113,8 +133,12 @@ class _DesktopSystemBarContent extends ConsumerWidget {
             horizontal: horizontal,
             child: Padding(
               padding: horizontal
-                  ? const EdgeInsets.only(right: _cardGap)
-                  : const EdgeInsets.only(bottom: _cardGap),
+                  ? const EdgeInsets.only(
+                      right: _DesktopSystemBarContent._cardGap,
+                    )
+                  : const EdgeInsets.only(
+                      bottom: _DesktopSystemBarContent._cardGap,
+                    ),
               child: _BatteryStatusCard(
                 accent: accent,
                 onPressed: onOpenPowerSettings,
@@ -145,32 +169,35 @@ class _DesktopSystemBarContent extends ConsumerWidget {
     final workspacesEnabled = ref.watch(
       context.workspaceServices.workspacesEnabled,
     );
-    return Padding(
-      padding: horizontal
-          ? const EdgeInsets.symmetric(
-              horizontal: _edgePadding,
-              vertical: _cardMargin,
-            )
-          : const EdgeInsets.symmetric(
-              horizontal: _cardMargin,
-              vertical: _edgePadding,
-            ),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          modules,
-          if (workspacesEnabled)
-            Center(
-              child: DesktopSystemBarIndicatorSlot(
-                horizontal: horizontal,
-                child: _WorkspaceIndicator(
-                  monitorId: monitorId,
+    return BackdropGroup(
+      backdropKey: _backdropKey,
+      child: Padding(
+        padding: horizontal
+            ? const EdgeInsets.symmetric(
+                horizontal: _DesktopSystemBarContent._edgePadding,
+                vertical: _DesktopSystemBarContent._cardMargin,
+              )
+            : const EdgeInsets.symmetric(
+                horizontal: _DesktopSystemBarContent._cardMargin,
+                vertical: _DesktopSystemBarContent._edgePadding,
+              ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            modules,
+            if (workspacesEnabled)
+              Center(
+                child: DesktopSystemBarIndicatorSlot(
                   horizontal: horizontal,
-                  accent: accent,
+                  child: _WorkspaceIndicator(
+                    monitorId: monitorId,
+                    horizontal: horizontal,
+                    accent: accent,
+                  ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }

@@ -249,6 +249,42 @@ impl FlutterRuntimeFactory {
             library,
         })
     }
+
+    pub(super) fn with_jit_release_engine(
+        bundle: &Path,
+        engine_bundle: &Path,
+        engine_library: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        // A jit_release plugin bundle carries kernel_blob.bin and its assets;
+        // ICU data comes from the session's official bundle and the runtime
+        // engine is the installed jit_release shared library.
+        let official = project_from_bundle(engine_bundle, DartRuntimeMode::Aot)?;
+        let assets = bundle.join("data/flutter_assets");
+        let kernel = assets.join("kernel_blob.bin");
+        let kernel_list = assets.join("kernel_blob.list");
+        if !kernel.is_file() && !kernel_list.is_file() {
+            return Err(format!(
+                "JIT release kernel is missing at {} (or {})",
+                kernel.display(),
+                kernel_list.display()
+            )
+            .into());
+        }
+        let project = EngineProject {
+            engine_library: engine_library.to_owned(),
+            assets,
+            aot_library: None,
+            runtime: DartRuntimeMode::JitRelease,
+            ..official
+        };
+        let library = Arc::new(EngineLibrary::load(&project.engine_library)?);
+        Ok(Self {
+            bundle: bundle.to_owned(),
+            project,
+            library,
+        })
+    }
+
     pub fn new(bundle: &Path, runtime: DartRuntimeMode) -> Result<Self, Box<dyn Error>> {
         let project = project_from_bundle(bundle, runtime)?;
         let library = Arc::new(EngineLibrary::load(&project.engine_library)?);
@@ -273,13 +309,8 @@ impl PartialEq for QueuedPlatformTask {
     }
 }
 
-pub(super) fn bundle_engine_fingerprint(bundle: &Path) -> Result<[u8; 32], Box<dyn Error>> {
-    let engine = first_file(&[
-        bundle.join("lib/libflutter_engine.so"),
-        bundle.join("libflutter_engine.so"),
-    ])
-    .ok_or_else(|| format!("{} has no libflutter_engine.so", bundle.display()))?;
-    let mut file = std::fs::File::open(&engine).map_err(|error| {
+pub(super) fn engine_file_fingerprint(engine: &Path) -> Result<[u8; 32], Box<dyn Error>> {
+    let mut file = std::fs::File::open(engine).map_err(|error| {
         format!(
             "could not open Flutter engine {}: {error}",
             engine.display()
@@ -300,6 +331,15 @@ pub(super) fn bundle_engine_fingerprint(bundle: &Path) -> Result<[u8; 32], Box<d
         digest.update(&buffer[..bytes]);
     }
     Ok(digest.finalize().into())
+}
+
+pub(super) fn bundle_engine_fingerprint(bundle: &Path) -> Result<[u8; 32], Box<dyn Error>> {
+    let engine = first_file(&[
+        bundle.join("lib/libflutter_engine.so"),
+        bundle.join("libflutter_engine.so"),
+    ])
+    .ok_or_else(|| format!("{} has no libflutter_engine.so", bundle.display()))?;
+    engine_file_fingerprint(&engine)
 }
 
 impl Eq for QueuedPlatformTask {}
@@ -576,6 +616,8 @@ pub struct FlutterRuntime {
     accepted_rotation_offer: Option<u8>,
     lock_camera_request: Option<super::lock_camera::Request>,
     published_lock_camera: [u8; 10],
+    pending_stay_awake: Option<bool>,
+    published_stay_awake: bool,
     system_commands: system_command::SystemCommandHandler,
     authentication: Arc<super::authentication::AuthenticationController>,
     pending_audio_requests: VecDeque<super::system_controls::AudioRequest>,
@@ -828,7 +870,9 @@ impl FlutterRuntime {
         let baseline = self
             .handler
             .capture_direct_bypass_baseline(direct, metadata_revision)?;
-        if !self.registered_external_textures.contains(&baseline.texture_id)
+        if !self
+            .registered_external_textures
+            .contains(&baseline.texture_id)
             || !self.texture_exclusive_to_output(baseline.texture_id, output)
         {
             return None;
@@ -860,7 +904,9 @@ impl FlutterRuntime {
             || self.fingerprint_scene.render_epoch(output) != 0
             || !self.handler.output_target_available(output)
             || self.handler.has_ready_frame_for(output)
-            || !self.registered_external_textures.contains(&baseline.texture_id)
+            || !self
+                .registered_external_textures
+                .contains(&baseline.texture_id)
             || !self.texture_exclusive_to_output(baseline.texture_id, output)
         {
             return None;
@@ -1029,9 +1075,10 @@ fn project_from_bundle(
             first_file(&[bundle.join("lib/libapp.so"), bundle.join("libapp.so")])
                 .ok_or_else(|| format!("{} has no libapp.so", bundle.display()))?,
         ),
-        DartRuntimeMode::Jit => {
+        DartRuntimeMode::Jit | DartRuntimeMode::JitRelease => {
             let kernel = assets.join("kernel_blob.bin");
-            if !kernel.is_file() {
+            let kernel_list = assets.join("kernel_blob.list");
+            if !kernel.is_file() && !kernel_list.is_file() {
                 return Err(
                     format!("JIT Flutter kernel is missing at {}", kernel.display()).into(),
                 );

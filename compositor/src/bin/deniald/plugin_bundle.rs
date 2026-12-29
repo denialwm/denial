@@ -6,10 +6,12 @@
 //! engine accepts it, which is proven by starting it rather than predicted
 //! from the engine's checksum. A composition carries no engine of its own.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,12 @@ use sha2::{Digest, Sha256};
 use super::atomic_file::{self, AtomicFileError};
 
 const MAX_PLUGIN_SELECTION_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BundleMode {
+    ReleaseAot,
+    JitRelease,
+}
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -28,7 +36,14 @@ struct Manifest {
     /// start; it never refuses one.
     #[serde(default)]
     engine_sha256: Option<String>,
-    app_sha256: String,
+    #[serde(default)]
+    app_sha256: Option<String>,
+    #[serde(default)]
+    kernel_sha256: Option<String>,
+    #[serde(default)]
+    base_kernel_sha256: Option<String>,
+    #[serde(default)]
+    delta_kernel_sha256: Option<String>,
     assets_sha256: String,
     flutter_generation: String,
     #[serde(default)]
@@ -73,8 +88,88 @@ fn entries(root: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+const SPLIT_KERNEL_LIST_CONTENT: &str = "base_shell.dill\ndelta.dill\n";
+
+type SealedFileStamp = (u64, u64, u64, i64, i64);
+
+/// Hashes a sealed read-only file, caching the digest in-process by inode and
+/// content stamp so repeated swaps sharing a hardlinked `base_shell.dill`
+/// avoid re-hashing 55 MiB on every toggle. `st_ctime` is intentionally
+/// omitted because `link(2)` and `unlink(2)` on hardlinks bump `ctime`
+/// without changing file bytes; `mode & 0o222 == 0` is verified on every call.
+fn hash_sealed_file_cached(path: &Path) -> Result<String, String> {
+    static CACHE: OnceLock<Mutex<HashMap<SealedFileStamp, String>>> = OnceLock::new();
+    let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.permissions().mode() & 0o222 != 0 {
+        return hash_file(path);
+    }
+    let stamp = (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&stamp)
+    {
+        return Ok(cached.clone());
+    }
+    let digest = hash_file(path)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(stamp, digest.clone());
+    }
+    Ok(digest)
+}
+
+/// Whether the installed `jit_release` engine supports `kernel_blob.list`
+/// multi-piece loading (hardlinked `base_shell.dill` + `delta.dill`).
+pub(super) fn jit_release_engine_supports_split(official: &Path) -> bool {
+    type EngineStamp = (u64, u64, u64, i64, i64, i64, i64);
+    static CACHE: OnceLock<Mutex<Option<(EngineStamp, bool)>>> = OnceLock::new();
+    let Some(engine) = jit_release_engine_path(official) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&engine) else {
+        return false;
+    };
+    let stamp = (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_stamp, supported)) = *guard
+        && cached_stamp == stamp
+    {
+        return supported;
+    }
+    let needle = b"kernel_blob.list\0";
+    let supported = fs::read(&engine)
+        .map(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
+        .unwrap_or(false);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((stamp, supported));
+    }
+    supported
+}
+
 // Same byte-level format as the manager's treeDigest, including directory names.
+#[cfg(test)]
 fn hash_tree(root: &Path) -> Result<String, String> {
+    hash_tree_ignoring(root, &[])
+}
+
+fn hash_tree_ignoring(root: &Path, ignored_top_files: &[&str]) -> Result<String, String> {
     let mut paths = Vec::new();
     entries(root, &mut paths)?;
     paths.sort();
@@ -85,6 +180,9 @@ fn hash_tree(root: &Path) -> Result<String, String> {
             .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("bundle filenames must be UTF-8")?;
+        if ignored_top_files.contains(&relative) {
+            continue;
+        }
         hash.update(relative.as_bytes());
         hash.update([0]);
         if path.is_file() {
@@ -178,7 +276,16 @@ pub(super) fn validate_bundle(bundle: &Path, official: &Path) -> Result<PathBuf,
         "aarch64" => "linux-arm64",
         _ => "unsupported",
     };
-    if manifest.schema != 1 || manifest.mode != "release" || manifest.platform != platform {
+    let bundle_mode = match manifest.mode.as_str() {
+        "release" => BundleMode::ReleaseAot,
+        "jit_release" => BundleMode::JitRelease,
+        _ => {
+            return Err(
+                "plugin bundle mode, architecture, or Flutter generation is incompatible".into(),
+            );
+        }
+    };
+    if manifest.schema != 1 || manifest.platform != platform {
         return Err(
             "plugin bundle mode, architecture, or Flutter generation is incompatible".into(),
         );
@@ -208,29 +315,118 @@ pub(super) fn validate_bundle(bundle: &Path, official: &Path) -> Result<PathBuf,
     entries(&bundle, &mut all)?;
     // The engine is not compared: the session's engine runs every
     // composition, and starting it is the proof that it accepts this one.
-    if hash_file(&bundle.join("lib/libapp.so"))? != manifest.app_sha256 {
-        return Err("plugin bundle checksum mismatch: lib/libapp.so".into());
-    }
-    if hash_tree(&bundle.join("data/flutter_assets"))? != manifest.assets_sha256 {
+    let ignored_assets: &[&str] = match bundle_mode {
+        BundleMode::ReleaseAot => {
+            let expected = manifest
+                .app_sha256
+                .as_deref()
+                .ok_or("plugin bundle manifest is missing app_sha256")?;
+            if hash_file(&bundle.join("lib/libapp.so"))? != expected {
+                return Err("plugin bundle checksum mismatch: lib/libapp.so".into());
+            }
+            &[]
+        }
+        BundleMode::JitRelease => {
+            let assets = bundle.join("data/flutter_assets");
+            if let (Some(base_expected), Some(delta_expected)) = (
+                manifest.base_kernel_sha256.as_deref(),
+                manifest.delta_kernel_sha256.as_deref(),
+            ) {
+                let list = fs::read_to_string(assets.join("kernel_blob.list"))
+                    .map_err(|e| format!("kernel_blob.list: {e}"))?;
+                if list != SPLIT_KERNEL_LIST_CONTENT {
+                    return Err("plugin bundle kernel_blob.list is invalid".into());
+                }
+                if hash_file(&assets.join("delta.dill"))? != delta_expected {
+                    return Err(
+                        "plugin bundle checksum mismatch: data/flutter_assets/delta.dill".into(),
+                    );
+                }
+                if hash_sealed_file_cached(&assets.join("base_shell.dill"))? != base_expected {
+                    return Err(
+                        "plugin bundle checksum mismatch: data/flutter_assets/base_shell.dill"
+                            .into(),
+                    );
+                }
+                &["base_shell.dill", "delta.dill"]
+            } else {
+                let expected = manifest
+                    .kernel_sha256
+                    .as_deref()
+                    .ok_or("plugin bundle manifest is missing kernel_sha256")?;
+                if hash_file(&assets.join("kernel_blob.bin"))? != expected {
+                    return Err(
+                        "plugin bundle checksum mismatch: data/flutter_assets/kernel_blob.bin"
+                            .into(),
+                    );
+                }
+                &["kernel_blob.bin"]
+            }
+        }
+    };
+    if hash_tree_ignoring(&bundle.join("data/flutter_assets"), ignored_assets)?
+        != manifest.assets_sha256
+    {
         return Err("plugin bundle assets checksum mismatch".into());
     }
     Ok(bundle)
 }
 
+/// Returns the validated bundle's runtime mode.
+pub(super) fn bundle_mode(bundle: &Path) -> BundleMode {
+    File::open(bundle.join("denial-plugin-bundle.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, Manifest>(file).ok())
+        .map(|manifest| match manifest.mode.as_str() {
+            "jit_release" => BundleMode::JitRelease,
+            _ => BundleMode::ReleaseAot,
+        })
+        .unwrap_or(BundleMode::ReleaseAot)
+}
+
+/// Locates the optional `jit_release` Flutter engine used when a plugin bundle
+/// ships a `kernel_blob.bin` instead of an AOT `libapp.so`.
+pub(super) fn jit_release_engine_path(official: &Path) -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("DENIAL_JIT_RELEASE_ENGINE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        return Some(configured);
+    }
+    [
+        official.join("lib/libflutter_engine_jit_release.so"),
+        official.join("libflutter_engine_jit_release.so"),
+        PathBuf::from("/usr/lib/denial/lib/libflutter_engine_jit_release.so"),
+        PathBuf::from("/usr/lib/denial/plugin-build-kit/libflutter_engine_jit_release.so"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
 /// Whether [bundle] was compiled against an engine other than the session's.
 /// False when either side cannot tell; this only explains a failed start.
 pub(super) fn built_for_another_engine(bundle: &Path, official: &Path) -> bool {
-    let built = File::open(bundle.join("denial-plugin-bundle.json"))
+    let manifest = File::open(bundle.join("denial-plugin-bundle.json"))
         .ok()
-        .and_then(|file| serde_json::from_reader::<_, Manifest>(file).ok())
-        .and_then(|manifest| manifest.engine_sha256);
-    let official_engine = if official.join("lib/libflutter_engine.so").is_file() {
+        .and_then(|file| serde_json::from_reader::<_, Manifest>(file).ok());
+    let Some(manifest) = manifest else {
+        return false;
+    };
+    let Some(built) = manifest.engine_sha256 else {
+        return false;
+    };
+    let session_engine = if manifest.mode == "jit_release" {
+        match jit_release_engine_path(official) {
+            Some(path) => path,
+            None => return false,
+        }
+    } else if official.join("lib/libflutter_engine.so").is_file() {
         official.join("lib/libflutter_engine.so")
     } else {
         official.join("libflutter_engine.so")
     };
-    match (built, hash_file(&official_engine)) {
-        (Some(built), Ok(running)) => built != running,
+    match hash_file(&session_engine) {
+        Ok(running) => built != running,
         _ => false,
     }
 }
@@ -688,5 +884,118 @@ mod tests {
         state.confirm().unwrap();
         assert!(state.begin(Path::new("/crashing"), true).is_err());
         assert_eq!(state.selected(), None);
+    }
+
+    #[test]
+    fn validates_sealed_jit_release_bundle_and_rejects_corrupt_kernel() {
+        let fixture = Fixture::new();
+        let bundle = fixture.0.join("jit-bundle");
+        let official = fixture.0.join("official");
+        fs::create_dir_all(bundle.join("data/flutter_assets")).unwrap();
+        fs::create_dir_all(official.join("lib")).unwrap();
+        fs::write(
+            official.join("lib/libflutter_engine_jit_release.so"),
+            b"jit-engine",
+        )
+        .unwrap();
+        let kernel = bundle.join("data/flutter_assets/kernel_blob.bin");
+        let manifest_asset = bundle.join("data/flutter_assets/AssetManifest.bin");
+        fs::write(&kernel, b"kernel-bytes").unwrap();
+        fs::write(&manifest_asset, b"asset-bytes").unwrap();
+        seal(&bundle.join("data/flutter_assets"));
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "mode": "jit_release",
+            "platform": if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" },
+            "flutter_generation": denial_core::FLUTTER_ENGINE_ABI,
+            "engine_sha256": hash_file(&official.join("lib/libflutter_engine_jit_release.so")).unwrap(),
+            "kernel_sha256": hash_file(&kernel).unwrap(),
+            "assets_sha256": hash_tree_ignoring(&bundle.join("data/flutter_assets"), &["kernel_blob.bin"]).unwrap(),
+        });
+        fs::write(
+            bundle.join("denial-plugin-bundle.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        seal(&bundle);
+
+        assert_eq!(validate(&bundle, &official).unwrap(), bundle);
+        assert_eq!(bundle_mode(&bundle), BundleMode::JitRelease);
+        assert!(!built_for_another_engine(&bundle, &official));
+
+        unseal(&bundle);
+        fs::write(&kernel, b"corrupt-kernel").unwrap();
+        seal(&bundle);
+        let err = validate(&bundle, &official).unwrap_err();
+        assert!(err.contains("kernel_blob.bin"));
+
+        unseal(&bundle);
+        fs::write(&kernel, b"kernel-bytes").unwrap();
+        fs::write(&manifest_asset, b"corrupt-asset").unwrap();
+        seal(&bundle);
+        let err = validate(&bundle, &official).unwrap_err();
+        assert!(err.contains("assets checksum mismatch"));
+    }
+
+    #[test]
+    fn validates_split_jit_release_bundle_and_rejects_tampered_pieces() {
+        let fixture = Fixture::new();
+        let bundle = fixture.0.join("jit-split-bundle");
+        let official = fixture.0.join("official");
+        let assets = bundle.join("data/flutter_assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(official.join("lib")).unwrap();
+        let engine = official.join("lib/libflutter_engine_jit_release.so");
+        fs::write(&engine, b"fake-elf-with-kernel_blob.list\0-support").unwrap();
+        assert!(jit_release_engine_supports_split(&official));
+
+        let base = assets.join("base_shell.dill");
+        let delta = assets.join("delta.dill");
+        let list = assets.join("kernel_blob.list");
+        fs::write(&base, b"base-dill-bytes").unwrap();
+        fs::write(&delta, b"delta-dill-bytes").unwrap();
+        fs::write(&list, SPLIT_KERNEL_LIST_CONTENT).unwrap();
+        seal(&assets);
+
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "mode": "jit_release",
+            "platform": if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" },
+            "flutter_generation": denial_core::FLUTTER_ENGINE_ABI,
+            "engine_sha256": hash_file(&engine).unwrap(),
+            "base_kernel_sha256": hash_file(&base).unwrap(),
+            "delta_kernel_sha256": hash_file(&delta).unwrap(),
+            "assets_sha256": hash_tree_ignoring(&assets, &["base_shell.dill", "delta.dill"]).unwrap(),
+        });
+        fs::write(
+            bundle.join("denial-plugin-bundle.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        seal(&bundle);
+
+        assert_eq!(validate(&bundle, &official).unwrap(), bundle);
+        assert_eq!(bundle_mode(&bundle), BundleMode::JitRelease);
+
+        // Tamper delta.dill
+        unseal(&bundle);
+        fs::write(&delta, b"bad-delta").unwrap();
+        seal(&bundle);
+        assert!(
+            validate(&bundle, &official)
+                .unwrap_err()
+                .contains("delta.dill")
+        );
+
+        // Restore delta, tamper kernel_blob.list
+        unseal(&bundle);
+        fs::write(&delta, b"delta-dill-bytes").unwrap();
+        fs::write(&list, "other.dill\n").unwrap();
+        seal(&bundle);
+        assert!(
+            validate(&bundle, &official)
+                .unwrap_err()
+                .contains("kernel_blob.list")
+        );
     }
 }

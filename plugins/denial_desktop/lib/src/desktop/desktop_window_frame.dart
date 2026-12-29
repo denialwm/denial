@@ -234,6 +234,27 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
       borderWidth: border.plane ? border.width : 0,
       borderColor: border.color,
     );
+    final shadowAfterContent =
+        pluginFrame == null && closing.frameMargins == EdgeInsets.zero;
+    final Widget? closingShadow = drawsServerFrame
+        ? Builder(
+            builder: (context) => IgnorePointer(
+              child: CustomPaint(
+                painter: DesktopWindowShadowPainter(
+                  windowId: closing.window.objectId,
+                  radius: radius,
+                  shadowColor: context.shellColors.shadow,
+                  opacity: DesktopPresentationOpacity.of(context),
+                  frameMargins: closing.frameMargins,
+                  devicePixelRatio: devicePixelRatio,
+                  holeOutset: shadowAfterContent && border.plane
+                      ? border.width
+                      : 0.0,
+                ),
+              ),
+            ),
+          )
+        : null;
     Widget result = DesktopWindowCloseAnimation(
       effect: closing.effect,
       seed: Object.hash(closing.window.objectId, closing.id),
@@ -242,19 +263,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
         fit: StackFit.expand,
         clipBehavior: Clip.none,
         children: [
-          if (drawsServerFrame)
-            Builder(
-              builder: (context) => IgnorePointer(
-                child: CustomPaint(
-                  painter: DesktopWindowShadowPainter(
-                    windowId: closing.window.objectId,
-                    radius: radius,
-                    shadowColor: context.shellColors.shadow,
-                    opacity: DesktopPresentationOpacity.of(context),
-                  ),
-                ),
-              ),
-            ),
+          if (closingShadow != null && !shadowAfterContent) closingShadow,
           if (pluginFrame == null)
             content
           else
@@ -269,6 +278,7 @@ class DesktopClosingWindowFrame extends ConsumerWidget {
               scale: DesktopMetrics.shellScaleOf(closing.window.monitorId),
               child: content,
             ),
+          if (closingShadow != null && shadowAfterContent) closingShadow,
           if (!border.plane && border.width > 0.0)
             Builder(
               builder: (context) => IgnorePointer(
@@ -662,6 +672,9 @@ class DesktopWindowFrame extends ConsumerWidget {
                                     context.shellColors.windowFrameSurface,
                                 borderColor: border.color,
                                 borderWidth: border.plane ? 0 : border.width,
+                                shadowHoleOutset: border.plane
+                                    ? border.width
+                                    : 0.0,
                                 child: pluginFrame == null
                                     ? client
                                     : DesktopPluginWindowFrame(
@@ -1098,7 +1111,7 @@ class _DesktopAnimatedWindowPositionState
       final translation = ref
           .read(desktopLiveWindowPlacementsProvider)
           .settleTranslation(widget.placementObjectId);
-      final scale = oldWidget.pixelAlignmentInsets == null
+      final scale = oldWidget.overview || oldWidget.pixelAlignmentInsets == null
           ? null
           : oldWidget.pixelGridScale ?? MediaQuery.devicePixelRatioOf(context);
       // The window was shown at whole pixels, not at the translation itself.
@@ -1211,12 +1224,14 @@ class _DesktopAnimatedWindowPositionState
             : previewMotionActive && widget.duration != Duration.zero
             ? Motion.layoutTileReflow
             : widget.duration);
+    final useOuterLiveTranslation =
+        dragResizeDuration != null || (widget.overview && widget.dragging);
     return RetainedAnimatedPositioned(
       duration: positionDuration,
       curve: _curve,
       rect: rect,
       originShift: _dragReleaseShift,
-      translation: dragResizeDuration != null ? liveTranslation : null,
+      translation: useOuterLiveTranslation ? liveTranslation : null,
       // SUPER+A and SUPER+Tab retain the real window geometry. Their live
       // texture, frame, shadow, and hit-test region move as one composited
       // layer instead of resizing and repainting on every animation tick.
@@ -1244,7 +1259,7 @@ class _DesktopAnimatedWindowPositionState
             completed: _overviewTransitionCompleted,
             child: RetainedTranslation(
               translation: liveTranslation,
-              enabled: widget.dragging && dragResizeDuration == null,
+              enabled: widget.dragging && !useOuterLiveTranslation,
               devicePixelRatio: pixelAlignmentInsets == null
                   ? null
                   : devicePixelRatio,

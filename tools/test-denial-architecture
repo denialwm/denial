@@ -25,9 +25,13 @@ assert_mapping() {
   if [[ "$flutter" == x64 ]]; then
     [[ "$(denial_flutter_engine_target release)" == denial_host_release ]] \
       || fail "$input release engine target mapping"
+    [[ "$(denial_flutter_engine_target jit_release)" == denial_host_jit_release ]] \
+      || fail "$input jit_release engine target mapping"
   else
     [[ "$(denial_flutter_engine_target release)" == denial_host_release_arm64 ]] \
       || fail "$input release engine target mapping"
+    [[ "$(denial_flutter_engine_target jit_release)" == denial_host_jit_release_arm64 ]] \
+      || fail "$input jit_release engine target mapping"
   fi
 }
 

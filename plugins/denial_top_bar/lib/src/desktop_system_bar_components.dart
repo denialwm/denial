@@ -326,29 +326,32 @@ class _SystemBarCard extends StatelessWidget {
         : cardFill;
     return ShellBackdropBlur(
       blur: theme.effectiveCardOpacity < 1.0,
+      grouped: BackdropGroup.of(context) != null,
       borderRadius: radius,
       // The bar often lands on fractional physical pixels at scaled output
       // factors. Preserve the wallpaper beneath the rounded clip's
       // antialiasing fringe instead of replacing partial coverage with the
       // filter layer's transparent black.
       blendMode: BlendMode.srcOver,
-      child: AnimatedContainer(
-        duration: Motion.wallpaperReveal,
-        curve: Motion.standard,
-        padding: padding,
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [theme.cardColor(topFill), theme.cardColor(bottomFill)],
+      child: RepaintBoundary(
+        child: AnimatedContainer(
+          duration: Motion.wallpaperReveal,
+          curve: Motion.standard,
+          padding: padding,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [theme.cardColor(topFill), theme.cardColor(bottomFill)],
+            ),
+            borderRadius: radius,
+            border: focused
+                ? Border.all(color: theme.accent.withValues(alpha: 0.78))
+                : null,
           ),
-          borderRadius: radius,
-          border: focused
-              ? Border.all(color: theme.accent.withValues(alpha: 0.78))
-              : null,
+          alignment: Alignment.center,
+          child: child,
         ),
-        alignment: Alignment.center,
-        child: child,
       ),
     );
   }

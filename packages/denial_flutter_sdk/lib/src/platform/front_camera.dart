@@ -9,16 +9,27 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 /// says it, so the system's builder does, in a file; docs/hardware/FRONT_CAMERA.md.
 @immutable
 final class FrontCamera {
-  const FrontCamera({required this.center, this.underDisplay = false});
+  const FrontCamera({
+    required this.center,
+    this.radius,
+    this.underDisplay = false,
+  });
 
   /// The middle of the camera as fractions of the screen's width and height,
   /// with the phone upright.
   final Offset center;
 
+  /// How far it reaches from there, as a fraction of the screen's width; null
+  /// where the file leaves it out.
+  final double? radius;
+
   /// Whether it is behind the pixels, where nothing of it is seen.
   final bool underDisplay;
 
   static const path = '/etc/denial/front-camera.json';
+
+  /// Whether it is in the middle of the screen's width, not towards a side.
+  bool get centered => (center.dx - 0.5).abs() < 0.1;
 
   /// What [text], the file's content, says; null when it says no place on the
   /// panel.
@@ -37,8 +48,12 @@ final class FrontCamera {
           'center_y': final num y,
         }
         when x > 0 && y > 0 && x < width && y < height) {
+      final radius = place['radius'];
       return FrontCamera(
         center: Offset(x / width, y / height),
+        radius: radius is num && radius > 0 && radius < width / 2
+            ? radius / width
+            : null,
         underDisplay: place['under_display'] == true,
       );
     }
@@ -49,10 +64,11 @@ final class FrontCamera {
   bool operator ==(Object other) =>
       other is FrontCamera &&
       other.center == center &&
+      other.radius == radius &&
       other.underDisplay == underDisplay;
 
   @override
-  int get hashCode => Object.hash(center, underDisplay);
+  int get hashCode => Object.hash(center, radius, underDisplay);
 }
 
 /// The phone's front camera; null where nothing says that there is one in the

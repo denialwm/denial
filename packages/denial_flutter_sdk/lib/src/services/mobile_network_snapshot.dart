@@ -35,10 +35,45 @@ MobileSimPresence mobileSimPresence({
       : MobileSimPresence.unknown;
 }
 
+/// A SIM that stays off the network until its PIN, or its PUK, is entered.
+class MobileSimLock {
+  const MobileSimLock({
+    required this.simPath,
+    required this.unlockRequired,
+    this.slot,
+    this.pinRetries,
+  });
+
+  final String simPath;
+
+  /// ModemManager's lock code, see [MobileNetworkSnapshot.unlockRequired].
+  final int unlockRequired;
+
+  /// The SIM's slot while the phone uses two, to say which one it is.
+  final int? slot;
+  final int? pinRetries;
+
+  bool get pinRequired => unlockRequired == 2;
+
+  @override
+  bool operator ==(Object other) =>
+      other is MobileSimLock &&
+      other.simPath == simPath &&
+      other.unlockRequired == unlockRequired &&
+      other.slot == slot &&
+      other.pinRetries == pinRetries;
+
+  @override
+  int get hashCode => Object.hash(simPath, unlockRequired, slot, pinRetries);
+}
+
+/// The main SIM's status. Of a second one beside it only the lock is told.
 class MobileNetworkSnapshot {
   const MobileNetworkSnapshot({
     this.modemPath,
     this.simPath,
+    this.simSlot,
+    this.secondSimLock,
     this.simPresence = MobileSimPresence.unknown,
     this.unlockRequired = 0,
     this.pinRetries,
@@ -55,6 +90,12 @@ class MobileNetworkSnapshot {
 
   final String? modemPath;
   final String? simPath;
+
+  /// The slot of the main SIM, known while the phone uses two.
+  final int? simSlot;
+
+  /// The lock of the SIM beside the main one.
+  final MobileSimLock? secondSimLock;
   final MobileSimPresence simPresence;
   final int unlockRequired;
   final int? pinRetries;
@@ -100,6 +141,18 @@ class MobileNetworkSnapshot {
   // ModemManager permits initialization and registration with these locks.
   bool get locked =>
       unlockRequired > 1 && unlockRequired != 3 && unlockRequired != 5;
+
+  /// Every SIM that waits for its PIN or PUK, the main one first.
+  List<MobileSimLock> get simLocks => [
+    if (simPath case final path? when locked)
+      MobileSimLock(
+        simPath: path,
+        unlockRequired: unlockRequired,
+        slot: simSlot,
+        pinRetries: pinRetries,
+      ),
+    ?secondSimLock,
+  ];
   bool get canToggle =>
       managerAvailable && hardwareEnabled && radioPowered && modemPath != null;
 
@@ -108,6 +161,8 @@ class MobileNetworkSnapshot {
       other is MobileNetworkSnapshot &&
       other.modemPath == modemPath &&
       other.simPath == simPath &&
+      other.simSlot == simSlot &&
+      other.secondSimLock == secondSimLock &&
       other.simPresence == simPresence &&
       other.unlockRequired == unlockRequired &&
       other.pinRetries == pinRetries &&
@@ -125,6 +180,8 @@ class MobileNetworkSnapshot {
   int get hashCode => Object.hash(
     modemPath,
     simPath,
+    simSlot,
+    secondSimLock,
     simPresence,
     unlockRequired,
     pinRetries,
@@ -195,7 +252,45 @@ String mobileTechnologyFromModemManager(int flags) {
 /// dmail's single modem and SIM both live at this path.
 const dmailPath = '/org/dmail';
 
-/// A snapshot from dmail's Modem1 and Data1 properties. dmail owns the SIM,
+/// dmail's name for a SIM's lock as ModemManager's code, which the rest of the
+/// shell reads: 1 none, 2 SIM PIN, 4 SIM PUK. dmail reports a blocked PIN as no
+/// retries left.
+int _dmailUnlockRequired(String state, int pinRetries) => state != 'locked'
+    ? 1
+    : pinRetries == 0
+    ? 4
+    : 2;
+
+/// A SIM as dmail's Sims1 lists it.
+typedef DmailSim = ({int slot, bool main, String state, int pinRetries});
+
+/// The main SIM's slot and the other SIM's lock, while [sims] has two in use.
+({int? mainSlot, MobileSimLock? secondLock}) dmailSecondSim(
+  Iterable<DmailSim> sims,
+) {
+  final used = sims.where(
+    (sim) => sim.state != 'disabled' && sim.state != 'no-sim',
+  );
+  final main = used.where((sim) => sim.main).firstOrNull;
+  final second = used.where((sim) => !sim.main).firstOrNull;
+  if (second == null) return (mainSlot: null, secondLock: null);
+  return (
+    mainSlot: main?.slot,
+    secondLock: second.state != 'locked'
+        ? null
+        : MobileSimLock(
+            simPath: dmailPath,
+            unlockRequired: _dmailUnlockRequired(
+              second.state,
+              second.pinRetries,
+            ),
+            slot: second.slot,
+            pinRetries: second.pinRetries,
+          ),
+  );
+}
+
+/// A snapshot from dmail's Modem1, Data1 and Sims1 properties. dmail owns the SIM,
 /// registration and the data session, so it answers for NetworkManager's WWAN
 /// switches too.
 MobileNetworkSnapshot dmailNetworkSnapshot({
@@ -206,6 +301,7 @@ MobileNetworkSnapshot dmailNetworkSnapshot({
   required int pinRetries,
   required bool dataEnabled,
   required String dataState,
+  Iterable<DmailSim> sims = const [],
   bool radioPowered = true,
   MobileSimPresence previous = MobileSimPresence.unknown,
 }) {
@@ -220,17 +316,14 @@ MobileNetworkSnapshot dmailNetworkSnapshot({
           : MobileSimPresence.unknown,
   };
   final locked = state == 'locked';
+  final (:mainSlot, :secondLock) = dmailSecondSim(sims);
   return MobileNetworkSnapshot(
     modemPath: state == 'failed' ? null : dmailPath,
     simPath: simPresence == MobileSimPresence.present ? dmailPath : null,
     simPresence: simPresence,
-    // ModemManager's lock codes, which the rest of the shell reads: 1 none,
-    // 2 SIM PIN, 4 SIM PUK. dmail reports a blocked PIN as no retries left.
-    unlockRequired: !locked
-        ? 1
-        : pinRetries == 0
-        ? 4
-        : 2,
+    simSlot: mainSlot,
+    secondSimLock: secondLock,
+    unlockRequired: _dmailUnlockRequired(state, pinRetries),
     pinRetries: locked ? pinRetries : null,
     strength: effectiveRadio ? signal.clamp(0, 100) : 0,
     registered: effectiveRadio && state == 'registered',

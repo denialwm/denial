@@ -292,11 +292,11 @@ const int _opSample = 1;
 @pragma('vm:entry-point')
 void _recentsStatsWorkerMain(List<SendPort> bootstrap) {
   final collector = RecentsStatsCollector();
-  serveBackgroundWorker(bootstrap, (operation, _) {
+  serveBackgroundWorker(bootstrap, (operation, _) async {
     if (operation != _opSample) {
       throw UnsupportedError('Unknown recents stats operation $operation');
     }
-    return collector.sample().toWire();
+    return (await collector.sampleAsync()).toWire();
   });
 }
 
@@ -313,11 +313,15 @@ final class RecentsStatsCollector {
   final String sysRoot;
   final DateTime Function() _clock;
 
+  static const Duration _batteryTempInterval = Duration(seconds: 5);
+
   bool _discovered = false;
   _GpuSources? _gpuSources;
   List<File> _cpuTempFiles = const <File>[];
   List<File> _gpuTempFiles = const <File>[];
   File? _batteryTempFile;
+  DateTime? _lastBatteryTempAt;
+  double? _lastBatteryTempC;
 
   CpuCoreTicks? _prevAggregateCpu;
   Map<int, CpuCoreTicks> _prevCoreTicks = const <int, CpuCoreTicks>{};
@@ -325,6 +329,41 @@ final class RecentsStatsCollector {
     procRoot: procRoot,
     clockMicroseconds: () => _clock().microsecondsSinceEpoch,
   );
+
+  /// Asynchronous sample entry point for the background worker isolate.
+  ///
+  /// Battery temperature reads on Qualcomm `qcom-battmgr` power supplies go
+  /// through RPMh IPC and can block for 17-35 ms. Running that read
+  /// asynchronously on Dart's native IO thread pool (and caching it for
+  /// [_batteryTempInterval]) keeps the worker isolate free of native stalls
+  /// that would delay isolate-group safepoints on the Flutter UI thread.
+  Future<RecentsStatsSample> sampleAsync() async {
+    if (!_discovered) {
+      _discovered = true;
+      _discover();
+    }
+
+    final mem = _readMemory();
+    final cpu = _readCpu();
+    final gpu = _readGpu();
+    final cpuTemp = _readMaxTemperature(_cpuTempFiles);
+    final gpuTemp = _readMaxTemperature(_gpuTempFiles);
+    final batteryTemp = await _readBatteryTemperatureAsync();
+
+    return RecentsStatsSample(
+      ramUsedBytes: mem?.usedBytes,
+      ramTotalBytes: mem?.totalBytes,
+      cpuTotalUsage: cpu.totalUsage,
+      cpuPerCoreUsage: cpu.perCoreUsage,
+      cpuCoreCount: cpu.coreCount,
+      gpuUsage: gpu.usage,
+      gpuFreqHz: gpu.freqHz,
+      gpuMaxFreqHz: gpu.maxFreqHz,
+      cpuTempC: cpuTemp,
+      gpuTempC: gpuTemp,
+      batteryTempC: batteryTemp,
+    );
+  }
 
   RecentsStatsSample sample() {
     if (!_discovered) {
@@ -696,6 +735,24 @@ final class RecentsStatsCollector {
     final text = _readFileSync(file.path);
     if (text == null) return null;
     return parseTemperatureC(text, decidegrees: true);
+  }
+
+  Future<double?> _readBatteryTemperatureAsync() async {
+    final file = _batteryTempFile;
+    if (file == null) return null;
+    final now = _clock();
+    final lastAt = _lastBatteryTempAt;
+    if (lastAt != null && now.difference(lastAt) < _batteryTempInterval) {
+      return _lastBatteryTempC;
+    }
+    try {
+      final text = await file.readAsString();
+      _lastBatteryTempAt = now;
+      _lastBatteryTempC = parseTemperatureC(text, decidegrees: true);
+    } on FileSystemException {
+      _lastBatteryTempAt = now;
+    }
+    return _lastBatteryTempC;
   }
 }
 

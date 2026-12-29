@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
+use smithay::reexports::calloop::channel::{self, Sender};
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic};
 use smithay::reexports::udev;
 
@@ -42,7 +43,19 @@ pub(super) const CHANGED_CHANNEL: &std::ffi::CStr = c"denial/power_supply";
 
 /// Follows the power supplies' events, which come with each plug and each
 /// change of the battery's level, to see a charger pulled.
-pub(super) fn watch(handle: &LoopHandle<'_, RuntimeState>) -> Result<(), Box<dyn Error>> {
+pub(super) fn watch(
+    handle: &LoopHandle<'_, RuntimeState>,
+    charge_hold: &mut ChargeHold,
+) -> Result<(), Box<dyn Error>> {
+    let (charger_tx, charger_rx) = channel::channel::<bool>();
+    handle.insert_source(charger_rx, |event, _, state: &mut RuntimeState| {
+        if let channel::Event::Msg(attached) = event {
+            charger_changed(state, attached);
+        }
+    })?;
+    charge_hold.set_charger_sender(charger_tx);
+    // A charger may be there from the start.
+    charge_hold.submit_charger_check();
     let monitor = udev::MonitorBuilder::new()?
         .match_subsystem("power_supply")?
         .listen()?;
@@ -61,11 +74,24 @@ pub(super) fn watch(handle: &LoopHandle<'_, RuntimeState>) -> Result<(), Box<dyn
     Ok(())
 }
 
-/// A charger pulled ends the bypass switched on for now.
+/// Follows whether a charger is connected.
 fn charger_event(state: &mut RuntimeState) {
-    if !state.charge_hold.charger_pulled() {
+    if state.charge_hold.offload_writes {
+        state.charge_hold.submit_charger_check();
         return;
     }
+    let attached = charger_attached(&state.charge_hold.supplies);
+    charger_changed(state, attached);
+}
+
+/// A charger pulled ends the bypass switched on for now.
+fn charger_changed(state: &mut RuntimeState, attached: bool) {
+    if state.charge_hold.note_charger(attached) {
+        disable_bypass_on_charger_pull(state);
+    }
+}
+
+fn disable_bypass_on_charger_pull(state: &mut RuntimeState) {
     let settings = &mut state.frontend_mut().settings;
     if !settings.charging().ends_with_charger() {
         return;
@@ -171,29 +197,39 @@ impl ChargingSettings {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SyncRequest {
+    wanted: bool,
+    floor: u8,
+    margin: u8,
+}
+
 #[derive(Default)]
 struct ChargeHoldWriteState {
-    pending: Option<bool>,
+    pending_sync: Option<SyncRequest>,
+    pending_charger_check: bool,
+    force_release: bool,
     closing: bool,
 }
 
-/// Lazily-started `SCHED_OTHER` worker that writes `charge_behaviour` sysfs
-/// attributes off the `SCHED_RR` compositor thread and flushes synchronously
-/// on `Drop` so exit always releases the hold.
+/// Lazily-started `SCHED_OTHER` worker that performs all `/sys/class/power_supply`
+/// reads and `charge_behaviour` writes off the `SCHED_RR` compositor thread
+/// (Qualcomm `qcom-battmgr` sysfs attributes can block for 17-35 ms per read)
+/// and flushes synchronously on `Drop` so exit always releases the hold.
 struct ChargeHoldWriter {
     shared: Arc<(Mutex<ChargeHoldWriteState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ChargeHoldWriter {
-    fn start(supplies: PathBuf) -> std::io::Result<Self> {
+    fn start(supplies: PathBuf, charger_tx: Option<Sender<bool>>) -> std::io::Result<Self> {
         let shared = Arc::new((Mutex::new(ChargeHoldWriteState::default()), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("denial-charge-io".into())
             .spawn(move || {
                 crate::cpu_scheduling::normalize_current_worker("charge-io");
-                run_charge_hold_writer(supplies, &worker_shared);
+                run_charge_hold_writer(supplies, charger_tx, &worker_shared);
             })?;
         Ok(Self {
             shared,
@@ -201,21 +237,30 @@ impl ChargeHoldWriter {
         })
     }
 
-    fn submit(&self, held: bool) {
+    fn submit_sync(&self, request: SyncRequest) {
         let (state, changed) = &*self.shared;
         {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.pending = Some(held);
+            guard.pending_sync = Some(request);
         }
         changed.notify_all();
     }
 
-    fn flush_and_stop(&mut self, final_hold: Option<bool>) {
+    fn submit_charger_check(&self) {
         let (state, changed) = &*self.shared;
         {
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(held) = final_hold {
-                guard.pending = Some(held);
+            guard.pending_charger_check = true;
+        }
+        changed.notify_all();
+    }
+
+    fn flush_and_stop(&mut self, release_hold: bool) {
+        let (state, changed) = &*self.shared;
+        {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if release_hold {
+                guard.force_release = true;
             }
             guard.closing = true;
         }
@@ -230,24 +275,74 @@ impl ChargeHoldWriter {
 
 impl Drop for ChargeHoldWriter {
     fn drop(&mut self) {
-        self.flush_and_stop(None);
+        self.flush_and_stop(false);
     }
 }
 
-fn run_charge_hold_writer(supplies: PathBuf, shared: &(Mutex<ChargeHoldWriteState>, Condvar)) {
+fn run_charge_hold_writer(
+    supplies: PathBuf,
+    charger_tx: Option<Sender<bool>>,
+    shared: &(Mutex<ChargeHoldWriteState>, Condvar),
+) {
     let (state, changed) = shared;
+    let mut held: Option<bool> = None;
+    let mut recharging = false;
+    let mut charger: Option<bool> = None;
     let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        let Some(held) = guard.pending.take() else {
+        let check_charger = std::mem::take(&mut guard.pending_charger_check);
+        let sync_req = guard.pending_sync.take();
+        let force_release = std::mem::take(&mut guard.force_release);
+        if !check_charger && sync_req.is_none() && !force_release {
             if guard.closing {
                 return;
             }
             guard = changed.wait(guard).unwrap_or_else(PoisonError::into_inner);
             continue;
-        };
+        }
         drop(guard);
-        for attribute in batteries(&supplies) {
-            write(&attribute, held);
+        if check_charger {
+            let attached = charger_attached(&supplies);
+            if charger.replace(attached) != Some(attached)
+                && let Some(tx) = &charger_tx
+            {
+                let _ = tx.send(attached);
+            }
+        }
+        if let Some(req) = sync_req {
+            let next_held = if req.wanted {
+                let current_level = level(&supplies);
+                let next_recharging = match current_level {
+                    Some(lvl) if lvl < u32::from(req.floor) => true,
+                    Some(lvl) if lvl >= u32::from(req.floor) + u32::from(req.margin) => false,
+                    _ => recharging,
+                };
+                if next_recharging != recharging {
+                    recharging = next_recharging;
+                    tracing::info!(
+                        level = ?current_level,
+                        floor = req.floor,
+                        recharging,
+                        "bypass charging follows the floor"
+                    );
+                }
+                !recharging
+            } else {
+                recharging = false;
+                false
+            };
+            if held != Some(next_held) {
+                held = Some(next_held);
+                for attribute in batteries(&supplies) {
+                    write(&attribute, next_held);
+                }
+            }
+        }
+        if force_release && held == Some(true) {
+            held = Some(false);
+            for attribute in batteries(&supplies) {
+                write(&attribute, false);
+            }
         }
         guard = state.lock().unwrap_or_else(PoisonError::into_inner);
     }
@@ -255,20 +350,21 @@ fn run_charge_hold_writer(supplies: PathBuf, shared: &(Mutex<ChargeHoldWriteStat
 
 pub(super) struct ChargeHold {
     supplies: PathBuf,
-    /// What Denial last asked of the batteries.
+    /// What Denial last asked of the batteries (synchronous test path).
     held: Option<bool>,
     /// The settings revision `held` follows.
     revision: Option<u64>,
     /// Whether a charger was attached at the last power supply event.
     charger: Option<bool>,
     /// The battery fell below the floor and has not yet charged the margin
-    /// above it: a wanted hold charges.
+    /// above it: a wanted hold charges (sync path).
     recharging: bool,
     /// Whether a power supply changed since the shell was last told.
     pub(super) changed: bool,
-    /// Whether sysfs writes are offloaded to a background worker (true in
-    /// production, false in synchronous unit tests).
+    /// Whether sysfs reads and writes are offloaded to a background worker
+    /// (true in production, false in synchronous unit tests).
     offload_writes: bool,
+    charger_tx: Option<Sender<bool>>,
     writer: Option<ChargeHoldWriter>,
 }
 
@@ -290,7 +386,37 @@ impl ChargeHold {
             recharging: false,
             changed: false,
             offload_writes: false,
+            charger_tx: None,
             writer: None,
+        }
+    }
+
+    /// Where the worker says that a charger came or went.
+    fn set_charger_sender(&mut self, tx: Sender<bool>) {
+        self.charger_tx = Some(tx);
+    }
+
+    /// Whether a charger is connected, with a cable or without.
+    pub(super) fn charger_connected(&self) -> bool {
+        self.charger == Some(true)
+    }
+
+    fn ensure_writer(&mut self) -> Option<&ChargeHoldWriter> {
+        if self.writer.is_none() {
+            match ChargeHoldWriter::start(self.supplies.clone(), self.charger_tx.clone()) {
+                Ok(writer) => self.writer = Some(writer),
+                Err(error) => {
+                    tracing::warn!(%error, "could not start charge hold writer; falling back to sync");
+                }
+            }
+        }
+        self.writer.as_ref()
+    }
+
+    /// Checks charger attachment off the compositor thread when offloading is enabled.
+    pub(super) fn submit_charger_check(&mut self) {
+        if let Some(writer) = self.ensure_writer() {
+            writer.submit_charger_check();
         }
     }
 
@@ -303,6 +429,17 @@ impl ChargeHold {
     /// lets it go; writes only when that changes.
     pub(super) fn sync(&mut self, revision: u64, wanted: bool, settings: &ChargingSettings) {
         self.revision = Some(revision);
+        if self.offload_writes {
+            let req = SyncRequest {
+                wanted,
+                floor: settings.floor,
+                margin: settings.margin,
+            };
+            if let Some(writer) = self.ensure_writer() {
+                writer.submit_sync(req);
+                return;
+            }
+        }
         let held = if wanted {
             let level = level(&self.supplies);
             let recharging = match level {
@@ -332,41 +469,25 @@ impl ChargeHold {
             return;
         }
         self.held = Some(held);
-        if self.offload_writes {
-            if self.writer.is_none() {
-                match ChargeHoldWriter::start(self.supplies.clone()) {
-                    Ok(writer) => self.writer = Some(writer),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not start charge hold writer; writing synchronously");
-                    }
-                }
-            }
-            if let Some(writer) = &self.writer {
-                writer.submit(held);
-                return;
-            }
-        }
         for attribute in batteries(&self.supplies) {
             write(&attribute, held);
         }
     }
 
-    /// Follows a power supply event: whether a charger was just pulled.
-    pub(super) fn charger_pulled(&mut self) -> bool {
-        let attached = charger_attached(&self.supplies);
-        let previous = self.charger.replace(attached);
-        previous == Some(true) && !attached
+    /// Notes whether a charger is attached. Returns whether it was just
+    /// pulled.
+    fn note_charger(&mut self, attached: bool) -> bool {
+        self.charger.replace(attached) == Some(true) && !attached
     }
 }
 
 impl Drop for ChargeHold {
     fn drop(&mut self) {
-        let release = (self.held == Some(true)).then_some(false);
         if let Some(mut writer) = self.writer.take() {
-            writer.flush_and_stop(release);
+            writer.flush_and_stop(true);
             return;
         }
-        if release.is_some() {
+        if self.held == Some(true) {
             for attribute in batteries(&self.supplies) {
                 write(&attribute, false);
             }
@@ -399,14 +520,16 @@ fn level(supplies: &Path) -> Option<u32> {
         .min()
 }
 
-/// Whether any supply that is not a battery is online.
+/// Whether any supply that is not a battery is online: 1 at a fixed voltage,
+/// 2 at one the phone sets (USB PPS).
 fn charger_attached(supplies: &Path) -> bool {
     let Ok(entries) = fs::read_dir(supplies) else {
         return false;
     };
     entries.flatten().any(|entry| {
         let path = entry.path();
-        read(&path.join("type")) != "Battery" && read(&path.join("online")) == "1"
+        read(&path.join("type")) != "Battery"
+            && matches!(read(&path.join("online")).as_str(), "1" | "2")
     })
 }
 
@@ -596,15 +719,19 @@ mod tests {
         supplies.supply("bat", &[("type", "Battery\n"), ("online", "1\n")]);
 
         let mut hold = ChargeHold::with_supplies(&supplies.0);
-        assert!(
-            !hold.charger_pulled(),
-            "the first look only learns the state"
-        );
+        assert!(!hold.charger_connected());
+        let look = |hold: &mut ChargeHold| hold.note_charger(charger_attached(&supplies.0));
+        assert!(!look(&mut hold), "the first look only learns the state");
+        assert!(hold.charger_connected());
         fs::write(usb.join("online"), "0\n").unwrap();
-        assert!(hold.charger_pulled());
-        assert!(!hold.charger_pulled());
-        fs::write(usb.join("online"), "1\n").unwrap();
-        assert!(!hold.charger_pulled());
+        assert!(look(&mut hold));
+        assert!(!hold.charger_connected());
+        assert!(!look(&mut hold));
+        for online in ["1\n", "2\n"] {
+            fs::write(usb.join("online"), online).unwrap();
+            assert!(!look(&mut hold));
+            assert!(hold.charger_connected());
+        }
     }
 
     #[test]
@@ -635,5 +762,79 @@ mod tests {
         fs::write(&attribute, "auto [inhibit-charge]\n").unwrap();
         drop(hold);
         assert_eq!(read(&attribute), "auto");
+    }
+
+    #[test]
+    fn the_worker_tells_of_each_charger_change_once() {
+        let supplies = Supplies::new("offload-pull");
+        let usb = supplies.supply("usb", &[("type", "USB\n"), ("online", "1\n")]);
+        let battery = supplies.supply(
+            "bat",
+            &[
+                ("type", "Battery\n"),
+                ("charge_behaviour", "[auto] inhibit-charge\n"),
+                ("capacity", "50\n"),
+            ],
+        );
+        let attribute = battery.join("charge_behaviour");
+        let settings = ChargingSettings {
+            bypass: true,
+            ..ChargingSettings::default()
+        };
+
+        let mut event_loop: smithay::reexports::calloop::EventLoop<Vec<bool>> =
+            smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        let (tx, rx) = channel::channel::<bool>();
+        event_loop
+            .handle()
+            .insert_source(rx, |event, _, seen: &mut Vec<bool>| {
+                if let channel::Event::Msg(attached) = event {
+                    seen.push(attached);
+                }
+            })
+            .unwrap();
+
+        let mut hold = ChargeHold::with_supplies(&supplies.0);
+        hold.offload_writes = true;
+        hold.set_charger_sender(tx);
+
+        // First look learns online=1; pairing with sync gives a deterministic
+        // barrier since the worker processes check_charger before sync.
+        hold.submit_charger_check();
+        hold.sync(1, true, &settings);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while read(&attribute) != "inhibit-charge" && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(read(&attribute), "inhibit-charge");
+
+        let mut seen = Vec::new();
+        event_loop
+            .dispatch(Some(std::time::Duration::ZERO), &mut seen)
+            .unwrap();
+        assert_eq!(seen, [true], "the first look tells what is attached");
+
+        fs::write(usb.join("online"), "0\n").unwrap();
+        hold.submit_charger_check();
+        let pull_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while seen.len() < 2 && std::time::Instant::now() < pull_deadline {
+            event_loop
+                .dispatch(Some(std::time::Duration::from_millis(20)), &mut seen)
+                .unwrap();
+        }
+        assert_eq!(seen, [true, false], "unplugging notifies channel");
+
+        // Second check while still unplugged must not re-fire.
+        fs::write(&attribute, "auto [inhibit-charge]\n").unwrap();
+        hold.submit_charger_check();
+        hold.sync(2, false, &settings);
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while read(&attribute) != "auto" && std::time::Instant::now() < release_deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        event_loop
+            .dispatch(Some(std::time::Duration::ZERO), &mut seen)
+            .unwrap();
+        assert_eq!(seen, [true, false], "staying unplugged fires only once");
     }
 }

@@ -151,9 +151,16 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
   /// where it was.
   Rect? _revealedDock;
 
+  /// The SIM the keypad is for, kept while the keypad fades out.
+  MobileSimLock? _revealedSim;
+
   /// What deniald last heard: the reader answers only on the fingerprint
   /// face. Null until this pane has said it, and again after a new lock.
   bool? _fingerprintOffered;
+
+  /// Shared across lock notification cards and corner shortcuts so all mobile
+  /// lock glass reuses one frost capture instead of splitting the pass twice.
+  final BackdropKey _lockBackdropKey = BackdropKey();
 
   /// The opacity of everything the always-on picture leaves out.
   late Animation<double> _ambientHidden = _resolveAmbientHidden(widget.ambient);
@@ -315,8 +322,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
       });
     }
     // A pending SIM PIN comes first and needs no swipe.
-    final simPending =
-        widget.authenticationEnabled && ref.watch(simPinPendingProvider);
+    final simLock = widget.authenticationEnabled
+        ? ref.watch(pendingSimLockProvider)
+        : null;
+    final simPending = simLock != null;
+    if (simPending) _revealedSim = simLock;
     if (widget.authenticationEnabled) {
       ref.listen<bool>(simPinPendingProvider, (_, pending) {
         if (pending) _cancelAuthentication();
@@ -507,21 +517,6 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   opacity: _ambientHidden,
                   child: _LiveLockStatusIcons(desktop: widget.desktop),
                 ),
-              // The swipe pill stays put and fades as the face moves away.
-              // The shell draws the fingerprint mark (FingerprintMark).
-              if (!widget.desktop &&
-                  widget.authenticationEnabled &&
-                  !docked &&
-                  !swipePillHidden) ...[
-                _AmbientHidden(
-                  opacity: _ambientHidden,
-                  child: _LockSwipePill(
-                    face: _face,
-                    fadeDistance: _dragDistance(size.height) * _unlockThreshold,
-                    area: face.area,
-                  ),
-                ),
-              ],
               CompositedTranslation(
                 translation: _face,
                 devicePixelRatio: devicePixelRatio,
@@ -561,20 +556,32 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       ),
                     ],
                     if (!widget.desktop && widget.authenticationEnabled) ...[
-                      // The cards fade their glass and content apart: in a
-                      // snapshot their blur would have nothing behind it.
-                      _LockNotifications(
-                        face: face,
-                        scroll: _cards,
-                        fade: _ambientHidden,
-                        onOpen: _openAfterUnlock,
-                      ),
-                      // Their glass fades by itself, as the cards' does.
-                      _LockShortcuts(
-                        area: face.area,
-                        fade: _ambientHidden,
-                        onOpenApp: (entry) =>
-                            _openAfterUnlock(lockOpenAppKey(entry)),
+                      WindowBackdropMotion(
+                        motion: _face,
+                        child: BackdropGroup(
+                          backdropKey: _lockBackdropKey,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              // The cards fade their glass and content apart: in
+                              // a snapshot their blur would have nothing behind
+                              // it.
+                              _LockNotifications(
+                                face: face,
+                                scroll: _cards,
+                                fade: _ambientHidden,
+                                onOpen: _openAfterUnlock,
+                              ),
+                              // Their glass fades by itself, as the cards' does.
+                              _LockShortcuts(
+                                area: face.area,
+                                fade: _ambientHidden,
+                                onOpenApp: (entry) =>
+                                    _openAfterUnlock(lockOpenAppKey(entry)),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                       // The docked pad shows its own lock.
                       if (!docked)
@@ -598,6 +605,21 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   ],
                 ),
               ),
+              // The swipe pill stays put and fades as the face moves away.
+              // The shell draws the fingerprint mark (FingerprintMark).
+              if (!widget.desktop &&
+                  widget.authenticationEnabled &&
+                  !docked &&
+                  !swipePillHidden) ...[
+                _AmbientHidden(
+                  opacity: _ambientHidden,
+                  child: _LockSwipePill(
+                    face: _face,
+                    fadeDistance: _dragDistance(size.height) * _unlockThreshold,
+                    area: face.area,
+                  ),
+                ),
+              ],
               if (widget.authenticationEnabled &&
                   !simPending &&
                   (widget.desktop
@@ -620,12 +642,19 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                       : null,
                   usingPin: pinMode,
                 ),
-              if (revealed == _LockCredential.sim)
+              if ((revealed, _revealedSim) case (
+                _LockCredential.sim,
+                final sim?,
+              ))
                 _MobileSimPinStage(
-                  key: const ValueKey<String>('mobile-sim-pin-stage'),
+                  // A keypad of its own for each SIM: nothing typed for one
+                  // goes to the other.
+                  key: ValueKey<String>('mobile-sim-pin-stage-${sim.slot}'),
+                  sim: sim,
                   reveal: _pinStageReveal,
                   interactive: credentialShown,
-                  onLater: ref.read(simPinDeferralProvider.notifier).defer,
+                  onLater: () =>
+                      ref.read(simPinDeferralProvider.notifier).defer(sim),
                 ),
               if (revealed == _LockCredential.pin)
                 _AmbientHidden(

@@ -1,3 +1,5 @@
+import 'dart:async' show Timer;
+
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
@@ -30,12 +32,15 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
     with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   late final ProxyAnimation _sharedProgress;
+  late final ValueNotifier<String> _sharedPage;
   late final ValueListenable<double> _drag;
 
   /// What a sheet shade's contents see: whole whenever the shade shows.
   late final Animation<double> _shown = _ShownFraction(_controller);
   bool _mountedPanel = false;
+  bool _warming = false;
   bool _offstage = true;
+  Timer? _warmTimer;
   ShadePage _page = ShadePage.quickSettings;
 
   @override
@@ -51,14 +56,44 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
     _mountedPanel = _controller.value > 0;
     _offstage = !_mountedPanel;
     _sharedProgress = ref.read(shadeProgressProvider)..parent = _controller;
+    _sharedPage = ref.read(shadeActivePageProvider)..value = _page.name;
+    if (!_mountedPanel) {
+      // Pre-inflate both shade pages once offstage after startup settles so
+      // the very first status-bar pull does not pay a cold 40-60 ms build
+      // stall; the warm pass immediately drops back to live: false on the
+      // next frame with zero paint or idle subscription cost.
+      _warmTimer = Timer(const Duration(milliseconds: 500), _warmOffstage);
+    }
+  }
+
+  void _warmOffstage() {
+    _warmTimer = null;
+    if (!mounted || _mountedPanel) return;
+    setState(() {
+      _mountedPanel = true;
+      _warming = true;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_warming) return;
+      setState(() => _warming = false);
+    });
+  }
+
+  void _setPage(ShadePage page) {
+    if (_page == page) return;
+    _sharedPage.value = page.name;
+    setState(() => _page = page);
   }
 
   void _updateVisibility() {
     final offstage = _controller.value <= 0;
     if (offstage == _offstage) return;
+    _warmTimer?.cancel();
+    _warmTimer = null;
     setState(() {
       _offstage = offstage;
       _mountedPanel = true;
+      _warming = false;
     });
   }
 
@@ -71,6 +106,8 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
 
   @override
   void dispose() {
+    _warmTimer?.cancel();
+    _warmTimer = null;
     _drag.removeListener(_followDrag);
     if (identical(_sharedProgress.parent, _controller)) {
       _sharedProgress.parent = const AlwaysStoppedAnimation(0.0);
@@ -88,14 +125,14 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
       final page = requested
           ? ShadePage.notifications
           : ShadePage.quickSettings;
-      if (_page != page) setState(() => _page = page);
+      _setPage(page);
     }
     if (visible &&
         ref
             .read(referenceShellProvider.notifier)
             .takeNotificationPageRequest() &&
         _page != ShadePage.notifications) {
-      setState(() => _page = ShadePage.notifications);
+      _setPage(ShadePage.notifications);
     }
     if (dragActive) {
       // Live drag: follow the finger exactly.
@@ -130,7 +167,7 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
     final page = downOnRight == quickSettingsOnRight
         ? ShadePage.quickSettings
         : ShadePage.notifications;
-    if (_page != page) setState(() => _page = page);
+    _setPage(page);
   }
 
   @override
@@ -172,13 +209,12 @@ class _SystemShadeLayerState extends ConsumerState<SystemShadeLayer>
                     child: QuickSettingsShade(
                       progress: _controller,
                       active: !_offstage,
-                      live: !_offstage,
+                      live: !_offstage || _warming,
+                      warmAllPages: _warming,
                       closed: closed,
                       page: _page,
                       sheet: sheet ? _shown : null,
-                      onPageChanged: (page) {
-                        if (_page != page) setState(() => _page = page);
-                      },
+                      onPageChanged: _setPage,
                     ),
                   ),
                 ),

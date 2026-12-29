@@ -237,6 +237,16 @@ class DisplayLayout {
     return math.min(thickest, extent / 2.0);
   }
 
+  /// How far the bars along the [side] edge of [output] keep windows from it:
+  /// 0 without a bar there, whatever [maximizePadding] is.
+  double barExtentOf(DisplayOutput output, SystemBarSide side) {
+    final bar = side == systemBarSide ? systemBarRectFor(output) : Rect.zero;
+    return math.max(
+      side.isHorizontal ? bar.height : bar.width,
+      _reservedAt(output.logicalRect, side),
+    );
+  }
+
   /// Whether the rectangular Flutter atlas contains space that belongs to no
   /// physical output. This occurs in mixed-orientation and offset layouts.
   /// Output topology rejects overlaps, so summing clipped output areas is the

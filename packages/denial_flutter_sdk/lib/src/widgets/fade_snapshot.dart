@@ -368,6 +368,15 @@ class _RenderObservedRepaintBoundary extends RenderRepaintBoundary {
     return observed;
   }
 
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final observed = layer;
+    if (observed is _ObservedOffsetLayer) {
+      observed.markSubtreeDirty();
+    }
+    super.paint(context, offset);
+  }
+
   Future<ui.Image> captureImage({required double pixelRatio}) {
     final observed = layer;
     if (observed is _ObservedOffsetLayer) {
@@ -391,15 +400,30 @@ class _RenderObservedRepaintBoundary extends RenderRepaintBoundary {
 
 /// Observes layer-tree scene rebuilds across nested repaint boundaries (such
 /// as [AnimatedOpacity] and [PageView]'s viewport) so [FadeSnapshot] never
-/// keeps a stale snapshot when only a descendant boundary repaints.
+/// keeps a stale snapshot when only a descendant boundary repaints, while
+/// ignoring ancestor-driven [addToScene] passes (such as [FadeSnapshot]'s own
+/// opacity layer ticking while an urgent capture is in flight).
 class _ObservedOffsetLayer extends OffsetLayer {
   VoidCallback? onSubtreeChanged;
   bool capturing = false;
+  bool _dirty = true;
+
+  void markSubtreeDirty() {
+    _dirty = true;
+  }
+
+  @override
+  void markNeedsAddToScene() {
+    _dirty = true;
+    super.markNeedsAddToScene();
+  }
 
   @override
   void addToScene(ui.SceneBuilder builder) {
+    final changed = _dirty;
+    _dirty = false;
     super.addToScene(builder);
-    if (!capturing) {
+    if (!capturing && changed) {
       onSubtreeChanged?.call();
     }
   }

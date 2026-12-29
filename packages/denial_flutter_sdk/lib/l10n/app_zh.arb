@@ -415,6 +415,8 @@
   "quickSettingsSettingsUnavailable": "设置不可用。",
   "quickSettingsNightLight": "护眼模式",
   "quickSettingsNightLightSun": "日落到日出",
+  "quickSettingsStayAwake": "保持唤醒",
+  "quickSettingsStayAwakeOn": "直到锁定",
   "quickSettingsSilent": "静音",
   "settingsAboutArchitecture": "Flutter 不是覆盖在另一个合成器之上的界面，而是合成器基础的一部分。",
   "settingsAboutCollaboration": "与 AI 模型（主要是 Sol 6.1 和 Opus 5.5）持续协作构建。",
@@ -1296,6 +1298,15 @@
   "mobileUnavailable": "移动网络不可用",
   "mobileChangeFailed": "无法更改移动数据",
   "simPinTitle": "解锁 SIM 卡",
+  "simPinTitleSlot": "解锁 SIM 卡 {slot}",
+  "@simPinTitleSlot": {
+    "description": "Title of the SIM keypad while the phone uses two SIMs.",
+    "placeholders": {
+      "slot": {
+        "type": "int"
+      }
+    }
+  },
   "simPinUnlock": "解锁 SIM 卡",
   "simPinLater": "稍后",
   "simPukRequired": "SIM 卡需要 PUK。请联系运营商。",
@@ -1736,6 +1747,7 @@
   "setupRecoverySkip": "不要恢复密钥",
   "setupRecoveryCreate": "生成",
   "setupRecoveryDone": "我已写下",
+  "setupRecoveryRest": "显示其余部分",
   "setupEncryptionReason": "出错原因：{reason}",
   "setupRecoveryFailed": "未能生成恢复密钥：{reason}",
   "userVerificationTitle": "确认是你本人",

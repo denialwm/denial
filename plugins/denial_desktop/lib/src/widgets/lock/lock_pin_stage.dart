@@ -303,10 +303,14 @@ class _MobileLockPinStageState extends ConsumerState<_MobileLockPinStage>
 class _MobileSimPinStage extends ConsumerStatefulWidget {
   const _MobileSimPinStage({
     super.key,
+    required this.sim,
     required this.reveal,
     required this.interactive,
     required this.onLater,
   });
+
+  /// The SIM this keypad unlocks.
+  final MobileSimLock sim;
 
   /// 0 hidden, 1 fully shown; already curved.
   final Animation<double> reveal;
@@ -374,14 +378,14 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
     _digits.clear();
   }
 
-  MobileNetworkSnapshot get _sim =>
-      ref.read(mobileNetworkProvider).value ?? const MobileNetworkSnapshot();
-
-  bool _acceptsInput(MobileNetworkSnapshot sim) =>
-      sim.pinRequired && sim.pinRetries != 0 && !_busy && !_shake.isAnimating;
+  bool get _acceptsInput =>
+      widget.sim.pinRequired &&
+      widget.sim.pinRetries != 0 &&
+      !_busy &&
+      !_shake.isAnimating;
 
   void _press(int digit) {
-    if (!_acceptsInput(_sim) || _digits.length >= _maxLength) {
+    if (!_acceptsInput || _digits.length >= _maxLength) {
       return;
     }
     ref.read(hapticsServiceProvider).tick();
@@ -424,15 +428,17 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
   }
 
   Future<void> _submit() async {
-    final sim = _sim;
-    if (!_acceptsInput(sim) || _digits.length < _minLength) {
+    final sim = widget.sim;
+    if (!_acceptsInput || _digits.length < _minLength) {
       return;
     }
     final pin = String.fromCharCodes(_digits);
     _scrub();
     setState(() => _busy = true);
     try {
-      await ref.read(mobileNetworkServiceProvider).sendPin(sim.simPath!, pin);
+      await ref
+          .read(mobileNetworkServiceProvider)
+          .sendPin(sim.simPath, pin, slot: sim.slot);
     } on Object {
       if (mounted) {
         setState(() => _wrong = true);
@@ -460,8 +466,7 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
 
   @override
   Widget build(BuildContext context) {
-    final sim =
-        ref.watch(mobileNetworkProvider).value ?? const MobileNetworkSnapshot();
+    final sim = widget.sim;
     final l10n = context.l10n;
     final retries = sim.pinRetries;
     final (message, messageColor) = sim.unlockRequired == 4
@@ -486,14 +491,17 @@ class _MobileSimPinStageState extends ConsumerState<_MobileSimPinStage>
       focusNode: _keys,
       onKeyEvent: _handleKey,
       icon: Icons.sim_card_rounded,
-      title: l10n.simPinTitle,
+      title: switch (sim.slot) {
+        final slot? => l10n.simPinTitleSlot(slot),
+        null => l10n.simPinTitle,
+      },
       shakeOffset: _shakeOffset,
       length: _filled.clamp(_minLength, _maxLength),
       filled: _filled,
       error: _wrong,
       message: message,
       messageColor: messageColor,
-      enabled: _acceptsInput(sim),
+      enabled: _acceptsInput,
       onDigit: _press,
       leading: (keySize) => _filled >= _minLength && !_busy
           ? _PinIconKey(

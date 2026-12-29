@@ -22,7 +22,11 @@ bool openNotification(WidgetRef ref, int notificationId) {
       .active[notificationId];
   if (notification == null) return false;
   if (notification.actions.any((action) => action.key == 'default')) {
-    return notifications.invokeDefaultAction(notificationId);
+    final invoked = notifications.invokeDefaultAction(notificationId);
+    if (invoked && (notification.resident || !notification.clearable)) {
+      notifications.hideBanner(notificationId);
+    }
+    return invoked;
   }
   if (notification.desktopEntry.isEmpty) return false;
   openApplication(ref, notification.desktopEntry);

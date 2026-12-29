@@ -261,7 +261,11 @@ fn a_cover_without_a_current_buffer_shows_what_it_covers() {
     let mut surfaces = vec![
         surface(1, plan.canvas, [3356, 2260]),
         surface(2, plan.canvas, [3356, 2260]),
-        surface(3, ClientRect::new(100.0, 100.0, 200.0, 200.0).unwrap(), [400, 400]),
+        surface(
+            3,
+            ClientRect::new(100.0, 100.0, 200.0, 200.0).unwrap(),
+            [400, 400],
+        ),
     ];
     surfaces[1].opaque = true;
     let plan = NativeWindowPlan::new(1, plan.canvas, 2.0, &surfaces).unwrap();
@@ -406,7 +410,10 @@ fn layer_damage_shows_where_the_layer_is_drawn_in_the_window() {
     assert_eq!(strip, None);
     let expected = [36.5 / 1678.0, 38.0 / 1130.0, 101.0 / 1678.0, 51.0 / 1130.0];
     for (actual, expected) in damage.into_iter().zip(expected) {
-        assert!((actual - expected).abs() < 1e-9, "{damage:?} != {expected:?}");
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{damage:?} != {expected:?}"
+        );
     }
     // The shadow outside the window shows nowhere.
     assert_eq!(plan.window_damage(root, Some([0.0, 0.0, 20.0, 20.0])), None);
@@ -546,6 +553,135 @@ fn native_routing_preserves_reserved_system_images() {
     }
     registry.remove(id);
     assert!(!registry.handles_texture(id));
+}
+
+#[test]
+fn unrounded_app_scale_subsurfaces_map_one_to_one_without_upscale() {
+    // Moto Edge 70 (1220x2712 at 2x, apps_scale 1.5, preferred_scale 3x):
+    // Vector5 root 407x904 (1221x2712) + Firefox 407x811 at (0, 93) (1221x2433)
+    // in exact logical space: root 610.5x1356.0, Firefox (0, 139.5) 610.5x1216.5.
+    let roadstr_canvas = ClientRect::new(0.0, 0.0, 610.0, 1356.0).unwrap();
+    let roadstr_layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 610.5, 1356.0).unwrap(),
+            [1221, 2712],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 139.5, 610.5, 1216.5).unwrap(),
+            [1221, 2433],
+        ),
+    ];
+    let plan = NativeWindowPlan::new(1, roadstr_canvas, 2.0, &roadstr_layers).unwrap();
+    let firefox = plan.vertices(&plan.layers[1], [1221, 2433]).unwrap();
+    assert_eq!(firefox[0].position, [0.0, 279.0]);
+    assert_eq!(firefox[3].position, [1220.0, 2712.0]);
+    assert!((firefox[3].uv[0] * 1221.0 - 1220.0).abs() < 1e-4);
+    assert!((firefox[3].uv[1] * 2433.0 - 2433.0).abs() < 1e-4);
+
+    // RedMagic 11 Pro (1216x2688 at 2x, apps_scale 1.5, client 406x896):
+    // root 609.0x1344.0 (1218x2688), Firefox (0, 139.5) 609.0x1204.5 (1218x2409).
+    let nx_canvas = ClientRect::new(0.0, 0.0, 608.0, 1344.0).unwrap();
+    let nx_layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 609.0, 1344.0).unwrap(),
+            [1218, 2688],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 139.5, 609.0, 1204.5).unwrap(),
+            [1218, 2409],
+        ),
+    ];
+    let plan = NativeWindowPlan::new(2, nx_canvas, 2.0, &nx_layers).unwrap();
+    let firefox = plan.vertices(&plan.layers[1], [1218, 2409]).unwrap();
+    assert_eq!(firefox[0].position, [0.0, 279.0]);
+    assert_eq!(firefox[3].position, [1216.0, 2688.0]);
+    assert!((firefox[3].uv[0] * 1218.0 - 1216.0).abs() < 1e-4);
+    assert!((firefox[3].uv[1] * 2409.0 - 2409.0).abs() < 1e-4);
+}
+
+#[test]
+fn fractional_app_scale_subsurfaces_snap_to_whole_pixels_and_unit_texel_scale() {
+    // Desktop 1x monitor with apps.scale = 1.1: Vector5 places Firefox at
+    // client y = 85 -> exact logical y = 93.5, exact size 1268.3 x 1331.0
+    // (or 1333.2 with a 1333 px buffer). Snapping keeps texel centers aligned
+    // to output pixel centers (du/dx = 1/w, dv/dy = 1/h, integer origin) even
+    // when linear sampling is active beside a YCbCr video layer.
+    let canvas = ClientRect::new(0.0, 0.0, 1268.0, 1424.0).unwrap();
+    let layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 1268.3, 1424.5).unwrap(),
+            [1268, 1425],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 93.5, 1268.3, 1331.0).unwrap(),
+            [1268, 1331],
+        ),
+    ];
+    let plan = NativeWindowPlan::new(1, canvas, 1.0, &layers).unwrap();
+
+    let root = plan.vertices(&plan.layers[0], [1268, 1425]).unwrap();
+    assert_eq!(root[0].position, [0.0, 0.0]);
+    assert_eq!(root[3].position, [1268.0, 1424.0]);
+    close(root[3].uv[0], 1.0);
+    close(root[3].uv[1], 1424.0 / 1425.0);
+
+    let firefox = plan.vertices(&plan.layers[1], [1268, 1331]).unwrap();
+    assert_eq!(firefox[0].position, [0.0, 94.0]);
+    assert_eq!(firefox[3].position, [1268.0, 1424.0]);
+    close(firefox[0].uv[0], 0.0);
+    close(firefox[0].uv[1], 0.0);
+    close(firefox[3].uv[0], 1.0);
+    close(firefox[3].uv[1], 1330.0 / 1331.0);
+
+    // When a client floors its fractional-scale buffer height (1337 px for
+    // 1337.6 px starting at y = 92.4 inside a 1430 px window), snapping picks
+    // y = 93 so the bottom edge stays flush at 1430 with exact 1:1 texels.
+    let floored_canvas = ClientRect::new(0.0, 0.0, 1268.0, 1430.0).unwrap();
+    let floored_layers = [
+        surface(
+            1,
+            ClientRect::new(0.0, 0.0, 1268.3, 1430.0).unwrap(),
+            [1268, 1430],
+        ),
+        surface(
+            2,
+            ClientRect::new(0.0, 92.4, 1268.3, 1337.6).unwrap(),
+            [1268, 1337],
+        ),
+    ];
+    let floored_plan = NativeWindowPlan::new(2, floored_canvas, 1.0, &floored_layers).unwrap();
+    let floored_ff = floored_plan
+        .vertices(&floored_plan.layers[1], [1268, 1337])
+        .unwrap();
+    assert_eq!(floored_ff[0].position, [0.0, 93.0]);
+    assert_eq!(floored_ff[3].position, [1268.0, 1430.0]);
+    close(floored_ff[0].uv[1], 0.0);
+    close(floored_ff[3].uv[1], 1.0);
+
+    // A full-window buffer genuinely 1 px short of an integer canvas must not
+    // shrink short of the canvas edge and expose a 1 px transparent seam.
+    let short_canvas = ClientRect::new(0.0, 0.0, 1268.0, 1424.0).unwrap();
+    let short_layers = [
+        surface(1, short_canvas, [1268, 1423]),
+        surface(
+            2,
+            ClientRect::new(0.0, 100.0, 1268.0, 1324.0).unwrap(),
+            [1268, 1324],
+        ),
+    ];
+    let short_plan = NativeWindowPlan::new(3, short_canvas, 1.0, &short_layers).unwrap();
+    let short_root = short_plan
+        .vertices(&short_plan.layers[0], [1268, 1423])
+        .unwrap();
+    assert_eq!(short_root[0].position, [0.0, 0.0]);
+    assert_eq!(short_root[3].position, [1268.0, 1424.0]);
+    close(short_root[3].uv[1], 1.0);
 }
 
 #[test]

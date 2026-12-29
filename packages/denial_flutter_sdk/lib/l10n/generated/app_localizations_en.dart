@@ -1443,6 +1443,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get quickSettingsNightLightSun => 'Sunset to sunrise';
 
   @override
+  String get quickSettingsStayAwake => 'Stay awake';
+
+  @override
+  String get quickSettingsStayAwakeOn => 'Until locked';
+
+  @override
   String get quickSettingsSilent => 'Silent';
 
   @override
@@ -4431,6 +4437,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get simPinTitle => 'Unlock SIM';
 
   @override
+  String simPinTitleSlot(int slot) {
+    return 'Unlock SIM $slot';
+  }
+
+  @override
   String get simPinUnlock => 'Unlock SIM';
 
   @override
@@ -5771,6 +5782,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get setupRecoveryDone => 'I wrote it down';
+
+  @override
+  String get setupRecoveryRest => 'Show the rest';
 
   @override
   String setupEncryptionReason(String reason) {

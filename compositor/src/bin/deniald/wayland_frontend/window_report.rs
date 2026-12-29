@@ -9,6 +9,7 @@ use smithay::reexports::wayland_server::Resource as _;
 
 use super::WaylandFrontend;
 use super::managed_window::ManagedWindow;
+use super::scene_input::WindowFrameCadence;
 
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct WindowsReport {
@@ -55,6 +56,8 @@ pub(crate) struct WindowReport {
 pub(crate) enum FramePolicy {
     /// Every frame of the output it is on.
     Output,
+    /// On an inactive workspace: capped at the configured off-workspace rate.
+    Throttled,
     /// The composer hides all of it: one a second.
     OnceASecond,
     /// Minimized on the phone: none until it is restored.
@@ -65,7 +68,8 @@ pub(crate) enum FramePolicy {
 pub(crate) struct IdleInhibitorReport {
     /// `wayland` for a surface's idle inhibitor, `dbus` for an app that
     /// asked through the inhibit portal, `motion` for the focused
-    /// full-screen window while what it shows moves.
+    /// full-screen window while what it shows moves, `user` for the "stay
+    /// awake" quick tile.
     pub(crate) why: &'static str,
     pub(crate) pid: Option<i32>,
     pub(crate) window: Option<String>,
@@ -120,10 +124,12 @@ impl WaylandFrontend {
         let paused = self.window_paused(&root_id);
         let frames = if paused {
             FramePolicy::None
-        } else if self.window_hidden_whole(window) {
-            FramePolicy::OnceASecond
         } else {
-            FramePolicy::Output
+            match self.window_frame_cadence(window) {
+                WindowFrameCadence::Output => FramePolicy::Output,
+                WindowFrameCadence::OffWorkspace(_) => FramePolicy::Throttled,
+                WindowFrameCadence::OnceASecond => FramePolicy::OnceASecond,
+            }
         };
         let output = match self.managed_layout_space(window) {
             Some(space) => self.outputs.iter().find(|entry| entry.id == space.output),

@@ -98,12 +98,17 @@ struct AskedSizes(Mutex<VecDeque<(Size<i32, Logical>, Size<i32, Logical>)>>);
 
 /// `size`, logical, in the units of `surface`'s client, remembered so its
 /// commit maps back to `size`. A zero side stays zero: the client chooses.
+///
+/// Rounds up to whole client pixels when enlarging apps so a buffer rendered at
+/// `preferred_scale` always covers the full logical target and can be cropped
+/// 1:1 instead of upscaled by one physical pixel (for example `608 / 1.5 =
+/// 405.33 -> 406`, giving 1218 px for a 1216 px panel instead of 1215 px).
 pub(super) fn client_size(surface: &WlSurface, size: Size<i32, Logical>) -> Size<i32, Logical> {
     let factor = factor(surface);
     if factor == 1.0 {
         return size;
     }
-    let client = scale_size(size, factor.recip());
+    let client = client_size_for(size, factor);
     with_states(surface, |states| {
         let asked = states
             .data_map
@@ -123,7 +128,25 @@ pub(super) fn client_size(surface: &WlSurface, size: Size<i32, Logical>) -> Size
 
 /// `size`, logical, in the units of `surface`'s client, not remembered.
 pub(super) fn client_bounds(surface: &WlSurface, size: Size<i32, Logical>) -> Size<i32, Logical> {
-    scale_size(size, factor(surface).recip())
+    client_size_for(size, factor(surface))
+}
+
+fn client_size_for(size: Size<i32, Logical>, factor: f64) -> Size<i32, Logical> {
+    if factor <= 1.0 {
+        return size;
+    }
+    let side = |value: i32| {
+        if value > 0 {
+            // Subtract a tiny epsilon before ceiling so exact quotients (e.g.
+            // `762 / 1.524 = 500.0`) never overshoot by 1 due to f64 ULP drift.
+            ((f64::from(value) / factor) - 1e-9)
+                .ceil()
+                .clamp(1.0, f64::from(i32::MAX)) as i32
+        } else {
+            value
+        }
+    };
+    Size::from((side(size.w), side(size.h)))
 }
 
 /// Puts the window geometry and size limits `surface` committed in logical
@@ -430,6 +453,35 @@ fn scale(value: i32, by: f64) -> i32 {
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
+/// Recovers the unrounded logical coordinate `client * factor` from a value
+/// Smithay stored as `round(client * factor)` when `factor > 1.0`. Because
+/// adjacent client integers map at least `factor > 1.0` apart, dividing by
+/// `factor` and rounding recovers the exact integer client coordinate.
+fn exact_logical_i32(value: i32, factor: f64) -> f64 {
+    if factor <= 1.0 + 1e-6 {
+        return f64::from(value);
+    }
+    (f64::from(value) / factor).round() * factor
+}
+
+/// Unrounded logical point for a subsurface offset stored by Smithay at
+/// `client_scale = 1 / factor`.
+pub(super) fn exact_logical_point(point: Point<i32, Logical>, factor: f64) -> Point<f64, Logical> {
+    Point::from((
+        exact_logical_i32(point.x, factor),
+        exact_logical_i32(point.y, factor),
+    ))
+}
+
+/// Unrounded logical size for a surface destination stored by Smithay at
+/// `client_scale = 1 / factor`.
+pub(super) fn exact_logical_size(size: Size<i32, Logical>, factor: f64) -> Size<f64, Logical> {
+    Size::from((
+        exact_logical_i32(size.w, factor),
+        exact_logical_i32(size.h, factor),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +581,53 @@ mod tests {
             scale_size(Size::from((512, 1098)), new_scale)
         );
         assert_eq!(rescale_size(Size::from((0, 0)), old_scale, new_scale), Size::from((0, 0)));
+    }
+
+    #[test]
+    fn client_size_rounds_up_so_enlarged_buffers_cover_the_screen() {
+        // RedMagic 11 Pro (1216x2688 -> 608x1344 logical at 2x), apps_scale 1.5:
+        // 608 / 1.5 = 405.33 -> 406 (1218 px buffer, cropped 1:1 to 1216 px).
+        assert_eq!(client_size_for(Size::from((608, 1344)), 1.5), Size::from((406, 896)));
+        // Moto Edge 70 (1220x2712 -> 610x1356 logical at 2x):
+        assert_eq!(client_size_for(Size::from((610, 1356)), 1.5), Size::from((407, 904)));
+        // OnePlus 12R (1264x2780 -> 632x1390 logical at 2x):
+        assert_eq!(client_size_for(Size::from((632, 1390)), 1.5), Size::from((422, 927)));
+        // Exact quotients must not overshoot by 1 due to floating-point drift.
+        let minimum = scale_size(Size::from((500, 120)), 1.75).w;
+        let fitting = fitting_scale(1.75, minimum, 762).unwrap();
+        assert_eq!(client_size_for(Size::from((762, 1168)), fitting).w, 500);
+        // Zero sides remain zero; scale 1.0 stays unchanged.
+        assert_eq!(client_size_for(Size::from((0, 608)), 1.5), Size::from((0, 406)));
+        assert_eq!(client_size_for(Size::from((608, 1344)), 1.0), Size::from((608, 1344)));
+    }
+
+    #[test]
+    fn exact_logical_recovers_unrounded_surface_geometry() {
+        // Moto Edge 70 Vector5 at apps_scale = 1.5:
+        // client root 407x904 -> Smithay 611x1356 -> exact 610.5x1356.0.
+        assert_eq!(
+            exact_logical_size(scale_size(Size::from((407, 904)), 1.5), 1.5),
+            Size::from((610.5, 1356.0))
+        );
+        // Firefox subsurface offset (0, 93) and size (407, 811) ->
+        // exact (0.0, 139.5) and (610.5, 1216.5): 139.5 + 1216.5 == 1356.0.
+        assert_eq!(
+            exact_logical_point(scale_point(Point::from((0, 93)), 1.5), 1.5),
+            Point::from((0.0, 139.5))
+        );
+        assert_eq!(
+            exact_logical_size(scale_size(Size::from((407, 811)), 1.5), 1.5),
+            Size::from((610.5, 1216.5))
+        );
+        // Negative subsurface offsets recover exact client units too.
+        assert_eq!(
+            exact_logical_point(scale_point(Point::from((-5, -3)), 1.5), 1.5),
+            Point::from((-7.5, -4.5))
+        );
+        // Scale 1.0 passes through unchanged.
+        assert_eq!(
+            exact_logical_size(Size::from((608, 1344)), 1.0),
+            Size::from((608.0, 1344.0))
+        );
     }
 }
