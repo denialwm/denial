@@ -973,7 +973,7 @@ impl WaylandFrontend {
     ) -> PublishedSurfaceCommits {
         // A frozen window's commits wait, unpublished, for it to thaw: its
         // buffers are neither snapshotted nor released early meanwhile.
-        if !cursor_fast_path && self.mobile_shell && self.has_potentially_frozen_windows() {
+        if !cursor_fast_path && self.has_potentially_frozen_windows() {
             let resolved;
             let toplevel = match known_toplevel {
                 Some(toplevel) => toplevel,
@@ -1902,7 +1902,7 @@ impl WaylandFrontend {
         Box<dyn Error>,
     > {
         self.copy_uncovered_shm();
-        let has_potentially_frozen = self.mobile_shell && self.has_potentially_frozen_windows();
+        let has_potentially_frozen = self.has_potentially_frozen_windows();
         let use_previous_index = dirty_windows.is_some() || has_potentially_frozen;
         let mut previous_index = std::mem::take(&mut self.scene_previous_index_scratch);
         previous_index.clear();
@@ -1963,8 +1963,8 @@ impl WaylandFrontend {
                     .map(|&index| &previous_windows[index])
             {
                 // A frozen window keeps its last frame: the same layers and
-                // textures, with no new texture frames. Only its minimized
-                // state follows the window.
+                // textures, with no new texture frames. Its placement and
+                // shell metadata still follow the window.
                 for layer in &previous.surfaces {
                     if layer.texture_id > 0 {
                         surface_windows.insert(layer.surface_id, stable_id);
@@ -1976,18 +1976,58 @@ impl WaylandFrontend {
                 } else {
                     windows.push(previous.clone());
                 }
-                windows[window_count].minimized = self.surface_is_minimized(&surface.id());
+                let minimized = self.surface_is_minimized(&surface.id());
                 let split_group_id = self.mobile_split_group_id_for_surface(&surface.id());
-                windows[window_count].split_group_id = split_group_id;
-                if split_group_id != 0 {
-                    let geometry = self.window_geometry_target(window);
-                    if geometry.size.w > 0 && geometry.size.h > 0 {
-                        windows[window_count].geometry_x =
-                            f64::from(geometry.loc.x) - self.atlas_origin.x;
-                        windows[window_count].geometry_y =
-                            f64::from(geometry.loc.y) - self.atlas_origin.y;
-                        windows[window_count].geometry_width = f64::from(geometry.size.w);
-                        windows[window_count].geometry_height = f64::from(geometry.size.h);
+                let on_phone = self.root_on_phone(&surface.id());
+                let geometry = self.window_geometry_target(window);
+                let (monitor_id, workspace_id) = if !on_phone {
+                    let layout_space = self.managed_layout_space(window);
+                    let (output_id, workspace_id) = if let Some(space) = layout_space {
+                        (Some(space.output), i64::from(space.workspace))
+                    } else {
+                        let output = self.output_for_geometry(geometry).map(|entry| entry.id);
+                        let workspace = output
+                            .and_then(|output| {
+                                self.reconcile_workspace_assignment(stable_id, output, minimized)
+                            })
+                            .map_or(-1, |location| i64::from(location.workspace));
+                        (output, workspace)
+                    };
+                    let monitor_id = output_id
+                        .and_then(|output| i64::try_from(output.0).ok())
+                        .unwrap_or(-1);
+                    (monitor_id, workspace_id)
+                } else {
+                    (
+                        windows[window_count].monitor_id,
+                        windows[window_count].workspace_id,
+                    )
+                };
+                let presentation = (!on_phone).then(|| self.managed_window_presentation(window));
+                let pinned = (!on_phone).then(|| self.window_is_pinned(window));
+                let wants_attention = (!on_phone).then(|| self.wants_attention(window));
+                let description = &mut windows[window_count];
+                description.minimized = minimized;
+                description.split_group_id = split_group_id;
+                if (!on_phone || split_group_id != 0) && geometry.size.w > 0 && geometry.size.h > 0
+                {
+                    description.geometry_x = f64::from(geometry.loc.x) - self.atlas_origin.x;
+                    description.geometry_y = f64::from(geometry.loc.y) - self.atlas_origin.y;
+                    description.geometry_width = f64::from(geometry.size.w);
+                    description.geometry_height = f64::from(geometry.size.h);
+                }
+                if !on_phone {
+                    description.monitor_id = monitor_id;
+                    description.workspace_id = workspace_id;
+                    if let Some(presentation) = presentation {
+                        description.fullscreen = presentation.fullscreen;
+                        description.maximized = presentation.maximized;
+                    }
+                    if let Some(pinned) = pinned {
+                        description.pinned = pinned;
+                    }
+                    if let Some(wants_attention) = wants_attention {
+                        description.wants_attention = wants_attention;
                     }
                 }
                 window_count += 1;

@@ -1128,7 +1128,7 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
         if let Some(opened) = opened_away {
             super::window_rules::settle(state, opened);
         }
-        state.frontend().sync_window_suspended(&window);
+        state.frontend_mut().sync_window_suspended(&window);
     }
     state.scene_sync.mark_dirty();
     info!(
@@ -1250,6 +1250,7 @@ fn unmap_x11_window(state: &mut RuntimeState, surface: &X11Surface) {
             frontend.remember_window_placement(&window);
         }
         if let Some(root) = frontend.window_root_surface(&window) {
+            frontend.forget_minimized_window(&root.id());
             frontend.remove_foreign_toplevel(&root);
             frontend.remove_window_output_membership(&root);
         }
@@ -1366,7 +1367,7 @@ impl XWaylandShellHandler for RuntimeState {
         if let Some(window) = mapped_window.as_ref()
             && !surface.is_override_redirect()
         {
-            self.frontend().sync_window_suspended(window);
+            self.frontend_mut().sync_window_suspended(window);
         }
         self.scene_sync.mark_dirty();
     }

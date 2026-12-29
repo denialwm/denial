@@ -550,6 +550,9 @@ impl Session<'_, '_> {
         if let Some(wake_deadline) = events.frontend().resize_wake_deadline() {
             timeout = timeout.min(wake_deadline.saturating_duration_since(now));
         }
+        if let Some(thaw_deadline) = events.frontend().desktop_thaw_deadline() {
+            timeout = timeout.min(thaw_deadline.saturating_duration_since(now));
+        }
         if let Some(expiry) = events
             .control
             .system_waits
@@ -924,6 +927,13 @@ impl Session<'_, '_> {
                 .is_some_and(|deadline| background_started >= deadline)
             {
                 frontend.expire_resize_wakes(background_started);
+            }
+            let thawed_dirty = frontend
+                .desktop_thaw_deadline()
+                .is_some_and(|deadline| background_started >= deadline)
+                && frontend.expire_desktop_thaws(background_started);
+            if thawed_dirty {
+                self.events.scene_sync.mark_dirty();
             }
 
             if self.begin_pending_screenshot_selection()? {

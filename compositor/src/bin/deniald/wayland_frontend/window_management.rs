@@ -1167,7 +1167,7 @@ pub(super) fn move_window_to_workspace(
             release_window_focus(state, &window);
         }
     }
-    if let Some(frontend) = state.wayland.as_ref()
+    if let Some(frontend) = state.wayland.as_mut()
         && let Some(window) = frontend.window_for_id(window_id)
     {
         frontend.sync_window_suspended(&window);
@@ -3293,12 +3293,12 @@ pub(super) fn apply_managed_minimize(
         state
             .frontend_mut()
             .remove_window_from_layout(window, false);
-        state.frontend().sync_window_suspended(window);
+        state.frontend_mut().sync_window_suspended(window);
         release_window_focus(state, window);
         queue_window_action_for_window(state, window, WindowAction::Minimize);
     } else {
         state.frontend_mut().reconcile_window_layout(window);
-        state.frontend().sync_window_suspended(window);
+        state.frontend_mut().sync_window_suspended(window);
         queue_window_action_for_window(state, window, WindowAction::Restore);
     }
     state.scene_sync.mark_dirty();
