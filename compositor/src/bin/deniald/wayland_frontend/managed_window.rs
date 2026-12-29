@@ -1003,39 +1003,38 @@ impl<'a> ManagedWindow<'a> {
         }
     }
 
-    /// Acknowledges Denial's common minimized visibility state. X11 remains
-    /// mapped while minimized so its live Flutter texture cannot go stale.
-    /// A window `covered` by the lock screen stays suspended when restored.
-    pub(super) fn prepare_minimized(&self, minimized: bool, covered: bool) {
+    /// Sets the client's hidden/suspended visibility state: xdg `suspended`
+    /// for Wayland toplevels, and `_NET_WM_STATE_HIDDEN` plus `WM_STATE`
+    /// `IconicState` for managed X11 windows. X11 windows remain mapped so
+    /// their live Flutter texture cannot go stale.
+    pub(super) fn prepare_suspended(&self, suspended: bool) {
         match self.protocol {
-            ManagedWindowProtocol::Xdg(_) => self.prepare_suspended(minimized || covered),
-            #[cfg(feature = "xwayland")]
-            ManagedWindowProtocol::X11(surface) if !minimized => {
-                if let Err(error) = surface.set_hidden(false) {
-                    warn!(%error, window = surface.window_id(), "could not restore managed window");
+            ManagedWindowProtocol::Xdg(toplevel) => {
+                let changed = toplevel.with_pending_state(|pending| {
+                    if suspended {
+                        pending.states.set(xdg_toplevel::State::Suspended)
+                    } else {
+                        pending.states.unset(xdg_toplevel::State::Suspended)
+                    }
+                });
+                if changed {
+                    toplevel.send_pending_configure();
                 }
             }
             #[cfg(feature = "xwayland")]
-            ManagedWindowProtocol::X11(_) => {}
-        }
-    }
-
-    /// Sets xdg `suspended`: the window cannot be seen. X11 has no such state.
-    pub(super) fn prepare_suspended(&self, suspended: bool) {
-        let toplevel = match self.protocol {
-            ManagedWindowProtocol::Xdg(toplevel) => toplevel,
-            #[cfg(feature = "xwayland")]
-            ManagedWindowProtocol::X11(_) => return,
-        };
-        let changed = toplevel.with_pending_state(|pending| {
-            if suspended {
-                pending.states.set(xdg_toplevel::State::Suspended)
-            } else {
-                pending.states.unset(xdg_toplevel::State::Suspended)
+            ManagedWindowProtocol::X11(surface) => {
+                if surface.is_override_redirect() || surface.is_hidden() == suspended {
+                    return;
+                }
+                if let Err(error) = surface.set_hidden(suspended) {
+                    warn!(
+                        %error,
+                        window = surface.window_id(),
+                        suspended,
+                        "could not update managed X11 hidden state"
+                    );
+                }
             }
-        });
-        if changed {
-            toplevel.send_pending_configure();
         }
     }
 }

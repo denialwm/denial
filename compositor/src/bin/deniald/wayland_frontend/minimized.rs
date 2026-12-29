@@ -21,11 +21,12 @@
 //! seconds after a restore, each of the window's surfaces reports the
 //! commits it applied and the buffers it published to the scene.
 //!
-//! The phone's lock screen covers every window: all of them are suspended
+//! The session lock screen covers every window: all of them are suspended
 //! while the session is locked, so apps stay paused until it unlocks. One
-//! window may show over the lock screen and keep running: the calls app's
-//! while its call stands, the clock app's while its alarm rings, or the
-//! camera's on the terms of `lock_camera`.
+//! window may show over the phone's lock screen and keep running: the calls
+//! app's while its call stands, the clock app's while its alarm rings, or the
+//! camera's on the terms of `lock_camera`. Windows on inactive desktop
+//! workspaces are suspended the same way until their workspace becomes active.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -196,9 +197,7 @@ impl WaylandFrontend {
                 received_visual: false,
             },
         );
-        if let Some(managed) = ManagedWindow::new(window) {
-            managed.prepare_suspended(false);
-        }
+        self.sync_window_suspended(window);
         // Release any buffer held from while minimized so clients like
         // Chromium are never blocked waiting on an old buffer release.
         if self.publish_held_frames(&root)
@@ -247,10 +246,8 @@ impl WaylandFrontend {
             if self.pending_frame_callback_windows.remove(&root) {
                 self.minimized_windows.parked.insert(root.clone());
             }
-            if let Some(window) = self.window_for_object_id(&root)
-                && let Some(managed) = ManagedWindow::new(&window)
-            {
-                managed.prepare_suspended(true);
+            if let Some(window) = self.window_for_object_id(&root) {
+                self.sync_window_suspended(&window);
             }
         }
         true
@@ -366,6 +363,52 @@ impl WaylandFrontend {
         self.minimized_windows.covered && !self.window_over_lock(window)
     }
 
+    pub(super) fn window_id_covered(&self, window_id: u64) -> bool {
+        if !self.minimized_windows.covered {
+            return false;
+        }
+        let over_lock_id = self
+            .minimized_windows
+            .over_lock
+            .as_ref()
+            .and_then(|root| self.surfaces.stable_id(root));
+        over_lock_id != Some(window_id)
+    }
+
+    /// Whether `window` should currently be told it is suspended/hidden
+    /// (`xdg_toplevel::State::Suspended` on Wayland, `_NET_WM_STATE_HIDDEN`
+    /// and `WM_STATE = IconicState` on X11).
+    pub(super) fn window_should_suspend(&self, window: &Window) -> bool {
+        let root = self.window_root_surface(window);
+        let minimized = root
+            .as_ref()
+            .is_some_and(|root| self.surface_is_minimized(&root.id()));
+        let resize_wake = root
+            .as_ref()
+            .is_some_and(|root| self.resize_wake_active(&root.id()));
+        should_suspend_window(
+            self.window_covered(window),
+            minimized,
+            resize_wake,
+            self.window_on_inactive_workspace(window),
+        )
+    }
+
+    /// Synchronizes `window`'s protocol-level suspended/hidden state with its
+    /// current lock-cover, minimized, resize-wake, and workspace visibility.
+    pub(super) fn sync_window_suspended(&self, window: &Window) {
+        if let Some(managed) = ManagedWindow::new(window) {
+            managed.prepare_suspended(self.window_should_suspend(window));
+        }
+    }
+
+    /// Synchronizes every mapped managed window's suspended/hidden state.
+    pub(super) fn sync_all_windows_suspended(&self) {
+        for window in self.space.elements() {
+            self.sync_window_suspended(window);
+        }
+    }
+
     pub(super) fn window_over_lock(&self, window: &Window) -> bool {
         self.minimized_windows
             .over_lock
@@ -438,17 +481,9 @@ impl WaylandFrontend {
         let previous = std::mem::replace(&mut self.minimized_windows.over_lock, root);
         self.charge_hold_dirty = true;
         if let Some(previous) = previous
-            && let Some(managed) = self
-                .space
-                .elements()
-                .find(|window| {
-                    self.window_root_surface(window)
-                        .is_some_and(|root| root.id() == previous)
-                })
-                .and_then(ManagedWindow::new)
+            && let Some(previous_window) = self.window_for_object_id(&previous)
         {
-            managed
-                .prepare_suspended(self.windows_covered() || self.surface_is_minimized(&previous));
+            self.sync_window_suspended(&previous_window);
         }
         let window = window?;
         if let Some(managed) = ManagedWindow::new(&window) {
@@ -457,10 +492,10 @@ impl WaylandFrontend {
         Some(window)
     }
 
-    /// Follows the phone's session lock: suspends every window while the
-    /// lock screen covers it, and gives unlocked windows back their state.
+    /// Follows the session lock: suspends every window while the lock screen
+    /// covers it, and gives unlocked windows back their state.
     pub(crate) fn set_windows_covered(&mut self, covered: bool) {
-        if !self.mobile_shell || self.minimized_windows.covered == covered {
+        if self.minimized_windows.covered == covered {
             return;
         }
         self.minimized_windows.covered = covered;
@@ -469,15 +504,7 @@ impl WaylandFrontend {
             self.minimized_windows.resize_wakes.clear();
         }
         self.charge_hold_dirty = true;
-        for window in self.space.elements() {
-            let Some(managed) = ManagedWindow::new(window) else {
-                continue;
-            };
-            let minimized = self
-                .window_root_surface(window)
-                .is_some_and(|root| self.surface_is_minimized(&root.id()));
-            managed.prepare_suspended(covered || minimized);
-        }
+        self.sync_all_windows_suspended();
     }
 
     pub(crate) fn mobile_shell(&self) -> bool {
@@ -713,5 +740,33 @@ impl WaylandFrontend {
         self.minimized_windows.parked.remove(root);
         self.minimized_windows.thawing.remove(root);
         self.minimized_windows.resize_wakes.remove(root);
+    }
+}
+
+fn should_suspend_window(
+    covered: bool,
+    minimized: bool,
+    resize_wake: bool,
+    inactive_workspace: bool,
+) -> bool {
+    covered || (minimized && !resize_wake) || inactive_workspace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_suspend_window;
+
+    #[test]
+    fn suspend_policy_combines_lock_minimize_resize_wake_and_workspace() {
+        // Active, visible, unlocked window runs normally.
+        assert!(!should_suspend_window(false, false, false, false));
+        // Lock screen suspends even when active or during a resize wake.
+        assert!(should_suspend_window(true, false, false, false));
+        assert!(should_suspend_window(true, true, true, false));
+        // Minimized suspends unless briefly woken for Recents resize.
+        assert!(should_suspend_window(false, true, false, false));
+        assert!(!should_suspend_window(false, true, true, false));
+        // Inactive workspace suspends even when not minimized.
+        assert!(should_suspend_window(false, false, false, true));
     }
 }

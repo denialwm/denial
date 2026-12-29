@@ -1128,6 +1128,7 @@ fn map_x11_window(state: &mut RuntimeState, surface: X11Surface, override_redire
         if let Some(opened) = opened_away {
             super::window_rules::settle(state, opened);
         }
+        state.frontend().sync_window_suspended(&window);
     }
     state.scene_sync.mark_dirty();
     info!(
@@ -1361,6 +1362,11 @@ impl XWaylandShellHandler for RuntimeState {
         }
         if let Some(opened) = opened_away {
             super::window_rules::settle(self, opened);
+        }
+        if let Some(window) = mapped_window.as_ref()
+            && !surface.is_override_redirect()
+        {
+            self.frontend().sync_window_suspended(window);
         }
         self.scene_sync.mark_dirty();
     }

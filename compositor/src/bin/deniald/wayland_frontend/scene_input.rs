@@ -371,13 +371,11 @@ impl WaylandFrontend {
                         if !self.pending_frame_callback_windows.contains(&root.id()) {
                             continue;
                         }
-                        // A window the composer hides whole draws frames nobody sees:
-                        // it gets one a second, as long as it stays hidden, unless
-                        // briefly woken to paint a new Recents layout size.
-                        if !self.resize_wake_active(&root.id())
-                            && surfaces_hidden_in(&views, &self.surfaces, |each| {
-                                window.with_surfaces(|surface, _| each(surface))
-                            })
+                        // A window nobody sees draws wasted frames: give it
+                        // one frame callback a second while occluded, off the
+                        // active workspace, minimized without a live preview,
+                        // or covered by the lock screen.
+                        if self.window_hidden_whole_in(&views, window)
                             && self.surfaces.hidden_frame_waits(
                                 root.id(),
                                 tick.render_deadline,
@@ -641,15 +639,69 @@ fn surfaces_seen_in(
 }
 
 impl WaylandFrontend {
-    /// Whether the composer hides every surface of `window`: it then gets
-    /// one frame callback a second.
+    /// Whether `window` is hidden from view and throttled to one frame
+    /// callback a second: occluded under opaque draws, on an inactive
+    /// workspace without an active shell preview, minimized without a live
+    /// output preview, or covered by the lock screen.
     pub(super) fn window_hidden_whole(&self, window: &Window) -> bool {
-        crate::client_visibility::with_views(|views| {
-            surfaces_hidden_in(&views, &self.surfaces, |each| {
-                window.with_surfaces(|surface, _| each(surface));
-            })
-        })
+        crate::client_visibility::with_views(|views| self.window_hidden_whole_in(&views, window))
     }
+
+    fn window_hidden_whole_in(
+        &self,
+        views: &crate::client_visibility::Views<'_>,
+        window: &Window,
+    ) -> bool {
+        let root = self.window_root_surface(window);
+        let resize_wake = root
+            .as_ref()
+            .is_some_and(|root| self.resize_wake_active(&root.id()));
+        let covered = self.window_covered(window);
+        let minimized = root
+            .as_ref()
+            .is_some_and(|root| self.surface_is_minimized(&root.id()));
+        let inactive_workspace = self.window_on_inactive_workspace(window);
+        let shown_in_shell = self.input_visibility_known
+            && root
+                .as_ref()
+                .and_then(|root| self.surface_id(root))
+                .is_some_and(|id| self.window_id_is_visible(id));
+        let shown_on_output = (inactive_workspace || minimized)
+            && surfaces_seen_in(views, &self.surfaces, |each| {
+                window.with_surfaces(|surface, _| each(surface));
+            });
+        let occluded_on_output = !resize_wake
+            && surfaces_hidden_in(views, &self.surfaces, |each| {
+                window.with_surfaces(|surface, _| each(surface));
+            });
+        is_window_hidden_whole(
+            resize_wake,
+            covered,
+            minimized,
+            inactive_workspace,
+            shown_in_shell,
+            shown_on_output,
+            occluded_on_output,
+        )
+    }
+}
+
+fn is_window_hidden_whole(
+    resize_wake: bool,
+    covered: bool,
+    minimized: bool,
+    inactive_workspace: bool,
+    shown_in_shell: bool,
+    shown_on_output: bool,
+    occluded_on_output: bool,
+) -> bool {
+    if resize_wake {
+        return false;
+    }
+    covered
+        || (inactive_workspace && !shown_in_shell && !shown_on_output)
+        || (minimized && !shown_on_output)
+        || occluded_on_output
 }
 
 fn surfaces_hidden_in(
@@ -772,5 +824,42 @@ mod adjacent_output_tests {
             None
         );
         assert_eq!(adjacent_output(&[], None, false), None);
+    }
+
+    #[test]
+    fn hidden_frame_policy_throttles_off_workspace_minimized_locked_and_occluded() {
+        // Normal active window runs at output rate.
+        assert!(!is_window_hidden_whole(
+            false, false, false, false, true, true, false
+        ));
+        // Occluded active window throttles to once a second.
+        assert!(is_window_hidden_whole(
+            false, false, false, false, true, false, true
+        ));
+        // Off-workspace window throttles unless shown in Overview or on output.
+        assert!(is_window_hidden_whole(
+            false, false, false, true, false, false, false
+        ));
+        assert!(!is_window_hidden_whole(
+            false, false, false, true, true, false, false
+        ));
+        assert!(!is_window_hidden_whole(
+            false, false, false, true, false, true, false
+        ));
+        // Minimized window throttles unless a live preview is shown on an output.
+        assert!(is_window_hidden_whole(
+            false, false, true, false, true, false, false
+        ));
+        assert!(!is_window_hidden_whole(
+            false, false, true, false, true, true, false
+        ));
+        // Lock-covered window always throttles.
+        assert!(is_window_hidden_whole(
+            false, true, false, false, true, true, false
+        ));
+        // Resize wake overrides throttling while Recents waits for a resized frame.
+        assert!(!is_window_hidden_whole(
+            true, false, true, false, false, false, true
+        ));
     }
 }

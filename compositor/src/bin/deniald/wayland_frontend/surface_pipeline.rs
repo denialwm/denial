@@ -1688,6 +1688,24 @@ impl WaylandFrontend {
         })
     }
 
+    /// Whether `surface_id` (belonging to `window_id`) is currently off screen
+    /// and should mailbox its newest buffer without dirtying any output.
+    fn window_texture_hidden(&self, window_id: u64, surface_id: u64) -> bool {
+        if !self.window_expects_sample(window_id) {
+            return true;
+        }
+        let minimized = self.window_is_minimized(window_id);
+        let covered = self.window_id_covered(window_id);
+        if !minimized && !covered {
+            return false;
+        }
+        crate::client_visibility::with_views(|views| {
+            !views.is_empty()
+                && !views.is_shown(surface_id as i64)
+                && !views.is_shown(window_id as i64)
+        })
+    }
+
     /// Build source updates only for surfaces whose already-published layout
     /// is unchanged. `None` requests a conservative full scene rebuild.
     pub fn flutter_dirty_textures(
@@ -1701,17 +1719,18 @@ impl WaylandFrontend {
                 self.scene_textures_scratch = textures;
                 return None;
             };
-            let expects_sample = if self.scene_surface_widgets.contains(&surface_id) {
-                self.surface_expects_sample(surface_id)
+            let hidden = if self.scene_surface_widgets.contains(&surface_id) {
+                !self.surface_expects_sample(surface_id)
+            } else if self.scene_layer_surface_roots.contains(&window_id) {
+                false
             } else {
-                self.scene_layer_surface_roots.contains(&window_id)
-                    || self.window_expects_sample(window_id)
+                self.window_texture_hidden(window_id, surface_id)
             };
-            let Some(mut frame) = self.external_texture_frame(surface_id, expects_sample) else {
+            let Some(mut frame) = self.external_texture_frame(surface_id, !hidden) else {
                 self.scene_textures_scratch = textures;
                 return None;
             };
-            frame.hidden = !expects_sample;
+            frame.hidden = hidden;
             textures.push(frame);
         }
         Some(textures)
@@ -1989,11 +2008,11 @@ impl WaylandFrontend {
                 for layer in &previous.surfaces {
                     if layer.texture_id > 0 {
                         surface_windows.insert(layer.surface_id, stable_id);
-                        let shown = self.window_expects_sample(stable_id);
+                        let hidden = self.window_texture_hidden(stable_id, layer.surface_id);
                         if let Some(mut frame) =
-                            self.external_texture_frame(layer.surface_id, shown)
+                            self.external_texture_frame(layer.surface_id, !hidden)
                         {
-                            frame.hidden = !shown;
+                            frame.hidden = hidden;
                             textures.push(frame);
                         }
                     }
@@ -2034,7 +2053,8 @@ impl WaylandFrontend {
             // sample so restore begins with the client's latest generation.
             // Until Dart publishes its first visibility snapshot, preserve
             // the conservative sampled-texture lifetime contract.
-            let expects_sample = self.window_expects_sample(stable_id);
+            let hidden = self.window_texture_hidden(stable_id, stable_id);
+            let expects_sample = !hidden;
             let first_texture = textures.len();
             self.append_surface_tree(
                 &surface,
@@ -2079,7 +2099,7 @@ impl WaylandFrontend {
                 );
             }
             for texture in &mut textures[first_texture..] {
-                texture.hidden = !expects_sample;
+                texture.hidden = hidden;
             }
 
             let window_opacity = protocol_facts.opacity;
@@ -2192,9 +2212,12 @@ impl WaylandFrontend {
                 && let Some(parent_id) = transient_parent_id
                 && let Some(parent_location) = self.workspace_location(parent_id)
             {
-                self.window_registry
-                    .ensure(WindowId::new(stable_id))
-                    .workspace = Some(parent_location);
+                let record = self.window_registry.ensure(WindowId::new(stable_id));
+                let changed = record.workspace != Some(parent_location);
+                record.workspace = Some(parent_location);
+                if changed {
+                    self.sync_window_suspended(window);
+                }
             }
             // A managed leaf's layout space owns output and workspace as one
             // value. In particular, a scrolling column may intentionally be

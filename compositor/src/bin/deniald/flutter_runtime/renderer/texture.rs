@@ -443,6 +443,8 @@ pub(in crate::flutter_runtime) struct ExternalTextureSlot {
     layer_unreported: bool,
     pub(in crate::flutter_runtime) current_sampled: bool,
     pub(in crate::flutter_runtime) expects_sample: bool,
+    /// Last staged visibility: `true` while nothing draws this texture.
+    pub(in crate::flutter_runtime) hidden: bool,
     /// When the two generations before the newest arrived.
     earlier_commits: [Option<Instant>; 2],
     /// The interval of the output that last advanced the slot.
@@ -487,6 +489,34 @@ impl ExternalTextureSlot {
             self.promote();
         }
         changed
+    }
+
+    /// Stages a new frame into this slot and returns whether outputs should be
+    /// dirtied to composite it.
+    ///
+    /// A hidden window keeps only its newest buffer (returning older buffers
+    /// to the client at once) without dirtying outputs or defeating Stagecraft
+    /// retained scene replay. When the window shows again, an unsampled buffer
+    /// that arrived while hidden dirties once so it is never left stale.
+    pub(in crate::flutter_runtime) fn stage(
+        &mut self,
+        source: ExternalTextureSource,
+        expects_sample: bool,
+        hidden: bool,
+        presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
+        layer: Option<LayerPlacement>,
+        damage: Option<&BufferDamage>,
+        now: Instant,
+    ) -> bool {
+        let became_shown = !hidden && self.hidden;
+        self.hidden = hidden;
+        let queued = self.queue(source, expects_sample, presentation, layer, damage, now);
+        if hidden {
+            self.keep_newest();
+            false
+        } else {
+            queued || (became_shown && self.current.is_some() && !self.current_sampled)
+        }
     }
 
     pub(in crate::flutter_runtime) fn queue(
@@ -1308,6 +1338,49 @@ mod cache_retirement_tests {
         assert!(slot.keep_newest());
         assert_eq!(slot.current.as_ref().unwrap().generation(), 4);
         assert!(!slot.has_queued());
+    }
+
+    #[test]
+    fn hidden_stage_keeps_newest_without_dirtying_outputs() {
+        let mut slot = ExternalTextureSlot::default();
+        let source = |revision| {
+            ExternalTextureSource::Shm(
+                ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+            )
+        };
+        let now = Instant::now();
+
+        // Visible first frame dirties outputs.
+        assert!(slot.stage(source(1), true, false, None, None, None, now));
+        slot.current_sampled = true;
+
+        // Hidden commits promote to current immediately without dirtying.
+        let s2 = source(2);
+        let s3 = source(3);
+        assert!(!slot.stage(s2, false, true, None, None, None, now));
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 2);
+        assert!(!slot.has_queued());
+        assert!(!slot.stage(s3.clone(), false, true, None, None, None, now));
+        assert_eq!(slot.current.as_ref().unwrap().generation(), 3);
+        assert!(!slot.has_queued());
+
+        // Becoming visible again with an unsampled buffer dirties once.
+        assert!(slot.stage(s3.clone(), true, false, None, None, None, now));
+        assert!(!slot.stage(s3, true, false, None, None, None, now));
+
+        // If raster already sampled the latest buffer before visibility sync,
+        // becoming visible does not spuriously dirty again.
+        let s4 = source(4);
+        assert!(!slot.stage(s4.clone(), false, true, None, None, None, now));
+        slot.current_sampled = true;
+        assert!(!slot.stage(s4, true, false, None, None, None, now));
+
+        // Unsampled non-hidden textures (such as cursor or screenshot frames)
+        // never trigger spurious dirtying on unchanged generations.
+        let mut cursor_slot = ExternalTextureSlot::default();
+        let s10 = source(10);
+        assert!(cursor_slot.stage(s10.clone(), false, false, None, None, None, now));
+        assert!(!cursor_slot.stage(s10, false, false, None, None, None, now));
     }
 
     #[test]

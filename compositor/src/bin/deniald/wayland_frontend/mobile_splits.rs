@@ -417,8 +417,8 @@ impl WaylandFrontend {
                 continue;
             };
             let resumed = self.set_surface_minimized(sibling_root, false);
-            if resumed && let Some(managed) = ManagedWindow::new(&sibling) {
-                managed.prepare_minimized(false, self.window_covered(&sibling));
+            if resumed {
+                self.sync_window_suspended(&sibling);
             }
             self.raise_window(&sibling, false);
         }
