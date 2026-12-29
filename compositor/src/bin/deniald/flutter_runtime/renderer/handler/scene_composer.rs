@@ -353,7 +353,9 @@ impl FlutterGlHandler {
             }
             context.display().clone()
         };
-        let gl = self.ensure_gl().map_err(|_| "client conversion GLES procs")?;
+        let gl = self
+            .ensure_gl()
+            .map_err(|_| "client conversion GLES procs")?;
         // GLES draws into images the composer may still read.
         self.gles_catch_up();
         let shader_blit = self
@@ -449,7 +451,9 @@ impl FlutterGlHandler {
                     }
                 },
                 None => {
-                    warn!("converted client fence skipped: GLES procs unavailable; finishing GLES instead");
+                    warn!(
+                        "converted client fence skipped: GLES procs unavailable; finishing GLES instead"
+                    );
                     self.gles_finish();
                     None
                 }
@@ -544,28 +548,26 @@ impl FlutterGlHandler {
         }
         let must_present = must_present
             || !staged.omitted.is_empty()
-            || staged
-                .clients
-                .iter()
-                .chain(&staged.credits)
-                .any(|client| client.source.feedback().is_some_and(|token| token.pending()))
+            || staged.clients.iter().chain(&staged.credits).any(|client| {
+                client
+                    .source
+                    .feedback()
+                    .is_some_and(|token| token.pending())
+            })
             || self.composer_has_unsampled_client(&staged);
         let view_id = staged.view_id();
         let color_state = RetainedColorState::capture();
-        let outcome = composer.submit_or_skip(
-            &mut staged,
-            framebuffer,
-            damage,
-            must_present,
-            |staged| {
+        let outcome =
+            composer.submit_or_skip(&mut staged, framebuffer, damage, must_present, |staged| {
                 let wait = match composer.producer_wait() {
                     ProducerWait::None => None,
                     ProducerWait::Existing(fence) => Some(fence),
                     ProducerWait::Fresh => {
                         let mut context = lock(&self.render_context);
                         if !context.make_current() {
-                            return Err("could not bind raster EGL context for Stagecraft fence"
-                                .to_owned());
+                            return Err(
+                                "could not bind raster EGL context for Stagecraft fence".to_owned()
+                            );
                         }
                         let gl = self.ensure_gl().map_err(|error| {
                             format!("could not load GLES procs for Stagecraft fence: {error}")
@@ -587,8 +589,7 @@ impl FlutterGlHandler {
                     }
                 };
                 Ok(with_pending_acquires(wait, staged, direct.as_ref()))
-            },
-        );
+            });
         let result = match outcome {
             Ok(SubmitOutcome::Unchanged) => {
                 if direct_retains_color_state(direct.as_ref()) {
@@ -642,11 +643,9 @@ impl FlutterGlHandler {
                     ..
                 } = &client.source
                 {
-                    let sampled =
-                        sampled.get_or_insert_with(|| lock(&self.raster_sampled_buffers));
+                    let sampled = sampled.get_or_insert_with(|| lock(&self.raster_sampled_buffers));
                     if !sampled.iter().any(|hold| {
-                        hold.texture_id == client.texture_id
-                            && hold.generation == client.generation
+                        hold.texture_id == client.texture_id && hold.generation == client.generation
                     }) {
                         sampled.push(SampledBufferHold {
                             texture_id: client.texture_id,
@@ -789,23 +788,16 @@ impl FlutterGlHandler {
         );
         let image = match size {
             (Some(width), Some(height)) => composer
-                .fallback_image(
-                    ticket,
-                    (width, height),
-                    float,
-                    &gl,
-                    &display,
-                    |target| {
-                        self.draw_graded(
-                            prepared.name,
-                            prepared.external,
-                            target,
-                            PixelSize { width, height },
-                            shader_blit,
-                            CopyColor::default(),
-                        )
-                    },
-                )
+                .fallback_image(ticket, (width, height), float, &gl, &display, |target| {
+                    self.draw_graded(
+                        prepared.name,
+                        prepared.external,
+                        target,
+                        PixelSize { width, height },
+                        shader_blit,
+                        CopyColor::default(),
+                    )
+                })
                 .ok(),
             _ => None,
         };
@@ -1112,9 +1104,9 @@ impl FlutterGlHandler {
                     for client in clients.iter().chain(&credits) {
                         if let Some(token) =
                             client.source.feedback().filter(|token| token.pending())
-                            && !feedback.iter().any(|seen: &crate::surface_feedback::SurfaceFeedback| {
-                                seen.same(&token)
-                            })
+                            && !feedback.iter().any(
+                                |seen: &crate::surface_feedback::SurfaceFeedback| seen.same(&token),
+                            )
                         {
                             feedback.push(token);
                         }

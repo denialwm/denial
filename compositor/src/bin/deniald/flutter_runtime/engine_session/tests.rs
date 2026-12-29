@@ -138,10 +138,8 @@ fn gpu_cache_dir_prefers_denial_gpu_cache_dir_then_xdg_then_home() {
 
 #[test]
 fn prepare_impeller_cache_dir_creates_directory_and_degrades_on_failure() {
-    let root = std::env::temp_dir().join(format!(
-        "denial-impeller-cache-test-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("denial-impeller-cache-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
 

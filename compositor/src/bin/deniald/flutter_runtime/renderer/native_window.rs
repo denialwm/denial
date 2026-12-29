@@ -19,8 +19,6 @@ pub(in crate::flutter_runtime) use denial_stagecraft::native_window::{
     NATIVE_WINDOW_TEXTURE_NAMESPACE, is_native_window_texture, warn_window_copied,
 };
 
-
-
 const MAX_NATIVE_WINDOW_PLANS: usize = 32;
 const MAX_NATIVE_WINDOW_LAYERS: usize = 32;
 const MAX_NATIVE_WINDOW_DIMENSION: u32 = 8192;
@@ -600,7 +598,6 @@ impl NativeWindowPlan {
         Some(vertices)
     }
 }
-
 
 #[derive(Debug)]
 pub(super) struct VersionedWindowPlan {

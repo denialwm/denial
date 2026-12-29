@@ -588,7 +588,9 @@ impl FlutterGlHandler {
                             destroy_targets(gl, &display, &mut targets);
                             destroy_depth_stencils(gl, &mut depth_stencils);
                             raw_render.unbind()?;
-                            return Err("offscreen blit target is missing its render DMA-BUF".into());
+                            return Err(
+                                "offscreen blit target is missing its render DMA-BUF".into()
+                            );
                         };
                         // The scene matches scanout, or is half float for an HDR
                         // output whose copy encodes PQ. The allocator chose and
@@ -704,7 +706,9 @@ impl FlutterGlHandler {
                             destroy_targets(gl, &display, &mut targets);
                             destroy_depth_stencils(gl, &mut depth_stencils);
                             raw_render.unbind()?;
-                            return Err("a Flutter offscreen output framebuffer is incomplete".into());
+                            return Err(
+                                "a Flutter offscreen output framebuffer is incomplete".into()
+                            );
                         }
                     } else {
                         target.render_framebuffer = target.scanout_framebuffer;
@@ -977,11 +981,9 @@ impl FlutterGlHandler {
         };
         let mut matched = 0usize;
         let mut all_ok = true;
-        for target in self
-            .target_info
-            .iter()
-            .filter(|target| target.output_id == output_id && target.render_view_id == render_view_id)
-        {
+        for target in self.target_info.iter().filter(|target| {
+            target.output_id == output_id && target.render_view_id == render_view_id
+        }) {
             matched += 1;
             all_ok &= overlays
                 .get(target.buffer_index)
@@ -1454,10 +1456,7 @@ impl FlutterGlHandler {
         }
     }
 
-    pub(super) fn note_sampled_queued_textures(
-        &self,
-        texture_ids: impl IntoIterator<Item = i64>,
-    ) {
+    pub(super) fn note_sampled_queued_textures(&self, texture_ids: impl IntoIterator<Item = i64>) {
         let mut iter = texture_ids.into_iter().peekable();
         if iter.peek().is_none() {
             return;
@@ -1957,8 +1956,7 @@ impl FlutterGlHandler {
         if shader_blit.look_generation != look_generation {
             let lut = crate::output_color::desktop_lut();
             let texels = lut.as_deref().map(|lut| (lut.texels.as_slice(), lut.size));
-            if let Err(error) = replace_desktop_look(gl, shader_blit, texels, look_generation)
-            {
+            if let Err(error) = replace_desktop_look(gl, shader_blit, texels, look_generation) {
                 error!(
                     error = format_args!("{error:#x}"),
                     "could not upload the desktop look; showing the scene without it"
@@ -2722,10 +2720,7 @@ fn composer_supports_layered(composer: &stagecraft::SceneComposer) -> bool {
     // SAFETY: `device.instance` is live for the composer's lifetime and the
     // procedure name is NUL-terminated.
     let proc_fn = unsafe {
-        stagecraft::shell_instance_proc(
-            device.instance,
-            c"vkGetPhysicalDeviceProperties".as_ptr(),
-        )
+        stagecraft::shell_instance_proc(device.instance, c"vkGetPhysicalDeviceProperties".as_ptr())
     };
     let Some(proc_fn) = proc_fn else {
         return false;

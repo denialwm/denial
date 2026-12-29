@@ -431,7 +431,11 @@ impl OutputBufferBroker {
         self.pools
             .iter()
             .find(|pool| pool.render_view_id.get() == render_view_id)
-            .and_then(|pool| pool.slots.iter().find(|slot| slot.framebuffer == framebuffer))
+            .and_then(|pool| {
+                pool.slots
+                    .iter()
+                    .find(|slot| slot.framebuffer == framebuffer)
+            })
             .and_then(|slot| slot.request)
             .is_none_or(|request| request.must_present)
     }
@@ -574,7 +578,10 @@ impl OutputBufferBroker {
         ) {
             return None;
         }
-        let mut ready = self.take_ready_frames(Some(framebuffer)).into_iter().next()?;
+        let mut ready = self
+            .take_ready_frames(Some(framebuffer))
+            .into_iter()
+            .next()?;
         ready.retained_replay = true;
         Some(ready)
     }
@@ -1124,8 +1131,7 @@ mod capture_tests {
         assert_eq!(broker.authorize(request, now, None), Some(view.get()));
         let framebuffer = broker.acquire(view.get(), size).unwrap();
         assert!(!broker.request_must_present(view.get(), framebuffer));
-        let damage_before = broker
-            .pools[0]
+        let damage_before = broker.pools[0]
             .slots
             .iter()
             .find(|slot| slot.framebuffer == framebuffer)
@@ -1279,12 +1285,18 @@ mod capture_tests {
 
         // Normal legacy expiry (2 * interval) must not drop a completion-tagged
         // authorization early.
-        assert_eq!(broker.expire_authorizations(now + Duration::from_millis(500)), 0);
+        assert_eq!(
+            broker.expire_authorizations(now + Duration::from_millis(500)),
+            0
+        );
         assert!(!broker.target_available(output));
 
         // Once the watchdog elapses, the lost completion callback is recovered
         // so the output can accept work again.
-        assert_eq!(broker.expire_authorizations(now + Duration::from_secs(2)), 1);
+        assert_eq!(
+            broker.expire_authorizations(now + Duration::from_secs(2)),
+            1
+        );
         assert!(broker.target_available(output));
         assert!(!broker.active_completion_ids.contains(&77));
     }
@@ -1324,7 +1336,9 @@ mod capture_tests {
 
         // Acquire for replay -> target becomes busy and is immune to Flutter's
         // abandoned-render reaper running concurrently on another output.
-        let (rv, fbo, existing) = broker.acquire_for_replay(output, request).expect("replay slot");
+        let (rv, fbo, existing) = broker
+            .acquire_for_replay(output, request)
+            .expect("replay slot");
         assert_eq!(rv, view_id.get());
         assert_eq!(fbo, 12);
         assert!(!existing.is_empty());
@@ -1338,7 +1352,9 @@ mod capture_tests {
 
         // Re-acquire and complete replay -> sibling slots accumulate frame damage
         // and the returned ReadyOutputFrame transitions through publish cleanly.
-        let (rv, fbo, _) = broker.acquire_for_replay(output, request).expect("replay slot 2");
+        let (rv, fbo, _) = broker
+            .acquire_for_replay(output, request)
+            .expect("replay slot 2");
         let rect = [sys::FlutterRect {
             left: 10.0,
             top: 20.0,

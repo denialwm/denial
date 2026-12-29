@@ -627,10 +627,7 @@ fn copy_to_scanout_inner(
                 }
             }
             if bind_draw_framebuffer.is_some() {
-                (gl.get_integer_v)(
-                    gl::DRAW_FRAMEBUFFER_BINDING,
-                    &mut previous_draw_framebuffer,
-                );
+                (gl.get_integer_v)(gl::DRAW_FRAMEBUFFER_BINDING, &mut previous_draw_framebuffer);
             }
             (gl.get_integer_v)(gl::CURRENT_PROGRAM, &mut previous_program);
             (gl.get_integer_v)(gl::ACTIVE_TEXTURE, &mut previous_active_texture);

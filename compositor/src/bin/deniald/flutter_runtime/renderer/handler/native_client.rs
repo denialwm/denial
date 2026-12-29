@@ -1071,8 +1071,8 @@ impl FlutterGlHandler {
                 return Err("replay cursor unavailable");
             };
             let size = source.pixel_size();
-            let placement =
-                Placement::new(bounds, size, Some(&presentation)).ok_or("replay cursor placement")?;
+            let placement = Placement::new(bounds, size, Some(&presentation))
+                .ok_or("replay cursor placement")?;
             let owned_native = matches!(
                 &source,
                 ExternalTextureSource::Dmabuf {

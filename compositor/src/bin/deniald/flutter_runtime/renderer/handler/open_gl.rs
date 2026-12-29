@@ -105,12 +105,11 @@ impl FlutterGlHandler {
                     // to is sampled only as an external texture. So is YCbCr
                     // that it can render to (Adreno, linear NV12): a plain
                     // texture samples it without the conversion to RGB.
-                    let external =
-                        denial_stagecraft::plane_candidates::yuv(dmabuf.format().code)
-                            || !context
-                                .display()
-                                .dmabuf_render_formats()
-                                .contains(&dmabuf.format());
+                    let external = denial_stagecraft::plane_candidates::yuv(dmabuf.format().code)
+                        || !context
+                            .display()
+                            .dmabuf_render_formats()
+                            .contains(&dmabuf.format());
                     let target = if external {
                         gl::TEXTURE_EXTERNAL_OES
                     } else {
@@ -158,26 +157,10 @@ impl FlutterGlHandler {
                     unsafe {
                         (gl.gen_textures)(1, &mut name);
                         (gl.bind_texture)(target, name);
-                        (gl.tex_parameter_i)(
-                            target,
-                            gl::TEXTURE_MIN_FILTER,
-                            gl::LINEAR as i32,
-                        );
-                        (gl.tex_parameter_i)(
-                            target,
-                            gl::TEXTURE_MAG_FILTER,
-                            gl::LINEAR as i32,
-                        );
-                        (gl.tex_parameter_i)(
-                            target,
-                            gl::TEXTURE_WRAP_S,
-                            gl::CLAMP_TO_EDGE as i32,
-                        );
-                        (gl.tex_parameter_i)(
-                            target,
-                            gl::TEXTURE_WRAP_T,
-                            gl::CLAMP_TO_EDGE as i32,
-                        );
+                        (gl.tex_parameter_i)(target, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+                        (gl.tex_parameter_i)(target, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+                        (gl.tex_parameter_i)(target, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+                        (gl.tex_parameter_i)(target, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
                         (gl.image_target_texture)(target, image.cast());
                     }
                     let gl_error = self.take_gl_error();
@@ -757,9 +740,7 @@ impl OpenGlHandler for FlutterGlHandler {
             self.publish_ready_frames(ready);
         } else {
             lock(&self.sampled_buffer_release_fence).take();
-            if !completed_in_transaction
-                && let Some(audit) = &self.render_audit
-            {
+            if !completed_in_transaction && let Some(audit) = &self.render_audit {
                 lock(audit).record_empty_transaction();
             }
             if matches!(
@@ -1263,9 +1244,7 @@ impl OpenGlHandler for FlutterGlHandler {
             }
             let rendered_at = self.render_audit.as_ref().map(|_| Instant::now());
             let sampled_feedback = std::mem::take(&mut *lock(&self.raster_sampled_feedback));
-            if has_transfer
-                && let Some(transfer) = self.transfers.get(&framebuffer)
-            {
+            if has_transfer && let Some(transfer) = self.transfers.get(&framebuffer) {
                 let Some(source_fence) = fence else {
                     return false;
                 };

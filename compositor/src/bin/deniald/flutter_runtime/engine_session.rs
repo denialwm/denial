@@ -125,8 +125,8 @@ impl PreparedFlutterRenderer {
         self.configuration.validate(expected)?;
         // No engine or callback can own this handler yet. Assign the generation
         // only at handoff, before it becomes visible to Flutter's threads.
-        let handler = Arc::get_mut(&mut self.handler)
-            .ok_or("prepared Flutter renderer is already shared")?;
+        let handler =
+            Arc::get_mut(&mut self.handler).ok_or("prepared Flutter renderer is already shared")?;
         handler.assign_generation(generation);
         handler.assign_scan_vm_service_uri(scan_vm_service_uri);
         *lock(&self.handler.completion_owner) = Arc::downgrade(&self.handler);

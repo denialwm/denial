@@ -1669,12 +1669,13 @@ mod cache_retirement_tests {
     fn direct_bypass_consumes_compatible_dmabuf_and_tracks_sampled_and_guards() {
         use smithay::backend::allocator::dmabuf::DmabufFlags;
 
-        let make_dmabuf = |w: u32, h: u32, fourcc: Fourcc, modifier: Modifier, flags: DmabufFlags| {
-            let mut builder = Dmabuf::builder((w as i32, h as i32), fourcc, modifier, flags);
-            let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
-            assert!(builder.add_plane(fd, 0, w * 4));
-            builder.build().unwrap()
-        };
+        let make_dmabuf =
+            |w: u32, h: u32, fourcc: Fourcc, modifier: Modifier, flags: DmabufFlags| {
+                let mut builder = Dmabuf::builder((w as i32, h as i32), fourcc, modifier, flags);
+                let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+                assert!(builder.add_plane(fd, 0, w * 4));
+                builder.build().unwrap()
+            };
         let make_source = |dmabuf: Dmabuf,
                            revision: u64,
                            color: Option<Arc<crate::color_space::SurfaceColor>>,
@@ -1695,7 +1696,13 @@ mod cache_retirement_tests {
         let now = Instant::now();
         let interval = Duration::from_millis(16);
         let mut slot = ExternalTextureSlot::default();
-        let dmabuf1 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let dmabuf1 = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (src1, guard1_weak) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot.queue(src1, true, None, None, None, now));
         assert!(!slot.current_sampled);
@@ -1725,8 +1732,20 @@ mod cache_retirement_tests {
         assert!(slot.try_consume_bypass(&baseline, interval).is_none());
 
         // Queue a compatible successor DMA-BUF and a lookahead successor.
-        let dmabuf2 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
-        let dmabuf3 = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let dmabuf2 = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
+        let dmabuf3 = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (src2, guard2_weak) = make_source(dmabuf2.clone(), 2, None, true);
         let (src3, _guard3_weak) = make_source(dmabuf3.clone(), 3, None, true);
         assert!(slot.queue(src2, true, None, None, None, now + interval));
@@ -1761,7 +1780,13 @@ mod cache_retirement_tests {
         drop(candidate3);
 
         // Format mismatch -> fallback without mutating queued state.
-        let wrong_fourcc = make_dmabuf(64, 64, Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
+        let wrong_fourcc = make_dmabuf(
+            64,
+            64,
+            Fourcc::Xrgb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (bad_fmt, _) = make_source(wrong_fourcc, 4, None, true);
         assert!(slot.queue(bad_fmt, true, None, None, None, now + interval * 3));
         assert!(slot.try_consume_bypass(&baseline, interval).is_none());
@@ -1773,7 +1798,13 @@ mod cache_retirement_tests {
         let (s1, _) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot_size.queue(s1, true, None, None, None, now));
         slot_size.mark_sampled(1);
-        let wrong_size = make_dmabuf(128, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        let wrong_size = make_dmabuf(
+            128,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::empty(),
+        );
         let (s2, _) = make_source(wrong_size, 2, None, true);
         assert!(slot_size.queue(s2, true, None, None, None, now + interval));
         assert!(slot_size.try_consume_bypass(&baseline, interval).is_none());
@@ -1783,7 +1814,13 @@ mod cache_retirement_tests {
         let (m1, _) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot_mod.queue(m1, true, None, None, None, now));
         slot_mod.mark_sampled(1);
-        let wrong_mod = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
+        let wrong_mod = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Invalid,
+            DmabufFlags::empty(),
+        );
         let (m2, _) = make_source(wrong_mod, 2, None, true);
         assert!(slot_mod.queue(m2, true, None, None, None, now + interval));
         assert!(slot_mod.try_consume_bypass(&baseline, interval).is_none());
@@ -1793,7 +1830,13 @@ mod cache_retirement_tests {
         let (i1, _) = make_source(dmabuf1.clone(), 1, None, true);
         assert!(slot_inv.queue(i1, true, None, None, None, now));
         slot_inv.mark_sampled(1);
-        let inverted = make_dmabuf(64, 64, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::Y_INVERT);
+        let inverted = make_dmabuf(
+            64,
+            64,
+            Fourcc::Argb8888,
+            Modifier::Linear,
+            DmabufFlags::Y_INVERT,
+        );
         let (i2, _) = make_source(inverted, 2, None, true);
         assert!(slot_inv.queue(i2, true, None, None, None, now + interval));
         assert!(slot_inv.try_consume_bypass(&baseline, interval).is_none());
@@ -1819,7 +1862,11 @@ mod cache_retirement_tests {
         slot_opaque.mark_sampled(1);
         let (o2, _) = make_source(dmabuf2.clone(), 2, None, false);
         assert!(slot_opaque.queue(o2, true, None, None, None, now + interval));
-        assert!(slot_opaque.try_consume_bypass(&baseline, interval).is_none());
+        assert!(
+            slot_opaque
+                .try_consume_bypass(&baseline, interval)
+                .is_none()
+        );
 
         // Presentation/transform/crop change -> fallback.
         let mut slot_pres = ExternalTextureSlot::default();
@@ -1834,7 +1881,14 @@ mod cache_retirement_tests {
             destination: [0.0, 0.0, 64.0, 64.0],
             ..Default::default()
         };
-        assert!(slot_pres.queue(p2, true, Some(changed_presentation), None, None, now + interval));
+        assert!(slot_pres.queue(
+            p2,
+            true,
+            Some(changed_presentation),
+            None,
+            None,
+            now + interval
+        ));
         assert!(slot_pres.try_consume_bypass(&baseline, interval).is_none());
 
         // SHM buffer -> fallback.
@@ -1843,7 +1897,14 @@ mod cache_retirement_tests {
         assert!(slot_shm.queue(h1, true, None, None, None, now));
         slot_shm.mark_sampled(1);
         let shm2 = ShmTextureFrame::new_owned(64, 64, 2, vec![0; 64 * 64 * 4]).unwrap();
-        assert!(slot_shm.queue(ExternalTextureSource::Shm(shm2), true, None, None, None, now + interval));
+        assert!(slot_shm.queue(
+            ExternalTextureSource::Shm(shm2),
+            true,
+            None,
+            None,
+            None,
+            now + interval
+        ));
         assert!(slot_shm.try_consume_bypass(&baseline, interval).is_none());
     }
 }
