@@ -183,6 +183,7 @@ class ShellOskPanel extends StatefulWidget {
     this.onKeyDown,
     this.onSwipeKey,
     this.autocorrect = true,
+    this.autoCapitals = true,
     this.showKeyPopup = true,
     this.split = true,
     this.height = 1.0,
@@ -234,6 +235,10 @@ class ShellOskPanel extends StatefulWidget {
 
   /// Replaces a mistyped word with its top correction on space or punctuation.
   final bool autocorrect;
+
+  /// Turns Shift on by itself where the editor wants a capital; without it
+  /// only the user does.
+  final bool autoCapitals;
 
   /// Shows a key bubble above the finger while a key is pressed.
   final bool showKeyPopup;
@@ -556,8 +561,11 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
       _listenCandidates();
     }
     // An automatic Shift must not open the other letters of a script without
-    // capitals.
-    if (oldWidget.layout != widget.layout) _updateAutoShift();
+    // capitals, nor outlast the setting.
+    if (oldWidget.layout != widget.layout ||
+        oldWidget.autoCapitals != widget.autoCapitals) {
+      _updateAutoShift();
+    }
   }
 
   void _listenPredictions() {
@@ -718,6 +726,7 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
     _shiftAutomatic = false;
     _shift =
         active &&
+            widget.autoCapitals &&
             _layout.hasCapitals &&
             input.contentHint & _ContentType.hintUppercase != 0
         ? _Shift.locked
@@ -728,7 +737,8 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
   _AutoCapitals get _autoCapitals {
     final input = _input;
     // An input method composes what the keys spell; a capital changes it.
-    if (input == null ||
+    if (!widget.autoCapitals ||
+        input == null ||
         !input.active ||
         input.inputMethod ||
         !_layout.hasCapitals) {
