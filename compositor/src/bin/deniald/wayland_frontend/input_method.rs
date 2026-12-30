@@ -1068,7 +1068,7 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for RuntimeState {
                 }
             }
             zwp_virtual_keyboard_v1::Request::Key {
-                time,
+                time: _,
                 key,
                 state: key_state,
             } => {
@@ -1110,13 +1110,10 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for RuntimeState {
                 let CompanionKey::Forward { mask, restore } = action else {
                     return;
                 };
-                // fcitx stamps the keys it hands back 0, which Android
-                // takes for a stale event.
-                let time = if time == 0 {
-                    InputTime::now()
-                } else {
-                    InputTime::from_millis(time)
-                };
+                // An input method stamps its keys as it likes: fcitx gives a
+                // shell key it hands back the time of the last key it got
+                // from the seat, or 0. Android drops keys that look old.
+                let time = InputTime::now();
                 if let Some(mask) = mask {
                     let modifiers = with_x11_mask(&keyboard, state, mask);
                     forward_virtual_modifiers(&keyboard, state, modifiers);

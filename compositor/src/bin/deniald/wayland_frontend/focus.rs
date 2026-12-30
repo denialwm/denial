@@ -640,6 +640,10 @@ pub(super) fn request_keyboard_focus(
         state.frontend_mut().shell_keyboard_focus = focus;
         return;
     }
+    if focus.is_none() {
+        clear_keyboard_focus(state, keyboard, serial);
+        return;
+    }
     keyboard.set_focus(state, focus, serial);
 }
 
