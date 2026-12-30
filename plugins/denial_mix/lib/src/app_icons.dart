@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:denial_flutter_sdk/localization.dart';
@@ -18,6 +17,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import 'icon_pack.dart';
 import 'icon_pixels.dart';
+import 'icon_shades.dart';
 
 /// Application icons cut into one shape.
 final class ShapedAppIcon implements ShellComponent {
@@ -123,34 +123,6 @@ abstract final class AppIcons {
     return '${path.substring(0, end)}-dark${path.substring(end)}';
   }
 
-  /// [accent] as it stands out both on the tile of Denial's icons and beside
-  /// their other color, which are white and near black: lighter or darker where
-  /// it would be lost in one of them.
-  static Color _onTile(Color accent, {required bool dark}) {
-    if (_adjusted case (final from, final on, final to)
-        when from == accent && on == dark) {
-      return to;
-    }
-    const ink = Color(0xFF1D1B27);
-    // The contrast to each. The tile counts more than the color beside it.
-    final (toInk, toWhite) = dark ? (4.5, 1.3) : (2.5, 1.7);
-    final darkest = toInk * (ink.computeLuminance() + 0.05);
-    final lightest = 1.05 / toWhite;
-    var hsl = HSLColor.fromColor(accent.withValues(alpha: 1));
-    double light() => hsl.toColor().computeLuminance() + 0.05;
-    while (light() < darkest && hsl.lightness < 1) {
-      hsl = hsl.withLightness(math.min(1, hsl.lightness + 0.01));
-    }
-    while (light() > lightest) {
-      hsl = hsl.withLightness(hsl.lightness - 0.01);
-    }
-    final color = hsl.toColor();
-    _adjusted = (accent, dark, color);
-    return color;
-  }
-
-  static (Color, bool, Color)? _adjusted;
-
   static List<SettingsRow> rows(BuildContext context) {
     final l10n = context.l10n;
     final packs = IconPack.installed(context);
@@ -251,7 +223,8 @@ class _StyledAppIcon extends ConsumerWidget {
         context.findAncestorWidgetOfExactType<AnimatedShellTheme>()?.data ??
         faded;
     final accent = theme.accentPalette;
-    Widget draw(String? path, Widget otherwise) => Image(
+    final shades = inAccent ? IconShades.onWhite(accent.primary) : null;
+    Widget draw(String? path, Widget otherwise, {bool dark = false}) => Image(
       image: _StyledIcon(
         path: path,
         symbol: symbol,
@@ -264,9 +237,12 @@ class _StyledAppIcon extends ConsumerWidget {
               ? accent.onContainer.toARGB32()
               : 0,
           tint: colors == IconColors.tinted ? accent.primary.toARGB32() : 0,
-          lavender: inAccent
-              ? AppIcons._onTile(accent.primary, dark: dark).toARGB32()
-              : 0,
+          purple: dark ? 0 : shades?.strong.toARGB32() ?? 0,
+          lavender: !inAccent
+              ? 0
+              : dark
+              ? IconShades.onDark(accent.primary).toARGB32()
+              : shades!.pale.toARGB32(),
         ),
       ),
       fit: BoxFit.contain,
@@ -278,7 +254,7 @@ class _StyledAppIcon extends ConsumerWidget {
 
     final icon = draw(path, piece.original);
     // One without a dark icon beside it stays light.
-    return dark ? draw(AppIcons._darkOf(path!), icon) : icon;
+    return dark ? draw(AppIcons._darkOf(path!), icon, dark: true) : icon;
   }
 }
 

@@ -22,10 +22,11 @@ App icons have four more choices, which also work with Denial's own shape:
 - **Colors**: the application's own, the accent color, tinted, gray or glass. A
   plugin's drawing keeps its own colors.
 - **Denial's app icons**: light, also in the dark theme, or dark.
-- **Denial's apps in the accent color**: the purple in the icons of Denial's own
-  apps becomes the accent, a little lighter or darker where it would be lost in
-  their white or their near black. On at the start, and only while Colors is on
-  the application's own.
+- **Denial's apps in the accent color**: the light icons of Denial's own apps have
+  the accent itself in place of their strong purple and a pale tint of it in
+  place of their lavender; the dark ones have it in place of the lavender. An
+  accent that would be lost on the tile goes a little darker or lighter. On at
+  the start, and only while Colors is on the application's own.
 - **Pack**: any icon theme installed on the system, such as Papirus. An
   application the pack does not know keeps its icon. It also applies under a
   plugin's drawing. Settings lists a pack installed since once the shell starts
