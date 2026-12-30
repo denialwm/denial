@@ -99,6 +99,7 @@ pub(super) fn synchronize_flutter_window_management(
             runtime.send_shell_action(action.action, action.monitor_id, action.workspace_id)?;
         }
     }
+    runtime.send_launch_ends()?;
     // Also drain here when handing off or replacing the Flutter runtime.
     synchronize_flutter_window_commands(runtime, events)?;
     // Flush any floating-drag pointer sample before window placement events so

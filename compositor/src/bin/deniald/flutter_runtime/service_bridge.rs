@@ -215,6 +215,16 @@ impl FlutterRuntime {
             .start_application(launch, activation_token)
     }
 
+    /// Tells the shell which of its launches ended before their window came.
+    pub fn send_launch_ends(&self) -> Result<(), Box<dyn Error>> {
+        while let Some(end) = self.system_commands.take_launch_end() {
+            self.host()
+                .engine()
+                .send_platform_message(system_command::LAUNCH_END_CHANNEL, &end.packet())?;
+        }
+        Ok(())
+    }
+
     /// Starts the camera for the lock screen; `report` hears how it went.
     pub(crate) fn start_lock_camera(
         &self,

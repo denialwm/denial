@@ -346,6 +346,13 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _textInputStateSubscription = _bridge.textInputStates.listen((input) {
       if (isBuildGenerationActive(generation)) _handleTextInputState(input);
     });
+    cancelOnDispose(
+      _bridge.launchEnds.listen((end) {
+        if (isBuildGenerationActive(generation)) {
+          _launchEnded(end.requestId, failed: end.failed);
+        }
+      }),
+    );
     ref.onDispose(() {
       _deck.presenting.removeListener(_deckPresentingChanged);
       _automaticSoftwareKeyboardCloseTimer?.cancel();
@@ -480,6 +487,10 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   static const double _quickSettingsFlickVelocity = 520.0;
   static const double _edgePanelFlickVelocity = 400.0;
   static const Duration _launchRequestTimeout = Duration(seconds: 15);
+
+  /// How long a launch whose program ended well waits for an instance that
+  /// ran before to open the window.
+  static const Duration _launchEndGrace = Duration(seconds: 3);
 
   /// How long a quick-switch order outlives its last switch, as on Android.
   static const Duration _appSwitchOrderHold = Duration(seconds: 5);
@@ -959,13 +970,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
 
     _endFingerGesture();
     _releaseAppSwitchOrder();
-    _launchRequestTimer?.cancel();
-    final generation = _buildGeneration;
-    _launchRequestTimer = Timer(_launchRequestTimeout, () {
-      if (isBuildGenerationActive(generation)) {
-        failAppLaunch(requestId);
-      }
-    });
+    _limitLaunch(requestId, _launchRequestTimeout);
 
     state = state.copyWith(
       launchRequest: request,
@@ -991,6 +996,28 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       _platform.focusWindow(targetWindow);
     }
     return requestId;
+  }
+
+  void _limitLaunch(int requestId, Duration limit) {
+    _launchRequestTimer?.cancel();
+    final generation = _buildGeneration;
+    _launchRequestTimer = Timer(limit, () {
+      if (isBuildGenerationActive(generation)) {
+        failAppLaunch(requestId);
+      }
+    });
+  }
+
+  /// The program of launch [requestId] ended: see [DenialBridge.launchEnds].
+  void _launchEnded(int requestId, {required bool failed}) {
+    if (state.launchRequest?.requestId != requestId) {
+      return;
+    }
+    if (failed) {
+      failAppLaunch(requestId);
+    } else {
+      _limitLaunch(requestId, _launchEndGrace);
+    }
   }
 
   void failAppLaunch(int requestId) {
@@ -1168,6 +1195,13 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
         dismissEdgePanel();
       case MobileBackTarget.systemOverlay:
         return dismissSystemOverlay();
+      case MobileBackTarget.launch:
+        if (state.launchingObjectId != null) {
+          // Its window is here already and would stay in front.
+          goHome();
+        } else if (state.launchRequest case final request?) {
+          failAppLaunch(request.requestId);
+        }
       case MobileBackTarget.shade:
         closeQuickSettings();
       case MobileBackTarget.overview:
