@@ -5626,10 +5626,25 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeEditorNewAppsDetail => '关闭后，新应用只出现在应用抽屉中';
 
   @override
+  String get homeEditorNewAppsNeedsDrawer => '需要应用抽屉';
+
+  @override
   String get homeEditorSharedRow => '固定底栏';
 
   @override
   String get homeEditorSharedRowDetail => '切换页面时底栏保持不变';
+
+  @override
+  String get homeEditorIconsPerRow => '每行图标数';
+
+  @override
+  String get homeEditorIconsPerRowAuto => '自动';
+
+  @override
+  String get homeEditorIconSize => '图标大小';
+
+  @override
+  String get homeEditorNameSize => '名称大小';
 
   @override
   String get homeEditorDone => '完成';

@@ -136,6 +136,19 @@ EdgeInsets _divideInsets(EdgeInsets insets, double divisor) => EdgeInsets.only(
   bottom: insets.bottom / divisor,
 );
 
+/// [media] for a viewport of [size] reference units drawn [scale] times as
+/// large: text and glyphs keep their native size in it.
+MediaQueryData _referenceMedia(MediaQueryData media, Size size, double scale) =>
+    media.copyWith(
+      size: size,
+      devicePixelRatio: media.devicePixelRatio * scale,
+      textScaler: TextScaler.linear(media.textScaler.scale(1) / scale),
+      padding: _divideInsets(media.padding, scale),
+      viewPadding: _divideInsets(media.viewPadding, scale),
+      viewInsets: _divideInsets(media.viewInsets, scale),
+      systemGestureInsets: _divideInsets(media.systemGestureInsets, scale),
+    );
+
 /// The shade and its dialogs live in separate overlay layers. Give both the
 /// same reference units while keeping text and glyphs at their native size.
 class ShadeReferenceViewport extends StatelessWidget {
@@ -153,15 +166,10 @@ class ShadeReferenceViewport extends StatelessWidget {
           viewport.width / scale,
           viewport.height / scale,
         );
-        final media = MediaQuery.of(context);
-        final referenceMedia = media.copyWith(
-          size: referenceSize,
-          devicePixelRatio: media.devicePixelRatio * scale,
-          textScaler: TextScaler.linear(media.textScaler.scale(1) / scale),
-          padding: _divideInsets(media.padding, scale),
-          viewPadding: _divideInsets(media.viewPadding, scale),
-          viewInsets: _divideInsets(media.viewInsets, scale),
-          systemGestureInsets: _divideInsets(media.systemGestureInsets, scale),
+        final referenceMedia = _referenceMedia(
+          MediaQuery.of(context),
+          referenceSize,
+          scale,
         );
         return ClipRect(
           child: Align(
@@ -184,6 +192,43 @@ class ShadeReferenceViewport extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// Lays [child] out in the shade's reference units, as wide as this is and
+/// as high as it needs, so the shade's controls are as large elsewhere on
+/// the phone as they are in the shade.
+class ShadeReferenceBox extends StatelessWidget {
+  const ShadeReferenceBox({
+    required this.scale,
+    required this.child,
+    super.key,
+  });
+
+  /// Logical pixels in a reference unit.
+  final double scale;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    return LayoutBuilder(
+      builder: (context, constraints) => FittedBox(
+        fit: BoxFit.fitWidth,
+        alignment: Alignment.topLeft,
+        child: SizedBox(
+          width: constraints.maxWidth / scale,
+          child: MediaQuery(
+            data: _referenceMedia(media, media.size / scale, scale),
+            child: ShadeReferenceGeometry(
+              scale: scale,
+              columns: false,
+              child: child,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

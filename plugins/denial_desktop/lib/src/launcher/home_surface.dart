@@ -39,9 +39,11 @@ import 'widgets/home_backdrop.dart';
 import 'widgets/home_drag_layer.dart';
 import 'widgets/home_folder_panel.dart';
 import 'widgets/home_grid_page.dart';
+import 'widgets/home_menu.dart';
 import 'widgets/home_page_editor.dart';
 import 'widgets/home_remove_pill.dart';
 import 'widgets/home_resize_frame.dart';
+import 'widgets/home_sheet.dart';
 import 'widgets/home_widget_picker.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -103,7 +105,6 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   int? _pointer;
   int? _touchedWidgetId;
   bool _pagerScrolling = false;
-  bool _pickerOpen = false;
   bool _widgetSyncScheduled = false;
 
   /// A widget whose long press opened its resize frame; moving the finger
@@ -125,8 +126,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   /// pointer down unless the background hold also joined the gesture arena.
   LongPressGestureRecognizer? _backgroundHold;
 
-  /// The page editor is open.
-  bool _editing = false;
+  /// What the sheet over home holds; null while it is closed.
+  HomeSheetPage? _sheet;
 
   /// 0 closed, 1 open: the drawer follows the finger between. Its ticks
   /// outlast home's muted tickers, so it slides away under recents.
@@ -227,12 +228,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     } else {
       _drawer.value = 0;
     }
-    if (_editing || _pickerOpen) {
-      setState(() {
-        _editing = false;
-        _pickerOpen = false;
-      });
-    }
+    if (_sheet != null) setState(() => _sheet = null);
     resize.exit();
     undo.end();
     drag.abandon();
@@ -521,7 +517,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         shellState.lockLayerVisible ||
         shellState.quickSettingsEngaged ||
         shellState.overviewVisible;
-    final homeShowingTexture = widget.active && !_editing && !_pickerOpen;
+    final homeShowingTexture = widget.active && _sheet == null;
     final homeVisible =
         homeShowingTexture && !shellCoveringHome && _drawer.value == 0;
     final settledInteractive =
@@ -852,8 +848,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final onBackground =
         !onUndo &&
         !_swallowTap &&
-        !_editing &&
-        !_pickerOpen &&
+        _sheet == null &&
         _drawer.value == 0 &&
         !resize.active &&
         folders.open.value == null &&
@@ -872,7 +867,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     ref.read(hapticsServiceProvider).heavyClick();
     _taps.reset();
     undo.end();
-    setState(() => _editing = true);
+    setState(() => _sheet = HomeSheetPage.menu);
+    _scheduleWidgetSync();
   }
 
   void _pointerMove(PointerMoveEvent event) {
@@ -1001,6 +997,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         ref.read(homeTileWidthProvider.notifier).show(geometry.tileSize.width);
+        // The page cards show the new grid.
+        if (_sheet != null) setState(() {});
       });
     }
     final grid = this.grid;
@@ -1038,8 +1036,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   bool get _drawerAllowed =>
       (grid?.drawer ?? false) &&
       !_swallowTap &&
-      !_editing &&
-      !_pickerOpen &&
+      _sheet == null &&
       !drag.active &&
       !resize.active &&
       folders.open.value == null;
@@ -1048,8 +1045,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   bool get _shadeAllowed =>
       !_swallowTap &&
-      !_editing &&
-      !_pickerOpen &&
+      _sheet == null &&
       !drag.active &&
       !resize.active &&
       folders.open.value == null &&
@@ -1160,32 +1156,17 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     );
   }
 
-  // Page editor --------------------------------------------------------------
+  // Menu and widget list -----------------------------------------------------
 
-  void _closeEditor() {
-    if (_editing || _pickerOpen) {
-      setState(() {
-        _editing = false;
-        _pickerOpen = false;
-      });
-      _scheduleWidgetSync();
-    }
+  void _closeSheet() {
+    if (_sheet == null) return;
+    setState(() => _sheet = null);
+    _scheduleWidgetSync();
   }
 
   void _openWidgetPicker() {
     if (!mounted || _geometry == null) return;
-    setState(() {
-      _editing = false;
-      _pickerOpen = true;
-    });
-    _scheduleWidgetSync();
-  }
-
-  void _closeWidgetPicker() {
-    if (_pickerOpen) {
-      setState(() => _pickerOpen = false);
-      _scheduleWidgetSync();
-    }
+    setState(() => _sheet = HomeSheetPage.widgets);
   }
 
   void _placePickedClock(HomeClockFace face) {
@@ -1231,13 +1212,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     _showPlaced(geometry, '${HomeGridItem.widgetIdPrefix}$instanceId');
   }
 
-  /// Closes the picker and jumps to the page where the new item [id] landed,
+  /// Closes the sheet and jumps to the page where the new item [id] landed,
   /// in case the current one was full.
   void _showPlaced(HomeGridGeometry geometry, String id) {
-    setState(() {
-      _pickerOpen = false;
-      _editing = false;
-    });
+    setState(() => _sheet = null);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final updated = grid;
@@ -1255,7 +1233,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   }
 
   void _openPage(int page) {
-    _closeEditor();
+    _closeSheet();
     if (_pages.hasClients) _pages.jumpToPage(page);
   }
 
@@ -1271,7 +1249,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     });
   }
 
-  Widget _editor() {
+  Widget _pageCards(BuildContext context) {
     final grid = this.grid;
     final geometry = _geometry;
     if (grid == null || geometry == null) return const SizedBox.shrink();
@@ -1284,18 +1262,33 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         grid.pages,
       ),
       page: grid.page,
-      drawer: grid.drawer,
-      newAppsOnHome: grid.newAppsOnHome,
-      sharedBottomRow: grid.sharedBottomRow,
       onOpenPage: _openPage,
       onAddPage: () => gridController.addPage(geometry.pageSize),
       onRemovePage: _removePage,
-      onDrawer: gridController.setDrawer,
-      onNewAppsOnHome: gridController.setNewAppsOnHome,
-      onSharedBottomRow: gridController.setSharedBottomRow,
-      onOpenWidgets: _openWidgetPicker,
-      onDone: _closeEditor,
+      onDone: _closeSheet,
     );
+  }
+
+  Widget _sheetPage(BuildContext context, HomeSheetPage page) {
+    final grid = this.grid;
+    final geometry = _geometry;
+    if (grid == null || geometry == null) return const SizedBox.shrink();
+    return switch (page) {
+      HomeSheetPage.menu => HomeMenu(
+        drawer: grid.drawer,
+        newAppsOnHome: grid.newAppsOnHome,
+        sharedBottomRow: grid.sharedBottomRow,
+        onDrawer: gridController.setDrawer,
+        onNewAppsOnHome: gridController.setNewAppsOnHome,
+        onSharedBottomRow: gridController.setSharedBottomRow,
+        onOpenWidgets: _openWidgetPicker,
+      ),
+      HomeSheetPage.widgets => HomeWidgetPicker(
+        geometry: geometry,
+        onSelect: _placePickedWidget,
+        onSelectClock: _placePickedClock,
+      ),
+    };
   }
 
   /// The icon a window transition ends on: its app's, or that of the closed
@@ -1478,8 +1471,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         ),
       ),
     );
-    // The editor reads the whole grid while it is open.
-    if (_editing) ref.watch(homeGridControllerProvider);
+    // The sheet and the page cards read the whole grid while they are open.
+    if (_sheet != null) ref.watch(homeGridControllerProvider);
     // Republish widget regions and visibility whenever compositor widgets,
     // catalog entries, home layout, or shell occlusion state change.
     ref.listen(denialWidgetsProvider, (_, _) => _scheduleWidgetSync());
@@ -1505,11 +1498,11 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       perRow: iconsPerRow,
       top: statusBarHeightOf(context, ref) + _topGap,
     ));
-    // The editor shows the pages itself.
+    // Above the menu home's pages are cards.
     final shown = AnimatedOpacity(
-      opacity: _editing ? 0 : 1,
+      opacity: _sheet == HomeSheetPage.menu ? 0 : 1,
       duration: Motion.scaled(const Duration(milliseconds: 200)),
-      child: IgnorePointer(ignoring: _editing || _pickerOpen, child: grid),
+      child: IgnorePointer(ignoring: _sheet != null, child: grid),
     );
     // Include the movement that won the drag when deciding up or down.
     final content = GestureDetector(
@@ -1564,23 +1557,15 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                     onDrag: _moveDrawer,
                     onDragEnd: _settleDrawer,
                   ),
-                AnimatedSwitcher(
-                  duration: Motion.scaled(const Duration(milliseconds: 220)),
-                  child: _editing
-                      ? HomeInteractionScope(
-                          key: const ValueKey('home-page-editor'),
-                          interactions: this,
-                          child: _editor(),
-                        )
-                      : _pickerOpen && _geometry != null
-                      ? HomeWidgetPicker(
-                          key: const ValueKey('home-widget-picker'),
-                          geometry: _geometry!,
-                          onSelect: _placePickedWidget,
-                          onSelectClock: _placePickedClock,
-                          onClose: _closeWidgetPicker,
-                        )
-                      : const SizedBox.shrink(),
+                HomeInteractionScope(
+                  interactions: this,
+                  child: HomeSheet(
+                    page: _sheet,
+                    active: widget.active,
+                    builder: _sheetPage,
+                    aboveMenu: _pageCards,
+                    onClose: _closeSheet,
+                  ),
                 ),
               ],
             ),

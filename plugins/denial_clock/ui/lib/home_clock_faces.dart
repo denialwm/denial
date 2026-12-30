@@ -92,7 +92,7 @@ class _GlanceFace extends StatelessWidget {
                 shadows: _wallpaperShadows,
               ),
               gap,
-              _Line(_placeOrCondition(l10n, weather), small),
+              _Line(localizedWeatherCondition(l10n, weather.condition), small),
             ],
           );
         } else {
@@ -256,7 +256,10 @@ class _TodayFace extends StatelessWidget {
                         children: [
                           _WeatherReading(weather: weather, style: reading),
                           gap,
-                          _Line(_placeOrCondition(l10n, weather), soft),
+                          _Line(
+                            localizedWeatherCondition(l10n, weather.condition),
+                            soft,
+                          ),
                         ],
                       ),
                     ),
@@ -629,10 +632,7 @@ class _SkyFace extends StatelessWidget {
                   ],
                 ),
                 SizedBox(height: size * 0.08),
-                if (weather.location.isNotEmpty)
-                  _Line(weather.location, strong),
-                if (condition.isNotEmpty)
-                  _Line(condition, weather.location.isEmpty ? strong : soft),
+                if (condition.isNotEmpty) _Line(condition, strong),
               ]
             : [
                 _FittedLine(TextSpan(text: '${now.day}', style: large)),
@@ -1007,12 +1007,6 @@ TextSpan _timeSpan(BuildContext context, DateTime now, TextStyle style) {
 }
 
 String _degrees(HomeWeatherInfo weather) => '${weather.temperatureDigits}°';
-
-/// Where the weather is, or what it is like when no place is known.
-String _placeOrCondition(AppLocalizations l10n, HomeWeatherInfo weather) =>
-    weather.location.isEmpty
-    ? localizedWeatherCondition(l10n, weather.condition)
-    : weather.location;
 
 /// The long date without its weekday, in the language's own order.
 String _dayAndMonth(BuildContext context, DateTime now) => context.l10n

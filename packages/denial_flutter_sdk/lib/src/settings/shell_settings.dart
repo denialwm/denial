@@ -429,11 +429,15 @@ class ShellAppearanceSettings {
   final double homeLabelSize;
 
   static const double defaultHomeLabelSize = 13;
+  static const double minHomeLabelSize = 11;
+  static const double maxHomeLabelSize = 18;
 
   /// The size of the icons on a phone's home screen and drawer, relative to
   /// their full size (`appearance.homeIconScale`). The grid and the names
   /// stay as they are.
   final double homeIconScale;
+
+  static const double minHomeIconScale = 0.7;
 
   /// Icons in a row on a phone's home screen and drawer while it is upright
   /// (`appearance.homeColumns`); 0 picks them from the screen's width. A
@@ -2662,13 +2666,13 @@ class ShellSettings {
         homeLabelSize: _number(
           appearanceJson['homeLabelSize'],
           defaults.appearance.homeLabelSize,
-          11,
-          18,
+          ShellAppearanceSettings.minHomeLabelSize,
+          ShellAppearanceSettings.maxHomeLabelSize,
         ),
         homeIconScale: _number(
           appearanceJson['homeIconScale'],
           defaults.appearance.homeIconScale,
-          0.7,
+          ShellAppearanceSettings.minHomeIconScale,
           1,
         ),
         homeColumns: _homeColumns(

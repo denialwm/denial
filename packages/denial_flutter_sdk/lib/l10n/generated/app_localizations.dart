@@ -10567,6 +10567,12 @@ abstract class AppLocalizations {
   /// **'Off, new apps wait in the drawer'**
   String get homeEditorNewAppsDetail;
 
+  /// Home menu: under New apps on home while the app drawer is off, when every app is on home anyway and the switch does nothing. Short: one line on a tile.
+  ///
+  /// In en, this message translates to:
+  /// **'Needs the app drawer'**
+  String get homeEditorNewAppsNeedsDrawer;
+
   /// Home page editor: switch that keeps the bottom row of icons the same on every page.
   ///
   /// In en, this message translates to:
@@ -10578,6 +10584,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'The bottom row stays put when you change page'**
   String get homeEditorSharedRowDetail;
+
+  /// Home menu: how many icons share a row on the home screen, picked from a row of numbers.
+  ///
+  /// In en, this message translates to:
+  /// **'Icons per row'**
+  String get homeEditorIconsPerRow;
+
+  /// Home menu: the first choice for icons per row, which lets the screen's width decide. One short word on a small key.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto'**
+  String get homeEditorIconsPerRowAuto;
+
+  /// Home menu: slider for the size of the app icons on the home screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Icon size'**
+  String get homeEditorIconSize;
+
+  /// Home menu: slider for the text size of the app names under the icons on the home screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Name size'**
+  String get homeEditorNameSize;
 
   /// Home page editor: button that closes the editor.
   ///

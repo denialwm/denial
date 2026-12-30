@@ -5893,11 +5893,26 @@ class AppLocalizationsEn extends AppLocalizations {
   String get homeEditorNewAppsDetail => 'Off, new apps wait in the drawer';
 
   @override
+  String get homeEditorNewAppsNeedsDrawer => 'Needs the app drawer';
+
+  @override
   String get homeEditorSharedRow => 'Fixed bottom row';
 
   @override
   String get homeEditorSharedRowDetail =>
       'The bottom row stays put when you change page';
+
+  @override
+  String get homeEditorIconsPerRow => 'Icons per row';
+
+  @override
+  String get homeEditorIconsPerRowAuto => 'Auto';
+
+  @override
+  String get homeEditorIconSize => 'Icon size';
+
+  @override
+  String get homeEditorNameSize => 'Name size';
 
   @override
   String get homeEditorDone => 'Done';
