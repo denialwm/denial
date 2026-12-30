@@ -125,6 +125,18 @@ abstract interface class ShellWindowServices {
   /// Minimizes through the compositor, including removal from the tile layout.
   void minimizeWindow(int id);
 
+  /// Moves a window to [workspaceId], 1 to [WorkspaceStatus.count], on its own
+  /// monitor or on [monitorId]. With [follow] the monitor shows that workspace
+  /// and the window keeps the focus; without it the user stays where they are.
+  /// Nothing happens without workspaces, see
+  /// [ShellWorkspaceServices.workspacesEnabled].
+  void moveWindowToWorkspace(
+    int id, {
+    required int workspaceId,
+    int? monitorId,
+    bool follow = false,
+  });
+
   /// Live client content, fitted without resizing the window or forwarding input.
   /// Unavailable content uses an icon; the host owns the underlying textures.
   Widget buildWindowPreview(BuildContext context, int windowId);

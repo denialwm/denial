@@ -401,6 +401,12 @@ copy of the application's widget tree. The reference desktop keeps current
 workspace and minimized surfaces presentation-visible. Custom shells must also
 publish visibility for any native surfaces they show.
 
+`moveWindowToWorkspace(id, workspaceId: n)` sends a window to another workspace,
+on its own monitor or on `monitorId`. The user stays where they are unless you
+pass `follow: true`. Workspaces are numbered from 1 to the `count` of
+`services.workspace(monitorId)`; while `services.workspacesEnabled` is false the
+call does nothing. A minimized window is restored on the workspace it goes to.
+
 For a temporary preview hover effect, call
 `services.emphasizeWindow(windowId, monitorId: monitorId)`
 and retain its returned release callback. The reference desktop fades other

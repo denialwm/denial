@@ -340,6 +340,27 @@ final class DesktopShellServices implements ShellServices {
   }
 
   @override
+  void moveWindowToWorkspace(
+    int id, {
+    required int workspaceId,
+    int? monitorId,
+    bool follow = false,
+  }) {
+    for (final window in ref.read(referenceShellProvider).desk.openAppWindows) {
+      if (window.objectId != id) continue;
+      ref
+          .read(denialBridgeProvider)
+          .moveWindowToWorkspace(
+            window,
+            workspaceId: workspaceId,
+            monitorId: monitorId,
+            follow: follow,
+          );
+      return;
+    }
+  }
+
+  @override
   void toggleLauncher() => onToggleLauncher();
 
   @override
