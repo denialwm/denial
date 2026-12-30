@@ -150,9 +150,13 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
     if (!mounted) return;
     final hidden =
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.hidden;
-    final alwaysOn =
-        ref.read(denialBridgeProvider).ambientDisplayActive &&
-        !widget.deskBeside;
+    final ambient = ref.read(denialBridgeProvider).ambientDisplayActive;
+    if (hidden || ambient) {
+      // Locking closes the keyboard, but the screen may have been locked
+      // already, or stay unlocked.
+      ref.read(referenceShellProvider.notifier).dismissEdgePanel();
+    }
+    final alwaysOn = ambient && !widget.deskBeside;
     final dark = widget.mobilePresentation && (hidden || alwaysOn);
     _notificationArtwork.follow(dark: dark);
     ref

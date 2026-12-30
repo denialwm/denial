@@ -288,7 +288,7 @@ use focus::{ClientSurface, KeyboardFocusTarget};
 use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
 use idle_inhibit::IdleInhibitors;
 use input::{ClientInputRoute, RoutedPointerTarget};
-pub(super) use input::{init_libinput, reset_all_input_devices};
+pub(super) use input::{cancel_darkened_touches, init_libinput, reset_all_input_devices};
 pub(super) use input::{
     install_keyboard_settings, install_mouse_settings, install_touchpad_settings,
 };

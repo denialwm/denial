@@ -2932,7 +2932,7 @@ fn process_input_event(
             // may wake this panel; raw DOWN/MOTION must not expose the lock UI.
             if state
                 .screen_off_touch
-                .suppress(device.sysname(), touch, powered)
+                .suppress(device.sysname(), output_id, touch, powered)
             {
                 return false;
             }
@@ -3015,6 +3015,35 @@ fn process_input_event(
     }
 
     process_flutter_input_event(state, event, touch_mapping)
+}
+
+/// Ends the touches of a display that went dark: the filter keeps their
+/// releases, so the shell and the clients would hold them down for good.
+pub(in super::super) fn cancel_darkened_touches(state: &mut RuntimeState) {
+    if !state.screen_off_touch.has_contacts() {
+        return;
+    }
+    let mut filter = std::mem::take(&mut state.screen_off_touch);
+    let darkened = filter.take_darkened(|id| {
+        state
+            .wayland
+            .as_ref()
+            .and_then(|frontend| frontend.outputs.iter().find(|output| output.id == id))
+            .is_some_and(|output| state.output_lit(output.id, output.powered))
+    });
+    state.screen_off_touch = filter;
+    if darkened.is_empty() {
+        return;
+    }
+    reset_input_devices(
+        state,
+        InputDeviceReset {
+            keyboard: false,
+            pointer: false,
+            touch: true,
+        },
+    );
+    info!(contacts = darkened.len(), "ended the touches of a dark screen");
 }
 
 pub(in super::super) fn reset_all_input_devices(state: &mut RuntimeState) {

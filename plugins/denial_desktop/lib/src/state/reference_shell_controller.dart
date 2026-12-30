@@ -565,6 +565,10 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   double get gestureReleaseVelocity => _gestureReleaseVelocity;
   bool _edgePanelDragStartedOpen = false;
   bool _edgePanelDragMoved = false;
+
+  /// A finger moves the keyboard. It lets go when the keyboard closes under
+  /// it: what the finger still does then moves nothing.
+  bool _edgePanelDragHeld = false;
   int? _edgePanelDismissalSerial;
   DenialTextInputState? _lastTextInput;
   int _nextLaunchRequestId = 1;
@@ -633,6 +637,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _quickSettingsDragMoved = false;
     _edgePanelDragStartedOpen = false;
     _edgePanelDragMoved = false;
+    _edgePanelDragHeld = false;
     _edgePanelDrag.value = 0.0;
     _edgePanelViewportScroll.value = 0.0;
     _nextLaunchRequestId = 1;
@@ -755,6 +760,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _quickSettingsDragMoved = false;
     _edgePanelDragStartedOpen = false;
     _edgePanelDragMoved = false;
+    _edgePanelDragHeld = false;
     _edgePanelDrag.value = 0.0;
     _edgePanelViewportScroll.value = 0.0;
     _launchRequestTimer?.cancel();
@@ -2250,8 +2256,21 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     }
   }
 
+  /// The lock screen has the keyboard only while its password is typed into
+  /// the field that asks for it, and a dark screen never.
+  bool get _keyboardAllowed =>
+      !_bridge.ambientDisplayActive &&
+      (!state.locked ||
+          ((_lastTextInput?.active ?? false) &&
+              (ref.read(authenticationProvider).prompt?.requiresResponse ??
+                  false)));
+
   void openEdgePanel() {
     if (!state.locked && ref.read(inputDeckProvider).activeOutput != null) {
+      return;
+    }
+    if (!_keyboardAllowed) {
+      closeEdgePanel();
       return;
     }
     if (state.edgePanelVisible &&
@@ -2306,6 +2325,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   }
 
   void closeEdgePanel() {
+    _edgePanelDragHeld = false;
     if (!state.edgePanelVisible &&
         !state.edgePanelDragged &&
         !state.edgePanelDragActive &&
@@ -2426,6 +2446,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   }
 
   void startEdgePanelDrag() {
+    if (!state.edgePanelEngaged && !_keyboardAllowed) return;
+    _edgePanelDragHeld = true;
     _edgePanelDismissalSerial = _lastTextInput?.active == true
         ? _lastTextInput!.activationSerial
         : null;
@@ -2441,7 +2463,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   }
 
   void updateEdgePanelDrag(Offset delta) {
-    if (delta == Offset.zero) {
+    if (delta == Offset.zero || !_edgePanelDragHeld) {
       return;
     }
 
@@ -2484,6 +2506,8 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   }
 
   void endEdgePanelDrag(double velocity) {
+    if (!_edgePanelDragHeld) return;
+    _edgePanelDragHeld = false;
     final drag = state.edgePanelVisible && !_edgePanelDragMoved
         ? ReferenceShellMetrics.edgePanelDragDistance
         : _edgePanelDrag.value * ReferenceShellMetrics.edgePanelDragDistance;

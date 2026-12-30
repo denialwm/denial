@@ -1154,6 +1154,7 @@ impl Session<'_, '_> {
         if !scheduler.switching_power() {
             ambient_display::synchronize_wake(flutter, scanouts, events, now);
         }
+        wayland_frontend::cancel_darkened_touches(events);
         release_sleep_delay_if_ready(scanouts, events);
         let lit = scanouts.iter().any(|scanout| {
             scanout.powered

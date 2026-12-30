@@ -2,6 +2,7 @@ import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -218,6 +219,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
   late final ValueListenable<double> _drag;
   late final ValueListenable<double> _sink;
   final _translation = ValueNotifier(Offset.zero);
+  late final AppLifecycleListener _lifecycle;
   double _panelHeight = 0;
   bool _shown = false;
   bool _scrollReady = false;
@@ -238,6 +240,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
     )..addListener(_updatePresentation);
     _shown = unit(_controller.value) > 0.001;
     _scrollReady = unit(_controller.value) >= 0.98;
+    _lifecycle = AppLifecycleListener(onHide: _settleUnseen);
     ref.read(hapticsServiceProvider).prewarm();
   }
 
@@ -252,6 +255,15 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _measure();
+  }
+
+  /// Nothing moves while every screen is dark: the keyboard is where it
+  /// belongs at once, not still on its way there in the first frame after.
+  void _settleUnseen() {
+    _controller.stop();
+    _controller.value = ref.read(referenceShellProvider).edgePanelVisible
+        ? 1.0
+        : 0.0;
   }
 
   /// The view, the shortcut row or the user's shape changed the keyboard's
@@ -271,6 +283,7 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
   void dispose() {
     _drag.removeListener(_followDrag);
     _sink.removeListener(_updateTranslation);
+    _lifecycle.dispose();
     _controller.dispose();
     _translation.dispose();
     super.dispose();
@@ -325,6 +338,10 @@ class _EdgePanelLayerState extends ConsumerState<EdgePanelLayer>
         // It left with the sheet it was on: nothing is left to slide.
         _controller.stop();
         _controller.value = 0;
+        return;
+      }
+      if (!SchedulerBinding.instance.framesEnabled) {
+        _settleUnseen();
         return;
       }
       springTo(
@@ -421,6 +438,19 @@ class _EdgePanelGestureTargetState
         ),
       ),
     );
+    // On the lock screen only a typed password has the keyboard: without its
+    // field a swipe here is the lock screen's. The phone's PIN has a pad.
+    final offered =
+        !ref.watch(referenceShellProvider.select((state) => state.locked)) ||
+        ref.watch(
+          authenticationProvider.select(
+            (state) => switch (state.prompt) {
+              final prompt? =>
+                prompt.requiresResponse && !(widget.phone && prompt.isPin),
+              null => false,
+            },
+          ),
+        );
     final pillHidden = ref.watch(
       shellSettingsProvider.select(
         (settings) => settings.appearance.hideGesturePills,
@@ -438,7 +468,7 @@ class _EdgePanelGestureTargetState
         groupId: EditableText,
         behavior: HitTestBehavior.translucent,
         child: IgnorePointer(
-          ignoring: edgePanelVisible,
+          ignoring: edgePanelVisible || !offered,
           child: Listener(
             onPointerDown: (_) => controller.holdGesturePills(true),
             onPointerUp: (_) => controller.holdGesturePills(false),
