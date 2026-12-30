@@ -1,6 +1,5 @@
-import 'dart:io';
-
 import 'package:denial_flutter_sdk/src/theme/cursor_themes.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -32,17 +31,11 @@ void main() {
     expect(normal.relativeFramePath(0, rendition), 'normal/64/00.png');
   });
 
-  test('every bundled frame and rendition exists', () {
-    const prefix = 'packages/denial_flutter_sdk/';
+  test('every bundled frame and rendition is an asset of the shell', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
     final paths = ShellCursorThemes.bibataModernIce.assetPaths.toList();
     expect(paths, hasLength(ShellCursorKind.values.length * 4));
-    for (final path in paths) {
-      expect(path, startsWith(prefix));
-      expect(
-        File(path.substring(prefix.length)).existsSync(),
-        isTrue,
-        reason: path,
-      );
-    }
+    final bundled = await AssetManifest.loadFromAssetBundle(rootBundle);
+    expect(bundled.listAssets(), containsAll(paths));
   });
 }
