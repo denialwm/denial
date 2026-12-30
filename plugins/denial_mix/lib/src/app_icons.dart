@@ -73,7 +73,10 @@ abstract final class AppIcons {
     'denial_mix.denialIcons',
     initial: _light,
   );
-  static const _denialsInAccent = SwitchOption('denial_mix.denialIconsAccent');
+  static const _denialsInAccent = SwitchOption(
+    'denial_mix.denialIconsAccent',
+    initial: true,
+  );
 
   static const String _light = 'light';
   static const String _dark = 'dark';

@@ -14,8 +14,8 @@ Settings: Denial's own, or one of the components for that part.
 | Lock screen leaving | Curtain, Down, Left, Right, Shrink, Grow, Fall |
 | Home after unlocking | Pop, Burst, Rise, Rain, From the sides, Deal, Whirl, Gather, Flip |
 
-All of these start on Denial's own. The one thing Mix brings from the start is the
-island, on phones and tablets.
+All of these start on Denial's own. What Mix brings from the start is the island,
+on phones and tablets, and the accent color in the icons of Denial's own apps.
 
 App icons have four more choices, which also work with Denial's own shape:
 
@@ -24,7 +24,7 @@ App icons have four more choices, which also work with Denial's own shape:
 - **Denial's app icons**: light, also in the dark theme, or dark.
 - **Denial's apps in the accent color**: the purple in the icons of Denial's own
   apps becomes the accent, a little lighter or darker where it would be lost in
-  their white or their near black. Off at the start, and only while Colors is on
+  their white or their near black. On at the start, and only while Colors is on
   the application's own.
 - **Pack**: any icon theme installed on the system, such as Papirus. An
   application the pack does not know keeps its icon. It also applies under a
