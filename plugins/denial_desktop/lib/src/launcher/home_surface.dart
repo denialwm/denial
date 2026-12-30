@@ -151,7 +151,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     super.initState();
     _widgetRegions = ref.read(homeWidgetRegionsProvider.notifier);
     _sharedDrawer = ref.read(homeDrawerProgressProvider)..parent = _drawer;
-    _locator.attach(_iconFor);
+    _locator.attach(_iconFor, onPage: _onPage);
+    _pages.addListener(_reportPages);
     drag.drag.addListener(_scheduleWidgetSync);
     resize.target.addListener(_scheduleWidgetSync);
     folders.open.addListener(_scheduleWidgetSync);
@@ -279,6 +280,33 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final target = page + direction;
     if (target < 0) return;
     _glideToPage(target);
+  }
+
+  void _reportPages() {
+    if (_pagesPassed case final passed?) _locator.reportPages(passed);
+  }
+
+  /// [HomeIconLocator.pagesPassed] now, or null before the pages are laid out.
+  /// From the raw position: the controller's page leaves out the overscroll.
+  double? get _pagesPassed {
+    if (!_pages.hasClients) return null;
+    final position = _pages.position;
+    if (!position.hasPixels || !position.hasViewportDimension) return null;
+    final width = position.viewportDimension;
+    if (width <= 0) return null;
+    final passed = position.pixels / width;
+    return axisDirectionIsReversed(position.axisDirection) ? -passed : passed;
+  }
+
+  /// How far the settled place of [page] is from where the pages are now.
+  Offset _pagesAwayFrom(int page) {
+    final passed = _pagesPassed;
+    if (passed == null) return Offset.zero;
+    final position = _pages.position;
+    final settled = axisDirectionIsReversed(position.axisDirection)
+        ? -page
+        : page;
+    return Offset((settled - passed) * position.viewportDimension, 0);
   }
 
   void _glideToPage(int page) {
@@ -588,6 +616,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   @override
   void launch(HomeGridItem app, Rect iconRect) {
     if (_swallowTap || drag.active) return;
+    _reportPages();
     unawaited(launchHomeApp(context, ref, app, iconRect));
   }
 
@@ -1242,6 +1271,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final grid = this.grid;
     final geometry = _geometry;
     if (grid == null || geometry == null) return null;
+    _reportPages();
     final launcher = ref.read(appLauncherProvider);
     bool shows(HomeGridItem app) =>
         launcherAppShowsWindow(app, window, launcher);
@@ -1258,6 +1288,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         return HomeIconTarget(
           item: apps[position],
           rect: HomeTileMetrics.iconRectIn(layout.tileRect(position), iconSize),
+          paged: false,
         );
       }
     }
@@ -1267,15 +1298,28 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       if (item == null || !geometry.shows(index, grid.page)) continue;
       if ((item.isApp && shows(item)) ||
           (item.isFolder && item.folderApps.any(shows))) {
+        final paged = geometry.onPage(index);
+        final rect = gridToGlobal(
+          HomeTileMetrics.iconRectIn(geometry.rectAt(index), iconSize),
+        );
         return HomeIconTarget(
           item: item,
-          rect: gridToGlobal(
-            HomeTileMetrics.iconRectIn(geometry.rectAt(index), iconSize),
-          ),
+          rect: paged ? rect.shift(_pagesAwayFrom(grid.page)) : rect,
+          paged: paged,
         );
       }
     }
     return null;
+  }
+
+  /// Whether [itemId]'s icon turns with a page: not one in the drawer.
+  bool _onPage(String itemId) {
+    final index = grid?.slots.indexWhere((item) => item?.id == itemId) ?? -1;
+    final geometry = _geometry;
+    return index >= 0 &&
+        geometry != null &&
+        geometry.onPage(index) &&
+        _drawer.value == 0;
   }
 
   // Building -----------------------------------------------------------------

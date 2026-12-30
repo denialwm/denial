@@ -8,13 +8,21 @@ import 'package:denial_flutter_sdk/models.dart';
 /// A home icon a window transition starts or ends on.
 @immutable
 class HomeIconTarget {
-  const HomeIconTarget({required this.item, required this.rect});
+  const HomeIconTarget({
+    required this.item,
+    required this.rect,
+    required this.paged,
+  });
 
   /// The app, or the closed folder that holds it.
   final HomeGridItem item;
 
   /// The icon's bounds in global logical coordinates.
   final Rect rect;
+
+  /// Whether it is on one of home's pages and moves as they turn. In a
+  /// shared bottom row or an open folder it stays.
+  final bool paged;
 }
 
 /// Lets window transitions find an application's icon on home, and hide it
@@ -26,18 +34,38 @@ class HomeIconLocator {
   final _holds = <String, int>{};
 
   HomeIconTarget? Function(DenialWindow window)? _find;
+  bool Function(String itemId)? _onPage;
+
+  /// How many of home's pages have gone by to the left, parts of one
+  /// included: what a transition over a page moves along with.
+  ValueListenable<double> get pagesPassed => _pagesPassed;
+  final _pagesPassed = ValueNotifier(0.0);
+
+  /// Home reports [pagesPassed] as its pages turn.
+  void reportPages(double passed) => _pagesPassed.value = passed;
 
   /// Home answers for the icons it shows; one surface at a time.
-  void attach(HomeIconTarget? Function(DenialWindow window) find) =>
-      _find = find;
+  void attach(
+    HomeIconTarget? Function(DenialWindow window) find, {
+    required bool Function(String itemId) onPage,
+  }) {
+    _find = find;
+    _onPage = onPage;
+  }
 
   void detach(HomeIconTarget? Function(DenialWindow window) find) {
-    if (identical(_find, find)) _find = null;
+    if (!identical(_find, find)) return;
+    _find = null;
+    _onPage = null;
   }
 
   /// The visible home icon of [window]'s application: on the current page,
   /// or in the open folder. Null when home does not show it.
   HomeIconTarget? iconFor(DenialWindow window) => _find?.call(window);
+
+  /// Whether the icon of [itemId], which an app opens from, moves as home's
+  /// pages turn ([HomeIconTarget.paged]).
+  bool onPage(String itemId) => _onPage?.call(itemId) ?? false;
 
   /// Hides [itemId] until each transition that hid it has revealed it.
   void hide(String itemId) {
@@ -62,7 +90,10 @@ class HomeIconLocator {
     }
   }
 
-  void dispose() => _hidden.dispose();
+  void dispose() {
+    _hidden.dispose();
+    _pagesPassed.dispose();
+  }
 }
 
 final homeIconLocatorProvider = Provider<HomeIconLocator>((ref) {

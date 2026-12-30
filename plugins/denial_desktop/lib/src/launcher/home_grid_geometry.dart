@@ -208,6 +208,9 @@ class HomeGridGeometry {
       index ~/ pageSize == page ||
       (sharedBottomRow && index < pageSize && inBottomRow(index));
 
+  /// Whether the item anchored at [index] turns with its page.
+  bool onPage(int index) => !(sharedBottomRow && inBottomRow(index));
+
   Rect itemRect(int index, HomeGridItem item) =>
       rectAt(index, colSpan: item.colSpan, rowSpan: item.rowSpan);
 
