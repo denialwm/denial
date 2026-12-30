@@ -42,7 +42,8 @@ class MobileNotificationCard extends StatefulWidget {
   final NotificationOpening? groupOpening;
   final VoidCallback? onExpandGroup;
 
-  /// A finger takes [group] to slide it open, and lets go of it.
+  /// A finger takes [group] to slide it open, and lets go of it. Null where it
+  /// only shows, as on the lock screen.
   final NotificationOpening Function()? holdGroup;
   final void Function(NotificationOpening opening, bool open, double velocity)?
   onSettleGroup;
@@ -159,11 +160,9 @@ class _MobileNotificationCardState extends State<MobileNotificationCard>
       expanded: standsForGroup ? null : expanded,
       child: NotificationSlide(
         sliding: widget.interactive ? widget.sliding : null,
-        isOpen: standsForGroup
-            ? (widget.holdGroup == null ? null : false)
-            : expanded,
-        hold: standsForGroup ? widget.holdGroup! : _holdDetails,
-        onSettle: standsForGroup ? widget.onSettleGroup! : _settle,
+        isOpen: expanded,
+        hold: standsForGroup ? widget.holdGroup : _holdDetails,
+        onSettle: standsForGroup ? widget.onSettleGroup : _settle,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: !standsForGroup && !canOpen && widget.interactive

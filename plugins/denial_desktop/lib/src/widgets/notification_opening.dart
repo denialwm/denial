@@ -391,10 +391,11 @@ class NotificationSlide extends StatefulWidget {
   /// Null where nothing slides.
   final NotificationSliding? sliding;
 
-  /// Whether it is open, or null when it cannot open.
-  final bool? isOpen;
-  final NotificationOpening Function() hold;
-  final void Function(NotificationOpening opening, bool open, double velocity)
+  final bool isOpen;
+
+  /// Null for what cannot open.
+  final NotificationOpening Function()? hold;
+  final void Function(NotificationOpening opening, bool open, double velocity)?
   onSettle;
   final Widget child;
 
@@ -408,15 +409,14 @@ class _NotificationSlideState extends State<NotificationSlide> {
 
   bool _wants(double distance) {
     final sliding = widget.sliding;
-    final open = widget.isOpen;
-    if (sliding == null || open == null) return false;
-    if (!open) return distance > 0 && sliding.opens();
+    if (sliding == null || widget.hold == null) return false;
+    if (!widget.isOpen) return distance > 0 && sliding.opens();
     return distance < 0 &&
         sliding.closes(context.findRenderObject()! as RenderBox);
   }
 
   void _start(DragStartDetails details) {
-    _opening = widget.hold()..hold();
+    _opening = widget.hold?.call()?..hold();
     widget.sliding?.onHeld?.call(true);
   }
 
@@ -465,7 +465,11 @@ class _NotificationSlideState extends State<NotificationSlide> {
     _opening = null;
     if (opening == null) return;
     widget.sliding?.onHeld?.call(false);
-    widget.onSettle(opening, !closed && opening.opensAt(velocity), velocity);
+    widget.onSettle?.call(
+      opening,
+      !closed && opening.opensAt(velocity),
+      velocity,
+    );
   }
 
   @override
