@@ -505,11 +505,17 @@ class _UnlockStack extends StatelessWidget {
                   fallbackSize: screen,
                   child: ShellPosed(
                     pose: lock.inPlace,
-                    // Its own scope, so the prompt's autofocus applies even
-                    // when the desktop scope already holds a focused node.
-                    child: FocusScope(
-                      debugLabel: 'lock-screen',
-                      child: currentLockLayer,
+                    // The clock and the cards wait above the screen while the
+                    // PIN is asked for. A lock screen that leaves downwards or
+                    // shrinks must not bring them back in.
+                    child: ClipRect(
+                      clipBehavior: covered ? Clip.none : Clip.hardEdge,
+                      // Its own scope, so the prompt's autofocus applies even
+                      // when the desktop scope already holds a focused node.
+                      child: FocusScope(
+                        debugLabel: 'lock-screen',
+                        child: currentLockLayer,
+                      ),
                     ),
                   ),
                 ),
