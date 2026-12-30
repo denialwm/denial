@@ -420,9 +420,13 @@ class _ObservedOffsetLayer extends OffsetLayer {
 
   @override
   void addToScene(ui.SceneBuilder builder) {
+    super.addToScene(builder);
+    // Read after the children: one drawn anew gets a new engine layer, which
+    // marks this one from inside the call above, while an unchanged one is
+    // retained and marks nothing. Read before, a nested change would only be
+    // seen on the next pass, which may never come once the content settles.
     final changed = _dirty;
     _dirty = false;
-    super.addToScene(builder);
     if (!capturing && changed) {
       onSubtreeChanged?.call();
     }
