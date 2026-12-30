@@ -1528,5 +1528,8 @@ to 23 is unchanged, and so are the state folder and its records.
 - **The build kit** carries the discovery script in `runtime/` and keeps the
   analyzer and the packages it needs as source in `tool-packages/`; the other
   tool packages are pruned as before.
+  `runtime/dart_shell/pubspec.lock` names the package versions this Denial's
+  own shell is built with. The manager does not read it yet: a composition
+  starts from the last one's lock, or from none.
 - **Tests** are `cargo test -p denial-plugins` in denial-apps' Settings
   workspace: applying, undo and off, a failed start, and resume.
