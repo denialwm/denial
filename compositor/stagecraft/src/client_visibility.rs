@@ -95,6 +95,16 @@ impl Views<'_> {
         any_texture && !any_shown
     }
 
+    /// Whether no output's last composed frame showed a texture `belongs`
+    /// accepts. False when no output is accounted for: nothing is known then.
+    pub fn none_shown(&self, mut belongs: impl FnMut(i64) -> bool) -> bool {
+        !self.0.is_empty()
+            && !self
+                .0
+                .iter()
+                .any(|view| view.shown.iter().any(|&texture_id| belongs(texture_id)))
+    }
+
     /// Whether some output's last composed frame showed a texture visited by
     /// `visit`.
     pub fn seen_by(&self, visit: impl FnOnce(&mut dyn FnMut(i64))) -> bool {
@@ -229,6 +239,9 @@ mod tests {
         assert!(seen(&[10]));
         assert!(!seen(&[20]));
         assert!(!seen(&[]));
+        let none_shown = |ids: &[i64]| with_views(|views| views.none_shown(|id| ids.contains(&id)));
+        assert!(!none_shown(&[10, 20]));
+        assert!(none_shown(&[20, 50]));
         composed(1, &[], &[]);
         composed(2, &[], &[]);
     }

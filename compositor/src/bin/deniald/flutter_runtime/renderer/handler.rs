@@ -1159,7 +1159,7 @@ impl FlutterGlHandler {
             texture_id,
             source,
             expects_sample,
-            hidden,
+            visibility,
             presentation,
             damage,
             layer,
@@ -1176,7 +1176,7 @@ impl FlutterGlHandler {
             if slot.stage(
                 source,
                 expects_sample,
-                hidden,
+                visibility,
                 presentation,
                 layer,
                 damage.as_ref(),

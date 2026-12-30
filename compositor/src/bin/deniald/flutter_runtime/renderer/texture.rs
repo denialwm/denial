@@ -443,8 +443,8 @@ pub(in crate::flutter_runtime) struct ExternalTextureSlot {
     layer_unreported: bool,
     pub(in crate::flutter_runtime) current_sampled: bool,
     pub(in crate::flutter_runtime) expects_sample: bool,
-    /// Last staged visibility: `true` while nothing draws this texture.
-    pub(in crate::flutter_runtime) hidden: bool,
+    /// The last frame staged was one no output draws.
+    undrawn: bool,
     /// When the two generations before the newest arrived.
     earlier_commits: [Option<Instant>; 2],
     /// The interval of the output that last advanced the slot.
@@ -494,31 +494,30 @@ impl ExternalTextureSlot {
     /// Stages a new frame into this slot and returns whether outputs should be
     /// dirtied to composite it.
     ///
-    /// A hidden window keeps only its newest buffer (returning older buffers
-    /// and explicit-sync release points to the client at once) without dirtying
-    /// outputs or defeating Stagecraft retained scene replay. When the window
-    /// shows again (such as in workspace overview or on workspace switch), an
-    /// unsampled buffer that arrived while hidden dirties once so it is never
-    /// left stale.
+    /// A window the shell does not list keeps only its newest buffer: older
+    /// buffers and explicit-sync release points go back to the client at once.
+    /// Its frames still redraw while an output draws it, as in Recents. Only
+    /// frames no output draws leave the outputs alone, so they do not defeat
+    /// Stagecraft's retained scene replay; when the window is drawn again (in
+    /// workspace overview or on a workspace switch), an unsampled buffer that
+    /// arrived meanwhile dirties once so it is never left stale.
     pub(in crate::flutter_runtime) fn stage(
         &mut self,
         source: ExternalTextureSource,
         expects_sample: bool,
-        hidden: bool,
+        visibility: FrameVisibility,
         presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
         layer: Option<LayerPlacement>,
         damage: Option<&BufferDamage>,
         now: Instant,
     ) -> bool {
-        let became_shown = !hidden && self.hidden;
-        self.hidden = hidden;
+        let undrawn = visibility == FrameVisibility::Undrawn;
+        let drawn_again = !undrawn && self.undrawn;
+        self.undrawn = undrawn;
         let queued = self.queue(source, expects_sample, presentation, layer, damage, now);
-        if hidden {
-            self.keep_newest();
-            false
-        } else {
-            queued || (became_shown && self.current.is_some() && !self.current_sampled)
-        }
+        let kept = visibility != FrameVisibility::Listed && self.keep_newest();
+        !undrawn
+            && (queued || kept || (drawn_again && self.current.is_some() && !self.current_sampled))
     }
 
     pub(in crate::flutter_runtime) fn queue(
@@ -1087,6 +1086,21 @@ impl ProducerArbiter {
     }
 }
 
+/// Where a client's new frame would show.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FrameVisibility {
+    /// The shell lists its window as visible: outputs take its frames one per
+    /// refresh.
+    #[default]
+    Listed,
+    /// The shell does not list its window, but an output may still draw it:
+    /// Recents draws an app that takes no input.
+    Unlisted,
+    /// The shell does not list its window, and no output's last frame showed
+    /// it: a new frame changes nothing on a screen.
+    Undrawn,
+}
+
 #[derive(Clone)]
 pub(crate) struct ExternalTextureFrame {
     pub texture_id: i64,
@@ -1094,8 +1108,7 @@ pub(crate) struct ExternalTextureFrame {
     pub presentation: Option<denial_flutter_engine::ExternalTexturePresentation>,
     source: ExternalTextureSource,
     pub(crate) expects_sample: bool,
-    /// Its window is off screen: nothing draws this texture until it shows.
-    pub(crate) hidden: bool,
+    pub(crate) visibility: FrameVisibility,
     /// What changed since the surface's previous frame; None: unknown.
     pub(crate) damage: Option<BufferDamage>,
     /// How a native window shows this buffer, set with `presentation`.
@@ -1196,7 +1209,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample,
-            hidden: false,
+            visibility: FrameVisibility::Listed,
             damage: None,
             layer: None,
         }
@@ -1215,7 +1228,7 @@ impl ExternalTextureFrame {
                 opaque: false,
             },
             expects_sample: false,
-            hidden: false,
+            visibility: FrameVisibility::Listed,
             damage: None,
             layer: None,
         }
@@ -1239,7 +1252,7 @@ impl ExternalTextureFrame {
             presentation: None,
             source,
             expects_sample,
-            hidden: false,
+            visibility: FrameVisibility::Listed,
             damage: None,
             layer: None,
         }
@@ -1343,7 +1356,7 @@ mod cache_retirement_tests {
     }
 
     #[test]
-    fn hidden_stage_keeps_newest_without_dirtying_outputs() {
+    fn undrawn_stage_keeps_newest_without_dirtying_outputs() {
         let mut slot = ExternalTextureSlot::default();
         let source = |revision| {
             ExternalTextureSource::Shm(
@@ -1353,36 +1366,116 @@ mod cache_retirement_tests {
         let now = Instant::now();
 
         // Visible first frame dirties outputs.
-        assert!(slot.stage(source(1), true, false, None, None, None, now));
+        assert!(slot.stage(
+            source(1),
+            true,
+            FrameVisibility::Listed,
+            None,
+            None,
+            None,
+            now
+        ));
         slot.current_sampled = true;
 
         // Hidden commits promote to current immediately without dirtying.
         let s2 = source(2);
         let s3 = source(3);
-        assert!(!slot.stage(s2, false, true, None, None, None, now));
+        assert!(!slot.stage(s2, false, FrameVisibility::Undrawn, None, None, None, now));
         assert_eq!(slot.current.as_ref().unwrap().generation(), 2);
         assert!(!slot.has_queued());
-        assert!(!slot.stage(s3.clone(), false, true, None, None, None, now));
+        assert!(!slot.stage(
+            s3.clone(),
+            false,
+            FrameVisibility::Undrawn,
+            None,
+            None,
+            None,
+            now
+        ));
         assert_eq!(slot.current.as_ref().unwrap().generation(), 3);
         assert!(!slot.has_queued());
 
         // Becoming visible again with an unsampled buffer dirties once.
-        assert!(slot.stage(s3.clone(), true, false, None, None, None, now));
-        assert!(!slot.stage(s3, true, false, None, None, None, now));
+        assert!(slot.stage(
+            s3.clone(),
+            true,
+            FrameVisibility::Listed,
+            None,
+            None,
+            None,
+            now
+        ));
+        assert!(!slot.stage(s3, true, FrameVisibility::Listed, None, None, None, now));
 
         // If raster already sampled the latest buffer before visibility sync,
         // becoming visible does not spuriously dirty again.
         let s4 = source(4);
-        assert!(!slot.stage(s4.clone(), false, true, None, None, None, now));
+        assert!(!slot.stage(
+            s4.clone(),
+            false,
+            FrameVisibility::Undrawn,
+            None,
+            None,
+            None,
+            now
+        ));
         slot.current_sampled = true;
-        assert!(!slot.stage(s4, true, false, None, None, None, now));
+        assert!(!slot.stage(s4, true, FrameVisibility::Listed, None, None, None, now));
 
         // Unsampled non-hidden textures (such as cursor or screenshot frames)
         // never trigger spurious dirtying on unchanged generations.
         let mut cursor_slot = ExternalTextureSlot::default();
         let s10 = source(10);
-        assert!(cursor_slot.stage(s10.clone(), false, false, None, None, None, now));
-        assert!(!cursor_slot.stage(s10, false, false, None, None, None, now));
+        assert!(cursor_slot.stage(
+            s10.clone(),
+            false,
+            FrameVisibility::Listed,
+            None,
+            None,
+            None,
+            now
+        ));
+        assert!(!cursor_slot.stage(s10, false, FrameVisibility::Listed, None, None, None, now));
+    }
+
+    #[test]
+    fn a_drawn_window_the_shell_does_not_list_redraws_on_every_frame() {
+        let mut slot = ExternalTextureSlot::default();
+        let frames: Vec<_> = (0..=6)
+            .map(|revision| {
+                ExternalTextureSource::Shm(
+                    ShmTextureFrame::new_owned(1, 1, revision, vec![0, 0, 0, 255]).unwrap(),
+                )
+            })
+            .collect();
+        let source = |revision: u64| frames[revision as usize].clone();
+        let now = Instant::now();
+        let mut stage = |revision, visibility| {
+            let listed = visibility == FrameVisibility::Listed;
+            let dirtied = slot.stage(source(revision), listed, visibility, None, None, None, now);
+            (dirtied, slot.current.as_ref().unwrap().generation())
+        };
+        assert_eq!(stage(1, FrameVisibility::Listed), (true, 1));
+        // Recents opens: the app takes no input, and its preview keeps moving.
+        for revision in 2..6 {
+            assert_eq!(stage(revision, FrameVisibility::Unlisted), (true, revision));
+        }
+        // Its preview has left the screen: nothing redraws for it.
+        assert_eq!(stage(6, FrameVisibility::Undrawn), (false, 6));
+        // Drawn again, still not listed: the frame that arrived meanwhile
+        // shows, although the client sends no newer one.
+        assert_eq!(stage(6, FrameVisibility::Unlisted), (true, 6));
+        // The same frame again redraws nothing once it was drawn.
+        slot.current_sampled = true;
+        assert!(!slot.stage(
+            source(6),
+            false,
+            FrameVisibility::Unlisted,
+            None,
+            None,
+            None,
+            now
+        ));
     }
 
     #[test]

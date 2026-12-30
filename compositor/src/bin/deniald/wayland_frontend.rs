@@ -111,7 +111,7 @@ use tracing::{error, info, warn};
 use super::PendingWindowEvent;
 use super::RuntimeState;
 use super::flutter_runtime::{
-    BufferDamage, ExternalTextureFrame, ShmSnapshotPool,
+    BufferDamage, ExternalTextureFrame, FrameVisibility, ShmSnapshotPool,
 };
 use super::frame_scheduler::FrameTick;
 use super::local_windows::{LocalFlutterWindows, LocalWindowError};
