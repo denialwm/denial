@@ -626,7 +626,9 @@ const UNATTENDED_SLEEP_DELAY: Duration = Duration::from_secs(20);
 
 /// How long an unattended wake stays up when Wi-Fi already came back up
 /// across s2idle via WoWLAN: keepalives and push notifications finish in well
-/// under a second without waiting for a scan and association.
+/// under a second without waiting for a scan and association. Longer than a
+/// driver takes to notice that the access point is gone: until then the link
+/// still counts as up.
 const UNATTENDED_CONNECTED_SLEEP_DELAY: Duration = Duration::from_secs(6);
 
 /// How long a phone stays up once its user is done with it: its screen went
@@ -936,6 +938,20 @@ impl IdlePolicy {
         };
         self.quiet_delay = unattended.then_some(delay);
         self.quiet_since = unattended.then_some(now);
+    }
+
+    /// Looks at the link again when the hold of a phone that woke connected is
+    /// over. If it did not last, the phone was away from its access point and
+    /// needs the time to reconnect after all, counted from the same moment.
+    /// Called before `evaluate`, which otherwise puts the phone to sleep.
+    pub fn recheck_link(&mut self, now: Instant, link_up: impl FnOnce() -> bool) {
+        if self.quiet_delay == Some(UNATTENDED_CONNECTED_SLEEP_DELAY)
+            && !self.suspend_triggered
+            && self.quiet_sleep_at().is_some_and(|at| now >= at)
+            && !link_up()
+        {
+            self.quiet_delay = Some(UNATTENDED_SLEEP_DELAY);
+        }
     }
 
     /// An inhibition holds only until `at` unless renewed, as a moving

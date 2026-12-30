@@ -1483,6 +1483,38 @@ fn an_unattended_wake_sleeps_again_soon_unless_used_or_held() {
 }
 
 #[test]
+fn a_link_lost_after_the_wake_gets_the_time_to_reconnect() {
+    let started = Instant::now();
+    let woke = started + Duration::from_secs(301);
+    let at = |seconds| woke + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+    let not_yet = || -> bool { panic!("looked at the link before the hold was over") };
+
+    // The access point was gone, though the link still counted as up.
+    let mut away = phone_asleep(started);
+    away.note_resume_connected(woke, true, true);
+    away.recheck_link(at(5), not_yet);
+    assert!(!away.evaluate(at(5), false, dark).suspend);
+    away.recheck_link(at(6), || false);
+    assert!(!away.evaluate(at(6), false, dark).suspend);
+    assert_eq!(away.next_deadline(), Some(at(20)));
+    away.recheck_link(at(20), not_yet);
+    assert!(away.evaluate(at(20), false, dark).suspend);
+
+    // Still there: asleep on time.
+    let mut home = phone_asleep(started);
+    home.note_resume_connected(woke, true, true);
+    home.recheck_link(at(6), || true);
+    assert!(home.evaluate(at(6), false, dark).suspend);
+
+    // A phone that woke without a link has the time already.
+    let mut offline = phone_asleep(started);
+    offline.note_resume(woke, true);
+    offline.recheck_link(at(20), not_yet);
+    assert!(offline.evaluate(at(20), false, dark).suspend);
+}
+
+#[test]
 fn a_notification_lights_an_unattended_phone_for_the_screen_timeout() {
     let started = Instant::now();
     let woke = started + Duration::from_secs(301);

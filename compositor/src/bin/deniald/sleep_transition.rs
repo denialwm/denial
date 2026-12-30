@@ -198,8 +198,9 @@ fn sleeps() -> Option<u64> {
         .ok()
 }
 
-/// Whether any Wi-Fi interface already came back up across sleep (WoWLAN).
-fn wireless_link_up() -> bool {
+/// Whether any Wi-Fi interface is up, as one is that stayed associated across
+/// sleep (WoWLAN).
+pub(super) fn wireless_link_up() -> bool {
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
         return false;
     };
