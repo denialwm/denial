@@ -699,6 +699,42 @@ them all:
 Anyone can read the lock screen: show nothing private there. A status mark
 shows there too unless its state says `private`.
 
+### Open a panel from a quick settings tile
+
+A tile whose class also implements `ShellQuickTilePanel` opens a panel of its
+own on a long press. The shell draws the panel around the content, with the
+title on top, moves and closes it as its own panels and scrolls it when it is
+too tall. Declare only `ShellQuickTile` in `@Provides` and in `pubspec.yaml`.
+
+```dart
+@Provides(ShellQuickTile)
+final class VpnTile implements ShellQuickTile, ShellQuickTilePanel {
+  const VpnTile();
+
+  @override
+  String get id => 'example_plugin.vpn';
+  @override
+  QuickTileState? watch(BuildContext context, WidgetRef ref) => QuickTileState(
+    icon: Icons.vpn_lock_rounded,
+    title: 'VPN',
+    active: ref.watch(vpnProvider).connected,
+  );
+  @override
+  void activate(WidgetRef ref) => ref.read(vpnProvider.notifier).toggle();
+
+  @override
+  String panelTitle(BuildContext context) => 'VPN';
+  @override
+  Widget buildPanel(BuildContext context, {required VoidCallback close}) =>
+      ExitNodeList(onChosen: close);
+}
+```
+
+The content is as wide as the panel and as tall as it wants, so it brings no
+vertical scroll view of its own. Without `ShellQuickTilePanel` a long press on
+the tile does nothing. The shade, and the panel with it, also opens over the
+lock screen.
+
 ## Offer options in Settings
 
 Declare each option once, list it on a `ShellSettingsPage`, and watch it where it

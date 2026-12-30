@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/dashboard.dart' show ShellQuickTilePanel;
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/settings.dart';
@@ -49,6 +50,7 @@ import '../mobile_ui_metrics.dart';
 import 'display_detail_surface.dart';
 import 'flashlight_detail_surface.dart';
 import 'liquid_range_bar.dart';
+import 'plugin_tile_panel_surface.dart';
 import 'quick_settings_media_tile.dart';
 import 'quick_settings_tiles.dart';
 import 'volume_detail_surface.dart';
@@ -1360,15 +1362,34 @@ class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
           QuickSettingsGridItem(
             id: tile.id,
             span: QuickTileSpan.square,
-            child: QuickTile(
+            // The panel comes out of the tile this context belongs to.
+            child: Builder(
               key: ValueKey(tile.id),
-              icon: state.icon,
-              title: state.title,
-              subtitle: state.subtitle,
-              active: state.active,
-              enabled: state.enabled,
-              busy: state.busy,
-              onTap: () => tile.activate(ref),
+              builder: (context) => QuickTile(
+                icon: state.icon,
+                title: state.title,
+                subtitle: state.subtitle,
+                active: state.active,
+                enabled: state.enabled,
+                busy: state.busy,
+                onTap: () => tile.activate(ref),
+                onLongPress: switch (tile) {
+                  final ShellQuickTilePanel panel => () {
+                    ref.read(hapticsServiceProvider).heavyClick();
+                    showShadeDialog(
+                      ref,
+                      context,
+                      keyName: 'plugin-tile-panel:${tile.id}',
+                      debugLabel: 'Panel of ${tile.id}',
+                      builder: (_, handle) => PluginTilePanelSurface(
+                        panel: panel,
+                        onClose: handle.close,
+                      ),
+                    );
+                  },
+                  _ => null,
+                },
+              ),
             ),
           ),
         );
