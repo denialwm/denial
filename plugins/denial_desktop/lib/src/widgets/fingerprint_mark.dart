@@ -25,8 +25,8 @@ Offset fingerprintMarkCenter(Rect? sensor, Size size) => sensor != null
     ? Offset(sensor.center.dx * size.width, sensor.center.dy * size.height)
     : Offset(size.width / 2, size.height * 0.88);
 
-/// Whether the mark shows: the reader listens for someone, and no window
-/// covers the lock screen.
+/// Whether the mark shows: the reader listens for someone, and no window is in
+/// front of the lock screen.
 final _markShownProvider = Provider<bool>(
   (ref) =>
       ref.watch(
@@ -34,7 +34,7 @@ final _markShownProvider = Provider<bool>(
           (state) => state.fingerprintReader && state.fingerprintWanted,
         ),
       ) &&
-      !ref.watch(overLockWindowProvider.select((window) => window != null)),
+      !ref.watch(lockFrontWindowProvider.select((window) => window != null)),
 );
 
 /// Marks the fingerprint reader whenever it listens for someone: the lock

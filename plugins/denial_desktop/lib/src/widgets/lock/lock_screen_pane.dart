@@ -320,6 +320,13 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         }
         _beginIfIdle(next);
       });
+      // A call swiped aside leaves for the PIN as the face does. The desk
+      // beside a phone keeps its window over it.
+      ref.listen<bool>(overLockAsideProvider, (_, aside) {
+        if (aside && ShellPart.of(context) != ShellPart.desk) {
+          _showAuthentication();
+        }
+      });
     }
     // A pending SIM PIN comes first and needs no swipe.
     final simLock = widget.authenticationEnabled
@@ -329,7 +336,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     if (simPending) _revealedSim = simLock;
     if (widget.authenticationEnabled) {
       ref.listen<bool>(simPinPendingProvider, (_, pending) {
-        if (pending) _cancelAuthentication();
+        if (pending) {
+          _cancelAuthentication();
+        } else {
+          ref.read(overLockAsideProvider.notifier).bringBack();
+        }
       });
     }
     final pinMode = widget.authenticationEnabled && _pinMode(authentication);
@@ -807,6 +818,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
 
   void _cancelAuthentication() {
     ref.read(lockNotificationOpenProvider.notifier).clear();
+    ref.read(overLockAsideProvider.notifier).bringBack();
     _responseController.clear();
     _responseFocus.unfocus();
     _beginWhenIdle = false;

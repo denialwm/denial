@@ -80,7 +80,7 @@ class _InputLayoutPublisherState extends ConsumerState<InputLayoutPublisher> {
     );
     ref.watch(oskShapeProvider);
     ref.watch(shellInteractionRegistryProvider);
-    ref.watch(overLockWindowProvider);
+    ref.watch(lockFrontWindowProvider);
     ref.watch(homeWidgetRegionsProvider);
     ref.watch(mobilePresentationTopInsetProvider);
     // Beside a desk the phone's regions move into the scene.

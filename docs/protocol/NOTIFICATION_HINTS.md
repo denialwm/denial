@@ -87,6 +87,11 @@ running: whoever posts the call starts it. On Denial phones Phonewave's
 `calls-manager` posts both notifications and starts the calls app when a call
 rings while the phone is locked.
 
+A swipe up from the bottom edge puts that window aside for the lock screen's
+PIN page. The app is told nothing: its window keeps running, a call goes on
+and what rings rings on. The window comes back when the page closes or
+another call rings.
+
 ## Messaging apps
 
 - One notification per conversation, `replaces_id` on every new message.

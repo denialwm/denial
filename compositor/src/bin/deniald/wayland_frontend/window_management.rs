@@ -1460,7 +1460,7 @@ fn restore_minimized_window_for_move(state: &mut RuntimeState, window_id: u64) {
 /// calls app's while one of its calls stands, the clock app's while its
 /// alarm rings, or the camera's while `lock_camera` lets it. The screen wakes
 /// when a window first shows there, and an under-display fingerprint reader
-/// rests until it leaves.
+/// rests while it is in front.
 pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
     let app_id = state.over_lock_app();
     let camera = state.lock_camera_turn(app_id.is_some());
