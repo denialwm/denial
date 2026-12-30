@@ -765,6 +765,18 @@ final seconds = showSeconds.watch(ref);
 `SliderOption`, `ChoiceOption` and `TextOption` work the same way. All of them
 are in `plugin_settings.dart`.
 
+`ColorOption` is a color the user picks on a wheel, or black, or white. Until they
+do its value is null and the plugin uses a color of its own, which the row names:
+
+```dart
+const tint = ColorOption('example_plugin.tint');
+
+SettingsRow(tint, label: 'Color', noColor: 'Accent color')
+
+// In a ConsumerWidget:
+final color = tint.watch(ref) ?? context.shellTheme.accent;
+```
+
 `SettingsSubpage` is a row that opens a page of its own, for options that belong
 together. Give it an `on` when they are about something that can be turned off:
 that switch comes first on the page, and the others show while it is on.

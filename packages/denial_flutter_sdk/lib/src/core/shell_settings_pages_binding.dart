@@ -71,7 +71,7 @@ class _ShellSettingsPagesBindingState
     'id': row.option.id,
     'label': row.label,
     'description': row.description,
-    'initial': row.option.initial,
+    'initial': ?row.option.initial,
     ...switch (row.option) {
       SwitchOption() => {'kind': 'switch'},
       SliderOption(:final min, :final max, :final step, :final unit) => {
@@ -89,6 +89,7 @@ class _ShellSettingsPagesBindingState
         ],
       },
       TextOption() => {'kind': 'text'},
+      ColorOption() => {'kind': 'color', 'none': row.noColor},
     },
   };
 

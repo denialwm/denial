@@ -2,17 +2,17 @@ import 'dart:math' as math;
 
 import 'package:flutter/painting.dart';
 
-/// The accent as the icons of Denial's own apps show it.
+/// A highlight color, the accent or one the user picked, as icons show it.
 abstract final class IconShades {
-  /// On their white tile: the accent itself for the main pieces and a pale tint
-  /// of it for the others. An accent too light to read on white goes darker, and
-  /// more colorful with it, or it would turn gray.
-  static ({Color strong, Color pale}) onWhite(Color accent) {
-    if (_onWhite case (final from, final shades) when from == accent) {
+  /// On the white tile of Denial's own apps: the color itself for the main
+  /// pieces and a pale tint of it for the others. One too light to read on white
+  /// goes darker, and more colorful with it, or it would turn gray.
+  static ({Color strong, Color pale}) onWhite(Color highlight) {
+    if (_onWhite case (final from, final shades) when from == highlight) {
       return shades;
     }
-    final source = _Oklch.of(accent);
-    var strong = accent.withValues(alpha: 1);
+    final source = _Oklch.of(highlight);
+    var strong = highlight.withValues(alpha: 1);
     for (
       var darker = 0.01;
       _light(strong) > 1.05 / 4 && darker < 1;
@@ -27,7 +27,7 @@ abstract final class IconShades {
     }
     final pale = _Oklch(0.83, math.min(source.chroma, 0.085), source.hue).color;
     final shades = (strong: strong, pale: pale);
-    _onWhite = (accent, shades);
+    _onWhite = (highlight, shades);
     return shades;
   }
 
@@ -35,12 +35,12 @@ abstract final class IconShades {
 
   /// On their dark tile, beside white: lighter or darker where it would be lost
   /// in one of them.
-  static Color onDark(Color accent) {
-    if (_onDark case (final from, final shade) when from == accent) {
+  static Color onDark(Color highlight) {
+    if (_onDark case (final from, final shade) when from == highlight) {
       return shade;
     }
     final darkest = 4.5 * _light(const Color(0xFF1D1B27));
-    var hsl = HSLColor.fromColor(accent.withValues(alpha: 1));
+    var hsl = HSLColor.fromColor(highlight.withValues(alpha: 1));
     while (_light(hsl.toColor()) < darkest && hsl.lightness < 1) {
       hsl = hsl.withLightness(math.min(1, hsl.lightness + 0.01));
     }
@@ -48,11 +48,16 @@ abstract final class IconShades {
       hsl = hsl.withLightness(hsl.lightness - 0.01);
     }
     final shade = hsl.toColor();
-    _onDark = (accent, shade);
+    _onDark = (highlight, shade);
     return shade;
   }
 
   static (Color, Color)? _onDark;
+
+  /// Black or white, whichever stands out more on a plate of [color].
+  static Color over(Color color) => _light(color) * _light(color) > 1.05 * 0.05
+      ? const Color(0xFF000000)
+      : const Color(0xFFFFFFFF);
 
   /// The brightness contrast is counted in; white has 1.05.
   static double _light(Color color) => color.computeLuminance() + 0.05;

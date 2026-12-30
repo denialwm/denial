@@ -5228,17 +5228,23 @@ abstract class AppLocalizations {
   /// **'App icon colors'**
   String get themeAppIconColors;
 
+  /// Setting: the color that sets application icons off, apart from the accent color of the desktop.
+  ///
+  /// In en, this message translates to:
+  /// **'Highlight color'**
+  String get themeAppIconHighlight;
+
+  /// Under that setting: it changes application icons and nothing else.
+  ///
+  /// In en, this message translates to:
+  /// **'For app icons only.'**
+  String get themeAppIconHighlightDescription;
+
   /// Setting for the icon theme application icons come from.
   ///
   /// In en, this message translates to:
   /// **'App icon pack'**
   String get themeAppIconPack;
-
-  /// Choice for the colors of application icons: a symbol and its plate in the accent color.
-  ///
-  /// In en, this message translates to:
-  /// **'Accent'**
-  String get themeColorsAccent;
 
   /// Choice for the colors of application icons: a white symbol on a see-through plate.
   ///
@@ -5252,13 +5258,19 @@ abstract class AppLocalizations {
   /// **'Gray'**
   String get themeColorsGray;
 
+  /// Choice for the colors of application icons: a symbol and its plate in the highlight color.
+  ///
+  /// In en, this message translates to:
+  /// **'Highlight'**
+  String get themeColorsHighlight;
+
   /// Choice for the colors and the pack of application icons that keeps the icons as their applications made them.
   ///
   /// In en, this message translates to:
   /// **'Original'**
   String get themeColorsOriginal;
 
-  /// Choice for the colors of application icons: shades of the accent color.
+  /// Choice for the colors of application icons: shades of the highlight color.
   ///
   /// In en, this message translates to:
   /// **'Tinted'**
@@ -5270,29 +5282,35 @@ abstract class AppLocalizations {
   /// **'Denial\'\'s app icons'**
   String get themeDenialIcons;
 
-  /// Setting: the purple in the icons of Denial's own applications becomes the accent color.
-  ///
-  /// In en, this message translates to:
-  /// **'Denial\'\'s apps in the accent color'**
-  String get themeDenialIconsAccent;
-
-  /// Under that setting: it counts only while the setting for the colors of application icons is on the choice Original.
-  ///
-  /// In en, this message translates to:
-  /// **'While app icon colors are original.'**
-  String get themeDenialIconsAccentDescription;
-
   /// Choice for the icons of Denial's own applications: white symbols on a dark tile.
   ///
   /// In en, this message translates to:
   /// **'Dark'**
   String get themeDenialIconsDark;
 
+  /// Setting: the purple in the icons of Denial's own applications becomes the highlight color.
+  ///
+  /// In en, this message translates to:
+  /// **'Highlight Denial\'\'s apps'**
+  String get themeDenialIconsHighlight;
+
+  /// Under that setting: it counts only while the setting for the colors of application icons is on the choice Original.
+  ///
+  /// In en, this message translates to:
+  /// **'While app icon colors are original.'**
+  String get themeDenialIconsHighlightDescription;
+
   /// Choice for the icons of Denial's own applications: dark symbols on a white tile, also in the dark theme.
   ///
   /// In en, this message translates to:
   /// **'Light'**
   String get themeDenialIconsLight;
+
+  /// What the setting for the highlight color of application icons shows until the user picks a color: the accent color of the desktop.
+  ///
+  /// In en, this message translates to:
+  /// **'Accent color'**
+  String get themeHighlightAccent;
 
   /// Name of a black shape around the camera at the top of the screen that grows into what is going on, and of the settings page for it.
   ///

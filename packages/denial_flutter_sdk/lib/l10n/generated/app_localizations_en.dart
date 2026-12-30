@@ -2918,16 +2918,22 @@ class AppLocalizationsEn extends AppLocalizations {
   String get themeAppIconColors => 'App icon colors';
 
   @override
-  String get themeAppIconPack => 'App icon pack';
+  String get themeAppIconHighlight => 'Highlight color';
 
   @override
-  String get themeColorsAccent => 'Accent';
+  String get themeAppIconHighlightDescription => 'For app icons only.';
+
+  @override
+  String get themeAppIconPack => 'App icon pack';
 
   @override
   String get themeColorsGlass => 'Glass';
 
   @override
   String get themeColorsGray => 'Gray';
+
+  @override
+  String get themeColorsHighlight => 'Highlight';
 
   @override
   String get themeColorsOriginal => 'Original';
@@ -2939,17 +2945,20 @@ class AppLocalizationsEn extends AppLocalizations {
   String get themeDenialIcons => 'Denial\'s app icons';
 
   @override
-  String get themeDenialIconsAccent => 'Denial\'s apps in the accent color';
-
-  @override
-  String get themeDenialIconsAccentDescription =>
-      'While app icon colors are original.';
-
-  @override
   String get themeDenialIconsDark => 'Dark';
 
   @override
+  String get themeDenialIconsHighlight => 'Highlight Denial\'s apps';
+
+  @override
+  String get themeDenialIconsHighlightDescription =>
+      'While app icon colors are original.';
+
+  @override
   String get themeDenialIconsLight => 'Light';
+
+  @override
+  String get themeHighlightAccent => 'Accent color';
 
   @override
   String get themeIsland => 'Island';

@@ -3931,13 +3931,17 @@
   "@themeAppIconColors": {
     "description": "Setting for the colors of application icons."
   },
+  "themeAppIconHighlight": "Highlight color",
+  "@themeAppIconHighlight": {
+    "description": "Setting: the color that sets application icons off, apart from the accent color of the desktop."
+  },
+  "themeAppIconHighlightDescription": "For app icons only.",
+  "@themeAppIconHighlightDescription": {
+    "description": "Under that setting: it changes application icons and nothing else."
+  },
   "themeAppIconPack": "App icon pack",
   "@themeAppIconPack": {
     "description": "Setting for the icon theme application icons come from."
-  },
-  "themeColorsAccent": "Accent",
-  "@themeColorsAccent": {
-    "description": "Choice for the colors of application icons: a symbol and its plate in the accent color."
   },
   "themeColorsGlass": "Glass",
   "@themeColorsGlass": {
@@ -3947,33 +3951,41 @@
   "@themeColorsGray": {
     "description": "Choice for the colors of application icons: shades of gray."
   },
+  "themeColorsHighlight": "Highlight",
+  "@themeColorsHighlight": {
+    "description": "Choice for the colors of application icons: a symbol and its plate in the highlight color."
+  },
   "themeColorsOriginal": "Original",
   "@themeColorsOriginal": {
     "description": "Choice for the colors and the pack of application icons that keeps the icons as their applications made them."
   },
   "themeColorsTinted": "Tinted",
   "@themeColorsTinted": {
-    "description": "Choice for the colors of application icons: shades of the accent color."
+    "description": "Choice for the colors of application icons: shades of the highlight color."
   },
   "themeDenialIcons": "Denial''s app icons",
   "@themeDenialIcons": {
     "description": "Setting: whether the icons of Denial's own applications are light or dark."
   },
-  "themeDenialIconsAccent": "Denial''s apps in the accent color",
-  "@themeDenialIconsAccent": {
-    "description": "Setting: the purple in the icons of Denial's own applications becomes the accent color."
-  },
-  "themeDenialIconsAccentDescription": "While app icon colors are original.",
-  "@themeDenialIconsAccentDescription": {
-    "description": "Under that setting: it counts only while the setting for the colors of application icons is on the choice Original."
-  },
   "themeDenialIconsDark": "Dark",
   "@themeDenialIconsDark": {
     "description": "Choice for the icons of Denial's own applications: white symbols on a dark tile."
   },
+  "themeDenialIconsHighlight": "Highlight Denial''s apps",
+  "@themeDenialIconsHighlight": {
+    "description": "Setting: the purple in the icons of Denial's own applications becomes the highlight color."
+  },
+  "themeDenialIconsHighlightDescription": "While app icon colors are original.",
+  "@themeDenialIconsHighlightDescription": {
+    "description": "Under that setting: it counts only while the setting for the colors of application icons is on the choice Original."
+  },
   "themeDenialIconsLight": "Light",
   "@themeDenialIconsLight": {
     "description": "Choice for the icons of Denial's own applications: dark symbols on a white tile, also in the dark theme."
+  },
+  "themeHighlightAccent": "Accent color",
+  "@themeHighlightAccent": {
+    "description": "What the setting for the highlight color of application icons shows until the user picks a color: the accent color of the desktop."
   },
   "themeIsland": "Island",
   "@themeIsland": {

@@ -692,9 +692,12 @@ Closing the connection cancels the recording; nothing is answered then.
 titles and labels in the shell's language. A row is
 `{id,label,description,kind,initial}`; `kind` is `switch`, `slider` (with `min`,
 `max`, `unit` and an optional `step`), `choice` (with `choices`, an array of
-`{value,label}`) or `text`. The user's value is `plugins.<row id>` in the
+`{value,label}`), `text` or `color`. The user's value is `plugins.<row id>` in the
 settings document, where the ID is one key, dot included. Without it the value
 is `initial`.
+
+A `color` is kept as `#rrggbb`, and as an empty string once the user goes back to
+none. It has no `initial`; its `none` is what to call it without a color.
 
 A row of kind `page` opens a page of its own. It has `rows`, of the kinds above,
 and no value. Its optional `on` is `{id,initial}`, a switch that turns what the

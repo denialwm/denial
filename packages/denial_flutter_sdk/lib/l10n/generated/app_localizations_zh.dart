@@ -2790,16 +2790,22 @@ class AppLocalizationsZh extends AppLocalizations {
   String get themeAppIconColors => '应用图标颜色';
 
   @override
-  String get themeAppIconPack => '应用图标包';
+  String get themeAppIconHighlight => '高亮色';
 
   @override
-  String get themeColorsAccent => '强调色';
+  String get themeAppIconHighlightDescription => '仅用于应用图标。';
+
+  @override
+  String get themeAppIconPack => '应用图标包';
 
   @override
   String get themeColorsGlass => '玻璃';
 
   @override
   String get themeColorsGray => '灰色';
+
+  @override
+  String get themeColorsHighlight => '高亮';
 
   @override
   String get themeColorsOriginal => '原始';
@@ -2811,16 +2817,19 @@ class AppLocalizationsZh extends AppLocalizations {
   String get themeDenialIcons => 'Denial 应用图标';
 
   @override
-  String get themeDenialIconsAccent => 'Denial 应用使用强调色';
-
-  @override
-  String get themeDenialIconsAccentDescription => '仅在应用图标颜色为“原始”时生效。';
-
-  @override
   String get themeDenialIconsDark => '深色';
 
   @override
+  String get themeDenialIconsHighlight => '高亮 Denial 应用';
+
+  @override
+  String get themeDenialIconsHighlightDescription => '仅在应用图标颜色为“原始”时生效。';
+
+  @override
   String get themeDenialIconsLight => '浅色';
+
+  @override
+  String get themeHighlightAccent => '强调色';
 
   @override
   String get themeIsland => '岛';

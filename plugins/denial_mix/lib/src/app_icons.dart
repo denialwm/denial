@@ -69,11 +69,14 @@ abstract final class AppIcons {
     initial: _own,
   );
   static const _pack = ChoiceOption('denial_mix.appIconPack', initial: _own);
+
+  /// The color that sets icons off; none is the accent color.
+  static const _highlight = ColorOption('denial_mix.appIconHighlight');
   static const _denials = ChoiceOption(
     'denial_mix.denialIcons',
     initial: _light,
   );
-  static const _denialsInAccent = SwitchOption(
+  static const _denialsHighlighted = SwitchOption(
     'denial_mix.denialIconsAccent',
     initial: true,
   );
@@ -91,7 +94,8 @@ abstract final class AppIcons {
         (settings) => (
           _readColors(_colors.read(settings)),
           _pack.read(settings),
-          _denials.read(settings) == _dark || _denialsInAccent.read(settings),
+          _denials.read(settings) == _dark ||
+              _denialsHighlighted.read(settings),
         ),
       ),
     );
@@ -134,12 +138,18 @@ abstract final class AppIcons {
           _own: l10n.themeColorsOriginal,
           for (final colors in IconColors.values)
             colors.name: switch (colors) {
-              IconColors.accent => l10n.themeColorsAccent,
+              IconColors.accent => l10n.themeColorsHighlight,
               IconColors.tinted => l10n.themeColorsTinted,
               IconColors.gray => l10n.themeColorsGray,
               IconColors.glass => l10n.themeColorsGlass,
             },
         },
+      ),
+      SettingsRow(
+        _highlight,
+        label: l10n.themeAppIconHighlight,
+        description: l10n.themeAppIconHighlightDescription,
+        noColor: l10n.themeHighlightAccent,
       ),
       SettingsRow(
         _denials,
@@ -150,9 +160,9 @@ abstract final class AppIcons {
         },
       ),
       SettingsRow(
-        _denialsInAccent,
-        label: l10n.themeDenialIconsAccent,
-        description: l10n.themeDenialIconsAccentDescription,
+        _denialsHighlighted,
+        label: l10n.themeDenialIconsHighlight,
+        description: l10n.themeDenialIconsHighlightDescription,
       ),
       if (packs.isNotEmpty)
         SettingsRow(
@@ -211,9 +221,9 @@ class _StyledAppIcon extends ConsumerWidget {
     final AppIconFacts(:path, :symbol) = piece.facts;
     final denials = AppIcons._isDenials(path);
     final dark = denials && AppIcons._denials.watch(ref) == AppIcons._dark;
-    final inAccent =
-        denials && colors == null && AppIcons._denialsInAccent.watch(ref);
-    if (shape == null && colors == null && !dark && !inAccent) {
+    final highlighted =
+        denials && colors == null && AppIcons._denialsHighlighted.watch(ref);
+    if (shape == null && colors == null && !dark && !highlighted) {
       return piece.original;
     }
     // The shell fades from one theme to the next. An icon goes straight to the
@@ -223,7 +233,9 @@ class _StyledAppIcon extends ConsumerWidget {
         context.findAncestorWidgetOfExactType<AnimatedShellTheme>()?.data ??
         faded;
     final accent = theme.accentPalette;
-    final shades = inAccent ? IconShades.onWhite(accent.primary) : null;
+    final picked = AppIcons._highlight.watch(ref);
+    final highlight = picked ?? accent.primary;
+    final shades = highlighted ? IconShades.onWhite(highlight) : null;
     Widget draw(String? path, Widget otherwise, {bool dark = false}) => Image(
       image: _StyledIcon(
         path: path,
@@ -232,16 +244,20 @@ class _StyledAppIcon extends ConsumerWidget {
         style: IconStyle(
           shape: shape,
           colors: colors,
-          plate: colors == IconColors.accent ? accent.container.toARGB32() : 0,
-          glyph: colors == IconColors.accent
-              ? accent.onContainer.toARGB32()
+          plate: colors == IconColors.accent
+              ? (picked ?? accent.container).toARGB32()
               : 0,
-          tint: colors == IconColors.tinted ? accent.primary.toARGB32() : 0,
+          glyph: colors != IconColors.accent
+              ? 0
+              : picked == null
+              ? accent.onContainer.toARGB32()
+              : IconShades.over(picked).toARGB32(),
+          tint: colors == IconColors.tinted ? highlight.toARGB32() : 0,
           purple: dark ? 0 : shades?.strong.toARGB32() ?? 0,
-          lavender: !inAccent
+          lavender: !highlighted
               ? 0
               : dark
-              ? IconShades.onDark(accent.primary).toARGB32()
+              ? IconShades.onDark(highlight).toARGB32()
               : shades!.pale.toARGB32(),
         ),
       ),

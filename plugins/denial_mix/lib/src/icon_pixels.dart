@@ -66,7 +66,7 @@ enum IconShape {
 enum IconColors { accent, tinted, gray, glass }
 
 /// What [restyleIcon] makes of an icon. Colors are 0xAARRGGBB, and 0 where
-/// [colors] does not use them, so a new accent leaves such icons alone.
+/// [colors] does not use them, so a new highlight leaves such icons alone.
 final class IconStyle {
   const IconStyle({
     this.shape,
@@ -84,11 +84,11 @@ final class IconStyle {
   /// Null keeps the icon's own colors.
   final IconColors? colors;
 
-  /// The accent's pair for [IconColors.accent].
+  /// The highlight's pair for [IconColors.accent].
   final int plate;
   final int glyph;
 
-  /// The accent itself, for [IconColors.tinted].
+  /// The highlight itself, for [IconColors.tinted].
   final int tint;
 
   /// What takes the place of the strong purple and of the lavender in an icon of
