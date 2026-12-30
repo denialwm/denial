@@ -16,7 +16,7 @@ Flutter channels are outside this inventory.
 | `denial/input_method_panel` | Dart → native | at most 257 bytes | Pick a candidate (`0` and a little-endian `int32` index), turn to the previous (`1`) or next (`2`) page, or switch input methods (`3` and the method's UTF-8 name) |
 | `denial/haptics` | Dart → native | 1 byte | Prewarm, click, tick, heavy click, texture tick or vibration strength through the optional hapticd system D-Bus service |
 | `denial/audio` | Dart → native | bounded fixed packet | Read/set default output, enumerate/control application streams, set active call playback (opcode 6 and a little-endian uint32 step), set ring volume (opcode 12 and a percent 0..100), read call volume snapshot (opcode 13), set call volume without raising the HUD (opcode 14 and a little-endian uint32 step), or set alarm volume (opcode 15 and a percent 0..100) |
-| `denial/audio_state` | Native → Dart | 8 bytes | Media level, request serial, mute, limit reached and hardware key flag |
+| `denial/audio_state` | Native → Dart | 9 bytes | Media level, request serial, mute, limit reached, hardware key flag, and whether the level came with a new audio service or output, so nobody changed it |
 | `denial/call_volume_state` | Native → Dart | 3 little-endian uint32 values | Previous, applied and maximum hardware call volume steps for the on-screen slider |
 | `denial/call_volume_snapshot` | Native → Dart | 9 bytes (availability byte + step and maximum little-endian uint32) | Current hardware call volume snapshot for Quick Settings without showing the transient volume HUD |
 | `denial/ring_volume_state` | Native → Dart | 2 bytes | Previous and applied ring volume percents (0..100) for the on-screen slider while ringing |

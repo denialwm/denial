@@ -398,6 +398,7 @@ final class BridgeAudioClient {
           muted: update.muted,
           limitReached: update.limitReached,
           fromKey: update.fromKey,
+          startingPoint: update.startingPoint,
           completesRead: pending != null,
         ),
       );

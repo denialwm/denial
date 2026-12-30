@@ -668,13 +668,15 @@ impl FlutterRuntime {
                 limit_reached,
                 request_serial,
                 from_key,
+                starting_point,
             } => {
-                let mut packet = [0u8; 8];
+                let mut packet = [0u8; 9];
                 packet[0] = (level.clamp(0.0, 1.0) * 100.0).round() as u8;
                 packet[1..5].copy_from_slice(&request_serial.to_le_bytes());
                 packet[5] = u8::from(*muted);
                 packet[6] = u8::from(*limit_reached);
                 packet[7] = u8::from(*from_key);
+                packet[8] = u8::from(*starting_point);
                 self.host()
                     .engine()
                     .send_platform_message(AUDIO_STATE_CHANNEL, &packet)?;

@@ -5,6 +5,7 @@ class AudioLevelState {
     this.muted = false,
     this.limitReached = false,
     this.fromKey = false,
+    this.startingPoint = false,
     this.completesRead = false,
   });
 
@@ -13,6 +14,10 @@ class AudioLevelState {
   final bool muted;
   final bool limitReached;
   final bool fromKey;
+
+  /// Whether the level came with the audio service or with an output that just
+  /// took over, so nobody changed it.
+  final bool startingPoint;
 
   /// Whether this update satisfied an explicit state read from Dart.
   ///
