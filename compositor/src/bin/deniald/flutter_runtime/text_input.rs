@@ -1331,6 +1331,35 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_without_preedit_ends_the_composition() {
+        let mut plugin = configured_plugin("TextInputType.text", "TextInputAction.done");
+        plugin.handle_platform_message(
+            br#"{"method":"TextInput.setEditingState","args":{"text":"to go","selectionBase":3,"selectionExtent":3}}"#,
+        );
+        // fcitx-rime while the user types "ni" and takes both letters back:
+        // the cursor stays before the letters, and for an empty composition
+        // fcitx only commits.
+        let composing = |text: &str| InputMethodTransaction {
+            preedit_string: Some((text.to_owned(), 0, 0)),
+            ..Default::default()
+        };
+        for (transaction, text, composing_base) in [
+            (composing("n"), "to ngo", 3),
+            (composing("ni"), "to nigo", 3),
+            (composing("n"), "to ngo", 3),
+            (InputMethodTransaction::default(), "to go", -1),
+        ] {
+            let messages = plugin.apply_input_method(7, &transaction);
+            assert_eq!(messages.len(), 1);
+            let update: Value = serde_json::from_slice(&messages[0]).unwrap();
+            assert_eq!(update["args"][1]["text"], text);
+            assert_eq!(update["args"][1]["composingBase"], composing_base);
+            assert_eq!(update["args"][1]["selectionBase"], 3);
+            assert_eq!(update["args"][1]["selectionExtent"], 3);
+        }
+    }
+
+    #[test]
     fn obscured_flutter_field_never_exposes_selected_text_to_copy_or_cut() {
         let mut plugin = configured_plugin("TextInputType.text", "TextInputAction.done");
         plugin.client.as_mut().unwrap().obscure_text = true;
