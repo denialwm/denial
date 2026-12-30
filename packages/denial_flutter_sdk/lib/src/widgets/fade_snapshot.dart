@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart' show PointerHoverEvent;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
@@ -28,10 +29,16 @@ class FadeSnapshot extends StatelessWidget {
     required this.opacity,
     required this.child,
     this.snapshotEnabled = true,
+    this.cutouts,
   });
 
   final Animation<double> opacity;
   final Widget child;
+
+  /// What [child] has stopped drawing, in its coordinates. The snapshot may
+  /// still show it, with nothing behind it, and is drawn without it. Null when
+  /// that is not enough: a fade then takes a new snapshot.
+  final ValueListenable<List<Rect>?>? cutouts;
 
   /// When false, skips offscreen `toImage()` pre-captures and always fades via
   /// live compositing (required when the subtree contains external composer
@@ -44,6 +51,7 @@ class FadeSnapshot extends StatelessWidget {
       opacity: opacity,
       devicePixelRatio: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0,
       snapshotEnabled: snapshotEnabled,
+      cutouts: cutouts,
       child: _ObservedRepaintBoundary(child: child),
     );
   }
@@ -54,16 +62,18 @@ class _FadeSnapshotHost extends SingleChildRenderObjectWidget {
     required this.opacity,
     required this.devicePixelRatio,
     required this.snapshotEnabled,
+    required this.cutouts,
     required super.child,
   });
 
   final Animation<double> opacity;
   final double devicePixelRatio;
   final bool snapshotEnabled;
+  final ValueListenable<List<Rect>?>? cutouts;
 
   @override
   RenderObject createRenderObject(BuildContext context) =>
-      _RenderFadeSnapshot(opacity, devicePixelRatio, snapshotEnabled);
+      _RenderFadeSnapshot(opacity, devicePixelRatio, snapshotEnabled, cutouts);
 
   @override
   void updateRenderObject(
@@ -73,7 +83,8 @@ class _FadeSnapshotHost extends SingleChildRenderObjectWidget {
     renderObject
       ..opacity = opacity
       ..devicePixelRatio = devicePixelRatio
-      ..snapshotEnabled = snapshotEnabled;
+      ..snapshotEnabled = snapshotEnabled
+      ..cutouts = cutouts;
   }
 }
 
@@ -82,6 +93,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     this._opacity,
     this._devicePixelRatio,
     this._snapshotEnabled,
+    this._cutouts,
   );
 
   static const Duration _settleDelay = Duration(milliseconds: 120);
@@ -94,6 +106,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   Animation<double> _opacity;
   double _devicePixelRatio;
   bool _snapshotEnabled;
+  ValueListenable<List<Rect>?>? _cutouts;
   Timer? _timer;
   ui.Image? _snapshot;
   Size? _snapshotSize;
@@ -143,6 +156,16 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     }
   }
 
+  set cutouts(ValueListenable<List<Rect>?>? value) {
+    if (identical(value, _cutouts)) return;
+    if (attached) {
+      _cutouts?.removeListener(_onCutoutsChanged);
+      value?.addListener(_onCutoutsChanged);
+    }
+    _cutouts = value;
+    _onCutoutsChanged();
+  }
+
   @override
   bool get isRepaintBoundary => true;
 
@@ -150,11 +173,13 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   void attach(PipelineOwner owner) {
     super.attach(owner);
     _opacity.addListener(_onOpacityChanged);
+    _cutouts?.addListener(_onCutoutsChanged);
   }
 
   @override
   void detach() {
     _opacity.removeListener(_onOpacityChanged);
+    _cutouts?.removeListener(_onCutoutsChanged);
     _cancelTimer();
     super.detach();
   }
@@ -196,6 +221,17 @@ class _RenderFadeSnapshot extends RenderProxyBox {
         _scheduleCapture();
       }
     }
+  }
+
+  void _onCutoutsChanged() {
+    if (_snapshot == null || _opacity.value >= 1.0) return;
+    // One taken during this fade may lack what is drawn again now.
+    if (_snapshotUrgent || _cutouts != null && _cutouts!.value == null) {
+      _generation++;
+      _setSnapshot(null);
+      _maybeScheduleUrgentCapture();
+    }
+    markNeedsPaint();
   }
 
   @override
@@ -333,12 +369,23 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     final image = _snapshot;
     if (image != null && _snapshotSize == size) {
       _opacityLayer.layer = null;
-      context.canvas.drawImageRect(
+      final cutouts = _cutouts?.value ?? const <Rect>[];
+      final canvas = context.canvas;
+      if (cutouts.isNotEmpty) canvas.save();
+      for (final cutout in cutouts) {
+        canvas.clipRect(
+          cutout.shift(offset),
+          clipOp: ui.ClipOp.difference,
+          doAntiAlias: false,
+        );
+      }
+      canvas.drawImageRect(
         image,
         Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
         offset & size,
         _paint..color = Color.fromRGBO(0, 0, 0, value),
       );
+      if (cutouts.isNotEmpty) canvas.restore();
       return;
     }
     if (child != null) {

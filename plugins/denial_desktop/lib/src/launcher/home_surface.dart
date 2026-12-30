@@ -152,6 +152,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     _widgetRegions = ref.read(homeWidgetRegionsProvider.notifier);
     _sharedDrawer = ref.read(homeDrawerProgressProvider)..parent = _drawer;
     _locator.attach(_iconFor, onPage: _onPage);
+    _locator.hidden.addListener(_hiddenIconsChanged);
     _pages.addListener(_reportPages);
     drag.drag.addListener(_scheduleWidgetSync);
     resize.target.addListener(_scheduleWidgetSync);
@@ -184,6 +185,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   @override
   void dispose() {
     _locator.detach(_iconFor);
+    _locator.hidden.removeListener(_hiddenIconsChanged);
+    _hiddenIcons.dispose();
     Future.microtask(_widgetRegions.clear);
     drag.drag.removeListener(_scheduleWidgetSync);
     resize.target.removeListener(_scheduleWidgetSync);
@@ -1312,6 +1315,31 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     return null;
   }
 
+  /// Where the icons transitions draw in home's place would be: a fade's
+  /// picture of home may still show them. Null with a folder open, whose glass
+  /// is behind them.
+  final _hiddenIcons = ValueNotifier<List<Rect>?>(const []);
+
+  void _hiddenIconsChanged() {
+    final hidden = _locator.hidden.value;
+    final grid = this.grid;
+    final geometry = _geometry;
+    if (hidden.isEmpty || grid == null || geometry == null) {
+      _hiddenIcons.value = const [];
+      return;
+    }
+    _hiddenIcons.value = folders.open.value != null
+        ? null
+        : [
+            for (var index = 0; index < grid.slots.length; index++)
+              if (hidden.contains(grid.slots[index]?.id) &&
+                  geometry.shows(index, grid.page))
+                _gridToSurface(
+                  HomeTileMetrics.iconRectIn(geometry.rectAt(index), iconSize),
+                ).inflate(1),
+          ];
+  }
+
   /// Whether [itemId]'s icon turns with a page: not one in the drawer.
   bool _onPage(String itemId) {
     final index = grid?.slots.indexWhere((item) => item?.id == itemId) ?? -1;
@@ -1466,6 +1494,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                 else
                   FadeSnapshot(
                     opacity: opacity,
+                    cutouts: _hiddenIcons,
                     snapshotEnabled:
                         !(contents.slots?.any(
                               (item) => item != null && item.isWidget,
