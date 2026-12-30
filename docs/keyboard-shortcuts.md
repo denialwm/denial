@@ -26,6 +26,26 @@ Schema version 14 adds the two defaults to older configurations, except where
 the chord is already in use. An app that holds the keyboard shortcuts receives
 these too, and nothing here acts on the lock screen.
 
+# Overview and swipes
+
+| Default shortcut | Action | Effect |
+| --- | --- | --- |
+| `Super+A`, `ThreeFingerSwipeUp` | `toggleOverview` | Open the overview. In an open one, go to the selected window |
+| Unbound | `openOverview` | Open the overview. Nothing if it is open |
+| Unbound | `closeOverview` | Close the overview and stay where you were, as `Escape` does. Nothing if it is closed |
+
+Three- and four-finger swipes are named `ThreeFingerSwipeUp`,
+`FourFingerSwipeLeft` and so on, for each of the four directions. All have a
+default action but `ThreeFingerSwipeDown`. To open the overview with three
+fingers up and close it with three fingers down, assign `openOverview` to
+`ThreeFingerSwipeUp` and `closeOverview` to `ThreeFingerSwipeDown`. On a
+touchscreen an open overview takes the touches itself, so swipes on it run no
+shortcut there.
+
+Up to schema version 14 `openOverview` was the name of `toggleOverview`.
+Version 15 renames it in older configurations, so every binding keeps doing
+what it did.
+
 # Keyboard window resizing
 
 These native shortcuts resize the focused window in stacking, dwindle, and

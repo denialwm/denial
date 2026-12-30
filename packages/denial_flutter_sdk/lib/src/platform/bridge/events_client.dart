@@ -103,6 +103,8 @@ final class BridgeEventsClient {
           wire.ShellActionKind.Applications => DenialShellAction.applications,
           wire.ShellActionKind.Dashboard => DenialShellAction.dashboard,
           wire.ShellActionKind.Overview => DenialShellAction.overview,
+          wire.ShellActionKind.OpenOverview => DenialShellAction.openOverview,
+          wire.ShellActionKind.CloseOverview => DenialShellAction.closeOverview,
           wire.ShellActionKind.WindowSwitcherNext =>
             DenialShellAction.windowSwitcherNext,
           wire.ShellActionKind.WindowSwitcherPrevious =>

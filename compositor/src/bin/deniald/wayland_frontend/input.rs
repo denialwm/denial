@@ -3841,6 +3841,17 @@ fn execute_shortcut_disposition_at(
             }
             true
         }
+        ShortcutDisposition::RequestOpenOverview => {
+            let monitor_id = prepare_shell_overlay_action(state, _position);
+            state.queue_shell_action(super::super::wire::ShellAction::OpenOverview, monitor_id);
+            true
+        }
+        // The shell knows whether one is open. Without one, an app holding
+        // the pointer keeps it.
+        ShortcutDisposition::RequestCloseOverview => {
+            state.queue_shell_action(super::super::wire::ShellAction::CloseOverview, None);
+            true
+        }
         direction @ (ShortcutDisposition::RequestPreviousWorkspace
         | ShortcutDisposition::RequestNextWorkspace) => {
             {

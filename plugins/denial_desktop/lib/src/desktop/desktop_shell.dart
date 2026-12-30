@@ -223,6 +223,15 @@ class _DesktopShellState extends ConsumerState<DesktopShell> {
       case DenialShellAction.overview:
         _cancelWindowSwitcher();
         _toggleOverview(event.monitorId);
+      case DenialShellAction.openOverview:
+        if (!ref.read(desktopWorkspaceProvider).overviewActive) {
+          _cancelWindowSwitcher();
+          _toggleOverview(event.monitorId);
+        }
+      case DenialShellAction.closeOverview:
+        if (ref.read(desktopWorkspaceProvider).overviewActive) {
+          _dismissOverview();
+        }
       case DenialShellAction.focusLeft:
         _moveOverviewSelection(DesktopOverviewDirection.left);
       case DenialShellAction.focusRight:

@@ -314,8 +314,12 @@ generated.ShortcutActionKind _shortcutActionToWire(
       generated.ShortcutActionKind.OpenApplications,
     DenialShortcutAction.openDashboard =>
       generated.ShortcutActionKind.OpenDashboard,
+    DenialShortcutAction.toggleOverview =>
+      generated.ShortcutActionKind.ToggleOverview,
     DenialShortcutAction.openOverview =>
       generated.ShortcutActionKind.OpenOverview,
+    DenialShortcutAction.closeOverview =>
+      generated.ShortcutActionKind.CloseOverview,
     DenialShortcutAction.resizeGrowWidth =>
       generated.ShortcutActionKind.ResizeGrowWidth,
     DenialShortcutAction.resizeShrinkWidth =>
@@ -438,8 +442,12 @@ DenialShortcutAction _shortcutActionFromWire(
       DenialShortcutAction.openApplications,
     generated.ShortcutActionKind.OpenDashboard =>
       DenialShortcutAction.openDashboard,
+    generated.ShortcutActionKind.ToggleOverview =>
+      DenialShortcutAction.toggleOverview,
     generated.ShortcutActionKind.OpenOverview =>
       DenialShortcutAction.openOverview,
+    generated.ShortcutActionKind.CloseOverview =>
+      DenialShortcutAction.closeOverview,
     generated.ShortcutActionKind.ResizeGrowWidth =>
       DenialShortcutAction.resizeGrowWidth,
     generated.ShortcutActionKind.ResizeShrinkWidth =>
