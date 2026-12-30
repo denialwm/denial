@@ -5890,6 +5890,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get homeAppMenuRemoveFromFolder => 'Remove from folder';
 
   @override
+  String get homeUndoRemove => 'Undo';
+
+  @override
   String get powerActionRestartDenial => 'Restart Denial';
 
   @override

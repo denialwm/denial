@@ -14,6 +14,7 @@ export 'src/launcher/controllers/application_recents_controller.dart'
 export 'src/launcher/controllers/home_grid_controller.dart'
     show
         HomeGridController,
+        HomeGridRemoval,
         HomeGridState,
         appLauncherProvider,
         desktopAppsRepositoryProvider,

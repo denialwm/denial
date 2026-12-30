@@ -10561,6 +10561,12 @@ abstract class AppLocalizations {
   /// **'Remove from folder'**
   String get homeAppMenuRemoveFromFolder;
 
+  /// Button above the page dots of home for a few seconds after an app was taken off home: puts it back where it was.
+  ///
+  /// In en, this message translates to:
+  /// **'Undo'**
+  String get homeUndoRemove;
+
   /// Power action that starts Denial again in the same session, closing open apps.
   ///
   /// In en, this message translates to:

@@ -5623,6 +5623,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeAppMenuRemoveFromFolder => '移出文件夹';
 
   @override
+  String get homeUndoRemove => '撤销';
+
+  @override
   String get powerActionRestartDenial => '重启 Denial';
 
   @override

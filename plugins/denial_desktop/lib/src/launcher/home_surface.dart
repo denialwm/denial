@@ -30,6 +30,7 @@ import 'home_interactions.dart';
 import 'home_launch.dart';
 import 'home_pager.dart';
 import 'home_resize_controller.dart';
+import 'home_undo.dart';
 import 'widgets/home_app_drawer.dart';
 import 'widgets/home_app_menu_layer.dart';
 import 'widgets/home_backdrop.dart';
@@ -89,6 +90,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   late final drag = HomeDragController(this);
   @override
   late final resize = HomeResizeController(this);
+  @override
+  final undo = HomeUndoController();
 
   HomeGridGeometry? _geometry;
   final Map<HomeOrientation, HomeGridGeometry> _geometryByOrientation =
@@ -193,6 +196,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     drag.dispose();
     resize.dispose();
     folders.dispose();
+    undo.dispose();
     _pages.dispose();
     super.dispose();
   }
@@ -222,6 +226,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       });
     }
     resize.exit();
+    undo.end();
     drag.abandon();
     _scheduleWidgetSync();
   }
@@ -273,9 +278,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final page = grid?.page ?? 0;
     final target = page + direction;
     if (target < 0) return;
+    _glideToPage(target);
+  }
+
+  void _glideToPage(int page) {
     unawaited(
       _pages.animateToPage(
-        target,
+        page,
         duration: Motion.scaled(const Duration(milliseconds: 320)),
         curve: Curves.easeOutCubic,
       ),
@@ -313,6 +322,12 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       if (shared.contains(category)) return name;
     }
     return l10n.homeFolderDefaultName;
+  }
+
+  @override
+  void takeOffHome(String id) {
+    final removal = gridController.removeFromHome(id);
+    if (removal != null) undo.show(removal);
   }
 
   @override
@@ -663,7 +678,26 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final current = _heldUnderMenu(app);
     if (current == null || current.inFolder) return;
     drag.abandon();
-    gridController.removeFromHome(app.id);
+    takeOffHome(app.id);
+  }
+
+  @override
+  void undoRemoval() {
+    final removal = undo.offer.value;
+    if (removal == null || _swallowTap || drag.active) return;
+    undo.end();
+    if (!gridController.undoRemoveFromHome(removal)) return;
+    ref.read(hapticsServiceProvider).tick();
+    final geometry = _geometry;
+    if (geometry == null || geometry.shows(removal.index, grid?.page ?? 0)) {
+      return;
+    }
+    // A page the app left empty is back with the next frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _pages.hasClients) {
+        _glideToPage(removal.index ~/ geometry.pageSize);
+      }
+    });
   }
 
   @override
@@ -771,7 +805,11 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       resize.exit();
       _swallowTap = true;
     }
+    final onUndo = undo.takes(event.position);
+    // The pill takes the press alone, not the widget beneath it too.
+    if (onUndo) _claimTouchedWidget();
     final onBackground =
+        !onUndo &&
         !_swallowTap &&
         !_editing &&
         !_pickerOpen &&
@@ -792,6 +830,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (!mounted || grid == null || _geometry == null) return;
     ref.read(hapticsServiceProvider).heavyClick();
     _taps.reset();
+    undo.end();
     setState(() => _editing = true);
   }
 
@@ -1325,7 +1364,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     // catalog entries, home layout, or shell occlusion state change.
     ref.listen(denialWidgetsProvider, (_, _) => _scheduleWidgetSync());
     ref.listen(widgetCatalogProvider, (_, _) => _scheduleWidgetSync());
-    ref.listen(homeGridControllerProvider, (_, _) => _scheduleWidgetSync());
+    ref.listen(homeGridControllerProvider, (_, next) {
+      undo.slotsChanged(next.asData?.value.slots);
+      _scheduleWidgetSync();
+    });
     ref.listen(
       referenceShellProvider.select(
         (state) => (

@@ -7560,6 +7560,8 @@
   "@homeAppMenuRemoveFromHome": {"description": "Row of the menu a hold on a home app opens, while the app drawer is on: takes the app off home; the drawer keeps it."},
   "homeAppMenuRemoveFromFolder": "Remove from folder",
   "@homeAppMenuRemoveFromFolder": {"description": "Row of the menu a hold on an app inside a home folder opens: moves the app out of the folder onto the page."},
+  "homeUndoRemove": "Undo",
+  "@homeUndoRemove": {"description": "Button above the page dots of home for a few seconds after an app was taken off home: puts it back where it was."},
   "powerActionRestartDenial": "Restart Denial",
   "@powerActionRestartDenial": {"description": "Power action that starts Denial again in the same session, closing open apps."},
   "powerActionRestartDenialDescription": "Start Denial again; open apps close",

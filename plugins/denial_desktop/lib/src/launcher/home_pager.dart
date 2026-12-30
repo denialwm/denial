@@ -9,6 +9,7 @@ import 'home_grid_geometry.dart';
 import 'home_interactions.dart';
 import 'widgets/home_empty_state.dart';
 import 'widgets/home_grid_page.dart';
+import 'widgets/home_undo_pill.dart';
 import 'widgets/page_dots.dart';
 
 /// The paged home grid and its page dots.
@@ -52,6 +53,9 @@ class HomePager extends StatefulWidget {
 
   /// Icon and label of a phone tile; rows below a taller cell show no more.
   static const double _rowVisualHeight = 126;
+
+  /// Between the Undo pill and the page dots below it.
+  static const double _undoGap = 8;
 
   @override
   State<HomePager> createState() => _HomePagerState();
@@ -216,6 +220,13 @@ class _HomePagerState extends State<HomePager> {
                 left: 0,
                 right: 0,
                 child: _HomePageDots(count: pageCount),
+              ),
+            if (slots != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: constraints.maxHeight - dotsTop + HomePager._undoGap,
+                child: const HomeUndoPill(),
               ),
           ],
         );

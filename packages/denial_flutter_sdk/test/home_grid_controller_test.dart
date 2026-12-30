@@ -132,4 +132,28 @@ void main() {
     expect(controller.removeWidget('w'), isTrue);
     expect(_show(container, 4), isNot(contains('extwidget:w')));
   });
+
+  test('undo puts an app taken off home back while home is as left', () async {
+    final container = await _start(home);
+    final before = _show(container, 4);
+    final controller = container.read(homeGridControllerProvider.notifier);
+    HomeGridState grid() => container.read(homeGridControllerProvider).value!;
+    controller.setDrawer(true);
+
+    final removal = controller.removeFromHome('app:b.desktop')!;
+    expect(_show(container, 4), isNot(contains('app:b')));
+    // Turning the page leaves home as it is.
+    controller.setPage(1);
+    expect(controller.undoRemoveFromHome(removal), isTrue);
+    expect(_show(container, 4), before);
+    expect(grid().offHome, isEmpty);
+    expect(controller.undoRemoveFromHome(removal), isFalse);
+
+    final again = controller.removeFromHome('app:b.desktop')!;
+    controller.moveSlot(0, 1, 16);
+    final moved = _show(container, 4);
+    expect(controller.undoRemoveFromHome(again), isFalse);
+    expect(_show(container, 4), moved);
+    expect(grid().offHome.single.id, 'app:b.desktop');
+  });
 }

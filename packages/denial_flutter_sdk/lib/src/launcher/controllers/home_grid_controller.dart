@@ -142,6 +142,15 @@ class HomeGridState {
   }
 }
 
+/// The app with item id [id] taken off home from the cell [index], and the
+/// slots before and after.
+typedef HomeGridRemoval = ({
+  String id,
+  int index,
+  List<HomeGridItem?> before,
+  List<HomeGridItem?> after,
+});
+
 class HomeGridController extends AsyncNotifier<HomeGridState> {
   static const Duration _periodicRefreshInterval = Duration(minutes: 5);
   static const Duration _visibleRefreshMinInterval = Duration(seconds: 45);
@@ -638,22 +647,41 @@ class HomeGridController extends AsyncNotifier<HomeGridState> {
   }
 
   /// Takes the app with item id [id] off home, while the drawer is on: the
-  /// drawer keeps it, and dragging it from there puts it back.
-  void removeFromHome(String id) {
+  /// drawer keeps it, and dragging it from there puts it back, as does
+  /// [undoRemoveFromHome]. Null when there is no such app to take off.
+  HomeGridRemoval? removeFromHome(String id) {
     final current = state.asData?.value;
-    if (current == null || !current.drawer) return;
+    if (current == null || !current.drawer) return null;
     final index = current.slots.indexWhere((slot) => slot?.id == id);
     final app = index < 0 ? null : current.slots[index];
-    if (app == null || !app.isApp) return;
+    if (app == null || !app.isApp) return null;
     final slots = [...current.slots]..[index] = null;
     _offHome = [..._offHome.where((each) => each != id), id];
+    final next = current.copyWith(
+      slots: slots,
+      offHome: [...current.offHome.where((each) => each.id != id), app],
+    );
+    state = AsyncData(next);
+    _save(slots);
+    return (id: id, index: index, before: current.slots, after: next.slots);
+  }
+
+  /// Puts home back as it was before [removal]. False, and nothing changes,
+  /// when something else moved on home since.
+  bool undoRemoveFromHome(HomeGridRemoval removal) {
+    final current = state.asData?.value;
+    if (current == null || !identical(current.slots, removal.after)) {
+      return false;
+    }
+    _offHome = [..._offHome.where((each) => each != removal.id)];
     state = AsyncData(
       current.copyWith(
-        slots: slots,
-        offHome: [...current.offHome.where((each) => each.id != id), app],
+        slots: removal.before,
+        offHome: [...current.offHome.where((each) => each.id != removal.id)],
       ),
     );
-    _save(slots);
+    _save(removal.before);
+    return true;
   }
 
   /// Puts the app with item id [id], off home, back on it at [index], or

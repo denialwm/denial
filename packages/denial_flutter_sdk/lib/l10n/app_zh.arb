@@ -1779,6 +1779,7 @@
   "homeAppMenuAppInfo": "应用信息",
   "homeAppMenuRemoveFromHome": "从主屏幕移除",
   "homeAppMenuRemoveFromFolder": "移出文件夹",
+  "homeUndoRemove": "撤销",
   "powerActionRestartDenial": "重启 Denial",
   "powerActionRestartDenialDescription": "重新启动 Denial；打开的应用会关闭",
   "powerConfirmRestartDenialTitle": "重启 Denial？",
