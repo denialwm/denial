@@ -621,8 +621,13 @@ struct PhoneScreen {
 }
 
 /// How long a phone that woke from sleep by itself stays up once it is dark
-/// and nothing holds sleep off: Wi-Fi comes back and a message arrives.
+/// and nothing holds sleep off, when its network still has to reconnect.
 const UNATTENDED_SLEEP_DELAY: Duration = Duration::from_secs(20);
+
+/// How long an unattended wake stays up when Wi-Fi already came back up
+/// across s2idle via WoWLAN: keepalives and push notifications finish in well
+/// under a second without waiting for a scan and association.
+const UNATTENDED_CONNECTED_SLEEP_DELAY: Duration = Duration::from_secs(6);
 
 /// How long a phone stays up once its user is done with it: its screen went
 /// dark and nothing holds sleep off.
@@ -915,8 +920,21 @@ impl IdlePolicy {
     /// timeout alone counts, so it is not tried again so soon. Both end when
     /// someone uses the system.
     pub fn note_resume(&mut self, now: Instant, unattended: bool) {
+        self.note_resume_connected(now, unattended, false);
+    }
+
+    /// Like [`Self::note_resume`], shortening the unattended hold to
+    /// `UNATTENDED_CONNECTED_SLEEP_DELAY` when `network_up` is true (a WoWLAN
+    /// link stayed associated across sleep so no scan/reconnect window is
+    /// needed).
+    pub fn note_resume_connected(&mut self, now: Instant, unattended: bool, network_up: bool) {
         self.reset_idle_interval(now);
-        self.quiet_delay = unattended.then_some(UNATTENDED_SLEEP_DELAY);
+        let delay = if network_up {
+            UNATTENDED_CONNECTED_SLEEP_DELAY
+        } else {
+            UNATTENDED_SLEEP_DELAY
+        };
+        self.quiet_delay = unattended.then_some(delay);
         self.quiet_since = unattended.then_some(now);
     }
 

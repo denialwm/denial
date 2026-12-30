@@ -478,8 +478,11 @@ pub(super) struct AmbientDisplay {
     /// Entered outputs seen off: lit again by anything but a refresh, they
     /// ask for the rest back.
     dark: BTreeSet<OutputId>,
-    /// When the next minute's frame is due.
+    /// When the next minute's frame is due (monotonic).
     refresh_due: Option<Instant>,
+    /// Wall-clock time of the next minute's frame, so resume after s2idle
+    /// (where `Instant` pauses) knows whether a minute boundary passed.
+    refresh_wall_due: Option<SystemTime>,
     refresh: Option<Refresh>,
     /// The shell asked for a frame while a refresh was under way: the next
     /// one starts as soon as that one is over.
@@ -588,6 +591,43 @@ impl AmbientDisplay {
 
     pub(super) fn refresh_under_way(&self) -> bool {
         self.refresh.is_some()
+    }
+
+    fn schedule_next_minute(&mut self, now: Instant, wall_now: SystemTime) {
+        let delay = next_minute_delay(wall_now);
+        self.refresh_due = Some(now + delay);
+        self.refresh_wall_due = Some(wall_now + delay);
+    }
+
+    /// Cancels any in-flight minute refresh and pauses monotonic refresh
+    /// deadlines while the system prepares for sleep so a refresh never races
+    /// `PrepareForSleep(true)` and powers the panel back on.
+    pub(super) fn on_sleep_prepare(
+        &mut self,
+        output_power_requests: &mut std::collections::BTreeMap<OutputId, bool>,
+    ) {
+        if let Some(refresh) = self.refresh.take() {
+            self.undrawn = 0;
+            self.redraw_after = false;
+            self.redraw_due = false;
+            output_power_requests.insert(refresh.output, false);
+        }
+        self.refresh_due = None;
+    }
+
+    /// Reconciles the minute refresh deadline against wall time after resume:
+    /// `Instant` pauses during `s2idle`, so a stale pre-sleep deadline would
+    /// otherwise fire 10-20 s after wake and collide with the next suspend.
+    pub(super) fn on_sleep_resume(&mut self, now: Instant, wall_now: SystemTime) {
+        if self.look != Look::Clock || self.dark.is_empty() || self.refresh.is_some() {
+            return;
+        }
+        if self.refresh_wall_due.is_some_and(|due| wall_now >= due) {
+            self.refresh_due = Some(now);
+            self.refresh_wall_due = Some(wall_now);
+        } else {
+            self.schedule_next_minute(now, wall_now);
+        }
     }
 
     /// The shell's always-on picture changed: show it now rather than at
@@ -932,11 +972,12 @@ fn refresh(
                 // Pictures asked for during this refresh that the shell has
                 // already drawn went out with it.
                 state.redraw_due = std::mem::take(&mut state.redraw_after) && state.undrawn > 0;
-                state.refresh_due = Some(if state.redraw_due {
-                    now
+                if state.redraw_due {
+                    state.refresh_due = Some(now);
+                    state.refresh_wall_due = Some(SystemTime::now());
                 } else {
-                    next_minute(now)
-                });
+                    state.schedule_next_minute(now, SystemTime::now());
+                }
             }
         } else if scanout.powered
             && !scheduler.power_on_pending(output)
@@ -960,6 +1001,7 @@ fn refresh(
     if state.held.is_some()
         || state.switching.is_some()
         || events.fingerprint.active()
+        || events.sleep_transition.preparing()
         || state.refresh_due.is_none_or(|due| now < due)
         || state
             .app_asked
@@ -1038,14 +1080,20 @@ fn boot_time() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
-/// The instant the shell's clock shows the next minute.
-fn next_minute(now: Instant) -> Instant {
-    let into = SystemTime::now()
+/// Delay until the shell's clock shows the next minute.
+fn next_minute_delay(wall_now: SystemTime) -> Duration {
+    let into = wall_now
         .duration_since(UNIX_EPOCH)
         .map_or(Duration::ZERO, |since| {
             Duration::from_millis((since.as_millis() % 60_000) as u64)
         });
-    now + (Duration::from_secs(60) - into) + REFRESH_LAG
+    (Duration::from_secs(60) - into) + REFRESH_LAG
+}
+
+/// The instant the shell's clock shows the next minute.
+#[cfg(test)]
+fn next_minute(now: Instant) -> Instant {
+    now + next_minute_delay(SystemTime::now())
 }
 
 /// The lit output whose power-off the always-on display takes over, and
@@ -1106,7 +1154,7 @@ pub(super) fn synchronize_wake(
                 state.released = None;
             }
             if (newly_dark || returned) && state.look == Look::Clock {
-                state.refresh_due = Some(next_minute(now));
+                state.schedule_next_minute(now, SystemTime::now());
             }
         } else if !events.fingerprint.exclusive_for(output) && state.dark.remove(&output) {
             state.entered.remove(&output);
@@ -1125,6 +1173,7 @@ pub(super) fn synchronize_wake(
 fn leave(runtime: &mut FlutterRuntime, events: &mut RuntimeState) {
     let state = &mut events.ambient_display;
     state.refresh_due = None;
+    state.refresh_wall_due = None;
     state.refresh = None;
     state.redraw_after = false;
     state.redraw_due = false;
@@ -1184,6 +1233,42 @@ mod tests {
         let now = Instant::now();
         let wait = next_minute(now) - now;
         assert!(wait > REFRESH_LAG && wait <= Duration::from_secs(60) + REFRESH_LAG);
+    }
+
+    #[test]
+    fn sleep_prepare_cancels_refresh_and_resume_reconciles_wall_time() {
+        let now = Instant::now();
+        let wall_before = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let output = OutputId(1);
+        let mut state = AmbientDisplay::default();
+        state.entered.insert(output);
+        state.dark.insert(output);
+        state.look = Look::Clock;
+        state.schedule_next_minute(now, wall_before);
+        state.refresh = Some(Refresh {
+            output,
+            started: now,
+            shown: false,
+            redraw: false,
+        });
+
+        let mut power = std::collections::BTreeMap::new();
+        state.on_sleep_prepare(&mut power);
+        assert!(state.refresh.is_none());
+        assert!(state.refresh_due.is_none());
+        assert_eq!(power.get(&output), Some(&false));
+
+        // Waking within the same minute reschedules for the remaining wall time.
+        let wall_same_min = wall_before + Duration::from_secs(5);
+        state.on_sleep_resume(now, wall_same_min);
+        assert!(state.refresh_due.is_some_and(|due| due > now));
+
+        // Waking after 3 minutes of s2idle (Instant unchanged, wall time past
+        // the deadline) marks refresh due immediately on wake.
+        state.on_sleep_prepare(&mut power);
+        let wall_later = wall_before + Duration::from_secs(180);
+        state.on_sleep_resume(now, wall_later);
+        assert_eq!(state.refresh_due, Some(now));
     }
 
     #[test]

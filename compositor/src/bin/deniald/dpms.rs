@@ -354,9 +354,13 @@ pub(super) fn synchronize_idle_dpms(scanouts: &[Scanout], events: &mut RuntimeSt
     } = events.idle_policy.evaluate(
         now,
         inhibited,
-        scanouts
-            .iter()
-            .map(|scanout| (scanout.output.id, scanout.powered)),
+        scanouts.iter().map(|scanout| {
+            let output = scanout.output.id;
+            let lit = scanout.powered
+                && !events.ambient_display.refreshing(output)
+                && !events.fingerprint.exclusive_for(output);
+            (output, lit)
+        }),
     );
     events.idle_policy.follow_network(now, network_bytes);
     if let Some(at) = events.idle_policy.quiet_sleep_at()

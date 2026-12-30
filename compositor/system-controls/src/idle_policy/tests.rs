@@ -1444,6 +1444,14 @@ fn an_unattended_wake_sleeps_again_soon_unless_used_or_held() {
     assert!(alone.evaluate(at(20), false, dark).suspend);
     assert!(!alone.evaluate(at(21), false, dark).suspend);
 
+    // When Wi-Fi stayed associated across sleep (WoWLAN), no reconnect window
+    // is needed and the unattended wake sleeps sooner.
+    let mut connected = phone_asleep(started);
+    connected.note_resume_connected(woke, true, true);
+    assert_eq!(connected.next_deadline(), Some(at(6)));
+    assert!(!connected.evaluate(at(5), false, dark).suspend);
+    assert!(connected.evaluate(at(6), false, dark).suspend);
+
     // Sound or an app holds sleep off; the delay counts again from its end.
     let mut held = phone_asleep(started);
     held.note_resume(woke, true);
