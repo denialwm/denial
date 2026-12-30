@@ -123,7 +123,7 @@ impl ChordRecorder {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BTN_SIDE, WHEEL_DOWN, parse_key};
+    use super::super::{BTN_SIDE, KEY_MIC_MUTE, WHEEL_DOWN, parse_key};
     use super::*;
 
     const KEY_F: u32 = 33;
@@ -197,6 +197,14 @@ mod tests {
 
         keyboard.recorder.listen();
         assert_eq!(keyboard.press(BTN_SIDE), chord("MouseBack"));
+    }
+
+    #[test]
+    fn records_the_microphone_mute_key() {
+        let mut keyboard = Keyboard::new();
+        keyboard.recorder.listen();
+        assert_eq!(keyboard.press(KEY_MIC_MUTE), chord("MicrophoneMute"));
+        assert_eq!(keyboard.release(KEY_MIC_MUTE), RecorderKey::Taken);
     }
 
     #[test]

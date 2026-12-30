@@ -646,6 +646,28 @@ fn a_mouse_button_is_a_shortcut_like_a_key() {
 }
 
 #[test]
+fn the_microphone_mute_key_is_a_shortcut_by_its_xf86_name() {
+    let mut file = default_shortcut_file();
+    file.shortcuts = vec![ShortcutBinding {
+        shortcut: "XF86AudioMicMute".into(),
+        target: ShortcutTarget::SpawnSh {
+            command: "toggle-microphone".into(),
+        },
+    }];
+    normalize_and_compile_shortcuts(&mut file).unwrap();
+    assert_eq!(file.shortcuts[0].shortcut, "MicrophoneMute");
+    let mut engine = ShortcutEngine::from_file(&file).unwrap();
+    assert_eq!(
+        engine.observe(KEY_MIC_MUTE, true),
+        ShortcutDisposition::SpawnSh("toggle-microphone".into())
+    );
+    assert_eq!(
+        engine.observe(KEY_MIC_MUTE, false),
+        ShortcutDisposition::Consume
+    );
+}
+
+#[test]
 fn a_click_and_plain_scrolling_cannot_be_a_shortcut() {
     for expression in ["WheelUp", "MouseMiddle"] {
         assert!(parse_shortcut(expression).is_err(), "{expression}");

@@ -110,6 +110,7 @@ const KEY_VOLUME_UP: u32 = 115;
 const KEY_BRIGHTNESS_DOWN: u32 = 224;
 const KEY_BRIGHTNESS_UP: u32 = 225;
 const KEY_UNKNOWN: u32 = 240;
+const KEY_MIC_MUTE: u32 = 248;
 const KEY_LEFT_CTRL: u32 = 29;
 const KEY_LEFT_ALT: u32 = 56;
 const KEY_RIGHT_CTRL: u32 = 97;
@@ -1651,6 +1652,12 @@ const NAMED_KEYS: &[NamedKeyDefinition] = &[
         keycode: KEY_VOLUME_UP,
         canonical: "VolumeUp",
         aliases: &["AudioUp", "XF86AudioRaiseVolume"],
+        category: ShortcutInputCategory::Media,
+    },
+    NamedKeyDefinition {
+        keycode: KEY_MIC_MUTE,
+        canonical: "MicrophoneMute",
+        aliases: &["MicMute", "XF86AudioMicMute"],
         category: ShortcutInputCategory::Media,
     },
     NamedKeyDefinition {
