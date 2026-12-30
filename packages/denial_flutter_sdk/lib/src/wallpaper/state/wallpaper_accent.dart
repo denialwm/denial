@@ -5,10 +5,13 @@ import 'dart:ui' as ui;
 
 import 'package:denial_flutter_sdk/theme.dart' show WallpaperAccent;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
+import '../../launcher/launcher_providers.dart';
+import '../../launcher/runtime_paths.dart';
+import '../../models/display_layout.dart';
 import '../../settings/settings_controller.dart';
 import '../../settings/shell_settings.dart';
 import '../../state/display_layout.dart';
@@ -17,29 +20,48 @@ import '../../state/notifier_lifecycle.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import '../wallpaper.dart';
+import '../widgets/wallpaper_image.dart';
 import 'wallpaper_controller.dart';
 
 export 'package:denial_flutter_sdk/theme.dart' show WallpaperAccent;
 
-/// The wallpaper resource whose colors theme the shell chrome. The system
-/// bar's output is authoritative because that is where the themed chrome
-/// lives; without a display layout the shared wallpaper decides.
-final _accentSourceWallpaperProvider = Provider<WallpaperResource>((ref) {
+/// The output whose wallpaper colors the shell chrome: the system bar's,
+/// because that is where the themed chrome lives.
+DisplayOutput? _accentOutput(DisplayLayout? layout) =>
+    layout?.systemBarOutput ?? layout?.mainOutput;
+
+/// The wallpaper resource whose colors theme the shell chrome, or null until
+/// the display layout names the output that shows it.
+final _accentSourceWallpaperProvider = Provider<WallpaperResource?>((ref) {
   final assignment = ref.watch(
     wallpaperControllerProvider.select((state) => state.assignment),
   );
   final outputName = ref.watch(
-    displayLayoutProvider.select((layout) => layout?.systemBarOutput?.name),
+    displayLayoutProvider.select((layout) => _accentOutput(layout)?.name),
   );
-  return outputName == null ? assignment.all : assignment.forOutput(outputName);
+  return outputName == null ? null : assignment.forOutput(outputName);
 });
+
+/// The size [_accentOutput] decodes its wallpaper at.
+Size _accentDecodeSize(Ref ref) {
+  final output = _accentOutput(ref.read(displayLayoutProvider));
+  if (output == null) {
+    return Size.zero;
+  }
+  final assignment = ref.read(wallpaperControllerProvider).assignment;
+  return wallpaperDecodeSize(
+    output.pixelSize,
+    assignment.zoomForOutput(output.name),
+  );
+}
 
 typedef WallpaperAccentExtractor = Future<Color?> Function(
   WallpaperResource resource,
 );
 
 final wallpaperAccentExtractorProvider = Provider<WallpaperAccentExtractor>(
-  (ref) => _extractFromResource,
+  (ref) =>
+      (resource) => _extractFromResource(resource, _accentDecodeSize(ref)),
 );
 
 final wallpaperAccentProvider =
@@ -70,15 +92,18 @@ class WallpaperAccentController extends Notifier<WallpaperAccent>
     _loadGeneration = 0;
     _buildGeneration = beginBuildGeneration();
     final generation = _buildGeneration;
-    ref.listen<WallpaperResource>(_accentSourceWallpaperProvider, (
+    ref.listen<WallpaperResource?>(_accentSourceWallpaperProvider, (
       previous,
       next,
     ) {
-      if (isBuildGenerationActive(generation)) {
+      if (next != null && isBuildGenerationActive(generation)) {
         unawaited(_load(next, generation));
       }
     }, fireImmediately: true);
-    return WallpaperAccent.fallback;
+    final saved = _savedAccent(ref.watch(runtimePathsProvider));
+    return saved == null
+        ? WallpaperAccent.fallback
+        : WallpaperAccent(saved, isResolved: false);
   }
 
   static const int _maxCacheEntries = 8;
@@ -93,17 +118,20 @@ class WallpaperAccentController extends Notifier<WallpaperAccent>
 
   Future<void> _load(WallpaperResource resource, int buildGeneration) async {
     final key = resource.persistenceValue;
+    final generation = ++_loadGeneration;
     final cached = _cache[key];
     if (cached != null) {
       state = cached;
       return;
     }
-    final generation = ++_loadGeneration;
-    Color? color;
+    final Color? color;
     try {
       color = await _extract(resource);
-    } on Object {
-      color = null;
+    } on Object catch (error) {
+      // A picture that could not be read says nothing about its color: the
+      // accent there is stays, and the next load reads the picture again.
+      debugPrint('wallpaper accent: could not read $key: $error');
+      return;
     }
     if (!isBuildGenerationActive(buildGeneration) ||
         generation != _loadGeneration) {
@@ -120,39 +148,90 @@ class WallpaperAccentController extends Notifier<WallpaperAccent>
   }
 }
 
-Future<Color?> _extractFromResource(WallpaperResource resource) async {
-  final Uint8List encoded;
-  switch (resource.kind) {
-    case WallpaperResourceKind.asset:
-      encoded = (await rootBundle.load(resource.path)).buffer.asUint8List();
-    case WallpaperResourceKind.file:
-      encoded = await File(resource.path).readAsBytes();
-  }
-  return extractWallpaperAccent(encoded);
-}
-
-/// Decodes [encoded] at thumbnail size and returns its dominant vibrant seed,
-/// or null for effectively monochrome images.
-Future<Color?> extractWallpaperAccent(Uint8List encoded) async {
-  final codec = await ui.instantiateImageCodec(
-    encoded,
-    targetWidth: 64,
-    allowUpscaling: false,
-  );
-  final ui.Image image;
+/// The accent deniald saved last (`ACCENT_STATE_FILE` in its portal_ipc.rs),
+/// or null: eight bytes of magic, a version, then red, green and blue.
+Color? _savedAccent(RuntimePaths paths) {
+  const header = <int>[0x44, 0x45, 0x4e, 0x41, 0x43, 0x4e, 0x54, 0, 1];
   try {
-    image = (await codec.getNextFrame()).image;
-  } finally {
-    codec.dispose();
-  }
-  try {
-    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-    if (data == null) {
+    final bytes = File(p.join(paths.stateHome, 'denial', 'accent-color-v1'))
+        .readAsBytesSync();
+    if (bytes.length != 12 || !listEquals(bytes.sublist(0, 9), header)) {
       return null;
     }
-    return dominantVibrantColor(data);
+    return Color.fromARGB(0xff, bytes[9], bytes[10], bytes[11]);
+  } on FileSystemException {
+    return null;
+  }
+}
+
+/// Reads the accent from the picture the screen itself decodes at
+/// [decodeSize]. A decode takes the whole picture's size in memory the GPU
+/// reads, and some cards have no room there for a large one twice.
+Future<Color?> _extractFromResource(
+  WallpaperResource resource,
+  Size decodeSize,
+) async {
+  final provider = wallpaperImageProvider(
+    resource,
+    targetPixelSize: decodeSize,
+  );
+  final decoded = Completer<ImageInfo>();
+  final listener = ImageStreamListener(
+    (image, synchronousCall) {
+      if (decoded.isCompleted) {
+        image.dispose();
+      } else {
+        decoded.complete(image);
+      }
+    },
+    onError: (error, stackTrace) {
+      if (!decoded.isCompleted) {
+        decoded.completeError(error, stackTrace);
+      }
+    },
+  );
+  final lease = WallpaperImageCacheLease(provider, ImageConfiguration.empty);
+  final stream = provider.resolve(ImageConfiguration.empty)
+    ..addListener(listener);
+  final ImageInfo picture;
+  try {
+    picture = await decoded.future;
   } finally {
-    image.dispose();
+    stream.removeListener(listener);
+    lease.release();
+  }
+  try {
+    return await extractWallpaperAccent(picture.image);
+  } finally {
+    picture.dispose();
+  }
+}
+
+/// Draws [picture] at thumbnail size and returns its dominant vibrant seed,
+/// or null for effectively monochrome images.
+Future<Color?> extractWallpaperAccent(ui.Image picture) async {
+  final width = math.min(64, picture.width);
+  final height = math.max(1, (picture.height * width / picture.width).round());
+  final recorder = ui.PictureRecorder();
+  Canvas(recorder).drawImageRect(
+    picture,
+    Offset.zero & Size(picture.width.toDouble(), picture.height.toDouble()),
+    Offset.zero & Size(width.toDouble(), height.toDouble()),
+    // Averages the pixels each one stands for instead of picking one.
+    Paint()..filterQuality = FilterQuality.medium,
+  );
+  final drawing = recorder.endRecording();
+  final ui.Image thumbnail;
+  try {
+    thumbnail = await drawing.toImage(width, height);
+  } finally {
+    drawing.dispose();
+  }
+  try {
+    final data = await thumbnail.toByteData(format: ui.ImageByteFormat.rawRgba);
+    return dominantVibrantColor(data!);
+  } finally {
+    thumbnail.dispose();
   }
 }
 
