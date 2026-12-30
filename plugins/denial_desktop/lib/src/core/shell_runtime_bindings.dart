@@ -1,5 +1,6 @@
 import 'package:denial_desktop/src/state/notification_groups.dart';
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
+import 'package:denial_desktop/src/widgets/notification_artwork_preloader.dart';
 import 'package:denial_desktop/src/widgets/notification_open.dart';
 import 'package:denial_desktop/src/state/phone_desk.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
@@ -64,6 +65,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
   StreamSubscription<DenialShellActionEvent>? _shellActions;
   StreamSubscription<bool>? _ambientDisplay;
   late final AppLifecycleListener _lifecycle;
+  late final _notificationArtwork = NotificationArtworkPreloader(ref);
 
   @override
   void didUpdateWidget(ShellRuntimeBindings oldWidget) {
@@ -151,10 +153,12 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
     final alwaysOn =
         ref.read(denialBridgeProvider).ambientDisplayActive &&
         !widget.deskBeside;
+    final dark = widget.mobilePresentation && (hidden || alwaysOn);
+    _notificationArtwork.follow(dark: dark);
     ref
         .read(desktopNotificationsProvider.notifier)
         .followScreen(
-          dark: widget.mobilePresentation && (hidden || alwaysOn),
+          dark: dark,
           locked:
               widget.mobilePresentation &&
               ref.read(referenceShellProvider).lockLayerVisible,
@@ -167,6 +171,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
     unawaited(_shellActions?.cancel());
     unawaited(_ambientDisplay?.cancel());
     _lifecycle.dispose();
+    _notificationArtwork.dispose();
     super.dispose();
   }
 

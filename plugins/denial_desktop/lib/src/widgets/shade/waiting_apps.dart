@@ -56,14 +56,7 @@ WaitingApps<WaitingApp> waitingAppsIn(
     ].firstWhere((name) => name.isNotEmpty, orElse: () => '');
     if (first.any((app) => app.id == id)) continue;
     if (first.length == most) return WaitingApps(first, more: true);
-    first.add((
-      id: id,
-      icon: NotificationIconRequest(
-        appIcon: notification.appIcon,
-        desktopEntry: notification.desktopEntry,
-        appName: notification.appName,
-      ),
-    ));
+    first.add((id: id, icon: NotificationIconRequest.of(notification)));
   }
   return WaitingApps(first);
 }
@@ -146,6 +139,8 @@ double waitingAppsWidth(int icons, {bool dot = false}) => switch (icons) {
 /// have, is made for a tint and takes [color], as the dot does.
 class WaitingAppIcons extends LiveGatedConsumerWidget {
   const WaitingAppIcons({super.key, required this.color});
+
+  static const double iconSize = _iconSize;
 
   final Color color;
 

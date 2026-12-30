@@ -4,7 +4,7 @@ library;
 export 'src/widgets/backdrop_sampler.dart'
     show BackdropCell, BackdropSample, BackdropSampler;
 export 'src/widgets/app_icon.dart'
-    show AppIconImage, DeferredAppIcon, DesktopAppSvgLoader;
+    show AppIconImage, DeferredAppIcon, DesktopAppSvgLoader, precacheAppIcon;
 export 'src/widgets/desktop_window_snapshot.dart'
     show DesktopWindowSnapshotScope;
 export 'src/widgets/mobile_text_input_policy.dart' show MobileTextInputPolicy;
