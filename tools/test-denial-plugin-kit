@@ -178,48 +178,6 @@ class ProvenanceTests(unittest.TestCase):
         self.assertIn('not CI', result.stderr)
         self.assertFalse((self.root / 'kit').exists())
 
-    def test_kit_carries_the_package_versions_of_denials_own_shell(self):
-        for path in ['packages/denial_sdk/pubspec.yaml', 'packages/denial_flutter_sdk/pubspec.yaml',
-                     'packages/denial_plugin_discovery/discover.dart', 'plugins/builtins.yaml',
-                     *(f'plugins/denial_{name}/pubspec.yaml' for name in
-                       ['top_bar', 'desktop', 'launcher', 'clock', 'pets', 'mix']),
-                     'protocol/generated/dart/pubspec.yaml', 'LICENSE',
-                     'prebuilt/flutter-engine/linux-x64-release/LICENSE.flutter',
-                     'prebuilt/flutter-engine/linux-x64-release/LICENSE.third_party']:
-            self.write(self.denial / path, path)
-        self.write(self.denial / 'dart_shell/pubspec.lock', 'packages: {}\n')
-        self.write(self.denial / 'dart_shell/pubspec.yaml', 'name: denial_dart_shell\n')
-        self.write(self.denial / 'compositor/core/src/lib.rs', 'FLUTTER_ENGINE_ABI: &str = "generation"')
-        self.write(self.denial / 'prebuilt/flutter-engine/SOURCE_LOCK.json',
-                   json.dumps({'flutter': {'revision': self.revision, 'repository': 'flutter'}}))
-        self.write(self.denial / 'prebuilt/flutter-engine/linux-x64-release/libflutter_engine.so.sha256',
-                   kit.digest(self.engine / 'libflutter_engine.so'))
-        for path in ['AUTHORS', 'LICENSE', 'PATENT_GRANT', 'bin/internal/engine.version',
-                     'bin/cache/artifacts/material_fonts/fonts', 'bin/cache/pkg/flutter_gpu/pubspec.yaml',
-                     'packages/flutter/LICENSE',
-                     *(f'packages/{name}/lib/library.dart' for name in
-                       ['flutter', 'flutter_localizations', 'flutter_test', 'flutter_tools']),
-                     *(f'packages/{name}/pubspec.yaml' for name in
-                       ['flutter', 'flutter_localizations', 'flutter_test', 'flutter_tools']),
-                     *(f'packages/flutter_tools/{name}/file' for name in ['bin', 'templates', 'static'])]:
-            self.write(self.flutter / path, path)
-        self.write(self.flutter / 'bin/cache/flutter.version.json', json.dumps(self.version))
-        self.write(self.root / 'pub/analyzer/pubspec.yaml', 'name: analyzer\n')
-        self.write(self.flutter / 'packages/flutter_tools/.dart_tool/package_config.json',
-                   json.dumps({'packages': [
-                       {'name': 'flutter_tools', 'rootUri': '../'},
-                       {'name': 'analyzer', 'rootUri': (self.root / 'pub/analyzer').as_uri()}]}))
-        output = self.root / 'kit'
-        command = [str(TOOL), '--source-root', str(self.denial), '--source-revision', 'revision',
-                   '--flutter-root', str(self.flutter), '--engine-root', str(self.root),
-                   '--engine-target', 'release', '--platform', 'linux-x64', '--output', str(output)]
-        result = subprocess.run(command, text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((output / 'runtime/dart_shell/pubspec.lock').read_text(), 'packages: {}\n')
-        self.assertFalse((output / 'runtime/dart_shell/pubspec.yaml').exists())
-        self.assertIn('runtime/dart_shell/pubspec.lock',
-                      json.loads((output / 'kit.json').read_text())['files'])
-
 
 if __name__ == '__main__':
     unittest.main()

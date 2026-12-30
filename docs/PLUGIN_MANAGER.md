@@ -1376,11 +1376,8 @@ package (`DENIAL_PC_PLUGIN_BUILD_KIT_REQUIRED=1`).
 | `denial-plugins undo` | Go back to the plugins that ran before |
 | `denial-plugins off` | Use the standard desktop; the selection is kept |
 
-`add` and `remove` change only the selection and the list. `apply --update`
-leaves third-party Dart packages at the versions of the last composition; one
-moves only when a plugin or the SDK needs another version. What moved is in
-the request's log and, as `moved`, in the candidate's plan. Commands print
-text for a person; `--json` prints the full JSON. `status` is three kinds of lines: what
+`add` and `remove` change only the selection and the list. Commands print text
+for a person; `--json` prints the full JSON. `status` is three kinds of lines: what
 runs, the reasons, and the one command to run next.
 
 ```text
@@ -1532,10 +1529,5 @@ to 23 is unchanged, and so are the state folder and its records.
 - **The build kit** carries the discovery script in `runtime/` and keeps the
   analyzer and the packages it needs as source in `tool-packages/`; the other
   tool packages are pruned as before.
-  `runtime/dart_shell/pubspec.lock` names the package versions this Denial's
-  own shell is built with. A composition starts from the last one's lock, and
-  the first one from these versions; a kit without the file leaves them to
-  Pub. A rebuild after a Denial update keeps its composition's lock
-  (section 21).
 - **Tests** are `cargo test -p denial-plugins` in denial-apps' Settings
   workspace: applying, undo and off, a failed start, and resume.

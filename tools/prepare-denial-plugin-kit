@@ -265,9 +265,7 @@ def main():
     for path in ['packages/denial_sdk', 'packages/denial_flutter_sdk', 'packages/denial_plugin_discovery',
                  'plugins/denial_top_bar', 'plugins/denial_desktop', 'plugins/denial_launcher', 'plugins/denial_clock', 'plugins/denial_pets', 'plugins/denial_mix',
                  'plugins/builtins.yaml', 'protocol/generated/dart', 'LICENSE',
-                 'prebuilt/flutter-engine/SOURCE_LOCK.json',
-                 # The package versions this Denial's own shell is built with.
-                 'dart_shell/pubspec.lock']:
+                 'prebuilt/flutter-engine/SOURCE_LOCK.json']:
         copy(root / path, runtime / path, omit_development=True)
     for name in ['LICENSE.flutter', 'LICENSE.third_party']:
         copy(release / name, runtime / f'prebuilt/flutter-engine/{args.platform}-release' / name)
