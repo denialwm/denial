@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:flutter/rendering.dart';
 
+import '../../state/reference_shell_metrics.dart';
 import 'shade_live_scope.dart';
 
 import 'package:flutter/widgets.dart';
@@ -28,21 +29,23 @@ class StatusRowMetrics {
 
   final double scale;
 
+  double get _scale => ReferenceShellMetrics.statusRowScale * scale;
+
   /// The height of every mark: the status clock's capitals.
-  double get iconHeight => _grid * scale;
+  double get iconHeight => _grid * _scale;
 
   /// Labels beside marks ("5G", "52%").
-  double get labelSize => 14 * scale;
+  double get labelSize => 14 * _scale;
 
   /// Between a label and its mark.
-  double get labelGap => 3.5 * scale;
+  double get labelGap => 3.5 * _scale;
 
   /// Between groups: cellular, Wi-Fi, battery.
-  double get groupGap => 8 * scale;
+  double get groupGap => 8 * _scale;
 
-  double get signalWidth => _signalWidth * scale;
-  double get wifiWidth => _wifiWidth * scale;
-  double get batteryWidth => _batteryWidth * scale;
+  double get signalWidth => _signalWidth * _scale;
+  double get wifiWidth => _wifiWidth * _scale;
+  double get batteryWidth => _batteryWidth * _scale;
 }
 
 /// The marks are designed on a grid this many units tall.

@@ -9,6 +9,7 @@ import 'package:denial_flutter_sdk/state.dart'
     show DesktopNotificationRecord, desktopNotificationsProvider;
 
 import '../../state/reference_shell_controller.dart';
+import '../../state/reference_shell_metrics.dart';
 import '../notification_media.dart';
 import 'shade_live_scope.dart';
 
@@ -109,9 +110,9 @@ class WaitingAppsController extends Notifier<WaitingApps<WaitingAppIcon>> {
 
 /// As with the symbols of plugins, the drawn part is as tall as the marks: icon
 /// files leave a margin around it.
-const double _iconSize = 16;
-const double _dotSize = 4;
-const double _gap = 5;
+const double _iconSize = 16 * ReferenceShellMetrics.statusRowScale;
+const double _dotSize = 4 * ReferenceShellMetrics.statusRowScale;
+const double _gap = 5 * ReferenceShellMetrics.statusRowScale;
 
 /// How wide [icons] icons are, with the [dot] after them.
 double waitingAppsWidth(int icons, {bool dot = false}) => switch (icons) {

@@ -55,6 +55,10 @@ class ReferenceShellMetrics {
   static const double appSwitchGap = 18.0;
   static const double statusBarHeight = 48.0;
 
+  /// How large the clock, the marks and the icons of the status bar are
+  /// against the sizes they were designed at. The lock screen's row follows.
+  static const double statusRowScale = 1.2;
+
   static const double statusDragHeight = statusBarHeight;
   static const double quickSettingsPanelHeight = 488.0;
   static const double quickSettingsDragDistance = quickSettingsPanelHeight;

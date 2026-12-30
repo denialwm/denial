@@ -1,11 +1,13 @@
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/widgets/shade/status_glyphs.dart'
+    show StatusRowMetrics;
 import 'package:denial_desktop/src/widgets/shade/status_row_place.dart';
 import 'package:denial_flutter_sdk/environment.dart';
 import 'package:flutter/widgets.dart';
 import 'package:test/test.dart';
 
 /// Half the height of the marks.
-const _reach = 6.5;
+final double _reach = const StatusRowMetrics().iconHeight / 2;
 
 StatusRowPlace _on(
   Size screen, {
@@ -30,7 +32,14 @@ void main() {
   });
 
   test('the row is level with a camera, within the bar', () {
-    for (final (down, center) in [(0.032, 32.0), (0.001, 10.5), (0.2, 37.5)]) {
+    // As near to an end of the bar as the marks may come.
+    final near = _reach + 4;
+    const bar = ReferenceShellMetrics.statusBarHeight;
+    for (final (down, center) in [
+      (0.032, 32.0),
+      (0.001, near),
+      (0.2, bar - near),
+    ]) {
       final place = _on(
         upright,
         camera: FrontCamera(center: Offset(0.5, down), radius: 0.03),

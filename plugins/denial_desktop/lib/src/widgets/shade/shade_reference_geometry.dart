@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 
+import '../../state/reference_shell_metrics.dart';
+
 // The reference device renders its 1220 px-wide panel at Android's configured
 // 480 dpi density, which is exactly 406 2/3 dp.
 const double colorOsReferenceShortSide = 1220 / 3;
@@ -86,7 +88,7 @@ class ShadeReferenceGeometry extends InheritedWidget {
 /// same block below the status row.
 abstract final class ShadeHeaderClock {
   /// The status-bar clock's font size; its line height is the font size.
-  static const double fontSize = 18.15;
+  static const double fontSize = 18.15 * ReferenceShellMetrics.statusRowScale;
 
   /// The clock's font size in the open shade's header.
   static const double expandedFontSize = 66;

@@ -495,7 +495,7 @@ class _LockStatusIcons extends ConsumerWidget {
 class _LockOperatorName extends ConsumerWidget {
   const _LockOperatorName({this.color});
 
-  static const double size = 15;
+  static const double size = 15 * ReferenceShellMetrics.statusRowScale;
 
   final Color? color;
 
