@@ -133,12 +133,31 @@ delete backups or skip safety gates to keep a candidate in place.
 
 ## Visual validation
 
-The user does all visual validation. Never capture or inspect screenshots,
-judge rendered output, launch applications for visual inspection or set up UI
-state for visual QA, on the workstation or any remote Denial host. Never
-trigger a notification or other visible or interactive event unless the user
-asks for that specific trigger; permission to deploy, restart or check health
-does not include it.
+Check that a change is correct: the right things show, in the right place and
+state, move as the code says, and nothing beside them broke. Taste is the
+user's alone: how it looks, how a motion feels, when it is finished. Say what
+is correct or wrong, never that it looks good, and hand it over for their eye.
+
+Use the ready command. Never explore, improvise a setup or repeat a picture to
+be sure:
+
+| To check | Do | Takes |
+|---|---|---|
+| Something in the shell: a widget, a state, a motion | Write `dart_shell/test/scratch/NAME_test.dart` (not git; the example is in `dart_shell/test/README.md`), run `tools/denial-pc flutter-test test/scratch/NAME_test.dart` | 4 s; the first run after an engine change compiles it, up to 10 min |
+| A native app | `../denial-apps/tools/app-check [--phone] APP [STEP...]`: opens it off screen, taps, scrolls and types | 7 s, and the app's build |
+| What a phone shows now | `../phonewave/tools/phone-shot HOST 0.5` | 2 s |
+| Notifications on a phone | `../phonewave/tools/phone-notifications HOST` | 5 s |
+
+- Decide what would be wrong before you look, and take one picture that shows
+  it: both picture tools join several moments in one small file. Prefer an
+  `expect` in the test, or a pixel count, when a number answers it.
+- When a command cannot show something, say so and leave it to the user. When
+  one is broken or lacks a step, fix the tool, not only this check.
+- Notifications may be sent while the work is about notifications. Otherwise
+  ask first. Never raise or unmute a volume for one.
+- The off-screen commands touch nothing the user sees. Never open an app on
+  the workstation's desktop, capture it, or unlock, tap or type on a phone to
+  check something: that is the user's.
 
 ## Flutter engine
 
@@ -174,8 +193,9 @@ its rules.
   versions and rollback backups.
 - Never run `flutter test` directly for `dart_shell`. Routine validation is
   `tools/denial-pc compositor-test`, `sdk-test` and `plugin-check`;
-  `tools/denial-pc test` and `flutter-test` build a debug engine from the
-  locked commits and run only when asked for.
+  `tools/denial-pc flutter-test PATH` runs one widget test on our own engine
+  ("Visual validation"); an engine change makes its next run compile the
+  engine's test tool first. Run `tools/denial-pc test` only when asked for.
 - Build only the targets a change needs, such as the affected `*_unittests`, in
   `${XDG_CACHE_HOME:-~/.cache}/denial/flutter-engine/build/out/denial_host_release`.
   Engine C++ or shader changes that need visual validation, fixes included, go

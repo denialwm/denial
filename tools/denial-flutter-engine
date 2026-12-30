@@ -121,7 +121,7 @@ Commands:
   cache-key  Print the immutable cache key for the locked source and GN args.
   build      Reuse/build the locked release engine and stage it (CI, releases).
   flutter-test
-             Build the lock-matched debug flutter_tester and run the shell tests.
+             Build the debug flutter_tester, without LTO, and run the shell tests.
              Arguments after -- are forwarded to flutter test.
   prepare-app-build
              Build release platform, AOT, and Linux GTK artifacts. With local
@@ -1072,12 +1072,13 @@ resolve_artifacts() {
 run_flutter_tests() {
   local checkout_depot
   local engine_source_root
-  local expected_args
   local flutter_test_command
   local local_engine_src_path
   local output
   local source_state
-  local target='denial_host_debug'
+  # Its own output, not the debug engine whose arguments are committed: without
+  # LTO an engine change reaches the tests minutes sooner.
+  local target='denial_host_test'
 
   install -d -m 0700 "$CACHE_ROOT" "$ARTIFACT_ROOT" "$STATE_ROOT" "$BUILD_ROOT"
   exec 9>"$CACHE_ROOT/build.lock"
@@ -1092,7 +1093,6 @@ run_flutter_tests() {
     || fail "lock-matched Flutter test launcher is missing: $flutter_test_command"
   local_engine_src_path="$BUILD_ROOT"
   output="$BUILD_ROOT/out/$target"
-  expected_args="$ROOT/prebuilt/flutter-engine/linux-x64-debug/args.gn"
 
   printf 'Generating lock-matched Flutter test build graph\n'
   (
@@ -1102,11 +1102,12 @@ run_flutter_tests() {
       VPYTHON_VIRTUALENV_ROOT="$VPYTHON_CACHE_ROOT" \
       ./flutter/tools/gn \
         --runtime-mode=debug \
+        --no-lto \
         "${GN_ENGINE_ARGS[@]}" \
         --out-dir="$BUILD_ROOT" \
         --target-dir="$target"
   )
-  normalize_generated_args debug "$output/args.gn" "$expected_args"
+  verify_slimpeller_args debug "$output/args.gn"
   (
     cd "$engine_source_root"
     PATH="$checkout_depot/.cipd_bin:$checkout_depot:$PATH" \
