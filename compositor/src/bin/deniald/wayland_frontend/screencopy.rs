@@ -1277,6 +1277,26 @@ mod capture_rotation_tests {
     }
 
     #[test]
+    fn a_turned_output_is_another_capture_target() {
+        let target = |transform| {
+            project_capture_region(
+                OutputId(7),
+                Rectangle::from_size((1440, 2560).into()),
+                (1440, 2560).into(),
+                (1440, 2560).into(),
+                None,
+                transform,
+                false,
+            )
+            .expect("valid capture target")
+        };
+
+        assert_eq!(target(Transform::Normal), target(Transform::Normal));
+        // The same size either way up: only the orientation tells them apart.
+        assert_ne!(target(Transform::Normal), target(Transform::_180));
+    }
+
+    #[test]
     fn legacy_capture_preserves_native_output_orientation() {
         let target = project_capture_region(
             OutputId(7),
@@ -1764,6 +1784,32 @@ impl WaylandFrontend {
         }
         self.screencopy.image_copy_sessions = retained;
         self.screencopy.image_copy_capture.cleanup();
+    }
+
+    /// Fails the image copies that waited while their output turned or changed
+    /// its mode: they would be cut from the new picture with the old place and
+    /// orientation. Their clients already have the new constraints.
+    pub(super) fn fail_outdated_image_copies(&mut self) {
+        let (outdated, retained) = std::mem::take(&mut self.screencopy.pending)
+            .into_iter()
+            .partition::<Vec<_>, _>(|request| {
+                matches!(request.frame, CaptureFrame::ImageCopy(_))
+                    && self
+                        .current_output_target(request.target)
+                        .is_some_and(|current| current != request.target)
+            });
+        self.screencopy.pending = retained;
+        for request in outdated {
+            request.frame.release_buffer(&request.buffer);
+            request.frame.fail(CaptureFailureReason::BufferConstraints);
+        }
+    }
+
+    /// What a capture of the whole output of `target` would read now.
+    fn current_output_target(&self, target: CaptureTarget) -> Option<CaptureTarget> {
+        let id = target.output()?;
+        let entry = self.outputs.iter().find(|entry| entry.id == id)?;
+        self.capture_target_for_output(&entry.output, None, target.overlay_cursor)
     }
 
     pub(super) fn has_image_copy_sessions(&self) -> bool {

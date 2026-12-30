@@ -565,6 +565,7 @@ impl WaylandFrontend {
         }
         self.space.refresh();
         self.refresh_image_copy_constraints();
+        self.fail_outdated_image_copies();
         self.refresh_eis_regions();
         // A desk coming or going moves windows off or onto the phone.
         self.send_system_insets();
