@@ -22,6 +22,7 @@ export 'src/launcher/controllers/home_grid_controller.dart'
         homeClockProvider,
         homeGridControllerProvider,
         homeLayoutRepositoryProvider,
+        homeTimeProvider,
         weatherProvider;
 export 'src/launcher/controllers/home_grid_layout.dart' show HomeGridLayout;
 export 'src/launcher/controllers/widgets_controller.dart'
@@ -51,6 +52,7 @@ export 'src/platform/bridge/weather_client.dart'
     show ShellWeatherCondition, ShellWeatherSnapshot;
 export 'src/launcher/models/home_grid_item.dart'
     show
+        HomeClockFace,
         HomeGridItem,
         HomeGridItemType,
         HomeGridSize,

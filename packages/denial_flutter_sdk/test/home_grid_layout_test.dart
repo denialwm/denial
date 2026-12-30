@@ -430,7 +430,7 @@ void main() {
         }
       }
 
-      // Pathological 1-column grid where clockMinColSpan (2) cannot legally fit.
+      // Pathological 1-column grid where a clock (2 columns at least) cannot legally fit.
       HomeGridLayout.columns = 1;
       HomeGridLayout.rows = 2;
       HomeGridLayout.sharedBottomRow = true;

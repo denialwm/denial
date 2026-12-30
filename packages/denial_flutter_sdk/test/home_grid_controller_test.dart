@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:denial_flutter_sdk/applications.dart';
@@ -155,5 +156,124 @@ void main() {
     expect(controller.undoRemoveFromHome(again), isFalse);
     expect(_show(container, 4), moved);
     expect(grid().offHome.single.id, 'app:b.desktop');
+  });
+
+  group('clocks', () {
+    HomeGridItem clock(HomeClockFace face, String part) => HomeGridItem.clock(
+      id: '${HomeGridItem.clockIdPrefix}${face.name}:$part',
+      face: face,
+      colSpan: face.maxColSpan,
+      rowSpan: face.maxRowSpan,
+    );
+
+    List<HomeGridItem> clocks(ProviderContainer container) => [
+      ...HomeGridLayout.clocksIn(
+        container.read(homeGridControllerProvider).value!.slots,
+      ),
+    ];
+
+    /// The layout a restart finds, saved once the saves of the changes before
+    /// it are through.
+    Future<Map<String, dynamic>> save(ProviderContainer container) async {
+      final file = await _paths(home).layoutFile();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      container.read(homeGridControllerProvider.notifier).setDrawer(true);
+      for (var tries = 0; tries < 100; tries += 1) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        try {
+          final layout = jsonDecode(await file.readAsString()) as Map;
+          if (layout['drawer'] == true) return layout.cast();
+        } on FormatException {
+          // Not whole yet.
+        }
+      }
+      fail('the layout was not saved');
+    }
+
+    test('a home saved with the one clock loads and saves unchanged', () async {
+      final file = await _paths(home).layoutFile();
+      final before = jsonDecode(await file.readAsString()) as Map;
+      final container = await _start(home);
+      _show(container, 4);
+      final standing = clocks(container).single;
+      expect(standing.id, HomeGridItem.clockId);
+      expect(standing.clockFace, HomeClockFace.classic);
+      expect((standing.colSpan, standing.rowSpan), (3, 1));
+
+      expect((await save(container))['portrait'], before['portrait']);
+    });
+
+    test('added clocks keep face, size and place over a restart', () async {
+      var container = await _start(home);
+      _show(container, 4, rows: 6);
+      final controller = container.read(homeGridControllerProvider.notifier);
+      for (final face in HomeClockFace.values) {
+        controller.addWidget(clock(face, 'x'), pageSize: 24);
+      }
+      final before = _show(container, 4, rows: 6);
+      final sizes = [
+        for (final item in clocks(container))
+          (item.id, item.clockFace, item.colSpan, item.rowSpan),
+      ];
+      expect(sizes, hasLength(HomeClockFace.values.length + 1));
+      await save(container);
+
+      container = await _start(home);
+      expect(_show(container, 4, rows: 6), before);
+      expect([
+        for (final item in clocks(container))
+          (item.id, item.clockFace, item.colSpan, item.rowSpan),
+      ], sizes);
+    });
+
+    test('a face this shell lacks leaves the rest of home alone', () async {
+      final file = await _paths(home).layoutFile();
+      await file.writeAsString(
+        (await file.readAsString()).replaceFirst(
+          '"app:a.desktop", null',
+          '{"id": "clock:sundial:x", "colSpan": 1, "rowSpan": 1}, null',
+        ),
+      );
+      final container = await _start(home);
+      final shown = _show(container, 4);
+      expect(clocks(container).single.id, HomeGridItem.clockId);
+      expect(shown.sublist(1, 6), [null, null, 'app:b', null, 'widget:clock']);
+      expect(shown, containsAll(['app:a', 'app:c', 'app:d', 'app:e']));
+    });
+
+    test(
+      'a clock comes and goes in every orientation, the last stays',
+      () async {
+        final container = await _start(home);
+        _show(container, 4);
+        _show(container, 7, orientation: HomeOrientation.landscape);
+        final controller = container.read(homeGridControllerProvider.notifier);
+        expect(controller.removeClock(clocks(container).single), isFalse);
+
+        controller.addWidget(clock(HomeClockFace.dial, 'x'), pageSize: 28);
+        expect(_show(container, 4), contains('clock:dial:x'));
+        expect(
+          controller.removeClock(
+            clocks(container).firstWhere((it) => it.id == HomeGridItem.clockId),
+          ),
+          isTrue,
+        );
+        for (final orientation in HomeOrientation.values) {
+          final columns = orientation == HomeOrientation.portrait ? 4 : 7;
+          _show(container, columns, orientation: orientation);
+          expect(clocks(container).single.id, 'clock:dial:x');
+        }
+        // Nor does a layout left for other columns bring it back.
+        _show(container, 5, orientation: HomeOrientation.landscape);
+        _show(container, 7, orientation: HomeOrientation.landscape);
+        expect(clocks(container).single.id, 'clock:dial:x');
+        expect(controller.removeClock(clocks(container).single), isFalse);
+
+        await save(container);
+        final restarted = await _start(home);
+        _show(restarted, 4);
+        expect(clocks(restarted).single.id, 'clock:dial:x');
+      },
+    );
   });
 }
