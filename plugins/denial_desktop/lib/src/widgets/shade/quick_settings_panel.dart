@@ -1080,13 +1080,21 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
               child: SingleChildScrollView(
                 controller: _scrollController,
                 primary: false,
-                padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
-                child: RepaintBoundary(
-                  child: _QuickSettingsTilesSection(
-                    progress: widget.progress,
-                    active: true,
-                    scrollController: _scrollController,
-                    onTilesCataloged: _handleTilesCataloged,
+                child: ShadeDismissGesture(
+                  progress: widget.progress,
+                  enabled: !editing,
+                  canDrag: (distance) =>
+                      shadeDragPastList(_scrollController, distance),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
+                    child: RepaintBoundary(
+                      child: _QuickSettingsTilesSection(
+                        progress: widget.progress,
+                        active: true,
+                        scrollController: _scrollController,
+                        onTilesCataloged: _handleTilesCataloged,
+                      ),
+                    ),
                   ),
                 ),
               ),

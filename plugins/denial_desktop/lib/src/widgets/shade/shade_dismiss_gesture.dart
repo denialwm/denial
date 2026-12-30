@@ -4,6 +4,17 @@ import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../directed_drag_recognizer.dart';
+
+/// Whether a drag this way moves the shade from inside the list at [scroll]:
+/// one the list has nothing more to show for.
+bool shadeDragPastList(ScrollController scroll, double distance) {
+  if (!scroll.hasClients || !scroll.position.hasContentDimensions) return true;
+  final position = scroll.position;
+  return position.maxScrollExtent <= position.minScrollExtent ||
+      distance < 0 && position.extentAfter < 1;
+}
+
 /// The shade's own open fraction where its contents see another one: a sheet
 /// shade shows them whole while the sheet slides. A drag on them continues
 /// from where the shade is.
@@ -25,8 +36,8 @@ class ShadeDragProgress extends InheritedWidget {
 }
 
 /// Shares the handle's interactive panel motion with the space below it.
-/// A scrollable child wins the vertical gesture arena; [canDrag] also guards
-/// against dismissing a long history when its scroll position is at an edge.
+/// Inside a list, between its viewport and what that shows, [canDrag] says
+/// which drags are not the list's.
 class ShadeDismissGesture extends ConsumerStatefulWidget {
   const ShadeDismissGesture({
     required this.progress,
@@ -38,7 +49,9 @@ class ShadeDismissGesture extends ConsumerStatefulWidget {
 
   final Animation<double> progress;
   final Widget child;
-  final bool Function()? canDrag;
+
+  /// Whether a drag this way, down for more than zero, moves the shade.
+  final bool Function(double distance)? canDrag;
   final bool enabled;
 
   @override
@@ -50,49 +63,61 @@ class _ShadeDismissGestureState extends ConsumerState<ShadeDismissGesture> {
   bool _dragging = false;
   double _distance = 0;
 
+  bool _wants(double distance) =>
+      widget.enabled && (widget.canDrag?.call(distance) ?? true);
+
   @override
   Widget build(BuildContext context) {
     final controller = ref.read(referenceShellProvider.notifier);
     final progress = ShadeDragProgress.maybeOf(context) ?? widget.progress;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: widget.enabled ? controller.closeQuickSettings : null,
-      onVerticalDragStart: (_) {
-        _dragging = widget.enabled && (widget.canDrag?.call() ?? true);
-        _distance = 0;
-        if (_dragging) {
-          controller.startQuickSettingsDrag(progress: progress.value);
-        }
+    return RawGestureDetector(
+      gestures: {
+        DirectedDragRecognizer:
+            GestureRecognizerFactoryWithHandlers<DirectedDragRecognizer>(
+              DirectedDragRecognizer.new,
+              (recognizer) => recognizer
+                ..gestureSettings = MediaQuery.maybeGestureSettingsOf(context)
+                ..wants = _wants
+                ..onStart = (_) {
+                  _dragging = true;
+                  _distance = 0;
+                  controller.startQuickSettingsDrag(progress: progress.value);
+                }
+                ..onUpdate = (details) {
+                  if (!_dragging) return;
+                  _distance += details.delta.dy;
+                  controller.updateQuickSettingsDrag(
+                    Offset(
+                      0,
+                      details.delta.dy *
+                          ReferenceShellMetrics.quickSettingsDragScale(
+                            MediaQuery.sizeOf(context),
+                          ),
+                    ),
+                  );
+                }
+                ..onEnd = (details) {
+                  if (!_dragging) return;
+                  _dragging = false;
+                  final velocity = details.primaryVelocity ?? 0;
+                  if (_distance <= -48 || velocity <= -500) {
+                    controller.closeQuickSettings(releaseVelocity: velocity);
+                  } else {
+                    controller.endQuickSettingsDrag(velocity);
+                  }
+                }
+                ..onCancel = () {
+                  if (!_dragging) return;
+                  _dragging = false;
+                  controller.endQuickSettingsDrag(0);
+                },
+            ),
       },
-      onVerticalDragUpdate: (details) {
-        if (!_dragging) return;
-        _distance += details.delta.dy;
-        controller.updateQuickSettingsDrag(
-          Offset(
-            0,
-            details.delta.dy *
-                ReferenceShellMetrics.quickSettingsDragScale(
-                  MediaQuery.sizeOf(context),
-                ),
-          ),
-        );
-      },
-      onVerticalDragEnd: (details) {
-        if (!_dragging) return;
-        _dragging = false;
-        final velocity = details.primaryVelocity ?? 0;
-        if (_distance <= -48 || velocity <= -500) {
-          controller.closeQuickSettings(releaseVelocity: velocity);
-        } else {
-          controller.endQuickSettingsDrag(velocity);
-        }
-      },
-      onVerticalDragCancel: () {
-        if (!_dragging) return;
-        _dragging = false;
-        controller.endQuickSettingsDrag(0);
-      },
-      child: widget.child,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.enabled ? controller.closeQuickSettings : null,
+        child: widget.child,
+      ),
     );
   }
 }

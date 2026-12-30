@@ -1,11 +1,13 @@
 import 'dart:async' show scheduleMicrotask;
-import 'dart:ui' show PointerDeviceKind, lerpDouble;
+import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
+
+import 'directed_drag_recognizer.dart';
 
 /// How far open a notification's details or a stacked group are, from closed
 /// at 0 to open at 1. Its [NotificationPart]s tell it how much taller they
@@ -490,35 +492,20 @@ class _NotificationSlideState extends State<NotificationSlide> {
   Widget build(BuildContext context) => RawGestureDetector(
     behavior: HitTestBehavior.opaque,
     gestures: {
-      _SlideRecognizer: GestureRecognizerFactoryWithHandlers<_SlideRecognizer>(
-        _SlideRecognizer.new,
-        (recognizer) => recognizer
-          ..gestureSettings = MediaQuery.maybeGestureSettingsOf(context)
-          ..onlyAcceptDragOnThreshold = true
-          ..wants = _wants
-          ..onStart = _start
-          ..onUpdate = _update
-          ..onEnd = _end
-          ..onCancel = _cancel,
-      ),
+      DirectedDragRecognizer:
+          GestureRecognizerFactoryWithHandlers<DirectedDragRecognizer>(
+            DirectedDragRecognizer.new,
+            (recognizer) => recognizer
+              ..gestureSettings = MediaQuery.maybeGestureSettingsOf(context)
+              ..wants = _wants
+              ..onStart = _start
+              ..onUpdate = _update
+              ..onEnd = _end
+              ..onCancel = _cancel,
+          ),
     },
     child: widget.child,
   );
-}
-
-class _SlideRecognizer extends VerticalDragGestureRecognizer {
-  bool Function(double distance)? wants;
-
-  @override
-  bool hasSufficientGlobalDistanceToAccept(
-    PointerDeviceKind pointerDeviceKind,
-    double? deviceTouchSlop,
-  ) =>
-      super.hasSufficientGlobalDistanceToAccept(
-        pointerDeviceKind,
-        deviceTouchSlop,
-      ) &&
-      (wants?.call(globalDistanceMoved) ?? false);
 }
 
 /// The stacked groups of a list on their way open or closed, by key.
