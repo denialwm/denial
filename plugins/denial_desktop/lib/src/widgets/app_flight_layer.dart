@@ -100,11 +100,8 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   late final HomeIconLocator _locator = ref.read(homeIconLocatorProvider);
   late final _launchGrowth = ref.read(appLaunchGrowthProvider);
   late final _presence = ref.read(appPresenceProvider);
-  late final Animation<double> _drawer = ref.read(homeDrawerProgressProvider);
-  late final _drawerShows = SelectedListenable(
-    _drawer,
-    () => _drawer.value > 0,
-  );
+  late final Animation<double> _drawer;
+  late final SelectedListenable<bool> _drawerShows;
   late AppMotion _motion = ref.read(appMotionProvider);
   late final ValueListenable<Offset> _drag = _shell.gestureDrag;
 
@@ -129,6 +126,8 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   @override
   void initState() {
     super.initState();
+    _drawer = ref.read(homeDrawerProgressProvider);
+    _drawerShows = SelectedListenable(_drawer, () => _drawer.value > 0);
     _drag.addListener(_dragged);
     _shell.deck.recall.addListener(_recalled);
     _shell.deck.presenting.addListener(_deckMoved);
