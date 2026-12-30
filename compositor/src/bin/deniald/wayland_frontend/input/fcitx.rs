@@ -67,7 +67,7 @@ pub(super) fn type_text(
 }
 
 /// A named shell keyboard key through fcitx, or `None` for a name no key
-/// has. A character key types as text; Ctrl goes along as a modifier.
+/// has. A character key types as text; Ctrl and Shift go along as modifiers.
 pub(super) fn press_key(
     state: &mut RuntimeState,
     keyboard: &KeyboardHandle<RuntimeState>,
@@ -90,7 +90,8 @@ pub(super) fn press_key(
     let stroke = shell_named_key_stroke(state, keyboard, key)?;
     let keysym = named_keysym(key)?;
     let mut modifiers = 0;
-    if stroke.shift {
+    // The shell keyboard holds its Shift on the seat, past fcitx.
+    if stroke.shift || keyboard.modifier_state().shift {
         modifiers |= SHIFT_MASK;
     }
     if ctrl {
