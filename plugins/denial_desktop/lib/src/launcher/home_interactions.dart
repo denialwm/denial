@@ -27,6 +27,9 @@ abstract interface class HomeInteractions {
 
   void openFolder(HomeGridItem folder, Rect iconRect);
 
+  /// Opens the clock app out of [from], in global coordinates.
+  void openClock(Rect from);
+
   /// Runs [action], one of [app]'s own shortcuts, from its held icon.
   void launchAction(HomeGridItem app, DesktopAppAction action);
 

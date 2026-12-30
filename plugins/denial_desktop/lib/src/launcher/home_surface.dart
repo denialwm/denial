@@ -669,6 +669,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   }
 
   @override
+  void openClock(Rect from) {
+    if (_swallowTap || drag.active || resize.active) return;
+    _reportPages();
+    unawaited(launchHomeClock(ref, from));
+  }
+
+  @override
   void launchAction(HomeGridItem app, DesktopAppAction action) {
     final current = drag.drag.value;
     if (!drag.held || current?.item.id != app.id) return;
