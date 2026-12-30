@@ -59,6 +59,10 @@ let
     ];
   };
   disabledCfg = disabledIntegrations.config;
+  mobileCfg =
+    (evaluated.extendModules {
+      modules = [ { programs.denial.mobile.enable = true; } ];
+    }).config;
   compatible =
     args:
     import ../engine-compatible.nix (
@@ -141,6 +145,9 @@ pkgs.runCommand "denial-module-evaluation" { } ''
     )
   }' = 1
   test '${toString (builtins.elem "denial-session.target" cfg.systemd.user.services.denial-polkit-agent.wantedBy)}' = 1
+  test '${toString (!(cfg.environment.sessionVariables ? DENIAL_SHELL_PROFILE))}' = 1
+  test '${mobileCfg.environment.sessionVariables.DENIAL_SHELL_PROFILE}' = mobile
+  test '${toString (!mobileCfg.hardware.i2c.enable)}' = 1
   test '${toString (!disabledCfg.hardware.i2c.enable)}' = 1
   test '${toString (!disabledCfg.systemd.user.units."denial-polkit-agent.service".enable)}' = 1
   test '${toString (compatible { })}' = 1
