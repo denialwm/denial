@@ -162,6 +162,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
   /// lock glass reuses one frost capture instead of splitting the pass twice.
   final BackdropKey _lockBackdropKey = BackdropKey();
 
+  /// Whether the panel shows the always-on picture or is fading to it. No
+  /// credential shows then: one that is due, as a SIM's PIN is until it is
+  /// typed or deferred, comes up as the screen wakes.
+  late bool _ambientOn = widget.ambient.status.isForwardOrCompleted;
+
   /// The opacity of everything the always-on picture leaves out.
   late Animation<double> _ambientHidden = _resolveAmbientHidden(widget.ambient);
 
@@ -183,14 +188,18 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     if (oldWidget.ambient != widget.ambient) {
       oldWidget.ambient.removeStatusListener(_ambientStatusChanged);
       widget.ambient.addStatusListener(_ambientStatusChanged);
+      _ambientOn = widget.ambient.status.isForwardOrCompleted;
       _ambientHidden = _resolveAmbientHidden(widget.ambient);
     }
   }
 
   /// The always-on picture shows the face at home: an open PIN pad or
-  /// password panel closes as it starts, and scrolled cards go back once they
-  /// have faded out.
+  /// password panel closes as it starts, a SIM's keypad steps aside until the
+  /// screen wakes, and scrolled cards go back once they have faded out.
   void _ambientStatusChanged(AnimationStatus status) {
+    if (status.isForwardOrCompleted != _ambientOn) {
+      setState(() => _ambientOn = status.isForwardOrCompleted);
+    }
     if (status == AnimationStatus.forward && _authenticationVisible) {
       _cancelAuthentication();
     }
@@ -356,11 +365,12 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     final docked = padReserved && _authenticationVisible;
     // Mobile follows the user: a cancelled attempt that deniald has not
     // closed yet must not hold the keypad up or block the next swipe.
-    final credentialShown =
+    final credentialDue =
         simPending ||
         (!widget.desktop &&
             widget.authenticationEnabled &&
             _authenticationVisible);
+    final credentialShown = credentialDue && !_ambientOn;
     if (credentialShown) {
       _revealed = simPending
           ? _LockCredential.sim
@@ -374,7 +384,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     );
     if (widget.authenticationEnabled) {
       // Beside a docked pad the finger works until a PIN attempt starts.
-      _syncFingerprintOffer(docked ? !authentication.busy : !credentialShown);
+      _syncFingerprintOffer(docked ? !authentication.busy : !credentialDue);
     }
     final lockSettings = ref.watch(
       shellSettingsProvider.select((settings) => settings.lockScreen),
@@ -416,7 +426,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         // and a double tap turns the screen off, as on home.
         // The face can be caught again while it is still sliding home.
         final allowsSwipe =
-            widget.authenticationEnabled && !widget.desktop && !credentialShown;
+            widget.authenticationEnabled && !widget.desktop && !credentialDue;
         final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
         // The time and the date leave with the rest when the always-on
         // picture keeps only the fingerprint mark.
@@ -681,7 +691,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
                   // The keypad says it itself.
                   visible:
                       authentication.fingerprintRejected &&
-                      !(authentication.fingerprintExhausted && credentialShown),
+                      !(authentication.fingerprintExhausted && credentialDue),
                   exhausted: authentication.fingerprintExhausted,
                 ),
             ],
