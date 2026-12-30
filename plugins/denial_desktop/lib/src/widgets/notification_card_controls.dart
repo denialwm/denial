@@ -9,7 +9,9 @@ class _NotificationActivator extends StatefulWidget {
   });
 
   final String semanticLabel;
-  final VoidCallback onActivate;
+
+  /// Null when it does nothing.
+  final VoidCallback? onActivate;
   final BorderRadius borderRadius;
   final Widget child;
 
@@ -22,8 +24,10 @@ class _NotificationActivatorState extends State<_NotificationActivator> {
 
   @override
   Widget build(BuildContext context) {
+    final activates = widget.onActivate != null;
     return FocusableActionDetector(
-      mouseCursor: SystemMouseCursors.click,
+      enabled: activates,
+      mouseCursor: activates ? SystemMouseCursors.click : MouseCursor.defer,
       onShowFocusHighlight: (focused) => setState(() => _focused = focused),
       shortcuts: const <ShortcutActivator, Intent>{
         SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
@@ -32,7 +36,7 @@ class _NotificationActivatorState extends State<_NotificationActivator> {
       actions: <Type, Action<Intent>>{
         ActivateIntent: CallbackAction<ActivateIntent>(
           onInvoke: (_) {
-            widget.onActivate();
+            widget.onActivate?.call();
             return null;
           },
         ),

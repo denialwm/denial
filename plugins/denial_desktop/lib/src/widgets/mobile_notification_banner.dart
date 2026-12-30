@@ -281,6 +281,9 @@ class _MobileBannerCardState extends ConsumerState<_MobileBannerCard> {
           child: MobileNotificationCard(
             notification: notification,
             interactive: interactive,
+            sliding: NotificationSliding(
+              onHeld: (held) => held ? timeout.hold() : timeout.start(),
+            ),
             announce: true,
             previewMode: widget.previewMode,
             onDefaultAction: interactive

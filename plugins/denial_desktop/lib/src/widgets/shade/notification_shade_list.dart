@@ -14,7 +14,8 @@ import 'shade_backdrop_scene.dart';
 /// Rows that overlap while the stack compresses stack by direction: opening
 /// from closed, each row lies over the ones below it; closing from open, the
 /// last row lies on top, so the stack gathers upward under it. The order only
-/// changes at rest, fully open or closed, where no rows overlap.
+/// changes at rest, fully closed, or open, where no rows overlap but a group's
+/// cards as they come out from behind its first.
 class NotificationShadeList extends SliverList {
   const NotificationShadeList({
     required super.delegate,
@@ -92,7 +93,7 @@ class _RenderNotificationShadeList extends RenderSliverList {
   RenderShadeBackdropScene? _scene;
   double _exitExtent = 0;
   double _restingOpen = 0;
-  bool _lastOnTop = false;
+  bool _closing = false;
 
   @override
   void markNeedsPaint() {
@@ -157,6 +158,10 @@ class _RenderNotificationShadeList extends RenderSliverList {
 
   double get _open => _progress.value.clamp(0.0, 1.0);
 
+  /// Open, only the cards of a group that opens or closes overlap: they come
+  /// out from behind its first.
+  bool get _lastOnTop => _closing && _open < 1;
+
   // Complete the row exit before the shade itself reaches zero. Stopping at
   // exactly one row height leaves a visible strip pinned to the screen edge
   // until the enclosing shade is removed.
@@ -198,9 +203,9 @@ class _RenderNotificationShadeList extends RenderSliverList {
   void _motionChanged() {
     final open = _open;
     if (_restingOpen >= 1 && open < 1) {
-      _lastOnTop = true;
+      _closing = true;
     } else if (_restingOpen <= 0 && open > 0) {
-      _lastOnTop = false;
+      _closing = false;
     }
     _restingOpen = open;
     markNeedsPaint();

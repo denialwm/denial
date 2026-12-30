@@ -35,6 +35,7 @@ import 'burn_in_shift.dart';
 import 'mobile_ui_metrics.dart';
 import 'notification_media.dart';
 import 'notification_open.dart';
+import 'notification_opening.dart';
 
 export 'notification_open.dart'
     show openLockNotification, openMediaPlayer, openNotification;
