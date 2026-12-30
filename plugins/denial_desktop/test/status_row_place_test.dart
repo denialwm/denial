@@ -35,7 +35,8 @@ void main() {
         upright,
         camera: FrontCamera(center: Offset(0.5, down), radius: 0.03),
       );
-      expect(place, StatusRowPlace(centerY: center, left: 20, right: 20));
+      expect(place.centerY, closeTo(center, 1e-9));
+      expect((place.left, place.right), (20, 20));
       expect(place.centerY - _reach, greaterThan(0));
       expect(
         place.centerY + _reach,
@@ -63,6 +64,17 @@ void main() {
     );
   });
 
+  test('a camera in the middle keeps its place in the row free', () {
+    for (final (radius, reach) in [(0.03, 15.0), (null, 20.0)]) {
+      final hole = _on(
+        upright,
+        camera: FrontCamera(center: const Offset(0.5, 0.032), radius: radius),
+      ).hole!;
+      expect(hole.left, closeTo(250 - reach - 12, 1e-9));
+      expect(hole.right, closeTo(250 + reach + 12, 1e-9));
+    }
+  });
+
   test('the row begins after a camera in a corner', () {
     final left = _on(
       upright,
@@ -70,6 +82,7 @@ void main() {
     );
     expect(left.left, closeTo(50 + 15 + 12, 1e-9));
     expect(left.right, 20);
+    expect(left.hole, isNull);
     expect(left.start(TextDirection.ltr), left.left);
     expect(left.start(TextDirection.rtl), left.right);
     final right = _on(

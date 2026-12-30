@@ -419,6 +419,7 @@ final class TopOverlayFacts {
     required this.statusBar,
     required this.room,
     required this.statusBarShown,
+    required this.takeRoom,
     required this.openNotification,
     this.banner,
     this.player,
@@ -427,11 +428,19 @@ final class TopOverlayFacts {
   /// The line across the screen that the clock and the marks are on.
   final Rect statusBar;
 
-  /// The part of [statusBar] between the clock and the marks.
+  /// The part of [statusBar] between the clock and the marks. The icons of
+  /// waiting notifications are in it, after the clock, and give way
+  /// ([takeRoom]).
   final Rect room;
 
   /// False while an application fills the screen.
   final bool statusBarShown;
+
+  /// Says which part of the screen the drawing takes in [statusBar], for the
+  /// icons after the clock to stay clear of it, and null once it takes none,
+  /// also when the drawing goes. Call it while building or disposing. A card
+  /// that covers the clock too need not say so.
+  final ValueChanged<Rect?> takeRoom;
 
   /// The notification that comes in, if one does now.
   final TopBanner? banner;

@@ -173,6 +173,7 @@ class _IslandState extends ConsumerState<_Island> {
 
   @override
   void dispose() {
+    widget.facts.takeRoom(null);
     _closes?.cancel();
     _momentEnds?.cancel();
     _musicEnds?.cancel();
@@ -364,6 +365,18 @@ class _IslandState extends ConsumerState<_Island> {
     final reach = pill == null ? 0.0 : metrics.width(sideOf(pill)) / 2;
     final fits = reach + _gap + metrics.height <= free;
     final circle = beside == null || !fits ? null : beside;
+    facts.takeRoom(
+      pill == null
+          ? null
+          : Rect.fromLTRB(
+              center.dx - reach,
+              top,
+              center.dx +
+                  reach +
+                  (circle == null ? 0.0 : _gap + metrics.height),
+              top + metrics.height,
+            ),
+    );
 
     final island = Stack(
       children: [

@@ -16,7 +16,8 @@ whoever builds the system for a phone says it in `/etc/denial/front-camera.json`
 - `center_x` and `center_y`: the middle of the camera in those pixels, from the
   top left. A fraction of a pixel is fine.
 - `radius`: how far the hole reaches from there, in the same pixels. Needed for a
-  camera in a corner; may be left out for one in the middle.
+  camera in a corner; may be left out for one in the middle, which then counts as
+  4% of the screen's width.
 - `under_display`: `true` for a camera behind the pixels, where nothing of it is seen.
   Leave it out for a hole in the screen.
 
@@ -26,7 +27,8 @@ reads it once, as it starts.
 
 With the phone upright, the clock and the marks of the status bar and of the lock
 screen are level with the camera, as far as the bar is tall, and begin after one in
-a corner. A camera behind the pixels changes nothing there. The corners themselves
+a corner. The icons of waiting notifications, after the clock, end before one in the
+middle. A camera behind the pixels changes nothing there. The corners themselves
 have [a file of their own](SCREEN_CORNERS.md).
 
 `frontCameraProvider` in `environment.dart` gives it to plugins, as fractions of the

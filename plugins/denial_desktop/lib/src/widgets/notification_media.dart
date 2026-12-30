@@ -107,7 +107,20 @@ class NotificationAppIcon extends ConsumerWidget {
         ),
       ),
     );
-    final path = resolved.value;
+    return NotificationIconImage(path: resolved.value);
+  }
+}
+
+/// The icon a notification's application has in [path], as the theme draws it;
+/// a stand-in without one.
+class NotificationIconImage extends ConsumerWidget {
+  const NotificationIconImage({required this.path, super.key});
+
+  final String? path;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final path = this.path;
     final image = AppIconImage(iconPath: path);
     // A notification may show a symbol of its own in place of its app's icon.
     final app = path != null && ShellPieceSlot.drawn(ref, ShellPieces.appIcon)

@@ -50,7 +50,8 @@ import 'shade/status_bar.dart'
         statusBarLine,
         statusBarReachProvider,
         statusBarRoom,
-        statusBarRow;
+        statusBarRow,
+        statusBarTakenProvider;
 import '../state/phone_desk.dart';
 
 part 'notification_card.dart';

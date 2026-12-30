@@ -18,6 +18,7 @@ class StatusRowPlace {
     required this.centerY,
     required this.left,
     required this.right,
+    this.hole,
   });
 
   /// [centerY] and [inset] are the row's on a screen with neither: how far down
@@ -58,7 +59,18 @@ class StatusRowPlace {
         }
       }
     }
-    return StatusRowPlace(centerY: centerY, left: left, right: right);
+    ({double left, double right})? middle;
+    if (hole != null && hole.centered) {
+      final center = hole.center.dx * screen.width;
+      final clear = (hole.radius ?? _usualRadius) * screen.width + _glassGap;
+      middle = (left: center - clear, right: center + clear);
+    }
+    return StatusRowPlace(
+      centerY: centerY,
+      left: left,
+      right: right,
+      hole: middle,
+    );
   }
 
   /// The place on the screen of [context].
@@ -83,9 +95,16 @@ class StatusRowPlace {
   /// camera further down does not pull them closer to it.
   static const double _barGap = 4;
 
+  /// How far a camera in the middle reaches where nothing says it, as a
+  /// fraction of the screen's width.
+  static const double _usualRadius = 0.04;
+
   final double centerY;
   final double left;
   final double right;
+
+  /// What a camera in the middle keeps free of the row, on the screen.
+  final ({double left, double right})? hole;
 
   double start(TextDirection direction) =>
       direction == TextDirection.ltr ? left : right;
@@ -98,8 +117,9 @@ class StatusRowPlace {
       other is StatusRowPlace &&
       other.centerY == centerY &&
       other.left == left &&
-      other.right == right;
+      other.right == right &&
+      other.hole == hole;
 
   @override
-  int get hashCode => Object.hash(centerY, left, right);
+  int get hashCode => Object.hash(centerY, left, right, hole);
 }

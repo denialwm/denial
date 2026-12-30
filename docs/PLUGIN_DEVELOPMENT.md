@@ -1022,6 +1022,9 @@ status bar, and can show anything at any time:
 - `facts.statusBar` and `facts.room` are where the bar's line is and how much of
   it is free between the clock and the marks. `facts.statusBarShown` is false
   while an application fills the screen.
+- The icons of waiting notifications are in that room, after the clock. Say with
+  `facts.takeRoom` which part of the screen the drawing takes there, and they stay
+  clear of it; say null when it takes none, and when it is disposed.
 - `facts.banner` is the notification that comes in, `facts.player` the media
   player in use. Each has a `card`, Denial's own without a background, with its
   buttons and swipes, to put into a shape of your own.
