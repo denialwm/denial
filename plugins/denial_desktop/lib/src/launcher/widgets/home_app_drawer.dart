@@ -30,6 +30,7 @@ import '../../features/mobile/mobile_wallpaper_client.dart'
 import '../../state/osk_shape.dart';
 import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_metrics.dart';
+import '../../state/status_bar_height.dart';
 import '../../widgets/edge_panel_layer.dart' show KeyboardRide;
 import '../../widgets/mobile_ui_metrics.dart';
 import '../home_drawer_reflow.dart';
@@ -92,7 +93,7 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
   static const double _rowGap = 18;
 
   /// Above the first row, below the status bar.
-  static const double _headroom = 72;
+  static const double _headroom = 24;
 
   /// The search field at rest stands above the gesture pills' area.
   static const double _barClearance =
@@ -398,7 +399,7 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
         : null;
     final gridPadding = EdgeInsets.fromLTRB(
       _margin,
-      padding.top + _headroom,
+      padding.top + statusBarHeightOf(context, ref) + _headroom,
       _margin,
       // The last row scrolls clear of the field, wherever it stands.
       math.max(barClearance, keyboardHeight + _barKeyboardGap) +

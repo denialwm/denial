@@ -1,10 +1,11 @@
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart' show Motion, springTo;
 import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'mobile_app_switch_motion.dart';
 
@@ -19,7 +20,7 @@ import 'mobile_app_switch_motion.dart';
 /// running app in the background) run a short depth handoff here so they do
 /// not hard-cut. Transitions already driven by home's flight layer or the app
 /// deck leave this stage untouched.
-class MobilePrimaryWindowStage extends StatefulWidget {
+class MobilePrimaryWindowStage extends ConsumerStatefulWidget {
   const MobilePrimaryWindowStage({
     super.key,
     required this.currentWindow,
@@ -54,11 +55,12 @@ class MobilePrimaryWindowStage extends StatefulWidget {
   final ValueChanged<double>? onArrival;
 
   @override
-  State<MobilePrimaryWindowStage> createState() =>
+  ConsumerState<MobilePrimaryWindowStage> createState() =>
       _MobilePrimaryWindowStageState();
 }
 
-class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
+class _MobilePrimaryWindowStageState
+    extends ConsumerState<MobilePrimaryWindowStage>
     with SingleTickerProviderStateMixin {
   /// Unhurried, near-critically damped spring (~440 ms settle) so app-to-app
   /// depth handoffs breathe with physical weight while staying responsive.
@@ -195,6 +197,9 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
   Widget build(BuildContext context) {
     final window = widget.currentWindow;
     final windowRadius = context.shellTheme.windowRadius;
+    final contentPadding = EdgeInsets.only(
+      top: statusBarHeightOf(context, ref),
+    );
     // The parent chain stays stable whether the deck or the stage shows the
     // app, and across app-switch transitions: rebuilding it would recreate a
     // transparent app's glass.
@@ -253,9 +258,7 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
                         children: [
                           WindowContentRect(
                             key: ValueKey<int>(liveOutgoing.objectId),
-                            contentPadding: const EdgeInsets.only(
-                              top: ReferenceShellMetrics.statusBarHeight,
-                            ),
+                            contentPadding: contentPadding,
                             window: liveOutgoing,
                             borderRadius: outRadius,
                             fitWidth:
@@ -280,9 +283,7 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
                 ),
               for (final app in widget.behind)
                 WindowContentRect(
-                  contentPadding: const EdgeInsets.only(
-                    top: ReferenceShellMetrics.statusBarHeight,
-                  ),
+                  contentPadding: contentPadding,
                   key: ValueKey<int>(app.objectId),
                   window: app,
                   fitWidth: widget.resizeApps && app.keyboardInset,
@@ -310,6 +311,7 @@ class _MobilePrimaryWindowStageState extends State<MobilePrimaryWindowStage>
                       key: ValueKey<int>(window.objectId),
                       window: window,
                       borderRadius: inRadius,
+                      contentPadding: contentPadding,
                       fitWidth: widget.resizeApps && window.keyboardInset,
                       // Glass would hide the apps it opened over.
                       applyBackdrop: widget.behind.isEmpty,
@@ -332,12 +334,14 @@ class _KeyboardResizeMotion extends StatefulWidget {
   const _KeyboardResizeMotion({
     super.key,
     required this.window,
+    required this.contentPadding,
     required this.fitWidth,
     required this.applyBackdrop,
     this.borderRadius = BorderRadius.zero,
   });
 
   final DenialWindow window;
+  final EdgeInsets contentPadding;
   final bool fitWidth;
   final bool applyBackdrop;
   final BorderRadius borderRadius;
@@ -393,9 +397,7 @@ class _KeyboardResizeMotionState extends State<_KeyboardResizeMotion>
     return AnimatedBuilder(
       animation: _aspect,
       builder: (context, _) => WindowContentRect(
-        contentPadding: const EdgeInsets.only(
-          top: ReferenceShellMetrics.statusBarHeight,
-        ),
+        contentPadding: widget.contentPadding,
         window: widget.window,
         borderRadius: widget.borderRadius,
         fitWidth: widget.fitWidth,

@@ -6,8 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/applications.dart';
 
 import '../state/reference_shell_controller.dart';
-import '../state/reference_shell_metrics.dart';
 import '../state/phone_desk.dart';
+import '../state/status_bar_height.dart';
 
 /// Opens home's [app] from its icon at [iconRect], in global coordinates,
 /// through the shell's launch transition. A running app grows out of the
@@ -136,7 +136,8 @@ void _launchLocal(
       ? Offset.zero & MediaQuery.sizeOf(context)
       : displayLayout!.workAreaOf(mainOutput);
   final statusBarHeight =
-      MediaQuery.paddingOf(context).top + ReferenceShellMetrics.statusBarHeight;
+      MediaQuery.paddingOf(context).top +
+      ref.read(statusBarHeightProvider).on(MediaQuery.sizeOf(context));
   final geometry = Rect.fromLTWH(
     availableBounds.left,
     availableBounds.top + statusBarHeight,

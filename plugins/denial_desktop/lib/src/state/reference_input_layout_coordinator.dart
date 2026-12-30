@@ -36,6 +36,7 @@ class ReferenceInputLayoutCoordinator {
     required ReferenceShellState state,
     required Size viewSize,
     required ShellInteractionSnapshot interactions,
+    required double statusBar,
     double edgePanelProgress = 0.0,
     double edgePanelViewportScroll = 0.0,
     double topInset = 0.0,
@@ -92,7 +93,7 @@ class ReferenceInputLayoutCoordinator {
         viewSize: viewSize,
         shellRegions: <Rect>[ReferenceShellMetrics.gestureRect(viewSize)],
         edgeSwipeRegions: lockFrontWindow == lockCameraWindow
-            ? _backGestureRegions(viewSize, viewSize.height)
+            ? _backGestureRegions(viewSize, statusBar, viewSize.height)
             : const <InputEdgeSwipeRegion>[],
         windows: _inputRegionsForWindow(
           window: lockFrontWindow,
@@ -140,6 +141,7 @@ class ReferenceInputLayoutCoordinator {
           viewSize,
           overlay.geometry!.size,
           resolvedEdgePanelProgress,
+          statusBar: statusBar,
           shortcuts: shortcuts,
           shape: keyboardShape,
         ),
@@ -219,13 +221,13 @@ class ReferenceInputLayoutCoordinator {
       if (shellOwnsCanvas && !homeWidgetsInteractive)
         canvas
       else if (homeWidgetsInteractive) ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (!pillsEdge) ...[
           ReferenceShellMetrics.gestureRect(viewSize),
           ReferenceShellMetrics.edgePanelGestureRect(viewSize),
         ],
       ] else if (edgePanelActive) ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (edgePanelRect.height > 0.0) edgePanelRect,
         if (edgePanelRect.top >
             ReferenceShellMetrics.gestureKeyboardRect(viewSize).top)
@@ -237,7 +239,7 @@ class ReferenceInputLayoutCoordinator {
             shape: keyboardShape,
           ),
       ] else ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (!pillsEdge) ...[
           ReferenceShellMetrics.gestureRect(viewSize),
           ReferenceShellMetrics.edgePanelGestureRect(viewSize),
@@ -265,10 +267,10 @@ class ReferenceInputLayoutCoordinator {
     final edgeSwipeRegions = shellOwnsCanvas
         ? const <InputEdgeSwipeRegion>[]
         : <InputEdgeSwipeRegion>[
-            ..._backGestureRegions(viewSize, inputBottom),
+            ..._backGestureRegions(viewSize, statusBar, inputBottom),
             if (statusEdge)
               InputEdgeSwipeRegion(
-                rect: ReferenceShellMetrics.statusRect(viewSize),
+                rect: ReferenceShellMetrics.statusRect(viewSize, statusBar),
                 edge: InputEdge.top,
               ),
             if (pillsEdge && !edgePanelActive)
@@ -333,10 +335,12 @@ class ReferenceInputLayoutCoordinator {
 
   static List<InputEdgeSwipeRegion> _backGestureRegions(
     Size viewSize,
+    double statusBar,
     double bottom,
   ) {
     final strips = ReferenceShellMetrics.backGestureRects(
       viewSize,
+      statusBar: statusBar,
       bottom: bottom,
     );
     return <InputEdgeSwipeRegion>[

@@ -31,7 +31,7 @@ import '../state/app_presence_motion.dart';
 import '../state/mobile_split_state.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
-import '../state/reference_shell_metrics.dart';
+import '../state/status_bar_height.dart';
 import 'overview/overview_geometry.dart';
 import 'shade/shade_progress.dart' show homeDrawerProgressProvider;
 
@@ -1078,7 +1078,7 @@ class _DrawerEdge extends CustomClipper<Rect> {
 /// opens on, then the icon. The window draws under the glass so its first frame
 /// can fade in where the glass was without fading the window itself, which
 /// would allocate a layer for a rectangle that changes every frame.
-class _FlightView extends StatelessWidget {
+class _FlightView extends ConsumerWidget {
   const _FlightView({
     required this.flight,
     required this.splitCard,
@@ -1106,7 +1106,10 @@ class _FlightView extends StatelessWidget {
   final Widget glass;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final contentPadding = EdgeInsets.only(
+      top: statusBarHeightOf(context, ref),
+    );
     final window = flight.window;
     final split = splitCard;
     final icon = flight.icon;
@@ -1144,9 +1147,7 @@ class _FlightView extends StatelessWidget {
                   : over.isEmpty
                   ? WindowSurface(
                       window: window,
-                      contentPadding: const EdgeInsets.only(
-                        top: ReferenceShellMetrics.statusBarHeight,
-                      ),
+                      contentPadding: contentPadding,
                     )
                   : Stack(
                       fit: StackFit.expand,
@@ -1157,9 +1158,7 @@ class _FlightView extends StatelessWidget {
                             window: shown,
                             // Glass would hide the app beneath.
                             applyBackdrop: shown == window,
-                            contentPadding: const EdgeInsets.only(
-                              top: ReferenceShellMetrics.statusBarHeight,
-                            ),
+                            contentPadding: contentPadding,
                           ),
                       ],
                     ),

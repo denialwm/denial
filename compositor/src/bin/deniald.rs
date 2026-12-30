@@ -130,6 +130,8 @@ mod settings_watch;
 mod sleep_transition;
 #[path = "deniald/startup.rs"]
 mod startup;
+#[path = "deniald/status_bar.rs"]
+mod status_bar;
 #[path = "deniald/sync_file_deadline.rs"]
 mod sync_file_deadline;
 use denial_stagecraft::surface_feedback;

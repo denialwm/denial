@@ -2,6 +2,7 @@ import 'package:denial_desktop/src/state/osk_shape.dart';
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
 import 'package:denial_desktop/src/state/reference_shell_state.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
@@ -85,6 +86,7 @@ class _MobileBackGestureLayerState extends ConsumerState<MobileBackGestureLayer>
     final size = MediaQuery.sizeOf(context);
     final strips = ReferenceShellMetrics.backGestureRects(
       size,
+      statusBar: statusBarHeightOf(context, ref),
       bottom: shell.keyboard
           ? size.height -
                 ReferenceShellMetrics.edgePanelHeight(

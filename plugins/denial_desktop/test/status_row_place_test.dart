@@ -1,4 +1,4 @@
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 import 'package:denial_desktop/src/widgets/shade/status_glyphs.dart'
     show StatusRowMetrics;
 import 'package:denial_desktop/src/widgets/shade/status_row_place.dart';
@@ -13,10 +13,12 @@ StatusRowPlace _on(
   Size screen, {
   FrontCamera? camera,
   ScreenCorners? corners,
+  double bar = StatusBarHeight.usual,
 }) => StatusRowPlace.on(
   screen,
   centerY: 25,
   inset: 20,
+  bar: bar,
   camera: camera,
   corners: corners,
 );
@@ -34,7 +36,7 @@ void main() {
   test('the row is level with a camera, within the bar', () {
     // As near to an end of the bar as the marks may come.
     final near = _reach + 4;
-    const bar = ReferenceShellMetrics.statusBarHeight;
+    const bar = StatusBarHeight.usual;
     for (final (down, center) in [
       (0.032, 32.0),
       (0.001, near),
@@ -47,11 +49,19 @@ void main() {
       expect(place.centerY, closeTo(center, 1e-9));
       expect((place.left, place.right), (20, 20));
       expect(place.centerY - _reach, greaterThan(0));
-      expect(
-        place.centerY + _reach,
-        lessThan(ReferenceShellMetrics.statusBarHeight),
-      );
+      expect(place.centerY + _reach, lessThan(bar));
     }
+  });
+
+  test('a taller bar lets the row follow a camera further down', () {
+    // A Pixel 5 at scale 2.
+    const camera = FrontCamera(
+      center: Offset(81 / 1080, 77 / 2340),
+      radius: 40 / 1080,
+    );
+    const screen = Size(540, 1170);
+    expect(_on(screen, camera: camera).centerY, lessThan(38));
+    expect(_on(screen, camera: camera, bar: 60).centerY, closeTo(38.5, 1e-9));
   });
 
   test('a camera nothing is seen of beside the row changes nothing', () {

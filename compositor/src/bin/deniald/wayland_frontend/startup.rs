@@ -214,6 +214,7 @@ impl WaylandFrontend {
                 output,
                 global,
                 logical_geometry: output_logical_bounds(spec),
+                status_inset: status_bar::height_on(spec),
                 capture_source: Rectangle::from_size(
                     (
                         i32::try_from(capture.pixel_size.width)?,

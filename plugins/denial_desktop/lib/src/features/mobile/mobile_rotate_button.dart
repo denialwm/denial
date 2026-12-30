@@ -12,6 +12,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
 
 import '../../state/reference_shell_controller.dart';
+import '../../state/status_bar_height.dart';
 
 /// With rotation locked, a small button when the phone is held another way.
 /// One tap turns the screen, and the lock stays on in its new position.
@@ -120,7 +121,12 @@ class _MobileRotateButtonState extends ConsumerState<MobileRotateButton>
       child: Padding(
         // Clear of the status bar and the gesture pills, which stay where
         // the locked screen has them.
-        padding: EdgeInsets.fromLTRB(20, padding.top + 48, 20, 48),
+        padding: EdgeInsets.fromLTRB(
+          20,
+          padding.top + statusBarHeightOf(context, ref),
+          20,
+          48,
+        ),
         child: Align(
           // The device turned one quarter clockwise has its bottom right at
           // the screen's top right.

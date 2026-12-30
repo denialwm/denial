@@ -29,7 +29,8 @@ With the phone upright, the clock and the marks of the status bar and of the loc
 screen are level with the camera, as far as the bar is tall, and begin after one in
 a corner. The icons of waiting notifications, after the clock, end before one in the
 middle. A camera behind the pixels changes nothing there. The corners themselves
-have [a file of their own](SCREEN_CORNERS.md).
+have [a file of their own](SCREEN_CORNERS.md), and so does
+[the bar's height](STATUS_BAR.md), for a camera that reaches below it.
 
 `frontCameraProvider` in `environment.dart` gives it to plugins, as fractions of the
 screen, so it holds at any scale. Mix's island sits around the camera with it, and

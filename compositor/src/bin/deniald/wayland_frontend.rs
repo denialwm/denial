@@ -117,6 +117,7 @@ use super::frame_scheduler::FrameTick;
 use super::local_windows::{LocalFlutterWindows, LocalWindowError};
 use super::native_shortcut::ShortcutManager;
 use super::settings::SettingsManager;
+use super::status_bar;
 #[cfg(feature = "xwayland")]
 use super::window_grab::pointer_grab_drives_window;
 use super::window_grab::{
@@ -825,6 +826,8 @@ struct WaylandOutput {
     output: Output,
     global: GlobalId,
     logical_geometry: Rectangle<i32, Logical>,
+    /// The mobile status bar's height here, in the output's logical pixels.
+    status_inset: i32,
     capture_source: Rectangle<i32, Physical>,
     capture_size: Size<i32, Physical>,
     powered: bool,

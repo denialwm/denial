@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart' show clampDouble, immutable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 import 'package:denial_flutter_sdk/environment.dart'
     show FrontCamera, ScreenCorners, frontCameraProvider, screenCornersProvider;
 
@@ -22,11 +22,13 @@ class StatusRowPlace {
   });
 
   /// [centerY] and [inset] are the row's on a screen with neither: how far down
-  /// its middle is, and how far in from the sides it stays at least.
+  /// its middle is, and how far in from the sides it stays at least. The
+  /// status bar is [bar] high.
   factory StatusRowPlace.on(
     Size screen, {
     required double centerY,
     required double inset,
+    required double bar,
     double topPadding = 0,
     FrontCamera? camera,
     ScreenCorners? corners,
@@ -42,7 +44,7 @@ class StatusRowPlace {
       centerY = clampDouble(
         hole.center.dy * screen.height,
         topPadding + reach + _barGap,
-        topPadding + ReferenceShellMetrics.statusBarHeight - reach - _barGap,
+        topPadding + bar - reach - _barGap,
       );
     }
     final curve = corners?.insetAt(centerY - reach, screen) ?? 0;
@@ -84,6 +86,7 @@ class StatusRowPlace {
     topPadding: MediaQuery.paddingOf(context).top,
     centerY: centerY,
     inset: inset,
+    bar: statusBarHeightOf(context, ref),
     camera: ref.watch(frontCameraProvider),
     corners: ref.watch(screenCornersProvider),
   );

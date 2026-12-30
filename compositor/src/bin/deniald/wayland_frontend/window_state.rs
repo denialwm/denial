@@ -515,7 +515,8 @@ impl WaylandFrontend {
             .or_else(|| self.outputs.first())
     }
 
-    pub(super) fn fallback_output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+    /// The output under the pointer, or the first that takes windows.
+    pub(super) fn fallback_output(&self) -> Option<&WaylandOutput> {
         let pointer = Point::<i32, Logical>::from((
             self.pointer_location.x.floor() as i32,
             self.pointer_location.y.floor() as i32,
@@ -526,7 +527,10 @@ impl WaylandFrontend {
                 self.window_output_eligible(entry) && entry.logical_geometry.contains(pointer)
             })
             .or_else(|| self.first_window_output())
-            .map(|entry| entry.logical_geometry)
+    }
+
+    pub(super) fn fallback_output_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.fallback_output().map(|entry| entry.logical_geometry)
     }
 
     /// Remembers where an XDG toplevel was created until its role metadata and

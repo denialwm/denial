@@ -1,6 +1,6 @@
 import 'package:denial_desktop/src/state/app_deck.dart';
 import 'package:denial_desktop/src/state/mobile_split_state.dart';
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 
 import 'dart:async';
 import 'dart:math' as math;
@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:motor/motor.dart' as motor;
 
@@ -1477,7 +1478,7 @@ class _RecentsDropOverlayState extends State<_RecentsDropOverlay>
 
 /// Floating lifted preview that springs smoothly off its card/tile on pickup
 /// and tracks the finger at 120 Hz.
-class _RecentsDraggedPreview extends StatefulWidget {
+class _RecentsDraggedPreview extends ConsumerStatefulWidget {
   const _RecentsDraggedPreview({
     required this.session,
     required this.pointerListenable,
@@ -1493,10 +1494,11 @@ class _RecentsDraggedPreview extends StatefulWidget {
   final double radius;
 
   @override
-  State<_RecentsDraggedPreview> createState() => _RecentsDraggedPreviewState();
+  ConsumerState<_RecentsDraggedPreview> createState() =>
+      _RecentsDraggedPreviewState();
 }
 
-class _RecentsDraggedPreviewState extends State<_RecentsDraggedPreview>
+class _RecentsDraggedPreviewState extends ConsumerState<_RecentsDraggedPreview>
     with SingleTickerProviderStateMixin {
   late final motor.SingleMotionController _pickup =
       motor.SingleMotionController(
@@ -1527,7 +1529,7 @@ class _RecentsDraggedPreviewState extends State<_RecentsDraggedPreview>
     final over = widget.windowsOver[window.objectId] ?? const <DenialWindow>[];
     final contentPadding = window.inSplitGroup
         ? EdgeInsets.zero
-        : const EdgeInsets.only(top: ReferenceShellMetrics.statusBarHeight);
+        : EdgeInsets.only(top: statusBarHeightOf(context, ref));
     final size = widget.session.previewSize;
 
     final listenable = Listenable.merge([widget.pointerListenable, _pickup]);
@@ -1616,7 +1618,7 @@ class _RecentsDraggedPreviewState extends State<_RecentsDraggedPreview>
 
 /// Spring flight carrying a released Recents preview smoothly from under the
 /// finger into its landing split half or standalone card slot.
-class _RecentsDropFlightOverlay extends StatefulWidget {
+class _RecentsDropFlightOverlay extends ConsumerStatefulWidget {
   const _RecentsDropFlightOverlay({
     super.key,
     required this.flight,
@@ -1633,11 +1635,12 @@ class _RecentsDropFlightOverlay extends StatefulWidget {
   final VoidCallback onComplete;
 
   @override
-  State<_RecentsDropFlightOverlay> createState() =>
+  ConsumerState<_RecentsDropFlightOverlay> createState() =>
       _RecentsDropFlightOverlayState();
 }
 
-class _RecentsDropFlightOverlayState extends State<_RecentsDropFlightOverlay>
+class _RecentsDropFlightOverlayState
+    extends ConsumerState<_RecentsDropFlightOverlay>
     with SingleTickerProviderStateMixin {
   late final motor.SingleMotionController _motion =
       motor.SingleMotionController(
@@ -1691,7 +1694,7 @@ class _RecentsDropFlightOverlayState extends State<_RecentsDropFlightOverlay>
     final over = widget.windowsOver[window.objectId] ?? const <DenialWindow>[];
     final contentPadding = window.inSplitGroup
         ? EdgeInsets.zero
-        : const EdgeInsets.only(top: ReferenceShellMetrics.statusBarHeight);
+        : EdgeInsets.only(top: statusBarHeightOf(context, ref));
     final listenable = Listenable.merge([_motion, widget.deck]);
 
     return IgnorePointer(
@@ -1773,7 +1776,7 @@ class _RecentsDropFlightOverlayState extends State<_RecentsDropFlightOverlay>
 
 /// One card (standalone app or composite split group) as the deck poses it.
 /// In recents a tap opens it, and a swipe up throws it away.
-class _DeckCard extends StatefulWidget {
+class _DeckCard extends ConsumerStatefulWidget {
   const _DeckCard({
     required this.card,
     required this.windowsOver,
@@ -1823,10 +1826,11 @@ class _DeckCard extends StatefulWidget {
   final ValueChanged<DenialWindow>? onMoveToDesk;
 
   @override
-  State<_DeckCard> createState() => _DeckCardState();
+  ConsumerState<_DeckCard> createState() => _DeckCardState();
 }
 
-class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
+class _DeckCardState extends ConsumerState<_DeckCard>
+    with TickerProviderStateMixin {
   // Android 16 TaskViewDismissTouchController: half the off-screen travel,
   // 25dp undershoot, and BaseSwipeDetector's 1dp/ms release threshold.
   static const double _downwardRubberBandLimit = 25.0;
@@ -2052,6 +2056,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
             ],
           );
 
+    final statusBar = statusBarHeightOf(context, ref);
     final fromRect = _expandFromRect;
     if (fromRect != null && !widget.viewSize.isEmpty) {
       final full = Offset.zero & widget.viewSize;
@@ -2063,9 +2068,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
           final clampedT = t.clamp(0.0, 1.0);
           final rect = Rect.lerp(fromRect, full, t)!;
           final radius = lerpDouble(splitRadius, 0.0, clampedT)!;
-          final padding = EdgeInsets.only(
-            top: ReferenceShellMetrics.statusBarHeight * clampedT,
-          );
+          final padding = EdgeInsets.only(top: statusBar * clampedT);
           final surface = buildStandalone(padding);
           return Stack(
             fit: StackFit.expand,
@@ -2084,9 +2087,7 @@ class _DeckCardState extends State<_DeckCard> with TickerProviderStateMixin {
         },
       );
     }
-    return buildStandalone(
-      const EdgeInsets.only(top: ReferenceShellMetrics.statusBarHeight),
-    );
+    return buildStandalone(EdgeInsets.only(top: statusBar));
   }
 
   @override

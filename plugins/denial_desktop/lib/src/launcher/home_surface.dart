@@ -21,6 +21,7 @@ import '../desktop/settings_application.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
 import '../state/reference_shell_metrics.dart';
+import '../state/status_bar_height.dart';
 import '../widgets/shade/shade_progress.dart' show homeDrawerProgressProvider;
 import 'home_arrival.dart';
 import 'home_drag_controller.dart';
@@ -74,7 +75,9 @@ class HomeSurface extends ConsumerStatefulWidget {
 
 class _HomeSurfaceState extends ConsumerState<HomeSurface>
     implements HomeGridHost, HomeInteractions {
-  static const EdgeInsets _contentPadding = EdgeInsets.fromLTRB(0, 66, 0, 4);
+  /// Between the status bar and the first row.
+  static const double _topGap = 18;
+  static const double _bottomGap = 4;
 
   /// A widget held in its resize frame starts moving past this distance.
   static const double _widgetDragSlop = 28;
@@ -1374,14 +1377,14 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   Widget? _content;
   List<HomeGridItem?>? _contentSlots;
   bool? _contentError;
-  ({int pages, bool shared, HomeIconsPerRow perRow})? _contentPages;
+  ({int pages, bool shared, HomeIconsPerRow perRow, double top})? _contentPages;
 
   /// The same grid widget while its slots hold: visibility, interactivity and
   /// opacity changes then rebuild only the wrappers above it, not each tile.
   Widget _contentFor(
     List<HomeGridItem?>? slots,
     bool hasError,
-    ({int pages, bool shared, HomeIconsPerRow perRow}) pages,
+    ({int pages, bool shared, HomeIconsPerRow perRow, double top}) pages,
   ) {
     if (_content == null ||
         !identical(slots, _contentSlots) ||
@@ -1396,7 +1399,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
           fit: StackFit.expand,
           children: [
             Padding(
-              padding: _contentPadding,
+              padding: EdgeInsets.only(top: pages.top, bottom: _bottomGap),
               child: HomePager(
                 slots: slots,
                 hasError: hasError,
@@ -1474,6 +1477,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       pages: contents.pages,
       shared: contents.shared,
       perRow: iconsPerRow,
+      top: statusBarHeightOf(context, ref) + _topGap,
     ));
     // The editor shows the pages itself.
     final shown = AnimatedOpacity(

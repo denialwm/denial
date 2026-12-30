@@ -1,6 +1,7 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
 import 'package:denial_desktop/src/state/reference_shell_state.dart';
 import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 
 import 'dart:math' as math;
 
@@ -34,12 +35,14 @@ class _StatusGeometry {
   _StatusGeometry.of(BuildContext context, WidgetRef ref)
     : this._(
         topPadding: MediaQuery.paddingOf(context).top,
+        barHeight: statusBarHeightOf(context, ref),
         size: MediaQuery.sizeOf(context),
         row: statusBarRow(context, ref),
       );
 
   _StatusGeometry._({
     required this.topPadding,
+    required this.barHeight,
     required Size size,
     required this.row,
   }) : referenceScale = colorOsShadeScaleForViewport(size),
@@ -50,6 +53,7 @@ class _StatusGeometry {
        );
 
   final double topPadding;
+  final double barHeight;
   final double referenceScale;
 
   /// Where the closed bar's row is.
@@ -61,7 +65,7 @@ class _StatusGeometry {
   double get collapsedTop => collapsedTopOf(row);
   static double collapsedTopOf(StatusRowPlace row) =>
       row.centerY - collapsedHeight / 2;
-  static const collapsedHeight = ReferenceShellMetrics.statusBarHeight - 18;
+  static const double collapsedHeight = 30;
   double get expandedTop => math.max(40 * referenceScale, topPadding);
   double get expandedHeight => 18 * referenceScale;
 
@@ -84,8 +88,7 @@ class _StatusGeometry {
       ShadeHeaderClock.dateGap;
 
   /// The closed bar's strip; the open shade's header row reaches lower.
-  double get closedHitHeight =>
-      topPadding + ReferenceShellMetrics.statusBarHeight;
+  double get closedHitHeight => topPadding + barHeight;
   double get openHitHeight =>
       math.max(closedHitHeight, expandedTop + expandedHeight);
 
@@ -143,12 +146,14 @@ class _StatusGeometry {
   bool operator ==(Object other) =>
       other is _StatusGeometry &&
       other.topPadding == topPadding &&
+      other.barHeight == barHeight &&
       other.referenceScale == referenceScale &&
       other.row == row &&
       other.headerRoom == headerRoom;
 
   @override
-  int get hashCode => Object.hash(topPadding, referenceScale, row, headerRoom);
+  int get hashCode =>
+      Object.hash(topPadding, barHeight, referenceScale, row, headerRoom);
 }
 
 /// How far the clock and the marks of the closed status bar reach in from their
@@ -182,7 +187,11 @@ StatusRowPlace statusBarRow(BuildContext context, WidgetRef ref) =>
     StatusRowPlace.watch(
       context,
       ref,
-      centerY: MediaQuery.paddingOf(context).top + 25,
+      // A hair below the bar's middle.
+      centerY:
+          MediaQuery.paddingOf(context).top +
+          statusBarHeightOf(context, ref) / 2 +
+          1,
       inset: 20,
     );
 
@@ -501,7 +510,7 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
                 start: clockSampleInset,
                 top: geometry.topPadding,
                 width: clockSampleWidth,
-                height: ReferenceShellMetrics.statusBarHeight,
+                height: geometry.barHeight,
                 child: IgnorePointer(
                   child: _StatusInkProbe(
                     columns: 2,
@@ -522,7 +531,7 @@ class _ShadeStatusBarState extends ConsumerState<ShadeStatusBar> {
                 end: clusterSampleInset,
                 top: geometry.topPadding,
                 width: clusterSampleWidth,
-                height: ReferenceShellMetrics.statusBarHeight,
+                height: geometry.barHeight,
                 child: IgnorePointer(
                   child: _StatusInkProbe(
                     columns: 3,

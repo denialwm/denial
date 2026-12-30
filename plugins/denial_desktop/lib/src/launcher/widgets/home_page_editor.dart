@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
@@ -9,6 +10,7 @@ import 'package:denial_flutter_sdk/motion.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
+import '../../state/status_bar_height.dart';
 import '../home_grid_geometry.dart';
 import 'home_grid_page.dart';
 
@@ -16,7 +18,7 @@ import 'home_grid_page.dart';
 /// tap goes to a page, the round button over a card removes it, the last
 /// card adds one. Below them, the drawer, where new apps go while it is on,
 /// and the shared bottom row.
-class HomePageEditor extends StatelessWidget {
+class HomePageEditor extends ConsumerWidget {
   const HomePageEditor({
     super.key,
     required this.slots,
@@ -53,7 +55,7 @@ class HomePageEditor extends StatelessWidget {
   final VoidCallback onDone;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final size = MediaQuery.sizeOf(context);
     final padding = MediaQuery.viewPaddingOf(context);
     final l10n = context.l10n;
@@ -66,7 +68,10 @@ class HomePageEditor extends StatelessWidget {
       child: ColoredBox(
         color: ShellMediaColors.darkness.withValues(alpha: 0.38),
         child: Padding(
-          padding: EdgeInsets.only(top: padding.top + 56, bottom: 28),
+          padding: EdgeInsets.only(
+            top: padding.top + statusBarHeightOf(context, ref) + 8,
+            bottom: 28,
+          ),
           child: Column(
             children: [
               Expanded(

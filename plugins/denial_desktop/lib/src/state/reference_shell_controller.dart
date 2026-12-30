@@ -26,6 +26,7 @@ import 'phone_desk_input.dart';
 import 'reference_shell_metrics.dart';
 import 'reference_shell_profile.dart';
 import 'reference_input_layout_coordinator.dart';
+import 'status_bar_height.dart';
 
 final referenceShellProvider =
     NotifierProvider<ReferenceShellController, ReferenceShellState>(
@@ -2570,6 +2571,7 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
       state: state,
       viewSize: viewSize,
       interactions: interactions,
+      statusBar: ref.read(statusBarHeightProvider).on(viewSize),
       edgePanelProgress: edgePanelProgress,
       edgePanelViewportScroll: _edgePanelViewportScroll.value,
       topInset: topInset,
