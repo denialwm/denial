@@ -1435,7 +1435,8 @@ fn restore_minimized_window_for_move(state: &mut RuntimeState, window_id: u64) {
 /// Shows one window over the phone's lock screen, restored and running: the
 /// calls app's while one of its calls stands, the clock app's while its
 /// alarm rings, or the camera's while `lock_camera` lets it. The screen wakes
-/// when a window first shows there.
+/// when a window first shows there, and an under-display fingerprint reader
+/// rests until it leaves.
 pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
     let app_id = state.over_lock_app();
     let camera = state.lock_camera_turn(app_id.is_some());
@@ -1447,6 +1448,9 @@ pub(crate) fn synchronize_over_lock_window(state: &mut RuntimeState) {
         None => camera.over_lock.and_then(|id| frontend.window_for_id(id)),
     };
     let shown = frontend.set_over_lock_window(window);
+    if let Some(authentication) = &state.authentication {
+        authentication.cover_fingerprint(frontend.lock_screen_has_window());
+    }
     if let Some(window) = camera.put_away {
         put_lock_camera_away(state, window);
     }

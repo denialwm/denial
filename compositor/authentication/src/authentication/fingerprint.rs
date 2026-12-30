@@ -321,6 +321,7 @@ fn cancelled(shared: &SharedAuthentication, epoch: u64) -> bool {
     state.stopping
         || state.lock_epoch != epoch
         || !state.fingerprint_offered
+        || shared.fingerprint_covered.load(Ordering::Acquire)
         || !state.fingerprint_allowed()
         || !shared.locked.load(Ordering::Acquire)
 }
@@ -340,6 +341,9 @@ fn current_mode(shared: &SharedAuthentication, state: &AuthenticationState) -> O
         return None;
     }
     if shared.locked.load(Ordering::Acquire) {
+        if shared.fingerprint_covered.load(Ordering::Acquire) {
+            return None;
+        }
         // An application's request waits for the unlock.
         (state.fingerprint_unlock.is_none() && state.fingerprint_offered).then_some(
             if state.fingerprint_exhausted() {

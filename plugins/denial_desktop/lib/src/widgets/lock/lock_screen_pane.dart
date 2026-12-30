@@ -363,14 +363,7 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
     );
     if (widget.authenticationEnabled) {
       // Beside a docked pad the finger works until a PIN attempt starts.
-      // Under the camera shown over the lock screen a reader in the panel
-      // rests too: its mark would cover the shutter, and take its touches.
-      final cameraOver =
-          authentication.fingerprintSensor != null &&
-          ref.watch(lockCameraWindowProvider.select((it) => it != null));
-      _syncFingerprintOffer(
-        !cameraOver && (docked ? !authentication.busy : !credentialShown),
-      );
+      _syncFingerprintOffer(docked ? !authentication.busy : !credentialShown);
     }
     final lockSettings = ref.watch(
       shellSettingsProvider.select((settings) => settings.lockScreen),

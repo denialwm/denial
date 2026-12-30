@@ -376,6 +376,11 @@ impl WaylandFrontend {
             })
     }
 
+    /// Whether any window shows over the lock screen.
+    pub(super) fn lock_screen_has_window(&self) -> bool {
+        self.minimized_windows.over_lock.is_some()
+    }
+
     /// The window of `app_id`, as it names itself.
     pub(super) fn window_of_app(&self, app_id: &str) -> Option<Window> {
         self.space

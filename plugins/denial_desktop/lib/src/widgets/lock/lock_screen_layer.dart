@@ -67,7 +67,6 @@ import 'package:denial_flutter_sdk/wallpaper.dart'
         wallpaperSourceRect;
 
 import '../../state/notification_groups.dart';
-import '../../state/over_lock_window.dart';
 import '../edge_panel_layer.dart';
 import '../fingerprint_mark.dart';
 import '../mobile_ui_metrics.dart';

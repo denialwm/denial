@@ -1018,6 +1018,9 @@ struct SharedAuthentication {
     fingerprint_unlock_pending: AtomicBool,
     /// A finger asked for the PIN: the screen has to light for the keypad.
     fingerprint_pin_wake: AtomicBool,
+    /// A window over the lock screen covers the under-display sensor: the
+    /// reader rests. Changes only under the `state` lock.
+    fingerprint_covered: AtomicBool,
     state: Mutex<AuthenticationState>,
     condition: Condvar,
     /// Wakes the logind worker when the lock state changes or it must stop.
@@ -1140,6 +1143,7 @@ impl AuthenticationController {
             events_pending: AtomicBool::new(false),
             fingerprint_unlock_pending: AtomicBool::new(false),
             fingerprint_pin_wake: AtomicBool::new(false),
+            fingerprint_covered: AtomicBool::new(false),
             changed: denial_platform::wakeup::Wakeup::new()?,
             capability_stop: denial_platform::wakeup::Wakeup::new()?,
             fingerprint_changed: denial_platform::wakeup::Wakeup::new()?,
@@ -1307,6 +1311,23 @@ impl AuthenticationController {
             return;
         }
         state.fingerprint_offered = offered;
+        drop(state);
+        self.shared.notify();
+    }
+
+    /// Follows whether a window shows over the lock screen. A reader under
+    /// the display rests meanwhile: a scan lights the panel through that
+    /// window and takes its touches. A reader elsewhere keeps listening.
+    pub fn cover_fingerprint(&self, covered: bool) {
+        if !self.fingerprint_sensor
+            || self.shared.fingerprint_covered.load(Ordering::Relaxed) == covered
+        {
+            return;
+        }
+        let state = lock_unpoisoned(&self.shared.state);
+        self.shared
+            .fingerprint_covered
+            .store(covered, Ordering::Release);
         drop(state);
         self.shared.notify();
     }

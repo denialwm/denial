@@ -442,6 +442,24 @@ fn reader_answers_only_while_the_lock_screen_offers_it() {
     starts.recv_timeout(Duration::from_secs(2)).unwrap();
 }
 
+#[test]
+fn a_reader_under_the_display_rests_while_a_window_covers_the_lock_screen() {
+    let mut controller = controller(true);
+    let (starts, _results, _) = controlled_worker(&controller);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+    // A reader beside the screen has no window over it.
+    controller.cover_fingerprint(true);
+    assert!(!cancelled(&controller.shared, 0));
+    controller.fingerprint_sensor = true;
+    controller.cover_fingerprint(true);
+    assert!(cancelled(&controller.shared, 0));
+    // The window stays through a repeated lock, and so does the rest.
+    controller.lock();
+    assert!(starts.recv_timeout(Duration::from_millis(100)).is_err());
+    controller.cover_fingerprint(false);
+    starts.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
 fn wait_for_app_event(controller: &AuthenticationController, expected: (u64, AppFingerprintEvent)) {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
