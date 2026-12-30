@@ -605,17 +605,11 @@ fn initialize_once() {
 /// the CPU to ordinary programs. Bring the threads that exist now to the
 /// ordinary baseline; threads started later inherit it.
 fn lift_inherited_deprioritization() {
-    let Ok(tasks) = fs::read_dir("/proc/self/task") else {
-        return;
-    };
     let mut inherited_nice = None;
     let mut nice_failures = 0_u32;
     let mut idle_io = false;
     let mut io_failures = 0_u32;
-    for tid in tasks
-        .flatten()
-        .filter_map(|task| task.file_name().to_str()?.parse::<libc::pid_t>().ok())
-    {
+    for tid in hints::thread_ids(std::process::id() as libc::pid_t) {
         if let Ok(nice) = nice_for_tid(tid)
             && nice > 0
         {
