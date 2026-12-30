@@ -146,12 +146,7 @@ pub(super) fn synchronize_wake_key(scanouts: &[Scanout], events: &mut RuntimeSta
         .find(|scanout| output_policy::is_internal_panel(&scanout.output.name))
         .filter(|scanout| {
             let output = scanout.output.id;
-            let powered = events
-                .output_power_requests
-                .get(&output)
-                .copied()
-                .unwrap_or(scanout.powered);
-            !powered || events.fingerprint.exclusive_for(output)
+            !events.output_lit(output, scanout.powered) || events.fingerprint.exclusive_for(output)
         });
     events.note_user_activity();
     let Some(panel) = panel else {
@@ -262,11 +257,7 @@ fn power_button_screen_lit(
         .iter()
         .filter(|scanout| phone.is_none_or(|phone| scanout.output.id == phone))
         .any(|scanout| {
-            events
-                .output_power_requests
-                .get(&scanout.output.id)
-                .copied()
-                .unwrap_or(scanout.powered)
+            events.output_lit(scanout.output.id, scanout.powered)
                 && !events.ambient_display.refreshing(scanout.output.id)
                 && !events.fingerprint.exclusive_for(scanout.output.id)
         })
@@ -274,18 +265,13 @@ fn power_button_screen_lit(
 
 /// Turns the screen off or on as the power button does.
 fn toggle_screen(scanouts: &[Scanout], events: &mut RuntimeState) {
-    // Queued requests are the effective state until the atomic KMS gate runs.
     let outputs = scanouts
         .iter()
         .map(|scanout| {
             let output = scanout.output.id;
             (
                 output,
-                events
-                    .output_power_requests
-                    .get(&output)
-                    .copied()
-                    .unwrap_or(scanout.powered)
+                events.output_lit(output, scanout.powered)
                     && !events.ambient_display.refreshing(output)
                     && !events.fingerprint.exclusive_for(output),
             )

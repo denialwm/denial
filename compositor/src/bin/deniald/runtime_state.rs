@@ -630,6 +630,20 @@ impl RuntimeState {
 
     const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
 
+    /// Whether an output that KMS has at `powered` is lit for its user. What
+    /// was last asked for counts before KMS has it. The always-on display
+    /// takes a power-off out of the queue while its picture fades in: one the
+    /// user asked for counts all the same, while the idle timeout's can still
+    /// be called off by a touch.
+    pub(super) fn output_lit(&self, output: OutputId, powered: bool) -> bool {
+        self.output_power_requests
+            .get(&output)
+            .copied()
+            .unwrap_or(powered)
+            && !(self.ambient_display.turning_off(output)
+                && self.idle_policy.blanked_by_user(output))
+    }
+
     pub(super) fn output_wake_needed(&self) -> bool {
         let phone = self.idle_policy.phone_output();
         if self

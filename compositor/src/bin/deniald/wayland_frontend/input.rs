@@ -2278,13 +2278,7 @@ pub(super) fn phone_panel_dark(state: &RuntimeState) -> bool {
         .wayland
         .as_ref()
         .and_then(|frontend| frontend.phone_output())
-        .is_some_and(|output| {
-            !state
-                .output_power_requests
-                .get(&output.id)
-                .copied()
-                .unwrap_or(output.powered)
-        })
+        .is_some_and(|output| !state.output_lit(output.id, output.powered))
 }
 
 /// Whether the mobile shell's phone panel is lit for its user: neither dark,
@@ -2923,13 +2917,8 @@ fn process_input_event(
                     // A dark panel's touchscreen is off with it, as a sleeping
                     // panel's is, while another output stays lit.
                     let powered = !touchscreen_on_dark_panel(frontend, &device)
-                        && output.is_none_or(|output| {
-                            state
-                                .output_power_requests
-                                .get(&output.id)
-                                .copied()
-                                .unwrap_or(output.powered)
-                        });
+                        && output
+                            .is_none_or(|output| state.output_lit(output.id, output.powered));
                     let mapping = output
                         .map(|output| (output.logical_geometry, output.transform))
                         .unwrap_or((frontend.touch_bounds, frontend.touch_transform));

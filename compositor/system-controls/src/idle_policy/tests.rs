@@ -404,6 +404,31 @@ fn idle_inhibitor_cannot_undo_a_power_button_blank() {
 }
 
 #[test]
+fn a_screen_off_is_the_users_only_when_they_asked_for_it() {
+    let now = Instant::now();
+    let timeout = Duration::from_secs(30);
+    let lit = [(output(1), true)];
+    let mut policy = IdlePolicy::default();
+    policy.configure(configuration(None, Some(timeout), None), now);
+
+    policy.toggle_now(lit, now);
+    assert!(policy.blanked_by_user(output(1)));
+    assert!(!policy.blanked_by_user(output(2)));
+    // Pressed again before the screen is dark: it stays lit.
+    assert!(policy.toggle_now([(output(1), false)], now).power_requests[0].powered);
+    assert!(!policy.blanked_by_user(output(1)));
+
+    let due = now + timeout;
+    assert!(!policy.evaluate(due, false, lit).power_requests[0].powered);
+    assert!(!policy.blanked_by_user(output(1)));
+    // The button makes a screen that is timing out the user's.
+    policy.toggle_now(lit, due);
+    assert!(policy.blanked_by_user(output(1)));
+    policy.note_activity(due);
+    assert!(!policy.blanked_by_user(output(1)));
+}
+
+#[test]
 fn a_hold_that_ends_on_a_dark_screen_still_lets_the_system_sleep() {
     let now = Instant::now();
     let timeout = Duration::from_secs(300);

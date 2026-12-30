@@ -861,6 +861,8 @@ impl IdlePolicy {
     ) -> Vec<IdlePowerRequest> {
         let mut requests = Vec::new();
         for (output, powered) in outputs {
+            // One the idle timeout is turning off already is the user's now.
+            self.manually_blanked |= powered;
             if powered && self.blanked_outputs.insert(output) {
                 requests.push(IdlePowerRequest {
                     output,
@@ -868,8 +870,13 @@ impl IdlePolicy {
                 });
             }
         }
-        self.manually_blanked |= !requests.is_empty();
         requests
+    }
+
+    /// Whether the user turned this output off, not the idle timeout, and
+    /// nothing has asked for its light since.
+    pub fn blanked_by_user(&self, output: OutputId) -> bool {
+        self.manually_blanked && self.blanked_outputs.contains(&output)
     }
 
     pub fn configure(
