@@ -369,7 +369,7 @@ struct Session<'a, 'event_loop> {
     pending_sensor_rotation: OutputTransform,
     /// The turn the user took while rotation is locked, until the lock holds it.
     taken_rotation: Option<OutputTransform>,
-    turn_frame: orientation_sensor::TurnFrame,
+    pending_turn: orientation_sensor::PendingTurn,
     sensors: services::Sensors,
     outputs_disconnected: bool,
     deadline: Option<Instant>,
@@ -542,7 +542,7 @@ impl Session<'_, '_> {
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
         timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
         timeout = events.wake_orientation.limit_dispatch_timeout(now, timeout);
-        timeout = self.turn_frame.limit_dispatch_timeout(now, timeout);
+        timeout = self.pending_turn.limit_dispatch_timeout(now, timeout);
         timeout = self.heap_trim.limit_dispatch_timeout(now, timeout);
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
@@ -698,6 +698,11 @@ impl Session<'_, '_> {
                     continue;
                 }
                 self.publish_completed_flutter_frames()?;
+                if self.pending_turn_begins(iteration_now) {
+                    // The flip or the frame handled above was the last one a
+                    // turn waited for: it begins before the next tick.
+                    continue;
+                }
                 self.service_direct_slot()?;
 
                 // The output timeline is driven by its own dispatch deadline.
@@ -1359,7 +1364,7 @@ pub(super) fn run_flutter_event_loop(
         active_output_confirmation: None,
         pending_sensor_rotation,
         taken_rotation: None,
-        turn_frame: orientation_sensor::TurnFrame::default(),
+        pending_turn: orientation_sensor::PendingTurn::default(),
         sensors,
         outputs_disconnected: false,
         deadline,

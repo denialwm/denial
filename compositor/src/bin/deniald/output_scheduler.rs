@@ -18,6 +18,7 @@ use super::flutter_runtime::{
 use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
 use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator, is_amdgpu};
+use super::orientation_sensor::OutputFrames;
 use super::{
     DPMS_WAKE_TOPOLOGY_GRACE, PresentedOutput, RuntimeState, cpu_scheduling, render_audit_enabled,
 };
@@ -659,6 +660,13 @@ impl OutputPipelineFrames {
 
     fn take_ready(&mut self) -> Option<OutputFrame> {
         self.ready.take()
+    }
+
+    /// The newest frame drawn that is not on screen yet.
+    fn newest(&self) -> Option<&OutputFrame> {
+        self.ready
+            .as_ref()
+            .or_else(|| self.in_flight.as_ref().map(InFlightFrame::frame))
     }
 
     fn has_work(&self) -> bool {
@@ -4801,6 +4809,27 @@ impl OutputScheduler {
         })
     }
 
+    /// How far `output` is with its frames, `drawing` while the renderer
+    /// draws one. An output that is off has none.
+    pub(super) fn output_frames(&self, output: OutputId, drawing: bool) -> OutputFrames {
+        let pipeline = self
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.output_id == output);
+        OutputFrames {
+            drawing,
+            queued: pipeline.is_some_and(|pipeline| pipeline.frames.has_work()),
+            direct: pipeline.is_some_and(|pipeline| {
+                !pipeline.powering_off
+                    && pipeline
+                        .frames
+                        .newest()
+                        .map_or(&pipeline.scanning_direct, |frame| &frame.direct)
+                        .is_some()
+            }),
+        }
+    }
+
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
         self.pipelines
             .iter()
@@ -6052,6 +6081,22 @@ mod direct_bypass_tests {
             Some(strip_rect),
             None
         )));
+    }
+
+    #[test]
+    fn the_newest_frame_is_the_one_a_flip_shows_last() {
+        let mut frames = OutputPipelineFrames::default();
+        assert!(frames.newest().is_none());
+        frames.in_flight = Some(InFlightFrame::Submitted(test_output_frame_with_direct(
+            None,
+        )));
+        assert!(frames.newest().is_some_and(|frame| frame.direct.is_none()));
+        frames
+            .install_ready(test_output_frame_with_direct(Some(test_direct_hold(
+                None, None, None,
+            ))))
+            .expect("the ready slot is free");
+        assert!(frames.newest().is_some_and(|frame| frame.direct.is_some()));
     }
 
     #[test]

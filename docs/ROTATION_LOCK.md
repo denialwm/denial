@@ -20,8 +20,10 @@ Sensor observations continue while locked. Unlocking uses the latest **valid**
 reading, even when there is no subsequent sensor event. Unknown readings, missing
 hardware and service disconnects do not rotate to natural orientation or erase a
 queued valid reading. With no valid reading since startup, unlocking keeps the
-startup orientation until a valid reading arrives. Renderer and scanout readiness
-still gate actual geometry changes through the existing native transaction path.
+startup orientation until a valid reading arrives. A turn begins once the panel
+shows its last frame drawn the old way up. The panel starts no other frame until
+then, so a client that draws at every refresh cannot hold the turn back; a monitor
+beside it keeps drawing.
 
 While locked, the owner tells the shell which turn the lock keeps back: one byte
 on `denial/rotation_offer`, the quarter turns from the applied rotation to the way

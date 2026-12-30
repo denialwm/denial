@@ -139,6 +139,19 @@ fn prepare_output_persistence(
     .map(Some)
 }
 
+/// How far each output is with its frames.
+fn output_frames(
+    scanouts: &[Scanout],
+    scheduler: &output_scheduler::OutputScheduler,
+    flutter: &flutter_runtime::FlutterRuntime,
+) -> impl Iterator<Item = (OutputId, orientation_sensor::OutputFrames)> {
+    scanouts.iter().map(|scanout| {
+        let output = scanout.output.id;
+        let drawing = !flutter.output_target_available(output);
+        (output, scheduler.output_frames(output, drawing))
+    })
+}
+
 impl Session<'_, '_> {
     pub(super) fn handle_output_confirmation_requests(&mut self) -> bool {
         let Self {
@@ -624,11 +637,7 @@ impl Session<'_, '_> {
                     .settings
                     .locked_sensor_rotation()
                     .is_none()
-                && self
-                    .events
-                    .frontend()
-                    .surface_locked_rotation()
-                    .is_none()
+                && self.events.frontend().surface_locked_rotation().is_none()
             {
                 self.events.wake_orientation.begin(Instant::now());
             }
@@ -682,6 +691,14 @@ impl Session<'_, '_> {
         self.flutter.publish_rotation_offer(turns)
     }
 
+    /// Whether a turn is asked for and can begin now.
+    pub(super) fn pending_turn_begins(&mut self, now: Instant) -> bool {
+        self.pending_turn.begins(
+            now,
+            output_frames(self.scanouts, &self.scheduler, self.flutter),
+        )
+    }
+
     pub(super) fn apply_pending_sensor_orientation(
         &mut self,
         now: Instant,
@@ -689,14 +706,11 @@ impl Session<'_, '_> {
         let Self {
             pending_sensor_rotation,
             taken_rotation,
-            turn_frame,
+            pending_turn,
             output_configuration,
             scanouts,
-            swapchain,
-            topology,
             scheduler,
             frame_scheduler,
-            bypass_tracker,
             flutter,
             events,
             event_loop,
@@ -720,7 +734,7 @@ impl Session<'_, '_> {
                 // The wake frame was drawn the way the device is held.
                 events.wake_orientation.end();
             }
-            if turn_frame.end() && !flutter.output_rotation_animation_active() {
+            if pending_turn.end().is_some() && !flutter.output_rotation_animation_active() {
                 // The device turned back before the turn began.
                 denial_stagecraft::plane_candidates::block(
                     denial_stagecraft::plane_candidates::Block::Rotation,
@@ -739,63 +753,66 @@ impl Session<'_, '_> {
                 install_ready_fence_watch(event_loop, events, watch)?;
             }
         }
-        if scheduler.has_pending_scanout_work()
-            || scanouts
+        pending_turn.ask(
+            now,
+            scanouts
                 .iter()
-                .any(|scanout| !flutter.output_target_available(scanout.output.id))
-        {
-            return Ok(());
+                .filter(|scanout| output_topology::orientation_sensor_output(&scanout.output.name))
+                .map(|scanout| scanout.output.id),
+        );
+        denial_stagecraft::plane_candidates::block(
+            denial_stagecraft::plane_candidates::Block::Rotation,
+            true,
+        );
+        if self.pending_turn_begins(now) {
+            return self.begin_turn(requested_rotation, now);
         }
-        let direct = scanouts
-            .iter()
-            .filter(|scanout| {
-                scanout.powered
-                    && output_topology::orientation_sensor_output(&scanout.output.name)
-                    && scheduler.shows_frames(scanout.output.id)
-                    && scheduler.rests_on_direct_frame(scanout.output.id)
-            })
-            .map(|scanout| scanout.output.id)
-            .collect::<Vec<_>>();
-        if turn_frame.waits(now, !direct.is_empty()) {
-            denial_stagecraft::plane_candidates::block(
-                denial_stagecraft::plane_candidates::Block::Rotation,
-                true,
-            );
-            for output in direct {
-                if !frame_scheduler.output_dirty(output) {
-                    frame_scheduler.mark_output_dirty(output);
-                    bypass_tracker.mark_shell_dirty(output);
-                }
+        for (output, frames) in output_frames(self.scanouts, &self.scheduler, self.flutter) {
+            if self.pending_turn.composes(now, output, frames)
+                && !self.frame_scheduler.output_dirty(output)
+            {
+                self.frame_scheduler.mark_output_dirty(output);
+                self.bypass_tracker.mark_shell_dirty(output);
             }
-            return Ok(());
         }
-        let waited = turn_frame.end();
-        scheduler.prepare_reconfiguration(scanouts, events)?;
+        Ok(())
+    }
+
+    /// Turns the outputs that follow the sensor. The render pools stay, so a
+    /// frame another output still has to show is shown as it was drawn.
+    fn begin_turn(
+        &mut self,
+        rotation: OutputTransform,
+        now: Instant,
+    ) -> Result<(), Box<dyn Error>> {
+        let asked = self.pending_turn.end().unwrap_or(now);
+        let waited = now.saturating_duration_since(asked);
+        info!(?rotation, ?waited, "a turn begins");
         apply_automatic_orientation(
-            scanouts,
-            swapchain,
-            topology,
-            output_configuration,
-            requested_rotation,
-            scheduler,
-            events,
-            flutter,
+            self.scanouts,
+            self.swapchain,
+            self.topology,
+            &mut self.output_configuration,
+            rotation,
+            &self.scheduler,
+            &mut self.events,
+            self.flutter,
         )?;
-        if waited && !flutter.output_rotation_animation_active() {
+        if !self.flutter.output_rotation_animation_active() {
             denial_stagecraft::plane_candidates::block(
                 denial_stagecraft::plane_candidates::Block::Rotation,
                 false,
             );
         }
-        if wake_answered {
-            events.wake_orientation.end();
+        if self.events.wake_orientation.answered() {
+            self.events.wake_orientation.end();
         }
-        events.frontend_mut().settings.current_sensor_rotation =
-            output_configuration.sensor_rotation;
-        scheduler.clear_direct_bypass_baselines();
-        flutter.invalidate_retained_scenes();
-        frame_scheduler.reconfigure(scanouts, now);
-        bypass_tracker.mark_all_shell_dirty();
+        self.events.frontend_mut().settings.current_sensor_rotation =
+            self.output_configuration.sensor_rotation;
+        self.scheduler.clear_direct_bypass_baselines();
+        self.flutter.invalidate_retained_scenes();
+        self.frame_scheduler.reconfigure(self.scanouts, now);
+        self.bypass_tracker.mark_all_shell_dirty();
         Ok(())
     }
 

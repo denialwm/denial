@@ -702,6 +702,7 @@ impl Session<'_, '_> {
             delivered_vsyncs,
             frame_scheduler,
             bypass_tracker,
+            pending_turn,
             events,
             ..
         } = self;
@@ -742,7 +743,11 @@ impl Session<'_, '_> {
         let frame_action = runtime.with_frame_readiness(|pending, target_available| {
             flutter_requested = pending.flutter_requested;
             frame_scheduler.step_with_output_readiness(frame_now, pending, |output| {
-                (scheduler.render_available(output), target_available(output))
+                let target = target_available(output);
+                let held = pending_turn.holds(frame_now, output, || {
+                    scheduler.output_frames(output, !target)
+                });
+                (scheduler.render_available(output) && !held, target)
             })
         });
         if flutter_requested {
@@ -773,6 +778,7 @@ impl Session<'_, '_> {
                     let cursor = runtime.frame_cursor(output);
                     request.cursor = cursor;
                     request.must_present |= rotation_active
+                        || pending_turn.turns(output)
                         || screenshot_waiting
                         || scheduler.output_must_present(output, cursor)
                         || events.frontend().has_pending_screencopy_for_output(output);
@@ -786,6 +792,7 @@ impl Session<'_, '_> {
             for request in planned_requests {
                 let output = request.tick.output;
                 let can_try_bypass = global_bypass_allowed
+                    && !pending_turn.turns(output)
                     && !events.fingerprint.strict_epoch_for(output)
                     && !events.fingerprint.exclusive_for(output);
                 if can_try_bypass
@@ -955,7 +962,8 @@ impl Session<'_, '_> {
             self.ready_output_apply.is_some(),
             !self.events.control.output_applies.is_empty(),
             self.events.resident_geometry_reconfigure_requested,
-        ) || !self.scheduler.render_available(tick.output)
+        ) || self.pending_turn.turns(tick.output)
+            || !self.scheduler.render_available(tick.output)
             || !self
                 .flutter
                 .with_frame_readiness(|_, available| available(tick.output))
