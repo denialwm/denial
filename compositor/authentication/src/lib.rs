@@ -15,6 +15,8 @@ mod gatekeeper;
 pub mod home_key;
 #[path = "authentication/lock_capability.rs"]
 mod lock_capability;
+#[path = "authentication/lock_record.rs"]
+mod lock_record;
 #[path = "authentication/pin.rs"]
 pub mod pin;
 #[path = "authentication/session_lock.rs"]
@@ -797,11 +799,16 @@ fn configured_pam_service() -> String {
     }
 }
 
+/// The device's first start runs as its setup account, before any person has
+/// one: nothing to lock.
+fn first_start_setup() -> bool {
+    std::env::var_os("DENIAL_FIRST_USER_HELPER").is_some()
+}
+
 fn default_backend() -> Box<dyn AuthenticationBackend> {
-    // The device's first start runs as its setup account, before any person
-    // has one: nothing to lock, so the screen just turns off, without the
-    // lock screen's always-on picture.
-    if std::env::var_os("DENIAL_FIRST_USER_HELPER").is_some() {
+    // In setup the screen just turns off, without the lock screen's always-on
+    // picture.
+    if first_start_setup() {
         info!("first-start setup session: it never locks");
         return Box::new(UnavailableBackend {
             reason: "The device is being set up.".into(),
@@ -978,9 +985,9 @@ struct AuthenticationState {
     account_credential: lock_capability::Capability,
     automatic_lock_warning_shown: bool,
     /// A PIN or password has unlocked since deniald started, or it started
-    /// unlocked after a login. Until then fingerprints stay off, as phones
-    /// ask for the PIN after a restart: a fingerprint cannot unlock the
-    /// keyring a typed credential does.
+    /// unlocked. Until then fingerprints stay off, as phones ask for the PIN
+    /// after a restart: a fingerprint cannot unlock the keyring a typed
+    /// credential does.
     typed_since_start: bool,
 }
 
@@ -1010,6 +1017,8 @@ impl AuthenticationState {
 
 struct SharedAuthentication {
     haptics: std::sync::OnceLock<crate::haptics::HapticsClient>,
+    /// Only of a session that logged in by itself.
+    lock_record: std::sync::OnceLock<lock_record::LockRecord>,
     locked: AtomicBool,
     security_gate_locked: AtomicBool,
     /// logind took `LockedHint` as true: apps can read that it is locked.
@@ -1051,6 +1060,15 @@ pub enum AppFingerprintResult {
 }
 
 impl SharedAuthentication {
+    /// Called with `state` held. Recorded at once: a crash writes nothing.
+    fn set_locked(&self, locked: bool) {
+        if self.locked.swap(locked, Ordering::AcqRel) != locked
+            && let Some(record) = self.lock_record.get()
+        {
+            record.set(locked);
+        }
+    }
+
     fn notify(&self) {
         self.condition.notify_all();
         self.changed.wake();
@@ -1092,12 +1110,26 @@ pub struct AuthenticationController {
 }
 
 impl AuthenticationController {
+    /// `start_locked`: the session logged in by itself. It starts locked
+    /// unless Denial left it unlocked earlier in this boot, or runs the
+    /// device's setup.
     pub fn new(start_locked: bool) -> io::Result<Self> {
+        let record = start_locked
+            .then(lock_record::LockRecord::for_this_boot)
+            .flatten();
+        let left_unlocked = record.as_ref().is_some_and(|record| record.unlocked());
+        // A locked encrypted home opens only with the PIN.
+        let locked = home_key::locked() || (start_locked && !left_unlocked && !first_start_setup());
         let mut controller = Self::with_backend(
             default_backend(),
             pin::PinStore::for_current_user(),
-            start_locked,
+            locked,
         )?;
+        if let Some(record) = record {
+            // The shell reads it for its first picture.
+            record.set(locked);
+            let _ = controller.shared.lock_record.set(record);
+        }
         if let Some((output, sensor)) = fingerprint::sensor_profile() {
             lock_unpoisoned(&controller.shared.state).fingerprint_sensor = Some(sensor);
             controller.fingerprint_sensor = true;
@@ -1137,6 +1169,7 @@ impl AuthenticationController {
         let unavailable_reason = backend.unavailable_reason();
         let shared = Arc::new(SharedAuthentication {
             haptics: std::sync::OnceLock::new(),
+            lock_record: std::sync::OnceLock::new(),
             locked: AtomicBool::new(start_locked),
             security_gate_locked: AtomicBool::new(start_locked),
             locked_hint_published: AtomicBool::new(false),
@@ -1607,7 +1640,7 @@ fn apply_lock(shared: &SharedAuthentication, state: &mut AuthenticationState) {
     shared
         .fingerprint_unlock_pending
         .store(false, Ordering::Release);
-    shared.locked.store(true, Ordering::Release);
+    shared.set_locked(true);
     shared.security_gate_locked.store(true, Ordering::Release);
     if state.busy {
         state.generation = state.generation.wrapping_add(1);
@@ -1756,7 +1789,7 @@ fn run_authentication_worker(
                 state.credential_refresh = true;
             }
             let message = if success {
-                shared.locked.store(false, Ordering::Release);
+                shared.set_locked(false);
                 state.lock_epoch = state.lock_epoch.wrapping_add(1);
                 shared.notify();
                 state.failure_count = 0;

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -66,9 +67,16 @@ class ShellController extends Notifier<ShellState>
       unawaited(_refreshWindows(generation));
     });
     return ShellState.initial(
-      locked: ref.watch(startupEnvironmentProvider).flag('DENIAL_START_LOCKED'),
+      locked:
+          ref.watch(startupEnvironmentProvider).flag('DENIAL_START_LOCKED') &&
+          !File(_unlockedRecord).existsSync(),
     );
   }
+
+  /// deniald keeps this file while a session that logged in by itself is
+  /// unlocked (`lock_record.rs`), so every shell that starts begins as the
+  /// session is.
+  static const String _unlockedRecord = '/run/denial/unlocked';
 
   void lock() => _authentication.lock();
   void requestUnlock() => _authentication.begin();

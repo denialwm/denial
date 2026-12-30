@@ -54,7 +54,10 @@ Suppress the mobile shell's SIM PIN prompt and SIM-triggered session lock
 .BR DENIAL_NO_SIM_PIN=1 ).
 .TP
 .B \-\-start-locked
-Initialize the native authentication gate and Flutter lock screen as locked.
+Initialize the native authentication gate and Flutter lock screen as locked,
+unless
+.I /run/denial/unlocked
+says that Denial left the session unlocked earlier in this boot.
 .TP
 .BR \-h ", " \-\-help
 Show all runtime and diagnostic options.

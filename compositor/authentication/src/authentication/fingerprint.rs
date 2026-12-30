@@ -798,7 +798,7 @@ pub(super) fn advance_pending_unlock(
     shared
         .fingerprint_unlock_pending
         .store(false, Ordering::Release);
-    shared.locked.store(false, Ordering::Release);
+    shared.set_locked(false);
     shared.push_event(AuthenticationEvent {
         kind: AuthenticationEventKind::Result {
             success: true,
