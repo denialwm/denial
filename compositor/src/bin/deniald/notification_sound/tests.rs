@@ -117,6 +117,32 @@ fn an_update_sounds_only_with_its_own_file() {
 }
 
 #[test]
+fn a_sender_can_say_whether_a_post_sounds() {
+    for kind in [
+        NotificationEventKind::Added,
+        NotificationEventKind::Replaced,
+    ] {
+        let says = |sound| {
+            event(kind, move |notification| {
+                notification.alert = false;
+                notification.sound = Some(sound);
+            })
+        };
+        let chosen = Policy {
+            tone: "denial:Bubble",
+            ..PHONE
+        };
+        assert_eq!(sounds(&says(true), chosen)[0], "denial:Bubble");
+        assert!(sounds(&says(false), chosen).is_empty());
+        let do_not_disturb = Policy {
+            do_not_disturb: true,
+            ..chosen
+        };
+        assert!(sounds(&says(true), do_not_disturb).is_empty());
+    }
+}
+
+#[test]
 fn quiet_repeated_and_closed_notifications_are_silent() {
     let quiet = added(|notification| {
         message(notification);

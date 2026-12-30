@@ -106,6 +106,8 @@ pub(super) struct Notification {
     pub(super) expire_timeout_ms: i32,
     /// Set by the store: whether this post shows a banner and wakes the screen.
     pub(super) alert: bool,
+    /// `x-denial-sound`: whether this post sounds, when the sender says so.
+    pub(super) sound: Option<bool>,
     /// The sender's `x-denial-group` within its app, or just its app.
     pub(super) group_key: String,
     pub(super) group_summary: bool,
@@ -698,6 +700,7 @@ impl NotificationStore {
                     NotificationEventKind::Added,
                     Notification {
                         alert: false,
+                        sound: None,
                         ..stored.notification.clone()
                     },
                 )
@@ -885,6 +888,9 @@ fn normalize_notification(
         has_progress: progress.is_some(),
         expire_timeout_ms,
         alert: true,
+        sound: hints
+            .get("x-denial-sound")
+            .and_then(|value| bool::try_from(value).ok()),
         group_key,
         group_summary: hint_bool(hints, "x-denial-group-summary"),
         time_ms: hints
