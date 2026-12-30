@@ -348,7 +348,8 @@ impl RuntimeState {
     }
 
     /// Plays what the notifications in `events` sound like, once
-    /// [`Self::note_call_notifications`] followed them.
+    /// [`Self::note_call_notifications`] followed them. In silent mode each
+    /// that would sound vibrates instead, whatever the volume.
     pub(super) fn play_notification_sounds<'a>(
         &self,
         events: impl IntoIterator<Item = &'a notification_server::NotificationEvent>,
@@ -365,8 +366,14 @@ impl RuntimeState {
         };
         for event in events {
             let sounds = notification_sound::sounds_for(event, policy);
-            self.notification_sounds
-                .play(sounds, settings.notification_volume());
+            if !settings.silent() {
+                self.notification_sounds
+                    .play(sounds, settings.notification_volume());
+            } else if let Some(authentication) = &self.authentication
+                && !sounds.is_empty()
+            {
+                authentication.vibrate_for_notification(settings.notification_vibration());
+            }
         }
     }
 

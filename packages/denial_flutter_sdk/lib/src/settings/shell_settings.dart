@@ -1737,6 +1737,7 @@ class ShellSoundSettings {
     this.swipeVibration = false,
     this.vibration = true,
     this.vibrationStrength = vibrationStrengthDefault,
+    this.silent = false,
     this.ringVolume = ringVolumeDefault,
     this.notificationVolume = notificationVolumeDefault,
     this.alarmVolume = alarmVolumeDefault,
@@ -1756,6 +1757,10 @@ class ShellSoundSettings {
   /// How strongly, as a share of the phone's calibrated feel.
   final double vibrationStrength;
 
+  /// Calls and notifications vibrate and make no sound, whatever their
+  /// volumes. Alarms, timers and media keep theirs.
+  final bool silent;
+
   /// Incoming-call ring volume, 0 (silent) to 1 (full).
   final double ringVolume;
 
@@ -1770,6 +1775,7 @@ class ShellSoundSettings {
     bool? swipeVibration,
     bool? vibration,
     double? vibrationStrength,
+    bool? silent,
     double? ringVolume,
     double? notificationVolume,
     double? alarmVolume,
@@ -1779,6 +1785,7 @@ class ShellSoundSettings {
       swipeVibration: swipeVibration ?? this.swipeVibration,
       vibration: vibration ?? this.vibration,
       vibrationStrength: vibrationStrength ?? this.vibrationStrength,
+      silent: silent ?? this.silent,
       ringVolume: ringVolume ?? this.ringVolume,
       notificationVolume: notificationVolume ?? this.notificationVolume,
       alarmVolume: alarmVolume ?? this.alarmVolume,
@@ -1790,6 +1797,7 @@ class ShellSoundSettings {
     'swipeVibration': swipeVibration,
     'vibration': vibration,
     'vibrationStrength': vibrationStrength,
+    'silent': silent,
     'ringVolume': ringVolume,
     'notificationVolume': notificationVolume,
     'alarmVolume': alarmVolume,
@@ -1814,6 +1822,7 @@ class ShellSoundSettings {
         vibrationStrengthMinimum,
         vibrationStrengthMaximum,
       ),
+      silent: json['silent'] is bool ? json['silent'] as bool : defaults.silent,
       ringVolume: _number(
         json['ringVolume'],
         defaults.ringVolume,
@@ -1842,6 +1851,7 @@ class ShellSoundSettings {
         other.swipeVibration == swipeVibration &&
         other.vibration == vibration &&
         other.vibrationStrength == vibrationStrength &&
+        other.silent == silent &&
         other.ringVolume == ringVolume &&
         other.notificationVolume == notificationVolume &&
         other.alarmVolume == alarmVolume;
@@ -1853,6 +1863,7 @@ class ShellSoundSettings {
     swipeVibration,
     vibration,
     vibrationStrength,
+    silent,
     ringVolume,
     notificationVolume,
     alarmVolume,

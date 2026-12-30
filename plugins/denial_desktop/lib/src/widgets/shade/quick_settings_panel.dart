@@ -1291,6 +1291,13 @@ class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
         child: _DndQuickTile(),
       ),
     );
+    addItem(
+      const QuickSettingsGridItem(
+        id: MobileQuickTileIds.silent,
+        span: QuickTileSpan.square,
+        child: _SilentQuickTile(),
+      ),
+    );
     const triggerItem = QuickSettingsGridItem(
       id: MobileQuickTileIds.triggerPoints,
       span: QuickTileSpan.square,
@@ -1599,14 +1606,45 @@ class _DndQuickTile extends LiveGatedConsumerWidget {
     );
     final l10n = context.l10n;
     return QuickTile(
-      icon: Icons.notifications_off_rounded,
-      title: l10n.quickSettingsSilent,
+      // Not a moon: night light has it.
+      icon: Icons.do_not_disturb_on_rounded,
+      title: l10n.quickSettingsDoNotDisturb,
       subtitle: loaded
-          ? (doNotDisturb ? l10n.commonOn : l10n.quickSettingsNormal)
+          ? (doNotDisturb ? l10n.commonOn : l10n.commonOff)
           : l10n.commonLoading,
       active: doNotDisturb,
       enabled: loaded,
       onTap: notificationController.toggleDoNotDisturb,
+    );
+  }
+}
+
+/// Calls and notifications vibrate and make no sound. Held, it opens Settings
+/// on the sound page.
+class _SilentQuickTile extends LiveGatedConsumerWidget {
+  const _SilentQuickTile();
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
+    final silent = ref.watch(
+      shellSettingsProvider.select((settings) => settings.sound.silent),
+    );
+    final loaded = ref.watch(
+      shellSettingsSyncStatusProvider.select(
+        (status) => status.phase == ShellSettingsSyncPhase.ready,
+      ),
+    );
+    final l10n = context.l10n;
+    return QuickTile(
+      icon: Icons.notifications_off_rounded,
+      title: l10n.quickSettingsSilent,
+      subtitle: loaded
+          ? (silent ? l10n.commonOn : l10n.commonOff)
+          : l10n.commonLoading,
+      active: silent,
+      enabled: loaded,
+      onTap: () => ref.read(shellSettingsProvider.notifier).setSilent(!silent),
+      onLongPress: () => openDenialSettingsPage(ref, 'sound'),
     );
   }
 }

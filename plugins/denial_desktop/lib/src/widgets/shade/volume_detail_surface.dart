@@ -140,9 +140,10 @@ class _VolumeControlsState extends ConsumerState<_VolumeControls> {
         (state) => (volume: state.volume, muted: state.muted),
       ),
     );
-    final (ringVolume, notificationVolume, alarmVolume) = ref.watch(
+    final (silent, ringVolume, notificationVolume, alarmVolume) = ref.watch(
       shellSettingsProvider.select(
         (settings) => (
+          settings.sound.silent,
           settings.sound.ringVolume,
           settings.sound.notificationVolume,
           settings.sound.alarmVolume,
@@ -173,7 +174,7 @@ class _VolumeControlsState extends ConsumerState<_VolumeControls> {
         label: l10n.quickSettingsRing,
         bar: LiquidRangeBar(
           iconScale: iconScale,
-          icon: ringVolume <= 0.005
+          icon: silent || ringVolume <= 0.005
               ? Icons.phone_disabled_rounded
               : Icons.ring_volume_rounded,
           value: ringVolume,
@@ -186,7 +187,7 @@ class _VolumeControlsState extends ConsumerState<_VolumeControls> {
         label: l10n.quickSettingsNotificationVolume,
         bar: LiquidRangeBar(
           iconScale: iconScale,
-          icon: notificationVolume <= 0.005
+          icon: silent || notificationVolume <= 0.005
               ? Icons.notifications_off_rounded
               : Icons.notifications_rounded,
           value: notificationVolume,

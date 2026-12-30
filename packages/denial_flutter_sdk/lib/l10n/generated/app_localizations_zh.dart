@@ -1367,9 +1367,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsSavedNetworks => '已保存的网络';
 
   @override
-  String get quickSettingsNormal => '正常';
-
-  @override
   String quickSettingsNotificationsCount(int count) {
     return '通知 · $count';
   }
@@ -1402,6 +1399,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get quickSettingsStayAwakeOn => '直到锁定';
+
+  @override
+  String get quickSettingsDoNotDisturb => '免打扰';
 
   @override
   String get quickSettingsSilent => '静音';

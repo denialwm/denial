@@ -663,6 +663,10 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  void setSilent(bool value) {
+    _update(state.copyWith(sound: state.sound.copyWith(silent: value)));
+  }
+
   void setRingVolume(double value) {
     final clamped =
         (value.clamp(ringVolumeMinimum, ringVolumeMaximum) * 100).round() /

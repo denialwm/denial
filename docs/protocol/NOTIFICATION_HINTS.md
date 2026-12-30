@@ -50,6 +50,10 @@ volume, and Denial's own tones are silent.
 A desktop has no default tone and plays nothing, a notification's own sound
 included, until `sound.notificationTone` names one.
 
+In silent mode (`sound.silent`) a notification that would sound vibrates
+instead, through hapticd at `sound.notificationVibration`, whatever the
+notification volume is.
+
 What stays silent:
 
 - a notification with `suppress-sound`;

@@ -1251,6 +1251,13 @@ impl AuthenticationController {
         }
     }
 
+    /// Vibrates for a notification at `strength`, 0 to 1, where hapticd is.
+    pub fn vibrate_for_notification(&self, strength: f64) {
+        if let Some(client) = self.shared.haptics.get() {
+            client.notification(strength);
+        }
+    }
+
     pub fn locked(&self) -> bool {
         self.shared.locked.load(Ordering::Acquire)
     }

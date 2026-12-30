@@ -1412,9 +1412,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get quickSettingsSavedNetworks => 'Saved networks';
 
   @override
-  String get quickSettingsNormal => 'Normal';
-
-  @override
   String quickSettingsNotificationsCount(int count) {
     return 'Notifications · $count';
   }
@@ -1447,6 +1444,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get quickSettingsStayAwakeOn => 'Until locked';
+
+  @override
+  String get quickSettingsDoNotDisturb => 'Do not disturb';
 
   @override
   String get quickSettingsSilent => 'Silent';

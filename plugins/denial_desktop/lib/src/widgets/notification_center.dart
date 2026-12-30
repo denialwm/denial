@@ -206,8 +206,8 @@ class _NotificationCenterHeader extends StatelessWidget {
                     : l10n.notificationsEnableDoNotDisturb)
               : l10n.notificationsLoadingPolicy,
           icon: doNotDisturb
-              ? Icons.notifications_off_rounded
-              : Icons.notifications_active_rounded,
+              ? Icons.do_not_disturb_on_rounded
+              : Icons.do_not_disturb_on_outlined,
           active: doNotDisturb,
           enabled: policyLoaded,
           onPressed: onToggleDoNotDisturb,
@@ -432,7 +432,7 @@ class _DoNotDisturbNotice extends StatelessWidget {
           child: Row(
             children: [
               Icon(
-                Icons.notifications_off_rounded,
+                Icons.do_not_disturb_on_rounded,
                 size: 16,
                 color: context.shellTheme.accentPalette.onMutedContainer,
               ),

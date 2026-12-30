@@ -1321,6 +1321,7 @@ fn new_documents_seed_mobile_quick_tiles_without_changing_existing_users() {
                     "builtin:brightness",
                     "builtin:volume",
                     "builtin:dnd",
+                    "builtin:silent",
                     "builtin:auto_rotate",
                     "builtin:screen_recording",
                     "builtin:airplane_mode",
@@ -2065,6 +2066,8 @@ fn tones_survive_shell_updates_native_saves_and_a_restart() {
     assert_eq!(manager.notification_tone(), "");
     assert!((manager.notification_volume() - 0.6).abs() < 1e-6);
     assert!(!manager.do_not_disturb());
+    assert!(!manager.silent());
+    assert!((manager.notification_vibration() - 1.0).abs() < 1e-6);
 
     let tones = serde_json::json!({
         "ringtone": "/tones/Aurora.wav",
@@ -2072,6 +2075,8 @@ fn tones_survive_shell_updates_native_saves_and_a_restart() {
         "notificationTone": "/tones/Bloom.wav",
         "alarmTone": "/tones/Horizon.wav",
         "notificationVolume": 0.25,
+        "notificationVibration": 0.4,
+        "silent": true,
         "vibrateForCalls": false
     });
     let document = shell_document(serde_json::json!({
@@ -2091,6 +2096,8 @@ fn tones_survive_shell_updates_native_saves_and_a_restart() {
     assert_eq!(manager.notification_tone(), "/tones/Bloom.wav");
     assert!((manager.notification_volume() - 0.25).abs() < 1e-6);
     assert!(manager.do_not_disturb());
+    assert!(manager.silent());
+    assert!((manager.notification_vibration() - 0.4).abs() < 1e-6);
     assert!((manager.ringing_volume(Ringing::Call) - 0.5).abs() < 1e-6);
     for source in [
         serde_json::from_str::<Value>(&manager.document_json().unwrap()).unwrap(),

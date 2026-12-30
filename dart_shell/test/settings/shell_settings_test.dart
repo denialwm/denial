@@ -282,6 +282,7 @@ void main() {
         'swipeVibration': true,
         'vibration': false,
         'vibrationStrength': 9,
+        'silent': true,
         'ringVolume': 0.65,
         'notificationVolume': 0.25,
         'alarmVolume': 0,
@@ -300,6 +301,7 @@ void main() {
     expect(settings.sound.swipeVibration, isTrue);
     expect(settings.sound.vibration, isFalse);
     expect(settings.sound.vibrationStrength, vibrationStrengthMaximum);
+    expect(settings.sound.silent, isTrue);
     expect(settings.sound.ringVolume, 0.65);
     expect(settings.sound.notificationVolume, 0.25);
     expect(settings.sound.alarmVolume, alarmVolumeMinimum);

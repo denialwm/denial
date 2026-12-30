@@ -2535,12 +2535,6 @@ abstract class AppLocalizations {
   /// **'Saved networks'**
   String get quickSettingsSavedNetworks;
 
-  /// English UI text for quickSettingsNormal.
-  ///
-  /// In en, this message translates to:
-  /// **'Normal'**
-  String get quickSettingsNormal;
-
   /// English UI text for quickSettingsNotificationsCount.
   ///
   /// In en, this message translates to:
@@ -2601,7 +2595,13 @@ abstract class AppLocalizations {
   /// **'Until locked'**
   String get quickSettingsStayAwakeOn;
 
-  /// English UI text for quickSettingsSilent.
+  /// Quick-settings tile: notifications stay out of sight and make no sound.
+  ///
+  /// In en, this message translates to:
+  /// **'Do not disturb'**
+  String get quickSettingsDoNotDisturb;
+
+  /// Quick-settings tile: calls and notifications vibrate and make no sound.
   ///
   /// In en, this message translates to:
   /// **'Silent'**

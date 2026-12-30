@@ -1613,6 +1613,27 @@ impl SettingsManager {
             .map_or(DEFAULT_NOTIFICATION_VOLUME, |value| value.clamp(0.0, 1.0))
     }
 
+    /// Whether calls and notifications vibrate and make no sound
+    /// (`sound.silent`).
+    pub(super) fn silent(&self) -> bool {
+        self.document
+            .get("sound")
+            .and_then(|sound| sound.get("silent"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// How strongly a notification vibrates (`sound.notificationVibration`, 0
+    /// to 1, default 1).
+    pub(super) fn notification_vibration(&self) -> f64 {
+        self.document
+            .get("sound")
+            .and_then(|sound| sound.get("notificationVibration"))
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map_or(1.0, |value| value.clamp(0.0, 1.0))
+    }
+
     /// Whether notifications hold back popups and sound
     /// (`notifications.doNotDisturb`).
     pub(super) fn do_not_disturb(&self) -> bool {
@@ -3000,6 +3021,7 @@ fn seed_mobile_quick_tiles(document: &mut Map<String, Value>) {
             "builtin:brightness",
             "builtin:volume",
             "builtin:dnd",
+            "builtin:silent",
             "builtin:auto_rotate",
             "builtin:screen_recording",
             "builtin:airplane_mode",

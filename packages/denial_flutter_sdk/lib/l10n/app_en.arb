@@ -1997,10 +1997,6 @@
   "@quickSettingsSavedNetworks": {
     "description": "Section heading in a quick tile connection dialog."
   },
-  "quickSettingsNormal": "Normal",
-  "@quickSettingsNormal": {
-    "description": "English UI text for quickSettingsNormal."
-  },
   "quickSettingsNotificationsCount": "Notifications · {count}",
   "@quickSettingsNotificationsCount": {
     "description": "English UI text for quickSettingsNotificationsCount.",
@@ -2051,9 +2047,13 @@
   "@quickSettingsStayAwakeOn": {
     "description": "Stay awake tile subtitle while it keeps the screen on: it ends when the device locks."
   },
+  "quickSettingsDoNotDisturb": "Do not disturb",
+  "@quickSettingsDoNotDisturb": {
+    "description": "Quick-settings tile: notifications stay out of sight and make no sound."
+  },
   "quickSettingsSilent": "Silent",
   "@quickSettingsSilent": {
-    "description": "English UI text for quickSettingsSilent."
+    "description": "Quick-settings tile: calls and notifications vibrate and make no sound."
   },
   "settingsAboutArchitecture": "Flutter is not an overlay placed on top of another compositor. It is part of the compositor’s foundation.",
   "@settingsAboutArchitecture": {

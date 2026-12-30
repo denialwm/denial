@@ -7,7 +7,8 @@
 //! an actuator can appear after Denial starts (the Pixel 6's loads firmware).
 //!
 //! The shell sends the user's vibration strength; zero turns Denial's
-//! vibration off, its own fingerprint rejection included.
+//! vibration off, its own fingerprint rejection included. A notification that
+//! vibrates in place of its sound has a strength of its own.
 use std::{
     collections::HashSet,
     io,
@@ -26,6 +27,8 @@ const PATH: &str = "/org/hapticd/Haptics";
 const INTERFACE: &str = "org.hapticd.Haptics1";
 const MAX_AGE: Duration = Duration::from_millis(200);
 const TAP_GAP: Duration = Duration::from_millis(18);
+/// From the start of one notification's vibration to the next at the soonest.
+const NOTIFICATION_GAP: Duration = Duration::from_secs(2);
 /// How long a list without the wanted effect stands before it is asked for
 /// again.
 const LIST_AGAIN: Duration = Duration::from_secs(5);
@@ -45,6 +48,8 @@ pub enum Kind {
     /// Very faint: a finger sliding across keys.
     TextureTick,
     FingerprintRejected,
+    /// A notification, at this percent of full strength.
+    Notification(u8),
 }
 
 impl Kind {
@@ -63,7 +68,7 @@ impl Kind {
             Kind::Click => Some("click"),
             Kind::HeavyClick => Some("heavy-click"),
             Kind::TextureTick => Some("texture-tick"),
-            Kind::Prewarm | Kind::FingerprintRejected => None,
+            Kind::Prewarm | Kind::FingerprintRejected | Kind::Notification(_) => None,
         }
     }
 }
@@ -106,8 +111,15 @@ impl HapticsClient {
         self.submit(Kind::FingerprintRejected);
     }
 
+    /// Vibrates for a notification at `strength`, 0 to 1.
+    pub fn notification(&self, strength: f64) {
+        self.submit(Kind::Notification(
+            (strength.clamp(0.0, 1.0) * 100.0).round() as u8,
+        ));
+    }
+
     fn submit(&self, kind: Kind) {
-        if kind != Kind::Prewarm && self.strength.load(Ordering::Relaxed) == 0 {
+        if kind != Kind::Prewarm && self.percent(kind) == 0 {
             return;
         }
         if let Some(sender) = &self.sender {
@@ -117,6 +129,10 @@ impl HapticsClient {
                 created: Instant::now(),
             });
         }
+    }
+
+    fn percent(&self, kind: Kind) -> u8 {
+        percent(kind, &self.strength)
     }
 
     #[cfg(test)]
@@ -172,6 +188,16 @@ fn pattern(kind: Kind) -> &'static [(u32, f64)] {
         // tens of milliseconds.
         Kind::TextureTick => &[(10, 0.15)],
         Kind::FingerprintRejected => &[(35, 0.7), (60, 0.0), (35, 0.7)],
+        // Android's default for a notification.
+        Kind::Notification(_) => &[(350, 1.0), (250, 0.0), (350, 1.0)],
+    }
+}
+
+/// How strongly `kind` plays, in percent, when touches play at `strength`.
+fn percent(kind: Kind, strength: &AtomicU8) -> u8 {
+    match kind {
+        Kind::Notification(percent) => percent,
+        _ => strength.load(Ordering::Relaxed),
     }
 }
 
@@ -204,6 +230,7 @@ async fn run(receiver: async_channel::Receiver<Request>, strength: Arc<AtomicU8>
     let mut retry_after = Instant::now();
     let mut last_tap = None;
     let mut rejection_until = None;
+    let mut notification_until = None;
     // The default actuator's stored effects and when they were asked for.
     let mut effects: Option<HashSet<String>> = None;
     let mut listed_at = Instant::now();
@@ -217,6 +244,12 @@ async fn run(receiver: async_channel::Receiver<Request>, strength: Arc<AtomicU8>
         if request.kind.is_tap()
             && (last_tap.is_some_and(|last| now.duration_since(last) < TAP_GAP)
                 || rejection_until.is_some_and(|until| now < until))
+        {
+            continue;
+        }
+        // Those that arrive together vibrate once.
+        if matches!(request.kind, Kind::Notification(_))
+            && notification_until.is_some_and(|until| now < until)
         {
             continue;
         }
@@ -245,7 +278,7 @@ async fn run(receiver: async_channel::Receiver<Request>, strength: Arc<AtomicU8>
                 effects = Some(list_effects(active_proxy).await);
                 listed_at = Instant::now();
             } else if request.created.elapsed() <= MAX_AGE {
-                let percent = strength.load(Ordering::Relaxed);
+                let percent = percent(request.kind, &strength);
                 if percent == 0 {
                     return Ok(());
                 }
@@ -281,11 +314,15 @@ async fn run(receiver: async_channel::Receiver<Request>, strength: Arc<AtomicU8>
                     effects = Some(list_effects(active_proxy).await);
                     listed_at = Instant::now();
                 }
-                if request.kind == Kind::FingerprintRejected {
-                    rejection_until = Some(Instant::now() + Duration::from_millis(130));
-                    info!(effect_id = id, "fingerprint rejection haptic accepted");
-                } else {
-                    last_tap = Some(Instant::now());
+                match request.kind {
+                    Kind::FingerprintRejected => {
+                        rejection_until = Some(Instant::now() + Duration::from_millis(130));
+                        info!(effect_id = id, "fingerprint rejection haptic accepted");
+                    }
+                    Kind::Notification(_) => {
+                        notification_until = Some(Instant::now() + NOTIFICATION_GAP);
+                    }
+                    _ => last_tap = Some(Instant::now()),
                 }
             }
             zbus::Result::Ok(())
@@ -356,6 +393,24 @@ mod tests {
         );
         assert_eq!(effect_intensity(50), 0.5);
         assert_eq!(effect_intensity(200), 1.0);
+    }
+
+    #[test]
+    fn a_notification_vibrates_at_its_own_strength() {
+        let (client, receiver) = HapticsClient::recording();
+        // Without touch vibration too.
+        client.handle_packet(&[4, 0]).unwrap();
+        client.notification(0.0);
+        client.notification(0.3);
+        client.notification(7.0);
+        let played = std::iter::from_fn(|| receiver.try_recv().ok());
+        let kinds: Vec<Kind> = played.map(|request| request.kind).collect();
+        assert_eq!(kinds, [Kind::Notification(30), Kind::Notification(100)]);
+        assert_eq!(percent(kinds[0], &client.strength), 30);
+        assert_eq!(
+            scaled(kinds[0], 30),
+            vec![(350, 0.3), (250, 0.0), (350, 0.3)]
+        );
     }
 
     #[test]
