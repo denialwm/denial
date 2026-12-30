@@ -791,6 +791,8 @@ pub(super) struct WaylandFrontend {
     /// The pointer's focus got relative motion in the frame being sent.
     pointer_frame_has_relative: bool,
     cursor_status: CursorImageStatus,
+    /// The pen's cursor, while the pen has the cursor.
+    pen_cursor: Option<cursor_state::PenCursor>,
     atlas_origin: Point<f64, Logical>,
     atlas_scale: f64,
 }

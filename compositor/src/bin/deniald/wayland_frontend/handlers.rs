@@ -1452,11 +1452,7 @@ impl CompositorHandler for RuntimeState {
             crate::client_release::replace(surface, attached_release);
         }
         signal_unclaimed_release_point(surface);
-        if matches!(
-            self.frontend()
-                .cursor_status,
-            CursorImageStatus::Surface(ref cursor_surface) if cursor_surface == surface
-        ) {
+        if self.frontend().is_cursor_surface(surface) {
             with_states(surface, |states| {
                 let buffer_delta = states
                     .cached_state
@@ -1937,8 +1933,7 @@ impl SeatHandler for RuntimeState {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        let frontend = self.frontend_mut();
-        frontend.update_tablet_cursor_image(image);
+        self.frontend_mut().update_cursor_image(image);
     }
 
     fn led_state_changed(
@@ -2023,8 +2018,7 @@ impl TabletSeatHandler for RuntimeState {
         _tool: &smithay::backend::input::TabletToolDescriptor,
         image: CursorImageStatus,
     ) {
-        let frontend = self.frontend_mut();
-        frontend.update_cursor_image(image);
+        self.frontend_mut().update_pen_cursor_image(image);
     }
 }
 

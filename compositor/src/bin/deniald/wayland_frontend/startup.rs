@@ -475,6 +475,7 @@ impl WaylandFrontend {
             pointer_location,
             pointer_frame_has_relative: false,
             cursor_status: CursorImageStatus::default_named(),
+            pen_cursor: None,
             atlas_origin,
             atlas_scale,
         };

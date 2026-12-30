@@ -1818,12 +1818,7 @@ impl WaylandFrontend {
                 record.placed_transient_parent_geometry = None;
             }
         }
-        if matches!(
-            &self.cursor_status,
-            CursorImageStatus::Surface(cursor_surface) if cursor_surface == surface
-        ) {
-            self.update_cursor_image(CursorImageStatus::default_named());
-        }
+        self.forget_cursor_surface(surface);
 
         {
             let cached_route_is_stale =
