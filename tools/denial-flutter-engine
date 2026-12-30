@@ -1132,7 +1132,7 @@ run_flutter_tests() {
     || fail "lock-matched flutter_tester is missing: $output/flutter_tester"
 
   if [[ "$#" -eq 0 ]]; then
-    set -- test ../packages/denial_flutter_sdk/test
+    set -- test ../packages/denial_flutter_sdk/test "$ROOT"/plugins/*/test
   fi
   printf 'Running Dart shell tests with lock-matched flutter_tester\n'
   (
