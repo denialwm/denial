@@ -2917,8 +2917,7 @@ fn process_input_event(
                     // A dark panel's touchscreen is off with it, as a sleeping
                     // panel's is, while another output stays lit.
                     let powered = !touchscreen_on_dark_panel(frontend, &device)
-                        && output
-                            .is_none_or(|output| state.output_lit(output.id, output.powered));
+                        && output.is_none_or(|output| state.output_lit(output.id, output.powered));
                     let mapping = output
                         .map(|output| (output.logical_geometry, output.transform))
                         .unwrap_or((frontend.touch_bounds, frontend.touch_transform));
@@ -3043,7 +3042,10 @@ pub(in super::super) fn cancel_darkened_touches(state: &mut RuntimeState) {
             touch: true,
         },
     );
-    info!(contacts = darkened.len(), "ended the touches of a dark screen");
+    info!(
+        contacts = darkened.len(),
+        "ended the touches of a dark screen"
+    );
 }
 
 pub(in super::super) fn reset_all_input_devices(state: &mut RuntimeState) {
