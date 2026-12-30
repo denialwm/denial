@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:denial_flutter_sdk/applications.dart' show searchApplications;
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/launcher.dart';
 import 'package:denial_flutter_sdk/theme.dart';
@@ -335,7 +336,13 @@ class _DesktopApplicationLauncherState
         normalizedQuery == _cachedNormalizedQuery) {
       return cached;
     }
-    final filtered = _filterInstalledApps(apps, normalizedQuery);
+    final filtered = searchApplications(
+      apps,
+      normalizedQuery,
+      nameOf: (app) => app.name,
+      metadataOf: (app) => app.searchableText,
+      descriptionOf: (app) => app.description,
+    );
     _cachedFilteredSource = apps;
     _cachedNormalizedQuery = normalizedQuery;
     _cachedFilteredApps = filtered;

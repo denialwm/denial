@@ -331,16 +331,3 @@ class _DesktopAppTileState extends State<_DesktopAppTile> {
     );
   }
 }
-
-List<LauncherApplication> _filterInstalledApps(
-  List<LauncherApplication> apps,
-  String query,
-) {
-  if (query.isEmpty) {
-    return apps;
-  }
-
-  return apps
-      .where((app) => app.searchableText.contains(query))
-      .toList(growable: false);
-}
