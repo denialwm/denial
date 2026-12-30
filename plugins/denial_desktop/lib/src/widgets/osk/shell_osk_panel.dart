@@ -566,6 +566,15 @@ class _ShellOskPanelState extends State<ShellOskPanel> {
         oldWidget.autoCapitals != widget.autoCapitals) {
       _updateAutoShift();
     }
+    // Only a split sheet has a Super key: a board turned whole must not
+    // keep it down with no key to let it go.
+    if (_superArmed &&
+        oldWidget.split &&
+        !widget.split &&
+        widget.presentation == ShellOskPresentation.sheet) {
+      _superArmed = false;
+      widget.onSuperChanged?.call(false);
+    }
   }
 
   void _listenPredictions() {
