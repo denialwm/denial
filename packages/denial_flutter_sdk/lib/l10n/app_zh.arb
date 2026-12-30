@@ -1115,6 +1115,8 @@
   "themeColorsGray": "灰色",
   "themeColorsOriginal": "原始",
   "themeColorsTinted": "着色",
+  "themeDenialIconsAccent": "Denial 应用使用强调色",
+  "themeDenialIconsAccentDescription": "仅在应用图标颜色为“原始”时生效。",
   "themeShapeCircle": "圆形",
   "themeShapeCookie": "曲奇",
   "themeShapeFlower": "花朵",

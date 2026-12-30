@@ -17,10 +17,14 @@ Settings: Denial's own, or one of the components for that part.
 All of these start on Denial's own. The one thing Mix brings from the start is the
 island, on phones and tablets.
 
-App icons have two more choices, which also work with Denial's own shape:
+App icons have three more choices, which also work with Denial's own shape:
 
 - **Colors**: the application's own, the accent color, tinted, gray or glass. A
   plugin's drawing keeps its own colors.
+- **Denial's apps in the accent color**: the purple in the icons of Denial's own
+  apps becomes the accent, a little lighter or darker where it would be lost in
+  their dark tile or their white. Off at the start, and only while Colors is on
+  the application's own.
 - **Pack**: any icon theme installed on the system, such as Papirus. An
   application the pack does not know keeps its icon. It also applies under a
   plugin's drawing. Settings lists a pack installed since once the shell starts

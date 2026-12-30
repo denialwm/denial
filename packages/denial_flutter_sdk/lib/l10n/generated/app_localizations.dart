@@ -5264,6 +5264,18 @@ abstract class AppLocalizations {
   /// **'Tinted'**
   String get themeColorsTinted;
 
+  /// Setting: the purple in the icons of Denial's own applications becomes the accent color.
+  ///
+  /// In en, this message translates to:
+  /// **'Denial\'\'s apps in the accent color'**
+  String get themeDenialIconsAccent;
+
+  /// Under that setting: it counts only while the setting for the colors of application icons is on the choice Original.
+  ///
+  /// In en, this message translates to:
+  /// **'While app icon colors are original.'**
+  String get themeDenialIconsAccentDescription;
+
   /// Name of a black shape around the camera at the top of the screen that grows into what is going on, and of the settings page for it.
   ///
   /// In en, this message translates to:

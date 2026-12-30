@@ -74,6 +74,7 @@ final class IconStyle {
     required this.plate,
     required this.glyph,
     required this.tint,
+    required this.lavender,
   });
 
   /// Null keeps the icon's own outline.
@@ -89,6 +90,9 @@ final class IconStyle {
   /// The accent itself, for [IconColors.tinted].
   final int tint;
 
+  /// What takes the place of the lavender in an icon of Denial's own apps.
+  final int lavender;
+
   @override
   bool operator ==(Object other) =>
       other is IconStyle &&
@@ -96,10 +100,11 @@ final class IconStyle {
       other.colors == colors &&
       other.plate == plate &&
       other.glyph == glyph &&
-      other.tint == tint;
+      other.tint == tint &&
+      other.lavender == lavender;
 
   @override
-  int get hashCode => Object.hash(shape, colors, plate, glyph, tint);
+  int get hashCode => Object.hash(shape, colors, plate, glyph, tint, lavender);
 }
 
 /// Draws an icon of [side] by [side] pixels again in [style]. Pixels are RGBA
@@ -109,6 +114,8 @@ Uint8List restyleIcon(Uint8List pixels, int side, IconStyle style) {
   for (var i = 0; i < icon.length; i++) {
     icon[i] = pixels[i] / 255;
   }
+  if (style.lavender != 0) _replaceLavender(icon, _Rgba(style.lavender));
+  if (style.shape == null && style.colors == null) return _bytes(icon);
   final art = _Art.of(icon, side);
   if (art == null) return pixels;
   final Float32List drawn;
@@ -539,6 +546,40 @@ void _recolor(Float32List icon, _Rgba? tint) {
     icon[i] = shade(tint.r) * alpha;
     icon[i + 1] = shade(tint.g) * alpha;
     icon[i + 2] = shade(tint.b) * alpha;
+  }
+}
+
+/// Puts [color] in place of the lavender in an icon of Denial's own set.
+///
+/// Such an icon is flat: white and lavender #C7B7FA on a tile of #1D1B27, so
+/// each pixel is a mix of the three, and how much of it is lavender comes out
+/// of its color. Edges stay as smooth as they are. An icon with any other color
+/// in it is not of the set and stays as it is.
+void _replaceLavender(Float32List icon, _Rgba color) {
+  final shares = Float32List(icon.length ~/ 4);
+  var lavender = 0;
+  var foreign = 0;
+  for (var i = 0; i < icon.length; i += 4) {
+    final alpha = icon[i + 3];
+    if (alpha == 0) continue;
+    final green = icon[i + 1];
+    // Counted in 255ths: from green to blue, white adds nothing, the tile 12
+    // and lavender 67; the tile is as much as is missing to white in green,
+    // 228, less the 72 missing in lavender.
+    final missing = alpha - green;
+    final share = (icon[i + 2] - green - missing * 12 / 228) * 255 / 63.2;
+    final tile = (missing * 255 - share * 72) / 228;
+    final red = (icon[i] - green) * 255;
+    if ((red - tile * 2 - share * 16).abs() > 8 || share > 1.05) foreign++;
+    if (share > 0.95) lavender++;
+    shares[i ~/ 4] = share.clamp(0.0, 1.0);
+  }
+  if (lavender < shares.length / 200 || foreign > shares.length / 1000) return;
+  for (var i = 0; i < icon.length; i += 4) {
+    final share = shares[i ~/ 4];
+    icon[i] += share * (color.r - 0xC7 / 255);
+    icon[i + 1] += share * (color.g - 0xB7 / 255);
+    icon[i + 2] += share * (color.b - 0xFA / 255);
   }
 }
 

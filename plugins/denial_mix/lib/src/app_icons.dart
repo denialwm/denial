@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:denial_flutter_sdk/localization.dart';
@@ -68,19 +69,23 @@ abstract final class AppIcons {
     initial: _own,
   );
   static const _pack = ChoiceOption('denial_mix.appIconPack', initial: _own);
+  static const _denialsInAccent = SwitchOption('denial_mix.denialIconsAccent');
 
   static IconColors? _readColors(Object? name) =>
       IconColors.values.where((colors) => colors.name == name).firstOrNull;
 
   /// The drawing of an icon when the user picked [shape]; null for Denial's.
   static ShellChange? change(Ref ref, ShellChange? shape) {
-    final (colors, pack) = ref.watch(
+    final (colors, pack, denialsInAccent) = ref.watch(
       shellSettingsProvider.select(
-        (settings) =>
-            (_readColors(_colors.read(settings)), _pack.read(settings)),
+        (settings) => (
+          _readColors(_colors.read(settings)),
+          _pack.read(settings),
+          _denialsInAccent.read(settings),
+        ),
       ),
     );
-    final change = shape == null && colors != null
+    final change = shape == null && (colors != null || denialsInAccent)
         ? ShellPieces.appIcon.draw(_recolored)
         : shape as ShellChange<ShellDrawing<AppIconFacts>>?;
     if (pack == _own) return change;
@@ -94,6 +99,32 @@ abstract final class AppIcons {
     BuildContext context,
     ShellPieceContext<AppIconFacts> piece,
   ) => _StyledAppIcon(shape: null, piece: piece);
+
+  /// Whether [path] is an icon of one of Denial's own apps.
+  static bool _isDenials(String? path) =>
+      path != null &&
+      path.startsWith('org.denialwm.', path.lastIndexOf('/') + 1);
+
+  /// [accent] as it stands out on the dark tile of Denial's icons and beside
+  /// their white: lighter or darker where it would be lost in one of them.
+  static Color _onTile(Color accent) {
+    if (_adjusted case (final from, final to) when from == accent) return to;
+    const tile = Color(0xFF1D1B27);
+    final own = tile.computeLuminance() + 0.05;
+    var hsl = HSLColor.fromColor(accent.withValues(alpha: 1));
+    double light() => hsl.toColor().computeLuminance() + 0.05;
+    while (light() < 4.5 * own && hsl.lightness < 1) {
+      hsl = hsl.withLightness(math.min(1, hsl.lightness + 0.01));
+    }
+    while (1.05 < 1.3 * light()) {
+      hsl = hsl.withLightness(hsl.lightness - 0.01);
+    }
+    final color = hsl.toColor();
+    _adjusted = (accent, color);
+    return color;
+  }
+
+  static (Color, Color)? _adjusted;
 
   static List<SettingsRow> rows(BuildContext context) {
     final l10n = context.l10n;
@@ -112,6 +143,11 @@ abstract final class AppIcons {
               IconColors.glass => l10n.themeColorsGlass,
             },
         },
+      ),
+      SettingsRow(
+        _denialsInAccent,
+        label: l10n.themeDenialIconsAccent,
+        description: l10n.themeDenialIconsAccentDescription,
       ),
       if (packs.isNotEmpty)
         SettingsRow(
@@ -156,7 +192,8 @@ class _PackedAppIcon extends ConsumerWidget {
   }
 }
 
-/// An icon Mix drew again in the user's shape and colors.
+/// An icon Mix drew again in the user's shape and colors, or as it was where
+/// neither changes it.
 class _StyledAppIcon extends ConsumerWidget {
   const _StyledAppIcon({required this.shape, required this.piece});
 
@@ -167,6 +204,11 @@ class _StyledAppIcon extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = AppIcons._readColors(AppIcons._colors.watch(ref));
     final AppIconFacts(:path, :symbol) = piece.facts;
+    final inAccent =
+        colors == null &&
+        AppIcons._isDenials(path) &&
+        AppIcons._denialsInAccent.watch(ref);
+    if (shape == null && colors == null && !inAccent) return piece.original;
     // The shell fades from one theme to the next. An icon goes straight to the
     // colors it ends on, or every step of the fade would draw it again.
     final faded = context.shellTheme;
@@ -187,6 +229,7 @@ class _StyledAppIcon extends ConsumerWidget {
               ? accent.onContainer.toARGB32()
               : 0,
           tint: colors == IconColors.tinted ? accent.primary.toARGB32() : 0,
+          lavender: inAccent ? AppIcons._onTile(accent.primary).toARGB32() : 0,
         ),
       ),
       fit: BoxFit.contain,

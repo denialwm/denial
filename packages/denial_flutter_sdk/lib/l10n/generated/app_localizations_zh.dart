@@ -2808,6 +2808,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get themeColorsTinted => '着色';
 
   @override
+  String get themeDenialIconsAccent => 'Denial 应用使用强调色';
+
+  @override
+  String get themeDenialIconsAccentDescription => '仅在应用图标颜色为“原始”时生效。';
+
+  @override
   String get themeIsland => '岛';
 
   @override
