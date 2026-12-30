@@ -135,7 +135,7 @@ class ProvenanceTests(unittest.TestCase):
             self.attest()
         self.version['frameworkRevision'] = self.revision
         self.write(self.engine / 'args.gn', self.args.replace('"release"', '"debug"'))
-        with self.assertRaisesRegex(ValueError, 'native release'):
+        with self.assertRaisesRegex(ValueError, 'requires release'):
             self.attest()
         self.write(self.engine / 'args.gn', self.args)
         self.write(self.engine / 'build.ninja', '  command = gn --root=/unrelated --quiet\n')
