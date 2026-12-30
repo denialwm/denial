@@ -189,7 +189,6 @@ impl WaylandClientBudget {
             gecko_browser: false,
             own_dialog: false,
             security_context: None,
-            recent_presses: Mutex::default(),
         })
     }
 }
@@ -271,8 +270,6 @@ pub(super) struct DenialClientState {
     /// Attached when the client connected through a `wp_security_context_v1`
     /// sandbox listener.
     pub(super) security_context: Option<super::security_context::SecurityContext>,
-    /// What the person pressed in this client: see `client_input`.
-    pub(super) recent_presses: Mutex<super::client_input::RecentPresses>,
     compositor_state: CompositorClientState,
     /// `f64` bits of the scale this client draws apps at; see `app_scale`.
     apps_scale: AtomicU64,
@@ -295,7 +292,6 @@ impl Default for DenialClientState {
             gecko_browser: false,
             own_dialog: false,
             security_context: None,
-            recent_presses: Mutex::default(),
         }
     }
 }

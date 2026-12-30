@@ -748,6 +748,7 @@ pub(super) struct WaylandFrontend {
     /// When the user last pressed on the phone's screen (or a key while the
     /// phone had focus), for mobile activation grace.
     last_phone_press_at: Option<std::time::Instant>,
+    recent_presses: client_input::RecentPresses,
     idle_inhibitors: IdleInhibitors,
     idle_inhibition_dirty: bool,
     /// Windows were shown, hidden, opened or closed since bypass charging

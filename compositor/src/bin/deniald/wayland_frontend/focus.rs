@@ -160,12 +160,17 @@ impl KeyboardTarget<RuntimeState> for KeyboardFocusTarget {
         serial: Serial,
         time: InputTime,
     ) {
+        // Alt alone goes to the app in front, also as part of the shortcut that
+        // leaves it: a modifier is not yet a use of the app.
+        if state == KeyState::Pressed
+            && !key.modified_sym().is_modifier_key()
+            && let Some(surface) = self.wl_surface()
+        {
+            note_client_press(data, &surface, serial);
+        }
         match self {
             Self::Wayland(surface) => {
                 input_timestamps::send(data, seat, InputDevice::Keyboard, surface, time);
-                if state == KeyState::Pressed {
-                    note_client_press(data, surface, serial);
-                }
                 surface.key(seat, data, key, state, serial, time);
             }
             #[cfg(feature = "xwayland")]

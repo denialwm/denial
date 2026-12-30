@@ -59,6 +59,17 @@ pub(crate) struct InputMethodTransaction {
     pub delete_surrounding: Option<(u32, u32)>,
 }
 
+impl InputMethodTransaction {
+    /// Whether it puts text in the editor, as typing does.
+    pub(super) fn writes(&self) -> bool {
+        self.commit_string.is_some()
+            || self
+                .preedit_string
+                .as_ref()
+                .is_some_and(|(text, ..)| !text.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum EditorEndpoint {
     Wayland {
@@ -1277,8 +1288,13 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData> for RuntimeState {
                 if let Some((endpoint, transaction, serial_matches)) = committed {
                     let delivered = match endpoint {
                         EditorEndpoint::Wayland {
-                            resource, serial, ..
+                            resource,
+                            serial,
+                            surface,
                         } => state.wayland.as_mut().is_some_and(|frontend| {
+                            if transaction.writes() {
+                                frontend.note_client_text(&surface);
+                            }
                             frontend.text_input.apply_input_method(
                                 &resource,
                                 serial,
@@ -1469,7 +1485,35 @@ use companion_keys::{CompanionKey, CompanionKeys};
 
 #[cfg(test)]
 mod tests {
-    use super::{EditorPublication, KeyboardRouteState};
+    use super::{EditorPublication, InputMethodTransaction, KeyboardRouteState};
+
+    #[test]
+    fn only_text_is_writing() {
+        let empty = InputMethodTransaction::default();
+        assert!(!empty.writes());
+        // Fcitx clears its preedit in each editor the focus reaches.
+        assert!(
+            !InputMethodTransaction {
+                preedit_string: Some((String::new(), 0, 0)),
+                ..empty.clone()
+            }
+            .writes()
+        );
+        assert!(
+            InputMethodTransaction {
+                preedit_string: Some(("ni".to_owned(), 2, 2)),
+                ..empty.clone()
+            }
+            .writes()
+        );
+        assert!(
+            InputMethodTransaction {
+                commit_string: Some("a".to_owned()),
+                ..empty
+            }
+            .writes()
+        );
+    }
 
     #[test]
     fn committed_enable_reactivates_an_existing_input_method() {
