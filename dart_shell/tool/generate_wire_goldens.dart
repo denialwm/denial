@@ -48,6 +48,10 @@ List<int> _windowPlace() {
         width: 0.5,
         height: 1,
       ),
+      targetWindowId: 0,
+      splitGroupId: 0,
+      splitPath: 0,
+      splitRatio: 0.5,
     ),
   ).toBytes('DENW');
 }
@@ -78,6 +82,10 @@ List<int> _windowFrame() {
         right: 0,
         bottom: 0,
       ),
+      targetWindowId: 0,
+      splitGroupId: 0,
+      splitPath: 0,
+      splitRatio: 0.5,
     ),
   ).toBytes('DENW');
 }
