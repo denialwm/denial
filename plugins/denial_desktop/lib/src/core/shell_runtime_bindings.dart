@@ -62,6 +62,8 @@ class ShellRuntimeBindings extends ConsumerStatefulWidget {
 class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
   StreamSubscription<void>? _powerMenuRequests;
   StreamSubscription<DenialShellActionEvent>? _shellActions;
+  StreamSubscription<bool>? _ambientDisplay;
+  late final AppLifecycleListener _lifecycle;
 
   @override
   void didUpdateWidget(ShellRuntimeBindings oldWidget) {
@@ -130,12 +132,41 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
         ref.read(shellClientPointerPressesProvider.notifier).notePress();
       }
     });
+    _lifecycle = AppLifecycleListener(onStateChange: (_) => _syncScreen());
+    _ambientDisplay = ref
+        .read(denialBridgeProvider)
+        .ambientDisplay
+        .listen((_) => _syncScreen());
+    // A phone can start locked. Not while the tree is being built.
+    scheduleMicrotask(_syncScreen);
+  }
+
+  /// deniald reports Flutter's `hidden` while every output is off. The
+  /// always-on picture counts as dark too: it lights the panel for a frame
+  /// each minute. A lit desk beside the phone does not go dark with it.
+  void _syncScreen() {
+    if (!mounted) return;
+    final hidden =
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.hidden;
+    final alwaysOn =
+        ref.read(denialBridgeProvider).ambientDisplayActive &&
+        !widget.deskBeside;
+    ref
+        .read(desktopNotificationsProvider.notifier)
+        .followScreen(
+          dark: widget.mobilePresentation && (hidden || alwaysOn),
+          locked:
+              widget.mobilePresentation &&
+              ref.read(referenceShellProvider).lockLayerVisible,
+        );
   }
 
   @override
   void dispose() {
     unawaited(_powerMenuRequests?.cancel());
     unawaited(_shellActions?.cancel());
+    unawaited(_ambientDisplay?.cancel());
+    _lifecycle.dispose();
     super.dispose();
   }
 
@@ -148,6 +179,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
     ref.listen<bool>(
       referenceShellProvider.select((state) => state.lockLayerVisible),
       (_, lockLayerVisible) {
+        _syncScreen();
         if (!lockLayerVisible) {
           openLockNotification(ref);
           return;

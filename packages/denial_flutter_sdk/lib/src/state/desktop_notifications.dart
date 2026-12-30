@@ -63,6 +63,25 @@ class DesktopNotificationsController extends Notifier<DesktopNotificationsState>
 
   final Map<int, Set<String>> _invokedActions = <int, Set<String>>{};
   late DesktopNotificationReducer _reducer;
+  bool _screenDark = false;
+  bool _screenLocked = false;
+
+  /// A phone's shell says here when its screen goes dark or shows the lock
+  /// screen, and when that ends.
+  ///
+  /// Nobody sees a banner in between, and it must not pop up as new
+  /// afterwards: what comes is on the lock screen and in history alone. A call
+  /// or an alarm still rings then, so its banner stays, and on a phone that is
+  /// not locked so does that of a notification that lights the screen.
+  void followScreen({required bool dark, required bool locked}) {
+    final covered = dark && !_screenDark || locked && !_screenLocked;
+    _screenDark = dark;
+    _screenLocked = locked;
+    if (covered) state = _reducer.endBanners(state);
+  }
+
+  bool get _wakesScreen =>
+      ref.read(shellSettingsProvider).notifications.wakeScreen;
 
   /// A notification the user can't clear only leaves its banner.
   bool dismiss(int notificationId) {
@@ -291,7 +310,11 @@ class DesktopNotificationsController extends Notifier<DesktopNotificationsState>
     if (!isBuildGenerationActive(generation)) {
       return;
     }
-    final result = _reducer.apply(state, event);
+    final result = _reducer.apply(
+      state,
+      event,
+      popUp: !_screenLocked && (!_screenDark || _wakesScreen),
+    );
     final id = event.kind == DesktopNotificationEventKind.closed
         ? event.notificationId
         : event.notification!.id;
@@ -304,16 +327,16 @@ class DesktopNotificationsController extends Notifier<DesktopNotificationsState>
     _wakeFor(event);
   }
 
-  /// A notification that pops up turns the screen on, when the settings
-  /// ask for it; Do not disturb keeps it dark.
+  /// A notification that alerts turns the screen on, when the settings ask
+  /// for it; Do not disturb keeps it dark.
   void _wakeFor(DesktopNotificationEvent event) {
     final notification = event.notification;
     if (event.kind == DesktopNotificationEventKind.closed ||
         notification == null ||
         !notification.alert ||
         notification.historyOnly ||
-        !state.bannerQueue.contains(notification.id) ||
-        !ref.read(shellSettingsProvider).notifications.wakeScreen) {
+        state.silences(notification) ||
+        !_wakesScreen) {
       return;
     }
     _lightDisplay();

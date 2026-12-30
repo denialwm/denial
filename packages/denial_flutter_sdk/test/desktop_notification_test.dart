@@ -94,4 +94,39 @@ void main() {
       expect(residentCritical.historyOnly, isTrue);
     },
   );
+
+  test('what comes while no banner can be seen goes to history alone', () {
+    final reducer = DesktopNotificationReducer();
+    DesktopNotificationEvent added(DesktopNotification notification) =>
+        DesktopNotificationEvent(
+          kind: DesktopNotificationEventKind.added,
+          notificationId: notification.id,
+          closeReason: 0,
+          notification: notification,
+        );
+    var state = const DesktopNotificationsState();
+    void post(DesktopNotification notification, {required bool popUp}) {
+      state = reducer.apply(state, added(notification), popUp: popUp).state;
+    }
+
+    // One on screen when it goes dark, with a call that rings on.
+    post(_notification(id: 1), popUp: true);
+    post(_notification(id: 2, category: 'call.incoming'), popUp: true);
+    state = reducer.endBanners(state);
+    expect(state.bannerQueue, [2]);
+
+    post(_notification(id: 3), popUp: false);
+    post(
+      _notification(id: 4, urgency: DesktopNotificationUrgency.critical),
+      popUp: false,
+    );
+    expect(state.bannerQueue, [2]);
+    expect(state.unreadCount, 4);
+
+    // An alarm still rings when the screen is lit, and the next one is new.
+    post(_notification(id: 5, category: 'alarm.ringing'), popUp: false);
+    expect(state.bannerQueue, [5, 2]);
+    post(_notification(id: 6), popUp: true);
+    expect(state.bannerQueue, [6, 5, 2]);
+  });
 }
