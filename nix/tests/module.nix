@@ -37,7 +37,7 @@ let
   };
   cfg = evaluated.config;
   hostPkgs = evaluated.pkgs;
-  expectedChooser = "${cfg.programs.denial.package}/lib/denial-apps/polkit --screen-share";
+  expectedChooser = "${cfg.programs.denial.package}/bin/denial-portal --choose-source";
   disabledIntegrations = nixosSystem {
     inherit (pkgs.stdenv.hostPlatform) system;
     modules = [

@@ -5,6 +5,8 @@ denial-portal \- serve Denial's desktop portal backend
 .B denial-portal
 .RB [ \-\-dialog
 .IR PROGRAM ]
+.br
+.B denial-portal \-\-choose\-source
 .SH DESCRIPTION
 .B denial-portal
 is the D-Bus-activated backend for
@@ -12,7 +14,8 @@ is the D-Bus-activated backend for
 .BR org.freedesktop.impl.portal.Access ,
 .BR org.freedesktop.impl.portal.AppChooser ,
 .BR org.freedesktop.impl.portal.FileChooser ,
-.B org.freedesktop.impl.portal.RemoteDesktop
+.BR org.freedesktop.impl.portal.RemoteDesktop ,
+.B org.freedesktop.impl.portal.ScreenCast
 and
 .BR org.freedesktop.impl.portal.Inhibit ,
 and the owner of
@@ -48,10 +51,15 @@ them as
 URIs. The dialog never writes a file; the app does.
 .PP
 For RemoteDesktop, it offers input only. Start asks the user in the same
-dialog every time; ConnectToEIS then asks
+dialog, unless they let the app back in earlier; ConnectToEIS then asks
 .BR deniald (1)
 for an EIS (libei) connection limited to the keyboard and pointer the user
 allowed, and closing the session ends it.
+.PP
+For ScreenCast, it asks which screens and windows an app may record, or finds
+again what the user let the app record earlier, and has
+.B xdg-desktop-portal-wlr
+make a stream of each.
 .PP
 This program is an internal session component. It is normally started by user
 D-Bus activation or
@@ -63,12 +71,26 @@ interactive invocation is not required.
 The program the dialogs start as: Access and RemoteDesktop with
 .BR \-\-access ,
 AppChooser with
-.B \-\-app\-chooser
-and FileChooser with
-.BR \-\-file\-chooser :
+.BR \-\-app\-chooser ,
+FileChooser with
+.B \-\-file\-chooser
+and ScreenCast with
+.BR \-\-screen\-share :
 Denial's Polkit agent. The default is
 .IR /usr/lib/denial-apps/polkit .
+.TP
+.B \-\-choose\-source
+Ask the running portal which of the sources on standard input to share, and
+write it to standard output.
+.B xdg-desktop-portal-wlr
+starts this as its
+.IR chooser_cmd .
 .SH FILES
+.TP
+.I /etc/xdg/xdg-desktop-portal-wlr/Denial
+Has
+.B xdg-desktop-portal-wlr
+ask this program for the source.
 .TP
 .I $XDG_RUNTIME_DIR/denial/portal.sock
 Mode-0600 private state channel owned by the compositor.

@@ -67,24 +67,45 @@ tools/denial-pc install-session
 ```
 
 The first-party packages install the equivalent configuration. It routes the
-ScreenCast and Screenshot portal interfaces to the `wlr` backend while leaving
-general desktop portals with GTK. Current `xdg-desktop-portal-wlr` versions
-prefer Denial's `ext-image-copy-capture-v1` path and retain the legacy protocol
-as a compatibility fallback. The backend turns captured frames into PipeWire
-streams; PipeWire is intentionally not linked into the compositor process
-itself.
+Screenshot portal interface to the `wlr` backend and ScreenCast to
+`denial-portal`, which asks what an app may record and has the `wlr` backend
+make the streams, while leaving general desktop portals with GTK. Current
+`xdg-desktop-portal-wlr` versions prefer Denial's `ext-image-copy-capture-v1`
+path and retain the legacy protocol as a compatibility fallback. The backend
+turns captured frames into PipeWire streams; PipeWire is intentionally not
+linked into the compositor process itself.
 
 At its first ready frame, Denial activates the packaged
 `denial-session.target`, which binds the standard systemd
 `graphical-session.target`. Portal activation is deliberately gated on that
 ready point so a backend never inherits an unset or stale Wayland socket.
 
-Denial configures its own picker in place of the default
-`xdg-desktop-portal-wlr` `slurp` chooser: `/usr/lib/denial-apps/polkit
---screen-share`, the program that draws Denial's other dialogs (`apps/polkit`
-in denial-apps). It lists the screens and the windows and returns the one the
-user picks. The wlr backend waits synchronously for it, so the picker must
-never call back into that backend.
+The `wlr` backend makes one stream per session and has a program choose its
+source. Denial configures `denial-portal --choose-source` in place of the
+default `slurp` chooser: it passes the list to the running `denial-portal`,
+which shows Denial's own picker, `/usr/lib/denial-apps/polkit --screen-share`,
+the program that draws Denial's other dialogs (`apps/polkit` in denial-apps).
+When an app may record several sources and the user picks several,
+`denial-portal` opens one `wlr` session for each. The `wlr` backend waits
+synchronously for the choice, so neither the picker nor `denial-portal` may
+call back into it before they answer.
+
+An app can ask to record the same again without a question (`persist_mode`).
+The picker offers that to the user, and only when they turn it on does Start
+return `restore_data`, which the portal frontend keeps and gives the app a
+token for. The data names what was shared:
+
+- a screen by its EDID maker, model and serial number, the identity ICC
+  profiles are kept by, wherever it is connected. One without a serial number
+  must be on the same connector, and one without an EDID must be a built-in
+  panel. Two connected displays with the same identity are not told apart;
+- a window by the compositor's identifier for it, so until it closes.
+
+When the app comes back with its token, the same sources are shared without the
+picker only if every one of them is found. Otherwise the user is asked, as
+when the app was never let back in. Settings > Permissions lists the apps that
+come back this way and makes them ask again. The picker's options are described
+in `compositor/denial-portal/src/screen_cast.rs`.
 
 ## Current limitations
 

@@ -126,8 +126,9 @@ password, start Denial locked, with `denial-session --start-locked`:
 example. The option has been evaluated but not run on a device, and the flake
 has no AArch64 package yet (see the end of this page).
 
-The module gives `xdg-desktop-portal-wlr` Denial's own screen-share picker, by
-its absolute path in the package, in place of its default Slurp chooser.
+The module has `xdg-desktop-portal-wlr` ask Denial's portal which source to
+share, by its absolute path in the package, in place of its default Slurp
+chooser. The portal shows Denial's own picker.
 
 Denial resolves its compositor, control client, Settings executable, Flutter
 bundle, and packaged defaults from the installed package prefix. A Nix store

@@ -1,6 +1,7 @@
-# Choose the shared source in Denial's own picker instead of the default
-# slurp chooser. In dmenu mode, xdpw writes its valid sources to the picker's
-# stdin and reads the picked one from its stdout.
+# Denial chooses the shared source instead of the default slurp chooser. In
+# dmenu mode, xdpw writes its valid sources to the chooser's stdin and reads
+# the chosen one from its stdout. This one asks Denial's portal, which made the
+# request: it shows the picker, or knows what the app may record again.
 [screencast]
 chooser_type=dmenu
-chooser_cmd=/usr/lib/denial-apps/polkit --screen-share
+chooser_cmd=/usr/bin/denial-portal --choose-source

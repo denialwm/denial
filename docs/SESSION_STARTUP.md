@@ -47,7 +47,8 @@ bus name, then stops when the compositor disconnects. XDG desktop portal
 routing selects it for `org.freedesktop.impl.portal.Settings` with GTK as the
 fallback for keys Denial does not implement, and for
 `org.freedesktop.impl.portal.Access` with GTK as the fallback, and for
-`org.freedesktop.impl.portal.RemoteDesktop` and
+`org.freedesktop.impl.portal.RemoteDesktop`,
+`org.freedesktop.impl.portal.ScreenCast` and
 `org.freedesktop.impl.portal.Inhibit`. It also owns `org.freedesktop.ScreenSaver`
 when no other program does, so apps that call it directly keep the screen on
 too. No portal process is placed on the compositor render or input path.

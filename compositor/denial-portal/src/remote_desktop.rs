@@ -6,12 +6,16 @@
 //! `denial`, entry `remote-desktop`, by app ID: `yes` for "Always allow",
 //! `no` for "Never allow", `ask` once it was asked, as for Denial's other
 //! permissions, and Settings lists and changes them. A remembered answer
-//! covers whatever devices the app asks for. An app without an ID is asked
-//! every time: its answer would hold for every other app without one.
+//! covers whatever devices the app asks for. An answer stored for an app
+//! without an ID would hold for every other app without one, so such an app
+//! is asked every time, unless it asks to persist (`persist_mode`): then the
+//! user may let it back in without a question, for the devices they allowed,
+//! and only the app that has the frontend's token is. For an app with an ID
+//! the stored answer alone decides, so changing it in Settings always holds.
 //! ConnectToEIS then asks deniald for a connection limited to the devices
 //! the user allowed, and closing the session ends it. Screen sharing
 //! inside a remote-desktop session and the older `Notify*` methods are not
-//! offered; they would need a ScreenCast backend of Denial's own.
+//! offered.
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -25,9 +29,10 @@ use denial_core::portal_protocol::{
 use serde_json::json;
 use tracing::{info, warn};
 use zbus::object_server::{ObjectServer, SignalEmitter};
-use zbus::zvariant::{self, OwnedObjectPath, OwnedValue};
+use zbus::zvariant::{self, OwnedObjectPath, OwnedValue, Value};
 
 use crate::access::{self, Outcome, RESPONSE_DENIED, RESPONSE_ENDED, RESPONSE_GRANTED};
+use crate::persistence::{self, Persist};
 
 /// The devices this backend offers: a keyboard and a pointer, no touch.
 const AVAILABLE_DEVICES: u32 = EIS_DEVICE_KEYBOARD | EIS_DEVICE_POINTER;
@@ -39,6 +44,8 @@ const PERMISSION_TABLE: &str = "denial";
 const PERMISSION_ID: &str = "remote-desktop";
 /// The Access choice that makes an answer "always" or "never".
 const REMEMBER_CHOICE: &str = "remember";
+/// The Access choice, a switch, that lets an app without an ID back in.
+const RESTORE_CHOICE: &str = "restore";
 /// Stored answers. Any other value asks, like `ask`.
 const ALLOWED: &str = "yes";
 const DENIED: &str = "no";
@@ -116,6 +123,9 @@ impl EisBroker {
 struct Session {
     /// What SelectDevices asked for.
     selected: u32,
+    persist: Persist,
+    /// The devices an earlier session was let back in for.
+    restored: Option<u32>,
     /// What the user allowed in Start; nothing before.
     granted: u32,
     /// The request that made its EIS connection, once there is one.
@@ -188,6 +198,8 @@ impl RemoteDesktopInterface {
         match lock(&self.sessions).get_mut(&session_handle) {
             Some(session) if session.granted == 0 => {
                 session.selected = types & AVAILABLE_DEVICES;
+                session.persist = Persist::asked(&options);
+                session.restored = persistence::restored(&options);
                 (RESPONSE_GRANTED, Results::new())
             }
             _ => (RESPONSE_ENDED, Results::new()),
@@ -205,20 +217,22 @@ impl RemoteDesktopInterface {
         _parent_window: String,
         _options: Results,
     ) -> (u32, Results) {
-        let selected = match lock(&self.sessions).get(&session_handle) {
-            Some(session) if session.granted == 0 && session.selected != 0 => session.selected,
+        let (selected, persist, restored) = match lock(&self.sessions).get(&session_handle) {
+            Some(session) if session.granted == 0 && session.selected != 0 => {
+                (session.selected, session.persist, session.restored)
+            }
             _ => return (RESPONSE_ENDED, Results::new()),
         };
         let stored = stored_answer(connection, &app_id).await;
-        let allowed = match remembered(&app_id, &stored) {
+        // Whether it is allowed, and whether that also holds the next time.
+        let (allowed, lasting) = match remembered(&app_id, &stored, selected, restored) {
             Some(allowed) => {
                 info!(app_id = %app_id, allowed, "remote control answered as remembered");
-                allowed
+                (allowed, true)
             }
             None => {
-                let outcome =
-                    access::ask_user(server, &handle, &self.dialog, request(&app_id, selected))
-                        .await;
+                let question = request(&app_id, selected, persist);
+                let outcome = access::ask_user(server, &handle, &self.dialog, question).await;
                 let Outcome::Answered {
                     granted, selected, ..
                 } = outcome
@@ -226,14 +240,14 @@ impl RemoteDesktopInterface {
                     return (RESPONSE_ENDED, Results::new());
                 };
                 let remember = selected
-                    .get(REMEMBER_CHOICE)
+                    .get(remember_choice(&app_id))
                     .is_some_and(|value| value == "true");
                 if let Some(value) = answer_to_store(&app_id, granted, remember, &stored)
                     && let Err(error) = store_answer(connection, &app_id, value).await
                 {
                     warn!(%error, app_id = %app_id, "could not store an app's remote-control answer");
                 }
-                granted
+                (granted, remember)
             }
         };
         if !allowed {
@@ -250,6 +264,9 @@ impl RemoteDesktopInterface {
         let mut results = Results::new();
         results.insert("devices".to_owned(), OwnedValue::from(granted));
         results.insert("clipboard_enabled".to_owned(), OwnedValue::from(false));
+        if lasting {
+            persistence::keep(&mut results, persist, Value::from(granted));
+        }
         (RESPONSE_GRANTED, results)
     }
 
@@ -368,10 +385,13 @@ async fn store_answer(
         .map(drop)
 }
 
-/// The answer an app has for good, if it has one.
-fn remembered(app_id: &str, stored: &Stored) -> Option<bool> {
+/// The answer an app already has for the devices it asks for: the stored one,
+/// or for an app without an ID what its last session was let back in for.
+fn remembered(app_id: &str, stored: &Stored, devices: u32, restored: Option<u32>) -> Option<bool> {
     match stored {
-        _ if app_id.is_empty() => None,
+        _ if app_id.is_empty() => {
+            restored.and_then(|allowed| (devices & !allowed == 0).then_some(true))
+        }
         Stored::Value(value) if value == ALLOWED => Some(true),
         Stored::Value(value) if value == DENIED => Some(false),
         _ => None,
@@ -398,10 +418,26 @@ fn answer_to_store(
     }
 }
 
+/// The choice that makes an app's answer hold the next time too.
+fn remember_choice(app_id: &str) -> &'static str {
+    if app_id.is_empty() {
+        RESTORE_CHOICE
+    } else {
+        REMEMBER_CHOICE
+    }
+}
+
 /// The Access dialog's question for `devices`. An app with an ID can be
 /// answered for good: Denial's dialog shows the remember choice as "Always
-/// allow" and "Never allow".
-fn request(app_id: &str, devices: u32) -> serde_json::Value {
+/// allow" and "Never allow". One without can only be let back in, when it
+/// asks for that: a switch, off until the user turns it on.
+fn request(app_id: &str, devices: u32, persist: Persist) -> serde_json::Value {
+    let label = match persist {
+        _ if !app_id.is_empty() => Some("Remember this answer"),
+        Persist::No => None,
+        Persist::WhileRunning => Some("Allow without asking while it runs"),
+        Persist::Always => Some("Always allow without asking"),
+    };
     let what = match devices {
         EIS_DEVICE_KEYBOARD => "your keyboard",
         EIS_DEVICE_POINTER => "your mouse",
@@ -421,16 +457,15 @@ fn request(app_id: &str, devices: u32) -> serde_json::Value {
         "body": "It can type and click in every app until it stops.",
         "grantLabel": "Allow",
         "denyLabel": "Deny",
-        "choices": if app_id.is_empty() {
-            json!([])
-        } else {
-            json!([{
-                "id": REMEMBER_CHOICE,
-                "label": "Remember this answer",
+        "choices": label.map_or_else(
+            || json!([]),
+            |label| json!([{
+                "id": remember_choice(app_id),
+                "label": label,
                 "options": [],
                 "initial": "false",
-            }])
-        },
+            }]),
+        ),
     })
 }
 
@@ -470,13 +505,13 @@ mod tests {
 
     #[test]
     fn the_question_names_what_the_app_gets() {
-        let both = request("org.example.Remote", AVAILABLE_DEVICES);
+        let both = request("org.example.Remote", AVAILABLE_DEVICES, Persist::No);
         assert_eq!(
             both["subtitle"],
             "org.example.Remote wants to use your keyboard and mouse."
         );
         assert_eq!(
-            request("", EIS_DEVICE_POINTER)["subtitle"],
+            request("", EIS_DEVICE_POINTER, Persist::No)["subtitle"],
             "An app wants to use your mouse."
         );
         assert_eq!(both["schema"], access::SCHEMA);
@@ -484,15 +519,52 @@ mod tests {
 
     #[test]
     fn only_an_app_with_an_id_can_be_answered_for_good() {
-        let choices = &request("org.example.Remote", AVAILABLE_DEVICES)["choices"];
-        assert_eq!(choices[0]["id"], REMEMBER_CHOICE);
-        assert_eq!(choices[0]["initial"], "false");
-        assert_eq!(request("", AVAILABLE_DEVICES)["choices"], json!([]));
+        for persist in [Persist::No, Persist::WhileRunning, Persist::Always] {
+            let choices = &request("org.example.Remote", AVAILABLE_DEVICES, persist)["choices"];
+            assert_eq!(choices[0]["id"], REMEMBER_CHOICE);
+            assert_eq!(choices[0]["initial"], "false");
+        }
+        let none = request("", AVAILABLE_DEVICES, Persist::No);
+        assert_eq!(none["choices"], json!([]));
+    }
+
+    #[test]
+    fn an_app_without_an_id_can_be_let_back_in_when_it_asks() {
+        let choices = |persist| request("", AVAILABLE_DEVICES, persist)["choices"].clone();
+        for persist in [Persist::WhileRunning, Persist::Always] {
+            // Not "remember", which would also offer "Never allow".
+            assert_eq!(choices(persist)[0]["id"], RESTORE_CHOICE);
+            assert_eq!(choices(persist)[0]["initial"], "false");
+        }
+        assert_ne!(
+            choices(Persist::WhileRunning)[0]["label"],
+            choices(Persist::Always)[0]["label"]
+        );
+        let restores = |devices, allowed| remembered("", &Stored::Never, devices, allowed);
+        let both = AVAILABLE_DEVICES;
+        assert_eq!(restores(both, Some(both)), Some(true));
+        assert_eq!(restores(EIS_DEVICE_POINTER, Some(both)), Some(true));
+        // It asks for more than it was allowed.
+        assert_eq!(restores(both, Some(EIS_DEVICE_POINTER)), None);
+        assert_eq!(restores(both, None), None);
+    }
+
+    #[test]
+    fn a_stored_answer_holds_against_an_earlier_session() {
+        let app = "org.example.Remote";
+        let devices = AVAILABLE_DEVICES;
+        let restores = |stored: &Stored| remembered(app, stored, devices, Some(devices));
+        // The user set the app back to "ask", or to "never", in Settings.
+        assert_eq!(restores(&Stored::Value(ASKED.to_owned())), None);
+        assert_eq!(restores(&Stored::Value(DENIED.to_owned())), Some(false));
+        assert_eq!(restores(&Stored::Unknown), None);
     }
 
     #[test]
     fn a_remembered_answer_decides_without_asking() {
         let value = |value: &str| Stored::Value(value.to_owned());
+        let remembered =
+            |app: &str, stored: &Stored| remembered(app, stored, AVAILABLE_DEVICES, None);
         let app = "org.example.Remote";
         assert_eq!(remembered(app, &value(ALLOWED)), Some(true));
         assert_eq!(remembered(app, &value(DENIED)), Some(false));

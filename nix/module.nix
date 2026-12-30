@@ -125,11 +125,11 @@ in
       wlr = {
         enable = true;
         settings.screencast = {
-          # Denial's own picker, in place of the default slurp. Keep this
-          # absolute: the wlr portal does not inherit the interactive
-          # session's PATH on NixOS.
+          # Denial's portal chooses, with its own picker, in place of the
+          # default slurp. Keep this absolute: the wlr portal does not
+          # inherit the interactive session's PATH on NixOS.
           chooser_type = "dmenu";
-          chooser_cmd = "${cfg.package}/lib/denial-apps/polkit --screen-share";
+          chooser_cmd = "${cfg.package}/bin/denial-portal --choose-source";
         };
       };
       extraPortals = [
@@ -156,7 +156,7 @@ in
         ];
         "org.freedesktop.impl.portal.RemoteDesktop" = "denial";
         "org.freedesktop.impl.portal.Inhibit" = "denial";
-        "org.freedesktop.impl.portal.ScreenCast" = "wlr";
+        "org.freedesktop.impl.portal.ScreenCast" = "denial";
         "org.freedesktop.impl.portal.Screenshot" = "wlr";
         # Passwords of sandboxed apps: oo7, else whichever keyring is there.
         "org.freedesktop.impl.portal.Secret" = [
