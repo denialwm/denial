@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show PointerHoverEvent;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
@@ -18,6 +19,9 @@ import 'package:flutter/widgets.dart';
 /// retained for the next fade. If a fade starts before an idle capture is
 /// available, it falls back to a live opacity layer rather than blocking the
 /// frame on synchronous snapshotting.
+///
+/// A child touched during a fade fades live from there on: it may scroll or
+/// open something, which its picture would hide until the fade ends.
 class FadeSnapshot extends StatelessWidget {
   const FadeSnapshot({
     super.key,
@@ -99,6 +103,9 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   int _generation = 0;
   bool _capturing = false;
   bool _urgentScheduled = false;
+
+  /// The child was touched since the running fade began.
+  bool _touched = false;
   final LayerHandle<OpacityLayer> _opacityLayer = LayerHandle<OpacityLayer>();
   final Paint _paint = Paint()..filterQuality = FilterQuality.low;
 
@@ -171,8 +178,10 @@ class _RenderFadeSnapshot extends RenderProxyBox {
     if (value.clamp(0.0, 1.0).toDouble() != _paintedOpacity) {
       markNeedsPaint();
     }
+    final fading = value > 0.0 && value < 1.0;
+    if (!fading) _touched = false;
     if (!attached) return;
-    if (value > 0.0 && value < 1.0) {
+    if (fading) {
       _cancelTimer();
       // If a fade starts without a pre-captured snapshot (e.g. a newly mounted
       // folder or a just-swiped home page), capture once after the first
@@ -187,6 +196,17 @@ class _RenderFadeSnapshot extends RenderProxyBox {
         _scheduleCapture();
       }
     }
+  }
+
+  @override
+  void handleEvent(PointerEvent event, covariant BoxHitTestEntry entry) {
+    if (_touched || event is PointerHoverEvent) return;
+    final value = _opacity.value;
+    if (value <= 0.0 || value >= 1.0) return;
+    _touched = true;
+    _generation++;
+    _setSnapshot(null);
+    markNeedsPaint();
   }
 
   void onSubtreeChanged() {
@@ -216,6 +236,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
   void _maybeScheduleUrgentCapture() {
     if (!attached ||
         !_snapshotEnabled ||
+        _touched ||
         _snapshot != null ||
         _capturing ||
         _urgentScheduled) {
@@ -226,7 +247,7 @@ class _RenderFadeSnapshot extends RenderProxyBox {
       _urgentScheduled = false;
       if (!attached) return;
       final value = _opacity.value;
-      if (value > 0.0 && value < 1.0 && _snapshot == null) {
+      if (value > 0.0 && value < 1.0 && _snapshot == null && !_touched) {
         _capture(urgent: true);
       }
     });
