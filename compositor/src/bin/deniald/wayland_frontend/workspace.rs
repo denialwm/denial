@@ -80,10 +80,8 @@ impl WaylandFrontend {
     }
 
     pub(super) fn mark_window_minimized(&mut self, window_id: u64, fallback: OutputId) {
-        let id = WindowId::new(window_id);
-        self.workspace_focus_history
-            .retain(|_, focused| *focused != window_id);
-        let record = self.window_registry.ensure(id);
+        let record = self.window_registry.ensure(WindowId::new(window_id));
+        record.last_focus = None;
         let preferred = record
             .workspace
             .take()
@@ -117,18 +115,14 @@ impl WaylandFrontend {
         Some(location)
     }
 
-    pub(super) fn record_workspace_focus(&mut self, window_id: u64) {
-        if let Some(location) = self.workspace_location(window_id) {
-            self.workspace_focus_history
-                .insert((location.output, location.workspace), window_id);
-        }
-    }
-
+    /// The window a workspace gives the keyboard to when it shows again. A
+    /// dialog counts as itself: it comes back with its whole family, and once
+    /// it is closed the window that had the keyboard before it takes over.
     pub(super) fn remembered_workspace_focus(&self, monitor_id: i64, workspace: u8) -> Option<u64> {
         let output = u64::try_from(monitor_id).ok().map(OutputId)?;
-        self.workspace_focus_history
-            .get(&(output, workspace))
-            .copied()
+        self.window_registry
+            .last_focused(WorkspaceLocation { output, workspace })
+            .map(WindowId::get)
     }
 
     pub(super) fn window_is_on_active_workspace(&self, window_id: u64) -> bool {
@@ -207,10 +201,9 @@ impl WaylandFrontend {
         {
             return None;
         }
-        let id = WindowId::new(window_id);
-        self.workspace_focus_history
-            .retain(|_, focused| *focused != window_id);
-        let location = self.window_registry.get_mut(id)?.workspace.as_mut()?;
+        let record = self.window_registry.get_mut(WindowId::new(window_id))?;
+        record.last_focus = None;
+        let location = record.workspace.as_mut()?;
         if let Some(output) = output {
             location.output = output;
         }
@@ -274,15 +267,6 @@ impl WaylandFrontend {
 
         self.active_workspaces
             .retain(|output, _| present.contains(output));
-        let migrated_focus = self
-            .workspace_focus_history
-            .iter()
-            .filter_map(|(&(output, workspace), &window_id)| {
-                (!present.contains(&output)).then_some((workspace, window_id))
-            })
-            .collect::<Vec<_>>();
-        self.workspace_focus_history
-            .retain(|(output, _), _| present.contains(output));
         for output in &present {
             self.active_workspaces.entry(*output).or_insert(1);
         }
@@ -291,14 +275,8 @@ impl WaylandFrontend {
                 record.workspace = None;
                 record.minimized_output = None;
             }
-            self.workspace_focus_history.clear();
             return;
         };
-        for (workspace, window_id) in migrated_focus {
-            self.workspace_focus_history
-                .entry((fallback, workspace.min(self.workspace_count).max(1)))
-                .or_insert(window_id);
-        }
         for record in self.window_registry.values_mut() {
             if let Some(location) = record.workspace.as_mut() {
                 if !present.contains(&location.output) {

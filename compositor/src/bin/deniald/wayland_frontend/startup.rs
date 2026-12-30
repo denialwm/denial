@@ -407,7 +407,6 @@ impl WaylandFrontend {
                 .iter()
                 .map(|output| (output.id, 1))
                 .collect(),
-            workspace_focus_history: HashMap::new(),
             window_placements,
             window_rules: Vec::new(),
             _output_manager_state: output_manager_state,

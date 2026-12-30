@@ -53,11 +53,16 @@ pub(super) struct WindowRecord {
     pub(super) visible: bool,
     pub(super) workspace: Option<workspace::WorkspaceLocation>,
     pub(super) minimized_output: Option<OutputId>,
+    /// When the window last got the keyboard, counted over all windows
+    /// (`WindowRegistry::note_focus`). `None`: not since it came to its
+    /// workspace, which then has no reason to bring it to the front.
+    pub(super) last_focus: Option<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct WindowRegistry {
     windows: HashMap<WindowId, WindowRecord>,
+    focus_count: u64,
 }
 
 impl WindowRegistry {
@@ -79,6 +84,24 @@ impl WindowRegistry {
 
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut WindowRecord> {
         self.windows.values_mut()
+    }
+
+    /// The keyboard goes to this window.
+    pub(super) fn note_focus(&mut self, id: WindowId) {
+        if let Some(record) = self.windows.get_mut(&id) {
+            self.focus_count += 1;
+            record.last_focus = Some(self.focus_count);
+        }
+    }
+
+    /// The window that had the keyboard last among those of a workspace.
+    pub(super) fn last_focused(&self, location: workspace::WorkspaceLocation) -> Option<WindowId> {
+        self.windows
+            .iter()
+            .filter(|(_, record)| record.workspace == Some(location))
+            .filter_map(|(&id, record)| Some((record.last_focus?, id)))
+            .max()
+            .map(|(_, id)| id)
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (WindowId, &WindowRecord)> {
@@ -195,5 +218,61 @@ impl WaylandFrontend {
         if let Some(record) = self.window_record_for_surface_mut(surface) {
             record.restore_geometry = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place(output: u64, workspace: u8) -> workspace::WorkspaceLocation {
+        workspace::WorkspaceLocation {
+            output: OutputId(output),
+            workspace,
+        }
+    }
+
+    fn registry(windows: &[(u64, workspace::WorkspaceLocation)]) -> WindowRegistry {
+        let mut registry = WindowRegistry::default();
+        for &(id, location) in windows {
+            registry.ensure(WindowId::new(id)).workspace = Some(location);
+        }
+        registry
+    }
+
+    #[test]
+    fn a_workspace_remembers_the_window_that_had_the_keyboard_last() {
+        let (here, there) = (place(1, 1), place(1, 2));
+        let mut registry = registry(&[(10, here), (11, here), (12, there), (13, here)]);
+        assert_eq!(registry.last_focused(here), None);
+        for id in [11, 10, 11, 12] {
+            registry.note_focus(WindowId::new(id));
+        }
+        assert_eq!(registry.last_focused(here), Some(WindowId::new(11)));
+        assert_eq!(registry.last_focused(there), Some(WindowId::new(12)));
+        // Its dialog had the keyboard, and closed while the workspace was away.
+        registry.note_focus(WindowId::new(13));
+        assert_eq!(registry.last_focused(here), Some(WindowId::new(13)));
+        registry.remove(WindowId::new(13));
+        assert_eq!(registry.last_focused(here), Some(WindowId::new(11)));
+    }
+
+    #[test]
+    fn a_window_is_remembered_where_it_is_now() {
+        let (left, right) = (place(1, 1), place(2, 1));
+        let mut registry = registry(&[(10, left), (20, right)]);
+        for id in [10, 20] {
+            registry.note_focus(WindowId::new(id));
+        }
+        // A new window gets the keyboard before it has a workspace.
+        registry.ensure(WindowId::new(11));
+        registry.note_focus(WindowId::new(11));
+        assert_eq!(registry.last_focused(left), Some(WindowId::new(10)));
+        registry.ensure(WindowId::new(11)).workspace = Some(left);
+        assert_eq!(registry.last_focused(left), Some(WindowId::new(11)));
+        // Dragged to the other display, it is that display's window.
+        registry.ensure(WindowId::new(11)).workspace = Some(right);
+        assert_eq!(registry.last_focused(left), Some(WindowId::new(10)));
+        assert_eq!(registry.last_focused(right), Some(WindowId::new(11)));
     }
 }

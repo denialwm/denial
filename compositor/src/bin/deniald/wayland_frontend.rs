@@ -712,7 +712,6 @@ pub(super) struct WaylandFrontend {
     workspaces_enabled: bool,
     workspace_count: u8,
     active_workspaces: HashMap<OutputId, u8>,
-    workspace_focus_history: HashMap<(OutputId, u8), u64>,
     window_placements: WindowPlacementStore,
     window_rules: Vec<window_rules::WindowRule>,
     pub _output_manager_state: OutputManagerState,

@@ -626,12 +626,23 @@ pub(super) fn clear_keyboard_focus(
 /// Window activation can race the Flutter layout update which releases an
 /// overlay. While the shell still captures the keyboard, retain the newest
 /// client target for the handoff instead of sending it an early `enter`.
+///
+/// Every way a window gets the keyboard ends here (a click, a shortcut, its
+/// opening, another window's closing), so this is where its workspace
+/// remembers it.
 pub(super) fn request_keyboard_focus(
     state: &mut RuntimeState,
     keyboard: &KeyboardHandle<RuntimeState>,
     focus: Option<KeyboardFocusTarget>,
     serial: Serial,
 ) {
+    if let Some(frontend) = state.wayland.as_mut()
+        && let Some(surface) = focus.as_ref().and_then(WaylandFocus::wl_surface)
+        && let Some(root) = frontend.owning_toplevel_surface(&surface)
+        && let Some(window_id) = frontend.window_id_for_surface(&root.id())
+    {
+        frontend.window_registry.note_focus(window_id);
+    }
     if state
         .wayland
         .as_ref()

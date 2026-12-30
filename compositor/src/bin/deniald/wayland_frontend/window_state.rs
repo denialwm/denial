@@ -1721,8 +1721,6 @@ impl WaylandFrontend {
 
     pub(super) fn remove_local_flutter_window(&mut self, window_id: u64) -> bool {
         self.window_registry.remove(WindowId::new(window_id));
-        self.workspace_focus_history
-            .retain(|_, focused| *focused != window_id);
         self.local_windows.remove(window_id)
     }
 
@@ -1886,8 +1884,6 @@ impl WaylandFrontend {
 
         if let Some(stable_id) = stable_id {
             self.window_registry.remove(WindowId::new(stable_id));
-            self.workspace_focus_history
-                .retain(|_, focused| *focused != stable_id);
         }
 
         let detached_shm = if remove_identity {

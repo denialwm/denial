@@ -433,7 +433,6 @@ pub(super) fn activate_window(
 
     request_keyboard_focus(state, &keyboard, Some(keyboard_focus), serial);
     if let Some(window_id) = window_id {
-        state.frontend_mut().record_workspace_focus(window_id);
         state
             .window_events
             .pending
@@ -1592,7 +1591,9 @@ pub(super) fn activate_local_flutter_window(state: &mut RuntimeState, window_id:
     if !frontend.focus_local_flutter_window(window_id) {
         return false;
     }
-    frontend.record_workspace_focus(window_id);
+    frontend
+        .window_registry
+        .note_focus(WindowId::new(window_id));
     let keyboard = state
         .frontend()
         .seat
