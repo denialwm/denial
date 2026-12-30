@@ -551,9 +551,9 @@ void _recolor(Float32List icon, _Rgba? tint) {
 
 /// Puts [color] in place of the lavender in an icon of Denial's own set.
 ///
-/// Such an icon is flat: white and lavender #C7B7FA on a tile of #1D1B27, so
-/// each pixel is a mix of the three, and how much of it is lavender comes out
-/// of its color. Edges stay as smooth as they are. An icon with any other color
+/// Such an icon is flat: lavender #C7B7FA beside #1D1B27 on a white tile, or
+/// beside white on a tile of #1D1B27. So each pixel is a mix of the three, and
+/// how much of it is lavender comes out of its color. Edges stay as smooth as they are. An icon with any other color
 /// in it is not of the set and stays as it is.
 void _replaceLavender(Float32List icon, _Rgba color) {
   final shares = Float32List(icon.length ~/ 4);
@@ -563,14 +563,14 @@ void _replaceLavender(Float32List icon, _Rgba color) {
     final alpha = icon[i + 3];
     if (alpha == 0) continue;
     final green = icon[i + 1];
-    // Counted in 255ths: from green to blue, white adds nothing, the tile 12
-    // and lavender 67; the tile is as much as is missing to white in green,
+    // Counted in 255ths: from green to blue, white adds nothing, the dark 12
+    // and lavender 67; the dark is as much as is missing to white in green,
     // 228, less the 72 missing in lavender.
     final missing = alpha - green;
     final share = (icon[i + 2] - green - missing * 12 / 228) * 255 / 63.2;
-    final tile = (missing * 255 - share * 72) / 228;
+    final dark = (missing * 255 - share * 72) / 228;
     final red = (icon[i] - green) * 255;
-    if ((red - tile * 2 - share * 16).abs() > 8 || share > 1.05) foreign++;
+    if ((red - dark * 2 - share * 16).abs() > 8 || share > 1.05) foreign++;
     if (share > 0.95) lavender++;
     shares[i ~/ 4] = share.clamp(0.0, 1.0);
   }

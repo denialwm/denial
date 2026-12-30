@@ -33,7 +33,7 @@ command, which the `denial-plugin-manager` package carries
 | `/usr/bin/denial-polkit-agent` | A link to it, which the unit and the compositor start |
 | `/usr/lib/systemd/user/denial-polkit-agent.service` | The agent's unit, part of `denial-session.target` |
 | `/usr/share/applications/org.denialwm.{Settings,Welcome}.desktop` | The two entries |
-| `/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png` | The icon |
+| `/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings{,-dark}.png` | The icon, and the dark one the user can pick in Mix |
 | `/usr/share/licenses/denial/settings/` | denial-apps' license notice and texts |
 | `/usr/share/denial/settings/SOURCE_LOCK.json` | The commits it was built from |
 

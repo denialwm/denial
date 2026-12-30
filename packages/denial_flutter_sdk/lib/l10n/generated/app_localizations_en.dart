@@ -2936,11 +2936,20 @@ class AppLocalizationsEn extends AppLocalizations {
   String get themeColorsTinted => 'Tinted';
 
   @override
+  String get themeDenialIcons => 'Denial\'s app icons';
+
+  @override
   String get themeDenialIconsAccent => 'Denial\'s apps in the accent color';
 
   @override
   String get themeDenialIconsAccentDescription =>
       'While app icon colors are original.';
+
+  @override
+  String get themeDenialIconsDark => 'Dark';
+
+  @override
+  String get themeDenialIconsLight => 'Light';
 
   @override
   String get themeIsland => 'Island';

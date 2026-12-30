@@ -390,9 +390,8 @@ install_settings_desktop_entry() {
     # The entry names the application's own icon, which a package installs.
     local sources="${SETTINGS_BINARY%/*}/settings.source-root"
     if [[ -f "$sources" ]]; then
-        install -Dm644 -- \
-            "$(< "$sources")/denial-apps/apps/settings/org.denialwm.Settings.png" \
-            "$USER_DATA_HOME/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
+        install -Dm644 -t "$USER_DATA_HOME/icons/hicolor/512x512/apps" -- \
+            "$(< "$sources")"/denial-apps/apps/settings/org.denialwm.Settings*.png
     fi
 
     local rendered

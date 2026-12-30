@@ -3955,6 +3955,10 @@
   "@themeColorsTinted": {
     "description": "Choice for the colors of application icons: shades of the accent color."
   },
+  "themeDenialIcons": "Denial''s app icons",
+  "@themeDenialIcons": {
+    "description": "Setting: whether the icons of Denial's own applications are light or dark."
+  },
   "themeDenialIconsAccent": "Denial''s apps in the accent color",
   "@themeDenialIconsAccent": {
     "description": "Setting: the purple in the icons of Denial's own applications becomes the accent color."
@@ -3962,6 +3966,14 @@
   "themeDenialIconsAccentDescription": "While app icon colors are original.",
   "@themeDenialIconsAccentDescription": {
     "description": "Under that setting: it counts only while the setting for the colors of application icons is on the choice Original."
+  },
+  "themeDenialIconsDark": "Dark",
+  "@themeDenialIconsDark": {
+    "description": "Choice for the icons of Denial's own applications: white symbols on a dark tile."
+  },
+  "themeDenialIconsLight": "Light",
+  "@themeDenialIconsLight": {
+    "description": "Choice for the icons of Denial's own applications: dark symbols on a white tile, also in the dark theme."
   },
   "themeIsland": "Island",
   "@themeIsland": {

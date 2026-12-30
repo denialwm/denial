@@ -69,23 +69,30 @@ abstract final class AppIcons {
     initial: _own,
   );
   static const _pack = ChoiceOption('denial_mix.appIconPack', initial: _own);
+  static const _denials = ChoiceOption(
+    'denial_mix.denialIcons',
+    initial: _light,
+  );
   static const _denialsInAccent = SwitchOption('denial_mix.denialIconsAccent');
+
+  static const String _light = 'light';
+  static const String _dark = 'dark';
 
   static IconColors? _readColors(Object? name) =>
       IconColors.values.where((colors) => colors.name == name).firstOrNull;
 
   /// The drawing of an icon when the user picked [shape]; null for Denial's.
   static ShellChange? change(Ref ref, ShellChange? shape) {
-    final (colors, pack, denialsInAccent) = ref.watch(
+    final (colors, pack, denialsChange) = ref.watch(
       shellSettingsProvider.select(
         (settings) => (
           _readColors(_colors.read(settings)),
           _pack.read(settings),
-          _denialsInAccent.read(settings),
+          _denials.read(settings) == _dark || _denialsInAccent.read(settings),
         ),
       ),
     );
-    final change = shape == null && (colors != null || denialsInAccent)
+    final change = shape == null && (colors != null || denialsChange)
         ? ShellPieces.appIcon.draw(_recolored)
         : shape as ShellChange<ShellDrawing<AppIconFacts>>?;
     if (pack == _own) return change;
@@ -100,31 +107,46 @@ abstract final class AppIcons {
     ShellPieceContext<AppIconFacts> piece,
   ) => _StyledAppIcon(shape: null, piece: piece);
 
-  /// Whether [path] is an icon of one of Denial's own apps.
+  /// Whether [path] is an icon of one of Denial's own apps, not a pack's
+  /// picture for one.
   static bool _isDenials(String? path) =>
       path != null &&
+      path.contains('/hicolor/') &&
       path.startsWith('org.denialwm.', path.lastIndexOf('/') + 1);
 
-  /// [accent] as it stands out on the dark tile of Denial's icons and beside
-  /// their white: lighter or darker where it would be lost in one of them.
-  static Color _onTile(Color accent) {
-    if (_adjusted case (final from, final to) when from == accent) return to;
-    const tile = Color(0xFF1D1B27);
-    final own = tile.computeLuminance() + 0.05;
+  /// The dark icon beside one of Denial's own at [path].
+  static String _darkOf(String path) {
+    final end = path.lastIndexOf('.');
+    return '${path.substring(0, end)}-dark${path.substring(end)}';
+  }
+
+  /// [accent] as it stands out both on the tile of Denial's icons and beside
+  /// their other color, which are white and near black: lighter or darker where
+  /// it would be lost in one of them.
+  static Color _onTile(Color accent, {required bool dark}) {
+    if (_adjusted case (final from, final on, final to)
+        when from == accent && on == dark) {
+      return to;
+    }
+    const ink = Color(0xFF1D1B27);
+    // The contrast to each. The tile counts more than the color beside it.
+    final (toInk, toWhite) = dark ? (4.5, 1.3) : (2.5, 1.7);
+    final darkest = toInk * (ink.computeLuminance() + 0.05);
+    final lightest = 1.05 / toWhite;
     var hsl = HSLColor.fromColor(accent.withValues(alpha: 1));
     double light() => hsl.toColor().computeLuminance() + 0.05;
-    while (light() < 4.5 * own && hsl.lightness < 1) {
+    while (light() < darkest && hsl.lightness < 1) {
       hsl = hsl.withLightness(math.min(1, hsl.lightness + 0.01));
     }
-    while (1.05 < 1.3 * light()) {
+    while (light() > lightest) {
       hsl = hsl.withLightness(hsl.lightness - 0.01);
     }
     final color = hsl.toColor();
-    _adjusted = (accent, color);
+    _adjusted = (accent, dark, color);
     return color;
   }
 
-  static (Color, Color)? _adjusted;
+  static (Color, bool, Color)? _adjusted;
 
   static List<SettingsRow> rows(BuildContext context) {
     final l10n = context.l10n;
@@ -142,6 +164,14 @@ abstract final class AppIcons {
               IconColors.gray => l10n.themeColorsGray,
               IconColors.glass => l10n.themeColorsGlass,
             },
+        },
+      ),
+      SettingsRow(
+        _denials,
+        label: l10n.themeDenialIcons,
+        choices: {
+          _light: l10n.themeDenialIconsLight,
+          _dark: l10n.themeDenialIconsDark,
         },
       ),
       SettingsRow(
@@ -204,11 +234,13 @@ class _StyledAppIcon extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = AppIcons._readColors(AppIcons._colors.watch(ref));
     final AppIconFacts(:path, :symbol) = piece.facts;
+    final denials = AppIcons._isDenials(path);
+    final dark = denials && AppIcons._denials.watch(ref) == AppIcons._dark;
     final inAccent =
-        colors == null &&
-        AppIcons._isDenials(path) &&
-        AppIcons._denialsInAccent.watch(ref);
-    if (shape == null && colors == null && !inAccent) return piece.original;
+        denials && colors == null && AppIcons._denialsInAccent.watch(ref);
+    if (shape == null && colors == null && !dark && !inAccent) {
+      return piece.original;
+    }
     // The shell fades from one theme to the next. An icon goes straight to the
     // colors it ends on, or every step of the fade would draw it again.
     final faded = context.shellTheme;
@@ -216,7 +248,7 @@ class _StyledAppIcon extends ConsumerWidget {
         context.findAncestorWidgetOfExactType<AnimatedShellTheme>()?.data ??
         faded;
     final accent = theme.accentPalette;
-    return Image(
+    Widget draw(String? path, Widget otherwise) => Image(
       image: _StyledIcon(
         path: path,
         symbol: symbol,
@@ -229,15 +261,21 @@ class _StyledAppIcon extends ConsumerWidget {
               ? accent.onContainer.toARGB32()
               : 0,
           tint: colors == IconColors.tinted ? accent.primary.toARGB32() : 0,
-          lavender: inAccent ? AppIcons._onTile(accent.primary).toARGB32() : 0,
+          lavender: inAccent
+              ? AppIcons._onTile(accent.primary, dark: dark).toARGB32()
+              : 0,
         ),
       ),
       fit: BoxFit.contain,
       filterQuality: FilterQuality.medium,
       gaplessPlayback: true,
       excludeFromSemantics: true,
-      errorBuilder: (_, _, _) => piece.original,
+      errorBuilder: (_, _, _) => otherwise,
     );
+
+    final icon = draw(path, piece.original);
+    // One without a dark icon beside it stays light.
+    return dark ? draw(AppIcons._darkOf(path!), icon) : icon;
   }
 }
 

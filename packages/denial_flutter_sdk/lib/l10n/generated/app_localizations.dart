@@ -5264,6 +5264,12 @@ abstract class AppLocalizations {
   /// **'Tinted'**
   String get themeColorsTinted;
 
+  /// Setting: whether the icons of Denial's own applications are light or dark.
+  ///
+  /// In en, this message translates to:
+  /// **'Denial\'\'s app icons'**
+  String get themeDenialIcons;
+
   /// Setting: the purple in the icons of Denial's own applications becomes the accent color.
   ///
   /// In en, this message translates to:
@@ -5275,6 +5281,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'While app icon colors are original.'**
   String get themeDenialIconsAccentDescription;
+
+  /// Choice for the icons of Denial's own applications: white symbols on a dark tile.
+  ///
+  /// In en, this message translates to:
+  /// **'Dark'**
+  String get themeDenialIconsDark;
+
+  /// Choice for the icons of Denial's own applications: dark symbols on a white tile, also in the dark theme.
+  ///
+  /// In en, this message translates to:
+  /// **'Light'**
+  String get themeDenialIconsLight;
 
   /// Name of a black shape around the camera at the top of the screen that grows into what is going on, and of the settings page for it.
   ///
