@@ -991,12 +991,14 @@ class _WeatherGlyph extends StatelessWidget {
     required this.isDay,
     required this.size,
     required this.color,
+    this.shadows = const [],
   });
 
   final ShellWeatherCondition condition;
   final bool isDay;
   final double size;
   final Color color;
+  final List<Shadow> shadows;
 
   @override
   Widget build(BuildContext context) {
@@ -1007,6 +1009,7 @@ class _WeatherGlyph extends StatelessWidget {
           condition: condition,
           isDay: isDay,
           color: color,
+          shadows: shadows,
         ),
       ),
     );
@@ -1018,16 +1021,26 @@ class _WeatherGlyphPainter extends CustomPainter {
     required this.condition,
     required this.isDay,
     required this.color,
+    this.shadows = const [],
   });
 
   final ShellWeatherCondition condition;
   final bool isDay;
   final Color color;
+  final List<Shadow> shadows;
 
   @override
-  void paint(Canvas canvas, Size size) {
+  void paint(Canvas canvas, Size size) => _paintShadowed(
+    canvas,
+    color,
+    shadows,
+    (color, blur) => _paintGlyph(canvas, size, color, blur),
+  );
+
+  void _paintGlyph(Canvas canvas, Size size, Color color, MaskFilter? blur) {
     final fill = Paint()
       ..color = color
+      ..maskFilter = blur
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
     final strokeWidth = (math.min(size.width, size.height) * 0.095)
@@ -1035,6 +1048,7 @@ class _WeatherGlyphPainter extends CustomPainter {
         .toDouble();
     final stroke = Paint()
       ..color = color
+      ..maskFilter = blur
       ..style = PaintingStyle.stroke
       ..strokeWidth = strokeWidth
       ..strokeCap = StrokeCap.round
@@ -1223,5 +1237,6 @@ class _WeatherGlyphPainter extends CustomPainter {
   bool shouldRepaint(covariant _WeatherGlyphPainter oldDelegate) =>
       oldDelegate.condition != condition ||
       oldDelegate.isDay != isDay ||
-      oldDelegate.color != color;
+      oldDelegate.color != color ||
+      oldDelegate.shadows != shadows;
 }

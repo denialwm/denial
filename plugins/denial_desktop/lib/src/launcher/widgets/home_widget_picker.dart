@@ -14,19 +14,22 @@ import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../home_grid_geometry.dart';
+import 'home_tiles.dart';
 
-/// Modal picker sheet showing installed widgets from all widget providers,
-/// grouped by app, with lazy on-demand PNG previews.
+/// Modal picker sheet showing the shell's clocks, then installed widgets from
+/// all widget providers, grouped by app, with lazy on-demand PNG previews.
 class HomeWidgetPicker extends ConsumerStatefulWidget {
   const HomeWidgetPicker({
     super.key,
     required this.geometry,
     required this.onSelect,
+    required this.onSelectClock,
     required this.onClose,
   });
 
   final HomeGridGeometry geometry;
   final ValueChanged<WidgetCatalogEntry> onSelect;
+  final ValueChanged<HomeClockFace> onSelectClock;
   final VoidCallback onClose;
 
   @override
@@ -51,8 +54,7 @@ class _HomeWidgetPickerState extends ConsumerState<HomeWidgetPicker> {
     final theme = ShellTheme.of(context);
     final colors = context.shellColors;
     final media = MediaQuery.of(context);
-    final catalogAsync = ref.watch(widgetCatalogProvider);
-    final catalogState = catalogAsync.asData?.value;
+    final catalogState = ref.watch(widgetCatalogProvider).asData?.value;
     final providers =
         catalogState?.snapshot.providers ?? const <WidgetProviderDescriptor>[];
 
@@ -139,54 +141,39 @@ class _HomeWidgetPickerState extends ConsumerState<HomeWidgetPicker> {
                           ),
                           Divider(height: 1, color: colors.hairline),
                           Flexible(
-                            child:
-                                sortedGroupNames.isEmpty &&
-                                    launchableEmptyProviders.isEmpty
-                                ? Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 24,
-                                      vertical: 48,
-                                    ),
-                                    child: Text(
-                                      catalogAsync.isLoading
-                                          ? l10n.commonLoading
-                                          : l10n.homeWidgetPickerEmpty,
-                                      style: ShellText.base.copyWith(
-                                        color: colors.textSecondary,
-                                      ),
-                                    ),
-                                  )
-                                : ListView(
-                                    padding: const EdgeInsets.fromLTRB(
-                                      20,
-                                      14,
-                                      20,
-                                      22,
-                                    ),
-                                    shrinkWrap: true,
-                                    children: [
-                                      for (final group in sortedGroupNames) ...[
-                                        _AppWidgetGroup(
-                                          appName: group,
-                                          entries: groups[group]!,
-                                          geometry: widget.geometry,
-                                          previewRevisions:
-                                              catalogState?.previewRevisions ??
-                                              const <String, int>{},
-                                          failedPreviews:
-                                              catalogState?.failedPreviews ??
-                                              const <String>{},
-                                          onSelect: widget.onSelect,
-                                        ),
-                                        const SizedBox(height: 18),
-                                      ],
-                                      for (final provider
-                                          in launchableEmptyProviders)
-                                        _StoppedProviderCard(
-                                          provider: provider,
-                                        ),
-                                    ],
+                            child: ListView(
+                              padding: const EdgeInsets.fromLTRB(
+                                20,
+                                14,
+                                20,
+                                22,
+                              ),
+                              shrinkWrap: true,
+                              children: [
+                                _ClockGroup(
+                                  geometry: widget.geometry,
+                                  onSelect: widget.onSelectClock,
+                                ),
+                                const SizedBox(height: 18),
+                                for (final group in sortedGroupNames) ...[
+                                  _AppWidgetGroup(
+                                    appName: group,
+                                    entries: groups[group]!,
+                                    geometry: widget.geometry,
+                                    previewRevisions:
+                                        catalogState?.previewRevisions ??
+                                        const <String, int>{},
+                                    failedPreviews:
+                                        catalogState?.failedPreviews ??
+                                        const <String>{},
+                                    onSelect: widget.onSelect,
                                   ),
+                                  const SizedBox(height: 18),
+                                ],
+                                for (final provider in launchableEmptyProviders)
+                                  _StoppedProviderCard(provider: provider),
+                              ],
+                            ),
                           ),
                         ],
                       ),
@@ -232,6 +219,113 @@ class _HeaderIconButton extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The shell's own clocks, two in a row, each drawn as it is on home now.
+class _ClockGroup extends StatelessWidget {
+  const _ClockGroup({required this.geometry, required this.onSelect});
+
+  static const double _gap = 12;
+
+  final HomeGridGeometry geometry;
+  final ValueChanged<HomeClockFace> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _GroupTitle(l10n.homeClocks),
+        const SizedBox(height: 10),
+        LayoutBuilder(
+          builder: (context, constraints) => Wrap(
+            spacing: _gap,
+            runSpacing: _gap,
+            children: [
+              for (final face in HomeClockFace.values)
+                _clock(l10n, face, (constraints.maxWidth - _gap) / 2),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _clock(AppLocalizations l10n, HomeClockFace face, double width) {
+    final (label, detail) = switch (face) {
+      HomeClockFace.classic => (
+        l10n.homeClockClassic,
+        l10n.homeClockClassicDetail,
+      ),
+      HomeClockFace.glance => (
+        l10n.homeClockGlance,
+        l10n.homeClockGlanceDetail,
+      ),
+      HomeClockFace.today => (l10n.homeClockToday, l10n.homeClockTodayDetail),
+      HomeClockFace.dial => (l10n.homeClockDial, l10n.homeClockDialDetail),
+      HomeClockFace.stack => (l10n.homeClockStack, l10n.homeClockStackDetail),
+      HomeClockFace.sky => (l10n.homeClockSky, l10n.homeClockSkyDetail),
+    };
+    // Placed as home would place it.
+    final item = HomeGridLayout.fitItem(
+      HomeGridItem.clock(
+        face: face,
+        colSpan: face.colSpanIn(geometry.tileSize.width, geometry.gap),
+        rowSpan: face.rowSpan,
+      ),
+      pageSize: geometry.pageSize,
+    );
+    return _PickerCard(
+      width: width,
+      preview: Container(
+        height: 156,
+        width: double.infinity,
+        padding: const EdgeInsets.all(10),
+        // A wallpaper of any theme: what sits on one is white.
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xff66788f), Color(0xff344154)],
+          ),
+        ),
+        child: ExcludeSemantics(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: SizedBox.fromSize(
+              size: geometry
+                  .rectAt(0, colSpan: item.colSpan, rowSpan: item.rowSpan)
+                  .size,
+              child: HomeClock(face: face),
+            ),
+          ),
+        ),
+      ),
+      label: label,
+      colSpan: item.colSpan,
+      rowSpan: item.rowSpan,
+      description: detail,
+      onTap: () => onSelect(face),
+    );
+  }
+}
+
+class _GroupTitle extends StatelessWidget {
+  const _GroupTitle(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    text,
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: ShellText.cardTitle.copyWith(
+      color: context.shellColors.panelText,
+      fontSize: 15,
+    ),
+  );
 }
 
 class _AppWidgetGroup extends StatelessWidget {
@@ -280,17 +374,7 @@ class _AppWidgetGroup extends StatelessWidget {
               ),
               const SizedBox(width: 10),
             ],
-            Expanded(
-              child: Text(
-                appName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: ShellText.cardTitle.copyWith(
-                  color: colors.panelText,
-                  fontSize: 15,
-                ),
-              ),
-            ),
+            Expanded(child: _GroupTitle(appName)),
           ],
         ),
         const SizedBox(height: 10),
@@ -412,11 +496,61 @@ class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
       upperRows: widget.geometry.upperRows,
     );
     final previewPath = _previewPath;
+    return _PickerCard(
+      width: 176,
+      preview: Container(
+        height: 96,
+        width: double.infinity,
+        color: colors.surfaceContainerHighest.withValues(alpha: 0.6),
+        alignment: Alignment.center,
+        child: previewPath != null
+            ? Image.file(
+                File(previewPath),
+                key: ValueKey('$previewPath:${widget.previewRevision}'),
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+                errorBuilder: (_, _, _) =>
+                    _PreviewFallbackIcon(iconPath: widget.entry.iconPath),
+              )
+            : _PreviewFallbackIcon(iconPath: widget.entry.iconPath),
+      ),
+      label: widget.entry.label,
+      colSpan: spans.defaultColSpan,
+      rowSpan: spans.defaultRowSpan,
+      description: widget.entry.description,
+      onTap: widget.onTap,
+    );
+  }
+}
+
+/// What the picker offers: a [preview] over its name, size and description.
+class _PickerCard extends StatelessWidget {
+  const _PickerCard({
+    required this.width,
+    required this.preview,
+    required this.label,
+    required this.colSpan,
+    required this.rowSpan,
+    required this.description,
+    required this.onTap,
+  });
+
+  final double width;
+  final Widget preview;
+  final String label;
+  final int colSpan;
+  final int rowSpan;
+  final String description;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.shellColors;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: widget.onTap,
+      onTap: onTap,
       child: Container(
-        width: 176,
+        width: width,
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
           color: colors.chip.withValues(alpha: 0.72),
@@ -427,32 +561,13 @@ class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: Container(
-                height: 96,
-                width: double.infinity,
-                color: colors.surfaceContainerHighest.withValues(alpha: 0.6),
-                alignment: Alignment.center,
-                child: previewPath != null
-                    ? Image.file(
-                        File(previewPath),
-                        key: ValueKey('$previewPath:${widget.previewRevision}'),
-                        fit: BoxFit.contain,
-                        gaplessPlayback: true,
-                        errorBuilder: (_, _, _) => _PreviewFallbackIcon(
-                          iconPath: widget.entry.iconPath,
-                        ),
-                      )
-                    : _PreviewFallbackIcon(iconPath: widget.entry.iconPath),
-              ),
-            ),
+            ClipRRect(borderRadius: BorderRadius.circular(14), child: preview),
             const SizedBox(height: 10),
             Row(
               children: [
                 Expanded(
                   child: Text(
-                    widget.entry.label,
+                    label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ShellText.cardTitle.copyWith(
@@ -463,7 +578,7 @@ class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
                 ),
                 const SizedBox(width: 6),
                 Text(
-                  '${spans.defaultColSpan}x${spans.defaultRowSpan}',
+                  '${colSpan}x$rowSpan',
                   style: ShellText.base.copyWith(
                     color: colors.textSecondary,
                     fontSize: 11,
@@ -472,10 +587,10 @@ class _WidgetPickerCardState extends ConsumerState<_WidgetPickerCard> {
                 ),
               ],
             ),
-            if (widget.entry.description.isNotEmpty) ...[
+            if (description.isNotEmpty) ...[
               const SizedBox(height: 3),
               Text(
-                widget.entry.description,
+                description,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: ShellText.base.copyWith(

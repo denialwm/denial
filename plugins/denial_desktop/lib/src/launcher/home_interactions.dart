@@ -61,7 +61,7 @@ abstract interface class HomeInteractions {
     bool inFolder = false,
   });
 
-  /// Explicitly removes a grid widget from home.
+  /// Explicitly removes a grid widget or a clock from home.
   void removeWidget(HomeGridItem item);
 
   /// Requests reconfiguration of a grid widget.

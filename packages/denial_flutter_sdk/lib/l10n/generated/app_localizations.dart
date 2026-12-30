@@ -10729,17 +10729,95 @@ abstract class AppLocalizations {
   /// **'Widgets'**
   String get homeWidgetPickerTitle;
 
-  /// Shown in the widget picker when no widget providers have installed widgets.
-  ///
-  /// In en, this message translates to:
-  /// **'No widgets available'**
-  String get homeWidgetPickerEmpty;
-
   /// Accessible label for the refresh button in the widget picker.
   ///
   /// In en, this message translates to:
   /// **'Refresh widgets'**
   String get homeWidgetPickerRefresh;
+
+  /// Heading over the shell's own clocks in the home screen widget picker.
+  ///
+  /// In en, this message translates to:
+  /// **'Clock'**
+  String get homeClocks;
+
+  /// Name of the clock widget the home screen starts with.
+  ///
+  /// In en, this message translates to:
+  /// **'Classic'**
+  String get homeClockClassic;
+
+  /// What the Classic clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Time, date and battery'**
+  String get homeClockClassicDetail;
+
+  /// Name of the one-line clock widget with the weather.
+  ///
+  /// In en, this message translates to:
+  /// **'Glance'**
+  String get homeClockGlance;
+
+  /// What the Glance clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Time, date and weather in one line'**
+  String get homeClockGlanceDetail;
+
+  /// Name of the clock widget with the date, weather, time and next alarm.
+  ///
+  /// In en, this message translates to:
+  /// **'Today'**
+  String get homeClockToday;
+
+  /// What the Today clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Date, weather, time and next alarm'**
+  String get homeClockTodayDetail;
+
+  /// Name of the clock widget with hands.
+  ///
+  /// In en, this message translates to:
+  /// **'Dial'**
+  String get homeClockDial;
+
+  /// What the Dial clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Hands, date and next alarm'**
+  String get homeClockDialDetail;
+
+  /// Name of the clock widget with large hours over minutes.
+  ///
+  /// In en, this message translates to:
+  /// **'Stack'**
+  String get homeClockStack;
+
+  /// What the Stack clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Large hours over minutes'**
+  String get homeClockStackDetail;
+
+  /// Name of the clock widget that shows the weather first.
+  ///
+  /// In en, this message translates to:
+  /// **'Sky'**
+  String get homeClockSky;
+
+  /// What the Sky clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Weather and time'**
+  String get homeClockSkyDetail;
+
+  /// Accessible label for the next alarm on a clock widget, where time may start with a short weekday.
+  ///
+  /// In en, this message translates to:
+  /// **'Next alarm {time}'**
+  String homeClockNextAlarm(String time);
 
   /// Action button on the widget resize frame that removes the widget from home.
   ///

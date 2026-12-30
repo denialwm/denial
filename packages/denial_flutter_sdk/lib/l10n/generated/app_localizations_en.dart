@@ -5979,10 +5979,51 @@ class AppLocalizationsEn extends AppLocalizations {
   String get homeWidgetPickerTitle => 'Widgets';
 
   @override
-  String get homeWidgetPickerEmpty => 'No widgets available';
+  String get homeWidgetPickerRefresh => 'Refresh widgets';
 
   @override
-  String get homeWidgetPickerRefresh => 'Refresh widgets';
+  String get homeClocks => 'Clock';
+
+  @override
+  String get homeClockClassic => 'Classic';
+
+  @override
+  String get homeClockClassicDetail => 'Time, date and battery';
+
+  @override
+  String get homeClockGlance => 'Glance';
+
+  @override
+  String get homeClockGlanceDetail => 'Time, date and weather in one line';
+
+  @override
+  String get homeClockToday => 'Today';
+
+  @override
+  String get homeClockTodayDetail => 'Date, weather, time and next alarm';
+
+  @override
+  String get homeClockDial => 'Dial';
+
+  @override
+  String get homeClockDialDetail => 'Hands, date and next alarm';
+
+  @override
+  String get homeClockStack => 'Stack';
+
+  @override
+  String get homeClockStackDetail => 'Large hours over minutes';
+
+  @override
+  String get homeClockSky => 'Sky';
+
+  @override
+  String get homeClockSkyDetail => 'Weather and time';
+
+  @override
+  String homeClockNextAlarm(String time) {
+    return 'Next alarm $time';
+  }
 
   @override
   String get homeWidgetRemove => 'Remove';

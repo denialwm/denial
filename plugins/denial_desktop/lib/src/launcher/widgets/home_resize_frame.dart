@@ -262,7 +262,7 @@ class _HomeResizeFrameState extends ConsumerState<HomeResizeFrame>
                     _handle(HomeResizeEdge.top, frame),
                     _handle(HomeResizeEdge.bottom, frame),
                   ],
-                  if (item.isWidget)
+                  if (HomeGridLayout.canRemove(slots!, item))
                     _WidgetFrameActions(
                       item: item,
                       frame: frame,

@@ -795,6 +795,11 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   @override
   void removeWidget(HomeGridItem item) {
+    if (item.isClock) {
+      resize.exit();
+      gridController.removeClock(item);
+      return;
+    }
     final instanceId = item.widgetInstanceId;
     if (instanceId == null) return;
     resize.exit();
@@ -951,7 +956,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (rect.inflate(HomeResizeFrame.handleExtent / 2).contains(global)) {
       return true;
     }
-    if (item.isWidget) {
+    if (HomeGridLayout.canRemove(grid!.slots, item)) {
       final surface = _boxOf(_surfaceKey);
       if (surface != null) {
         final local = surface.globalToLocal(global);
@@ -1183,6 +1188,24 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     }
   }
 
+  void _placePickedClock(HomeClockFace face) {
+    final geometry = _geometry;
+    final grid = this.grid;
+    if (geometry == null || grid == null) return;
+    final clock = HomeGridItem.clock(
+      id: HomeGridLayout.newClockId(face, grid.slots),
+      face: face,
+      colSpan: face.colSpanIn(geometry.tileSize.width, geometry.gap),
+      rowSpan: face.rowSpan,
+    );
+    gridController.addWidget(
+      clock,
+      pageSize: geometry.pageSize,
+      page: grid.page,
+    );
+    _showPlaced(geometry, clock.id);
+  }
+
   void _placePickedWidget(WidgetCatalogEntry entry) {
     final geometry = _geometry;
     final grid = this.grid;
@@ -1205,18 +1228,21 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
           sizeCalculatorsByOrientation: calculators,
           monitorId: _activeMonitorId(),
         );
+    _showPlaced(geometry, '${HomeGridItem.widgetIdPrefix}$instanceId');
+  }
+
+  /// Closes the picker and jumps to the page where the new item [id] landed,
+  /// in case the current one was full.
+  void _showPlaced(HomeGridGeometry geometry, String id) {
     setState(() {
       _pickerOpen = false;
       _editing = false;
     });
-    // Jump to the page where the new widget landed (in case current page was full).
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      final updated = this.grid;
+      final updated = grid;
       if (updated != null && _pages.hasClients) {
-        final slotIndex = updated.slots.indexWhere(
-          (item) => item?.widgetInstanceId == instanceId,
-        );
+        final slotIndex = updated.slots.indexWhere((item) => item?.id == id);
         if (slotIndex >= 0) {
           final targetPage = slotIndex ~/ geometry.pageSize;
           if (targetPage != updated.page) {
@@ -1551,6 +1577,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                           key: const ValueKey('home-widget-picker'),
                           geometry: _geometry!,
                           onSelect: _placePickedWidget,
+                          onSelectClock: _placePickedClock,
                           onClose: _closeWidgetPicker,
                         )
                       : const SizedBox.shrink(),

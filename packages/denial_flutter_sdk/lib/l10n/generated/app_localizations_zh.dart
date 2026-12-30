@@ -5707,10 +5707,51 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeWidgetPickerTitle => '小组件';
 
   @override
-  String get homeWidgetPickerEmpty => '暂无可用小组件';
+  String get homeWidgetPickerRefresh => '刷新小组件';
 
   @override
-  String get homeWidgetPickerRefresh => '刷新小组件';
+  String get homeClocks => '时钟';
+
+  @override
+  String get homeClockClassic => '经典';
+
+  @override
+  String get homeClockClassicDetail => '时间、日期和电量';
+
+  @override
+  String get homeClockGlance => '一览';
+
+  @override
+  String get homeClockGlanceDetail => '一行显示时间、日期和天气';
+
+  @override
+  String get homeClockToday => '今日';
+
+  @override
+  String get homeClockTodayDetail => '日期、天气、时间和下一个闹钟';
+
+  @override
+  String get homeClockDial => '表盘';
+
+  @override
+  String get homeClockDialDetail => '指针、日期和下一个闹钟';
+
+  @override
+  String get homeClockStack => '叠放';
+
+  @override
+  String get homeClockStackDetail => '大号小时与分钟上下排列';
+
+  @override
+  String get homeClockSky => '天空';
+
+  @override
+  String get homeClockSkyDetail => '天气和时间';
+
+  @override
+  String homeClockNextAlarm(String time) {
+    return '下一个闹钟 $time';
+  }
 
   @override
   String get homeWidgetRemove => '移除';
