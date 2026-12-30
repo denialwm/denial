@@ -1371,12 +1371,12 @@ package (`DENIAL_PC_PLUGIN_BUILD_KIT_REQUIRED=1`).
 | `denial-plugins status` | What runs now, why, and what to do next |
 | `denial-plugins list` | Plugins you can use, and which are on |
 | `denial-plugins add PLUGIN` | Turn a plugin on: a name from `list`, a folder, or a Git URL (`--path`, `--ref`) |
-| `denial-plugins remove PLUGIN` | Turn a plugin off |
+| `denial-plugins remove PLUGIN` | Turn a plugin off; once it is off, drop one you added from the list |
 | `denial-plugins apply` | Build the selection and switch the desktop to it (`--update` also moves Git plugins to their newest revision) |
 | `denial-plugins undo` | Go back to the plugins that ran before |
 | `denial-plugins off` | Use the standard desktop; the selection is kept |
 
-`add` and `remove` change only the selection. `apply --update`
+`add` and `remove` change only the selection and the list. `apply --update`
 leaves third-party Dart packages at the versions of the last composition; one
 moves only when a plugin or the SDK needs another version. What moved is in
 the request's log and, as `moved`, in the candidate's plan. Commands print
@@ -1460,6 +1460,7 @@ are left out.
 | The user | Run |
 | --- | --- |
 | flips a switch | `denial-plugins --json add NAME` or `remove NAME`. It returns at once and changes only the saved selection |
+| removes a plugin | `denial-plugins --json remove NAME`, while it is `installed`, not `selected` and not `builtin`. It leaves the list; a community entry goes back to one that was never added |
 | adds a folder or a link | `denial-plugins --json inspect LOCATION` (`--local` for a folder, `--ref`) lists the plugin packages found there; then `submit add LOCATION --path PATH` |
 | presses Apply | `denial-plugins submit apply` (`--update` also moves Git plugins to their newest revision) |
 | presses Undo, or Standard desktop | `denial-plugins submit undo`, `submit off` |
