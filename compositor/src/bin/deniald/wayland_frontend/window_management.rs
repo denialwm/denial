@@ -443,6 +443,30 @@ pub(super) fn activate_window(
     true
 }
 
+/// Activates a window wherever it is: its monitor shows the window's workspace
+/// first. A minimized window belongs to none and returns on the one showing.
+pub(super) fn activate_window_on_its_workspace(
+    state: &mut RuntimeState,
+    window: &Window,
+    serial: smithay::utils::Serial,
+) -> bool {
+    let hidden_on = state.wayland.as_ref().and_then(|frontend| {
+        let root = frontend.window_root_surface(window)?;
+        let window_id = frontend.surface_id(&root)?;
+        if frontend.surface_is_minimized(&root.id())
+            || frontend.window_is_on_active_workspace(window_id)
+        {
+            return None;
+        }
+        let location = frontend.workspace_location(window_id)?;
+        Some((i64::try_from(location.output.0).ok()?, location.workspace))
+    });
+    if let Some((monitor_id, workspace_id)) = hidden_on {
+        switch_monitor_workspace(state, monitor_id, workspace_id);
+    }
+    activate_window(state, window, serial)
+}
+
 /// Gives focus to the topmost remaining managed client window.
 ///
 /// Window destruction removes the current keyboard target independently from

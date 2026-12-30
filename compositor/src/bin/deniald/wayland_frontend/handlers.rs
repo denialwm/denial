@@ -2,8 +2,9 @@ use super::super::render_audit_enabled;
 use super::focus::request_keyboard_focus;
 use super::managed_window::{ManagedWindow, set_client_title_bar};
 use super::window_management::{
-    ManagedClientStateRequest, activate_window, apply_managed_client_state_request,
-    deferred_move_restore, managed_client_grab_allowed, managed_client_move_grab_allowed,
+    ManagedClientStateRequest, activate_window_on_its_workspace,
+    apply_managed_client_state_request, deferred_move_restore, managed_client_grab_allowed,
+    managed_client_move_grab_allowed,
 };
 use super::window_management::{
     activate_topmost_window, apply_managed_minimize, queue_client_window_placement_for_monitor,
@@ -188,6 +189,7 @@ impl WaylandClientBudget {
             gecko_browser: false,
             own_dialog: false,
             security_context: None,
+            recent_presses: Mutex::default(),
         })
     }
 }
@@ -269,6 +271,8 @@ pub(super) struct DenialClientState {
     /// Attached when the client connected through a `wp_security_context_v1`
     /// sandbox listener.
     pub(super) security_context: Option<super::security_context::SecurityContext>,
+    /// What the person pressed in this client: see `client_input`.
+    pub(super) recent_presses: Mutex<super::client_input::RecentPresses>,
     compositor_state: CompositorClientState,
     /// `f64` bits of the scale this client draws apps at; see `app_scale`.
     apps_scale: AtomicU64,
@@ -291,6 +295,7 @@ impl Default for DenialClientState {
             gecko_browser: false,
             own_dialog: false,
             security_context: None,
+            recent_presses: Mutex::default(),
         }
     }
 }
@@ -2695,12 +2700,10 @@ impl XdgActivationHandler for RuntimeState {
             if Seat::from_resource(&seat_resource) != Some(frontend.seat.clone()) {
                 return false;
             }
-            let keyboard_recent = frontend
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.last_enter())
-                .is_some_and(|last_enter| serial.is_no_older_than(&last_enter));
-            keyboard_recent
+            // The seat belongs to the client that asks.
+            seat_resource
+                .client()
+                .is_some_and(|client| frontend.client_in_use(&client, serial))
                 || frontend.widgets.accepts_activation_serial(
                     data.surface.as_ref(),
                     serial,
@@ -2752,7 +2755,7 @@ impl XdgActivationHandler for RuntimeState {
             if self.frontend_mut().set_wants_attention(&window, true) {
                 self.scene_sync.mark_dirty();
             }
-        } else if activate_window(self, &window, SERIAL_COUNTER.next_serial()) {
+        } else if activate_window_on_its_workspace(self, &window, SERIAL_COUNTER.next_serial()) {
             debug!(
                 app_id = ?data.app_id,
                 mobile_fallback = attention_only && window_on_phone && recent_phone_press,

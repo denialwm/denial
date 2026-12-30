@@ -498,6 +498,9 @@ pub(super) fn process_event(
                             state.scene_sync.mark_dirty();
                         }
                         if result.tablet_client {
+                            state
+                                .frontend_mut()
+                                .note_client_press(&route.surface, serial);
                             tool.down(
                                 state,
                                 &ToolDownEvent {

@@ -139,6 +139,8 @@ mod app_scale;
 mod app_specific;
 #[path = "wayland_frontend/attention.rs"]
 mod attention;
+#[path = "wayland_frontend/client_input.rs"]
+mod client_input;
 #[path = "wayland_frontend/own_dialogs.rs"]
 mod own_dialogs;
 #[path = "wayland_frontend/clipboard.rs"]

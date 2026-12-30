@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use smithay::backend::input::{InputTime, KeyState};
+use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::desktop::PopupKind;
 use smithay::input::dnd::{DndFocus, OfferData, Source};
 use smithay::input::keyboard::{KeyboardHandle, KeyboardTarget, KeysymHandle, ModifiersState};
@@ -163,6 +163,9 @@ impl KeyboardTarget<RuntimeState> for KeyboardFocusTarget {
         match self {
             Self::Wayland(surface) => {
                 input_timestamps::send(data, seat, InputDevice::Keyboard, surface, time);
+                if state == KeyState::Pressed {
+                    note_client_press(data, surface, serial);
+                }
                 surface.key(seat, data, key, state, serial, time);
             }
             #[cfg(feature = "xwayland")]
@@ -287,6 +290,9 @@ impl PointerTarget<RuntimeState> for ClientSurface {
 
     fn button(&self, seat: &Seat<RuntimeState>, data: &mut RuntimeState, event: &ButtonEvent) {
         input_timestamps::send(data, seat, InputDevice::Pointer, &self.0, event.time);
+        if event.state == ButtonState::Pressed {
+            note_client_press(data, &self.0, event.serial);
+        }
         PointerTarget::button(&self.0, seat, data, event);
     }
 
@@ -398,9 +404,16 @@ fn set_pointer_frame_has_relative(state: &mut RuntimeState, value: bool) {
     }
 }
 
+fn note_client_press(state: &mut RuntimeState, surface: &WlSurface, serial: Serial) {
+    if let Some(frontend) = state.wayland.as_mut() {
+        frontend.note_client_press(surface, serial);
+    }
+}
+
 impl TouchTarget<RuntimeState> for ClientSurface {
     fn down(&self, seat: &Seat<RuntimeState>, data: &mut RuntimeState, event: &DownEvent) {
         input_timestamps::send(data, seat, InputDevice::Touch, &self.0, event.time);
+        note_client_press(data, &self.0, event.serial);
         TouchTarget::down(&self.0, seat, data, event);
     }
 
