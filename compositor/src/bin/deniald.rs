@@ -221,8 +221,8 @@ use tracing::{debug, error, info, warn};
 const DEFAULT_QT_QPA_PLATFORMTHEME: &str = "xdgdesktopportal";
 
 use dpms::{
-    apply_output_power_requests, collect_output_power_requests, synchronize_idle_dpms,
-    synchronize_idle_dpms_configuration, synchronize_power_button,
+    apply_output_power_requests, collect_output_power_requests, finish_output_power_off,
+    synchronize_idle_dpms, synchronize_idle_dpms_configuration, synchronize_power_button,
     synchronize_requested_display_power,
 };
 use flutter_event_loop::{FlutterEventLoopContext, run_flutter_event_loop};

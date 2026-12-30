@@ -1,9 +1,12 @@
 use super::{
     AtlasFormat, SCANOUT_FOURCCS, ScanoutIdentity, ScanoutIdentityError, SceneTarget,
-    compatible_scanout_formats, framebuffer_from_property_value, ordered_scanout_formats,
-    prefer_eight_bit_scanout, validate_scanout_identities,
+    compatible_scanout_formats, framebuffer_from_property_value, lit_plane_properties,
+    ordered_scanout_formats, prefer_eight_bit_scanout, validate_scanout_identities,
 };
 use smithay::backend::allocator::{Format, Fourcc, Modifier, format::FormatSet};
+use smithay::backend::drm::{PlaneConfig, PlaneState};
+use smithay::reexports::drm::control::from_u32;
+use smithay::utils::{Rectangle, Transform};
 
 fn formats(entries: &[(Fourcc, Modifier)]) -> FormatSet {
     entries
@@ -162,4 +165,48 @@ fn ordered_scanout_formats_promotes_xr24_only_when_requested() {
             .collect::<Vec<_>>(),
         vec![Fourcc::Xrgb8888, Fourcc::Xrgb2101010]
     );
+}
+
+#[test]
+fn a_wake_commits_the_frame_as_smithay_would() {
+    let state = |transform| PlaneState {
+        handle: from_u32(31).unwrap(),
+        config: Some(PlaneConfig {
+            src: Rectangle::from_size((2400.0, 3392.0).into()),
+            dst: Rectangle::new((-8, 0).into(), (1200, 1696).into()),
+            transform,
+            alpha: 1.0,
+            damage_clips: None,
+            fb: from_u32(88).unwrap(),
+            fence: None,
+        }),
+    };
+    let crtc = from_u32(77).unwrap();
+    let plane = lit_plane_properties(crtc, &state(Transform::Normal)).unwrap();
+    assert_eq!(
+        plane.required,
+        [
+            ("CRTC_ID", 77),
+            ("FB_ID", 88),
+            ("SRC_X", 0),
+            ("SRC_Y", 0),
+            ("SRC_W", 2400 << 16),
+            ("SRC_H", 3392 << 16),
+            ("CRTC_X", (-8i64) as u64),
+            ("CRTC_Y", 0),
+            ("CRTC_W", 1200),
+            ("CRTC_H", 1696),
+        ]
+    );
+    assert_eq!(
+        plane.optional,
+        [
+            ("rotation", 1),
+            ("alpha", 0xffff),
+            ("FB_DAMAGE_CLIPS", 0),
+            ("IN_FENCE_FD", (-1i64) as u64),
+        ]
+    );
+    // Smithay knows how the plane turns a buffer; the blocking commit has it.
+    assert!(lit_plane_properties(crtc, &state(Transform::_90)).is_none());
 }

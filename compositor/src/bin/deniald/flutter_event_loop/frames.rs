@@ -479,13 +479,15 @@ impl Session<'_, '_> {
             output_configuration,
             ..
         } = self;
-        let (changed, power) = events.fingerprint.service(
-            drm,
-            renderer,
-            scanouts,
-            &events.ambient_display,
-            flutter,
-        )?;
+        // A finger on a panel powering up or down is served once it is lit or
+        // dark: a dark one wakes for it.
+        let (changed, power) = if scheduler.switching_power() {
+            (false, Vec::new())
+        } else {
+            events
+                .fingerprint
+                .service(drm, renderer, scanouts, &events.ambient_display, flutter)?
+        };
         for (output, powered) in power {
             events.output_power_requests.insert(output, powered);
         }
@@ -526,8 +528,10 @@ impl Session<'_, '_> {
         }
         follow_refresh_switches(scheduler, scanouts, frame_scheduler, bypass_tracker, events);
         // After completions, so a color commit waits for as few flips as
-        // possible.
-        synchronize_plane_color(drm, pools, scanouts, events);
+        // possible, and never for a panel powering up or down.
+        if !scheduler.modeset_in_flight() {
+            synchronize_plane_color(drm, pools, scanouts, events);
+        }
         for presented in scheduler
             .presented_outputs()
             .iter()
@@ -1127,12 +1131,17 @@ impl Session<'_, '_> {
         synchronize_power_button(scanouts, events);
         synchronize_fingerprint_display_wake(scanouts, scheduler, events, now);
         synchronize_sleep_transition(scanouts, events);
-        if !scanout_rebased {
+        // Requests stay queued while a panel powers up or down.
+        let switching_power = scheduler.switching_power();
+        if !scanout_rebased && !switching_power {
             ambient_display::hold_power_off(flutter, scheduler, scanouts, events, now);
         }
-        if !scanout_rebased && !events.output_power_requests.is_empty() {
-            let power_changed =
-                apply_output_power_requests(flutter, scheduler, swapchain, scanouts, events)?;
+        if !scanout_rebased && (switching_power || !events.output_power_requests.is_empty()) {
+            let power_changed = if switching_power {
+                finish_output_power_off(flutter, scheduler, scanouts, events)?
+            } else {
+                apply_output_power_requests(flutter, scheduler, swapchain, scanouts, events)?
+            };
             for watch in scheduler.drain_ready_fence_watches() {
                 install_ready_fence_watch(event_loop, events, watch)?;
             }
@@ -1142,7 +1151,9 @@ impl Session<'_, '_> {
                 bypass_tracker.mark_all_shell_dirty();
             }
         }
-        ambient_display::synchronize_wake(flutter, scanouts, events, now);
+        if !scheduler.switching_power() {
+            ambient_display::synchronize_wake(flutter, scanouts, events, now);
+        }
         release_sleep_delay_if_ready(scanouts, events);
         let lit = scanouts.iter().any(|scanout| {
             scanout.powered

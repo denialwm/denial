@@ -1,6 +1,5 @@
 //! Display-power request collection, idle policy, and atomic KMS transitions.
 
-use super::kms_render::output_plane_state;
 use super::*;
 
 pub(super) fn collect_output_power_requests(events: &mut RuntimeState) {
@@ -538,107 +537,47 @@ pub(super) fn apply_output_power_requests(
     }
 
     // Stop every affected pipeline before disabling any CRTC. This is real
-    // DRM DPMS: `clear()` turns off the connector, CRTC, and planes. Like
-    // Niri, wake does not recommit this parked framebuffer. The output is
-    // re-enabled only after Flutter produces a fresh frame below.
+    // DRM DPMS: KMS turns off the connector, CRTC, and planes. Like Niri,
+    // wake does not recommit the parked framebuffer. The output is re-enabled
+    // only after Flutter produces a fresh frame below.
     let mut waiting_for_power_off = false;
     for &(output, _) in &power_off {
         waiting_for_power_off |= scheduler.begin_power_off(runtime, output, scanouts)?;
     }
     if waiting_for_power_off {
         deferred.extend(power_off.iter().map(|(output, _)| (*output, false)));
-    } else if !power_off.is_empty() {
-        let mut targets = Vec::with_capacity(power_off.len());
+    } else {
         for &(output, scanout_index) in &power_off {
-            let framebuffer_index = scheduler
-                .scanning_framebuffer_index(output, scanouts)
-                .ok_or("DPMS power-off output has no scheduler framebuffer")?;
-            targets.push((output, scanout_index, framebuffer_index));
-        }
-
-        let mut cleared = Vec::with_capacity(targets.len());
-        let mut failure = None;
-        for &(output, scanout_index, framebuffer_index) in &targets {
-            match scanouts[scanout_index].power_off() {
-                Ok(()) => {
-                    // The wake (or a rollback) commits the user's mode.
-                    scanouts[scanout_index].refresh_mode = None;
-                    cleared.push((output, scanout_index, framebuffer_index));
-                }
-                Err(error) => {
-                    failure = Some((scanout_index, error.to_string()));
-                    break;
-                }
-            }
-        }
-
-        if let Some((failed_index, error)) = failure {
-            let mut rollback_failures = Vec::new();
-            for &(output, scanout_index, framebuffer_index) in &cleared {
-                let pool = swapchain
-                    .outputs()
-                    .for_output(output)
-                    .ok_or("DPMS rollback output has no physical buffer pool")?;
-                let framebuffer = pool
-                    .buffers
-                    .get(framebuffer_index)
-                    .ok_or("DPMS rollback framebuffer exceeds its output pool")?
-                    .framebuffer();
-                let state = output_plane_state(&scanouts[scanout_index], framebuffer, pool.size);
-                let restore = scanouts[scanout_index]
-                    .surface
-                    .test_state([state.clone()], true)
-                    .and_then(|()| scanouts[scanout_index].surface.commit([state], false));
-                if let Err(rollback_error) = restore {
-                    rollback_failures.push(format!(
-                        "{}: {rollback_error}",
-                        scanouts[scanout_index].output.name
-                    ));
-                }
-            }
+            let Err(error) = scheduler.submit_power_off(output, scanouts) else {
+                // A monitor may drop its connector before KMS calls it dark.
+                events.dpms_topology.note_powered_off(output);
+                deferred.insert(output, false);
+                continue;
+            };
+            warn!(
+                output = scanouts[scanout_index].output.name,
+                %error,
+                restored_outputs = deferred.len(),
+                requested_outputs = power_off.len(),
+                "aborted compositor-owned display power-off batch"
+            );
+            // The outputs already on their way off wake again once dark.
             for &(output, _) in &power_off {
-                scheduler.cancel_power_off(output, scanouts);
+                if let Some(powered) = deferred.get_mut(&output) {
+                    *powered = true;
+                } else {
+                    scheduler.cancel_power_off(output, scanouts);
+                }
                 events
                     .idle_policy
                     .note_power_failure(output, Instant::now());
                 events.frontend_mut().fail_output_power(output);
             }
-            warn!(
-                output = scanouts[failed_index].output.name,
-                %error,
-                restored_outputs = cleared.len(),
-                requested_outputs = power_off.len(),
-                "aborted compositor-owned display power-off batch"
-            );
-            if !rollback_failures.is_empty() {
-                events.kms_presentation_recovery_requested = true;
-                warn!(
-                    failures = rollback_failures.join("; "),
-                    "DPMS power-off rollback needs in-session KMS recovery"
-                );
-            }
-        } else {
-            for &(output, scanout_index, _) in &targets {
-                scheduler.power_off(runtime, output, scanouts)?;
-                scanouts[scanout_index].powered = false;
-                // Gamma control gives the dark CRTC the identity matrix.
-                events.gamma_reapply_requested = true;
-                events.dpms_topology.note_powered_off(output);
-                power_changed = true;
-                events.output_control_dirty = true;
-                events.pending.remove(&scanouts[scanout_index].output.crtc);
-                info!(
-                    output = scanouts[scanout_index].output.name,
-                    "powered off KMS output through DRM DPMS"
-                );
-                let announce = !events.ambient_display.refreshing(output)
-                    && !events.fingerprint.exclusive_for(output);
-                events
-                    .frontend_mut()
-                    .output_power_applied(output, false, announce);
-            }
+            break;
         }
     }
+    events.output_power_requests = deferred;
+    power_changed |= finish_output_power_off(runtime, scheduler, scanouts, events)?;
 
     if !power_on.is_empty() {
         // Resume Flutter to build the lock UI, but KMS remains off until a
@@ -668,7 +607,51 @@ pub(super) fn apply_output_power_requests(
     }
 
     runtime.set_outputs_visible(scanouts.iter().any(|scanout| scanout.powered))?;
-    events.output_power_requests = deferred;
+    Ok(power_changed)
+}
+
+/// Takes the outputs KMS has turned off since the last call. Until its panel
+/// is dark an output counts as lit, and its request stays queued: input and
+/// the power key read it as the output's state, and sleep waits for it. True
+/// when an output went dark.
+pub(super) fn finish_output_power_off(
+    runtime: &mut flutter_runtime::FlutterRuntime,
+    scheduler: &mut output_scheduler::OutputScheduler,
+    scanouts: &mut [Scanout],
+    events: &mut RuntimeState,
+) -> Result<bool, Box<dyn Error>> {
+    let mut power_changed = false;
+    while let Some(output) = scheduler.powered_off_output(Instant::now()) {
+        scheduler.power_off(runtime, output, scanouts)?;
+        let scanout = scanouts
+            .iter_mut()
+            .find(|scanout| scanout.output.id == output)
+            .ok_or("DPMS power-off references a missing scanout")?;
+        scanout.powered = false;
+        // The wake commits the user's mode.
+        scanout.refresh_mode = None;
+        // A wake asked for meanwhile stays queued.
+        if events.output_power_requests.get(&output) == Some(&false) {
+            events.output_power_requests.remove(&output);
+        }
+        // Gamma control gives the dark CRTC the identity matrix.
+        events.gamma_reapply_requested = true;
+        power_changed = true;
+        events.output_control_dirty = true;
+        events.pending.remove(&scanout.output.crtc);
+        info!(
+            output = scanout.output.name,
+            "powered off KMS output through DRM DPMS"
+        );
+        let announce =
+            !events.ambient_display.refreshing(output) && !events.fingerprint.exclusive_for(output);
+        events
+            .frontend_mut()
+            .output_power_applied(output, false, announce);
+    }
+    if power_changed {
+        runtime.set_outputs_visible(scanouts.iter().any(|scanout| scanout.powered))?;
+    }
     Ok(power_changed)
 }
 

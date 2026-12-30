@@ -15,7 +15,7 @@ use std::collections::BinaryHeap;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -705,6 +705,7 @@ impl CommitScheduler {
         drm: OwnedFd,
         initialize_thread: fn(),
         report_event: EventReporter,
+        modeset: Arc<AtomicBool>,
         capacity: usize,
     ) -> io::Result<Self> {
         if capacity == 0 {
@@ -719,7 +720,7 @@ impl CommitScheduler {
             .name("volition-kms".into())
             .spawn(move || {
                 initialize_thread();
-                run_scheduler(drm, &worker_shared, &report_event);
+                run_scheduler(drm, &worker_shared, &report_event, &modeset);
             })?;
         Ok(Self {
             shared,
@@ -808,6 +809,7 @@ fn run_scheduler(
     drm: OwnedFd,
     shared: &(Mutex<SchedulerQueue>, Condvar),
     report_event: &EventReporter,
+    modeset: &AtomicBool,
 ) {
     // Tighten Linux timer slack to 1 ns so pre-vblank commit pacing wakes on
     // time instead of absorbing up to 1 ms of timer-coalescing jitter while
@@ -848,9 +850,6 @@ fn run_scheduler(
         };
 
         let attempted_at = Instant::now();
-        let expires_at = *scheduled
-            .expires_at
-            .get_or_insert(attempted_at + LOOKAHEAD_MAX_WAIT);
         let in_fences_ready = scheduled.job.request.in_fences_signaled();
         match scheduled
             .job
@@ -881,7 +880,15 @@ fn run_scheduler(
                     }),
                 )
             }
-            Err(source) => match lookahead_failure_disposition(&source, attempted_at, expires_at) {
+            Err(source) => match lookahead_failure_disposition(
+                &source,
+                attempted_at,
+                retry_deadline(
+                    &mut scheduled.expires_at,
+                    attempted_at,
+                    modeset.load(Ordering::Relaxed),
+                ),
+            ) {
                 LookaheadFailureDisposition::Retry => {
                     // Reinsert instead of retrying in place. Another output whose
                     // edge is already due can then enter KMS before this busy
@@ -917,6 +924,19 @@ fn run_scheduler(
             },
         }
     }
+}
+
+/// When to stop retrying a refused commit: `LOOKAHEAD_MAX_WAIT` after the
+/// first refusal, or after the last one during a modeset.
+fn retry_deadline(
+    expires_at: &mut Option<Instant>,
+    attempted_at: Instant,
+    modeset: bool,
+) -> Instant {
+    if modeset {
+        *expires_at = None;
+    }
+    *expires_at.get_or_insert(attempted_at + LOOKAHEAD_MAX_WAIT)
 }
 
 fn lookahead_failure_disposition(
@@ -974,6 +994,7 @@ fn lookahead_not_before(
 pub struct Volition {
     instance: u64,
     scheduler: CommitScheduler,
+    modeset: Arc<AtomicBool>,
 }
 
 impl Volition {
@@ -994,16 +1015,26 @@ impl Volition {
         F: Fn(Event) + Send + Sync + 'static,
     {
         let report_event: EventReporter = Arc::new(report_event);
+        let modeset = Arc::new(AtomicBool::new(false));
         let scheduler = CommitScheduler::start(
             drm.try_clone_to_owned()?,
             initialize_thread,
             report_event,
+            Arc::clone(&modeset),
             lookahead_capacity,
         )?;
         Ok(Self {
             instance: next_instance(),
             scheduler,
+            modeset,
         })
+    }
+
+    /// Whether a modeset is in flight on some CRTC. The driver may take other
+    /// CRTCs into it, for a shared clock or link, and refuses their flips with
+    /// `EBUSY` until it ends: those flips wait instead of counting as stalled.
+    pub fn note_modeset(&self, in_flight: bool) {
+        self.modeset.store(in_flight, Ordering::Relaxed);
     }
 
     /// Queues a render-complete generation for the compositor-selected edge.
@@ -1389,6 +1420,24 @@ mod submit_lead_tests {
             now
         );
         assert_eq!(lookahead_not_before(now, now, Duration::MAX), now);
+    }
+
+    #[test]
+    fn a_modeset_on_another_output_is_no_stall() {
+        let busy = io::Error::from_raw_os_error(libc::EBUSY);
+        let refused_at = Instant::now();
+        let mut expires_at = None;
+        let mut attempt = |after_ms, modeset| {
+            let at = refused_at + Duration::from_millis(after_ms);
+            let deadline = retry_deadline(&mut expires_at, at, modeset);
+            lookahead_failure_disposition(&busy, at, deadline)
+        };
+        // A panel takes longer to power up than a frame may be refused.
+        for after_ms in [0, 99, 100, 250, 400] {
+            assert_eq!(attempt(after_ms, true), LookaheadFailureDisposition::Retry);
+        }
+        assert_eq!(attempt(499, false), LookaheadFailureDisposition::Retry);
+        assert_eq!(attempt(500, false), LookaheadFailureDisposition::Recover);
     }
 
     #[test]
