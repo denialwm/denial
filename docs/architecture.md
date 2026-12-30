@@ -451,10 +451,12 @@ snapshot and wakes a worker; it never waits for D-Bus or the helper. The
 embedded Flutter shell is the sole source of resolved accent state because it
 owns wallpaper extraction. The portal worker atomically caches the last
 resolved accent under `$XDG_STATE_HOME/denial`, avoiding a fallback-color flash
-on restart without adding frame-loop I/O. The helper connects and receives its
-initial snapshot before claiming its bus name, ignores stale revisions, and
-emits `SettingChanged` only for values that changed. It exits when `deniald`
-disconnects.
+on restart without adding frame-loop I/O. The shell keeps the colors the
+wallpaper offers as the accent beside it, in `wallpaper-accents.json`, where
+Settings reads them; the one picked is `appearance.wallpaperAccentColor`. The
+helper connects and receives its initial snapshot before claiming its bus name,
+ignores stale revisions, and emits `SettingChanged` only for values that
+changed. It exits when `deniald` disconnects.
 
 Neither Flutter nor `denial-portal` reads or writes the settings file. That
 keeps validation, migration, persistence, effective brightness, and portal

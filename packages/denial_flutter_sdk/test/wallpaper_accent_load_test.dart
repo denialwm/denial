@@ -25,7 +25,7 @@ void main() {
   late Directory home;
 
   /// What each picture gives; one that is missing cannot be decoded.
-  late Map<WallpaperResource, Color?> colors;
+  late Map<WallpaperResource, List<Color>> colors;
   late ProviderContainer container;
   WallpaperAccent shown() => container.read(wallpaperAccentProvider);
   Future<void> load(WallpaperResource resource) =>
@@ -33,7 +33,10 @@ void main() {
 
   setUp(() {
     home = Directory.systemTemp.createTempSync('denial-accent-');
-    colors = {_red: const Color(0xffa63e37), _gray: null};
+    colors = {
+      _red: const [Color(0xffa63e37), Color(0xff374ba6)],
+      _gray: const [],
+    };
     container = ProviderContainer(
       overrides: [
         startupEnvironmentProvider.overrideWithValue(
@@ -45,9 +48,8 @@ void main() {
           WallpaperAssignment(all: _red),
         ),
         wallpaperAccentExtractorProvider.overrideWithValue(
-          (resource) async => colors.containsKey(resource)
-              ? colors[resource]
-              : throw Exception('out of memory'),
+          (resource) async =>
+              colors[resource] ?? (throw Exception('out of memory')),
         ),
       ],
     );
@@ -60,12 +62,13 @@ void main() {
   test('a picture that cannot be decoded keeps the accent there was', () async {
     await load(_red);
     await load(_large);
-    expect(shown(), const WallpaperAccent(Color(0xffa63e37)));
+    expect(shown().color, const Color(0xffa63e37));
+    expect(shown().choices, colors[_red]);
 
     // It was not remembered as a picture without a color.
-    colors[_large] = const Color(0xff37a63e);
+    colors[_large] = const [Color(0xff37a63e)];
     await load(_large);
-    expect(shown(), const WallpaperAccent(Color(0xff37a63e)));
+    expect(shown().color, const Color(0xff37a63e));
   });
 
   test('a picture without a color gives the brand accent', () async {

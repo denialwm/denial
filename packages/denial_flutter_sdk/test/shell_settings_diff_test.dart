@@ -13,7 +13,7 @@ void main() {
     final document = settings.toJson();
 
     final localization = document['localization']! as Map<String, Object>;
-    final appearance = document['appearance']! as Map<String, Object>;
+    final appearance = document['appearance']! as Map<String, Object?>;
     final layout = document['layout']! as Map<String, Object?>;
     final overlays = document['overlays']! as Map<String, Object>;
     final animations = document['animations']! as Map<String, Object>;

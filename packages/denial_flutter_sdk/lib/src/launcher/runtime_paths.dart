@@ -58,6 +58,12 @@ class RuntimePaths {
     return File(p.join(dir.path, 'wallpaper'));
   }
 
+  Future<File> wallpaperAccentsFile() async {
+    final dir = Directory(p.join(stateHome, 'denial'));
+    await dir.create(recursive: true);
+    return File(p.join(dir.path, 'wallpaper-accents.json'));
+  }
+
   Future<File> applicationRecentsFile() async {
     final dir = Directory(p.join(stateHome, 'denial'));
     await dir.create(recursive: true);

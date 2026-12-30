@@ -275,6 +275,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
         ref
             .read(denialBridgeProvider)
             .publishThemeAccent(accent.color.toARGB32());
+        unawaited(ref.read(wallpaperAccentStoreProvider).write(accent.choices));
       }
     });
   }

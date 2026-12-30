@@ -342,6 +342,7 @@ class ShellAppearanceSettings {
     this.colorSchemePreference = DesktopColorSchemePreference.preferDark,
     this.accentSource = ShellAccentSource.custom,
     this.customAccentColor = const Color(0xff6b3f73),
+    this.wallpaperAccentColor,
     this.fontFamily = '',
     this.windowCornerRadiusScale = 0.5,
     this.interfaceCornerRadiusScale = 1.2,
@@ -374,6 +375,11 @@ class ShellAppearanceSettings {
   final DesktopColorSchemePreference colorSchemePreference;
   final ShellAccentSource accentSource;
   final Color customAccentColor;
+
+  /// The accent picked among the wallpaper's colors
+  /// (`appearance.wallpaperAccentColor`). Null, or a color the wallpaper does
+  /// not offer, takes the wallpaper's own.
+  final Color? wallpaperAccentColor;
   final String fontFamily;
 
   /// The corners of windows, on every screen, and the outermost corners of
@@ -464,6 +470,7 @@ class ShellAppearanceSettings {
     DesktopColorSchemePreference? colorSchemePreference,
     ShellAccentSource? accentSource,
     Color? customAccentColor,
+    Color? wallpaperAccentColor,
     String? fontFamily,
     double? windowCornerRadiusScale,
     double? interfaceCornerRadiusScale,
@@ -497,6 +504,7 @@ class ShellAppearanceSettings {
           colorSchemePreference ?? this.colorSchemePreference,
       accentSource: accentSource ?? this.accentSource,
       customAccentColor: customAccentColor ?? this.customAccentColor,
+      wallpaperAccentColor: wallpaperAccentColor ?? this.wallpaperAccentColor,
       fontFamily: fontFamily ?? this.fontFamily,
       windowCornerRadiusScale:
           windowCornerRadiusScale ?? this.windowCornerRadiusScale,
@@ -536,11 +544,12 @@ class ShellAppearanceSettings {
     );
   }
 
-  Map<String, Object> toJson() {
-    return <String, Object>{
+  Map<String, Object?> toJson() {
+    return <String, Object?>{
       'colorSchemePreference': colorSchemePreference.name,
       'accentSource': accentSource.name,
       'customAccentColor': customAccentColor.toARGB32(),
+      'wallpaperAccentColor': wallpaperAccentColor?.toARGB32(),
       'fontFamily': fontFamily,
       'windowCornerRadiusScale': windowCornerRadiusScale,
       'interfaceCornerRadiusScale': interfaceCornerRadiusScale,
@@ -578,6 +587,7 @@ class ShellAppearanceSettings {
         other.colorSchemePreference == colorSchemePreference &&
         other.accentSource == accentSource &&
         other.customAccentColor == customAccentColor &&
+        other.wallpaperAccentColor == wallpaperAccentColor &&
         other.fontFamily == fontFamily &&
         other.windowCornerRadiusScale == windowCornerRadiusScale &&
         other.interfaceCornerRadiusScale == interfaceCornerRadiusScale &&
@@ -622,6 +632,7 @@ class ShellAppearanceSettings {
     backdropBlurOpacityThreshold,
     glass,
     Object.hash(
+      wallpaperAccentColor,
       applicationThemingEnabled,
       liquidAnimations,
       hideGesturePills,
@@ -2564,6 +2575,9 @@ class ShellSettings {
           appearanceJson['customAccentColor'],
           defaults.appearance.customAccentColor,
         ),
+        wallpaperAccentColor: _nullableColor(
+          appearanceJson['wallpaperAccentColor'],
+        ),
         fontFamily: _fontFamily(
           appearanceJson['fontFamily'],
           defaults.appearance.fontFamily,
@@ -3240,12 +3254,16 @@ T? _nullableEnumValue<T extends Enum>(List<T> values, Object? value) {
 }
 
 Color _color(Object? value, Color fallback) {
+  return _nullableColor(value) ?? fallback;
+}
+
+Color? _nullableColor(Object? value) {
   if (value is! num) {
-    return fallback;
+    return null;
   }
   final argb = value.toInt();
   if (argb < 0 || argb > 0xffffffff) {
-    return fallback;
+    return null;
   }
   return Color(argb).withAlpha(0xff);
 }
