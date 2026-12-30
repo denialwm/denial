@@ -92,7 +92,7 @@ class HomeSlidingTile extends ConsumerStatefulWidget {
 
 typedef _TileLook = ({
   bool hidden,
-  bool iconHidden,
+  bool inFlight,
   bool merging,
   bool dragging,
   Offset preview,
@@ -165,7 +165,7 @@ class _HomeSlidingTileState extends ConsumerState<HomeSlidingTile>
     final id = widget.item.id;
     return (
       hidden: drag?.item.id == id,
-      iconHidden: interactions.hiddenItems.value.contains(id),
+      inFlight: interactions.hiddenItems.value.contains(id),
       merging:
           !widget.inFolder &&
           drag != null &&
@@ -292,7 +292,7 @@ class _HomeSlidingTileState extends ConsumerState<HomeSlidingTile>
             final card = HomeGridItemCard(
               item: item,
               merging: look.merging,
-              iconHidden: look.iconHidden,
+              inFlight: look.inFlight,
               isThumbnail: widget.isThumbnail,
             );
             // Stationary tiles share their page's single RepaintBoundary so

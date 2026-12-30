@@ -33,6 +33,7 @@ import 'home_resize_controller.dart';
 import 'home_undo.dart';
 import 'widgets/home_app_drawer.dart';
 import 'widgets/home_app_menu_layer.dart';
+import 'widgets/home_app_tile.dart' show HomeTileName;
 import 'widgets/home_backdrop.dart';
 import 'widgets/home_drag_layer.dart';
 import 'widgets/home_folder_panel.dart';
@@ -151,7 +152,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     super.initState();
     _widgetRegions = ref.read(homeWidgetRegionsProvider.notifier);
     _sharedDrawer = ref.read(homeDrawerProgressProvider)..parent = _drawer;
-    _locator.attach(_iconFor, onPage: _onPage);
+    _locator.attach(_iconFor, item: _iconOf);
     _locator.hidden.addListener(_hiddenIconsChanged);
     _pages.addListener(_reportPages);
     drag.drag.addListener(_scheduleWidgetSync);
@@ -1268,16 +1269,26 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     );
   }
 
-  /// The icon a window transition starts or ends on: in the open folder, or
-  /// on the current page.
+  /// The icon a window transition ends on: its app's, or that of the closed
+  /// folder that holds it.
   HomeIconTarget? _iconFor(DenialWindow window) {
+    final launcher = ref.read(appLauncherProvider);
+    return _iconWhere((app) => launcherAppShowsWindow(app, window, launcher));
+  }
+
+  /// The icon [itemId] opens from.
+  HomeIconTarget? _iconOf(String itemId) {
+    if (_drawer.value != 0) return null;
+    final icon = _iconWhere((app) => app.id == itemId);
+    return icon?.item.id == itemId ? icon : null;
+  }
+
+  /// Looks in the open folder, then on the current page.
+  HomeIconTarget? _iconWhere(bool Function(HomeGridItem app) shows) {
     final grid = this.grid;
     final geometry = _geometry;
     if (grid == null || geometry == null) return null;
     _reportPages();
-    final launcher = ref.read(appLauncherProvider);
-    bool shows(HomeGridItem app) =>
-        launcherAppShowsWindow(app, window, launcher);
 
     final open = folders.open.value;
     final layout = folders.layout;
@@ -1288,9 +1299,11 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       final apps = folder?.folderApps ?? const <HomeGridItem>[];
       final position = apps.indexWhere(shows);
       if (position >= 0) {
+        final tile = layout.tileRect(position);
         return HomeIconTarget(
           item: apps[position],
-          rect: HomeTileMetrics.iconRectIn(layout.tileRect(position), iconSize),
+          rect: HomeTileMetrics.iconRectIn(tile, iconSize),
+          tile: tile,
           paged: false,
         );
       }
@@ -1302,12 +1315,12 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       if ((item.isApp && shows(item)) ||
           (item.isFolder && item.folderApps.any(shows))) {
         final paged = geometry.onPage(index);
-        final rect = gridToGlobal(
-          HomeTileMetrics.iconRectIn(geometry.rectAt(index), iconSize),
-        );
+        final settled = gridToGlobal(geometry.rectAt(index));
+        final tile = paged ? settled.shift(_pagesAwayFrom(grid.page)) : settled;
         return HomeIconTarget(
           item: item,
-          rect: paged ? rect.shift(_pagesAwayFrom(grid.page)) : rect,
+          rect: HomeTileMetrics.iconRectIn(tile, iconSize),
+          tile: tile,
           paged: paged,
         );
       }
@@ -1315,9 +1328,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     return null;
   }
 
-  /// Where the icons transitions draw in home's place would be: a fade's
-  /// picture of home may still show them. Null with a folder open, whose glass
-  /// is behind them.
+  /// Where the icons and names transitions draw in home's place would be: a
+  /// fade's picture of home may still show them. Null with a folder open, whose
+  /// glass is behind them.
   final _hiddenIcons = ValueNotifier<List<Rect>?>(const []);
 
   void _hiddenIconsChanged() {
@@ -1334,20 +1347,26 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
             for (var index = 0; index < grid.slots.length; index++)
               if (hidden.contains(grid.slots[index]?.id) &&
                   geometry.shows(index, grid.page))
-                _gridToSurface(
-                  HomeTileMetrics.iconRectIn(geometry.rectAt(index), iconSize),
-                ).inflate(1),
+                _gridToSurface(_tileInk(geometry.rectAt(index))),
           ];
   }
 
-  /// Whether [itemId]'s icon turns with a page: not one in the drawer.
-  bool _onPage(String itemId) {
-    final index = grid?.slots.indexWhere((item) => item?.id == itemId) ?? -1;
-    final geometry = _geometry;
-    return index >= 0 &&
-        geometry != null &&
-        geometry.onPage(index) &&
-        _drawer.value == 0;
+  /// All a tile anchored in [cell] draws, its name's shadow included.
+  Rect _tileInk(Rect cell) {
+    final name = HomeTileMetrics.labelRectIn(cell);
+    final lines = HomeTileName.heightAt(
+      ref.read(shellSettingsProvider).appearance.homeLabelSize,
+    );
+    return HomeTileMetrics.iconRectIn(cell, iconSize)
+        .inflate(1)
+        .expandToInclude(
+          Rect.fromLTRB(
+            name.left,
+            name.top,
+            name.right,
+            name.top + math.max(name.height, lines),
+          ).inflate(HomeGridLayout.gridGap / 2),
+        );
   }
 
   // Building -----------------------------------------------------------------

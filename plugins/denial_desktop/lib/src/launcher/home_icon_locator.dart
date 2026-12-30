@@ -11,6 +11,7 @@ class HomeIconTarget {
   const HomeIconTarget({
     required this.item,
     required this.rect,
+    required this.tile,
     required this.paged,
   });
 
@@ -19,6 +20,9 @@ class HomeIconTarget {
 
   /// The icon's bounds in global logical coordinates.
   final Rect rect;
+
+  /// The bounds of its tile, which holds its name too.
+  final Rect tile;
 
   /// Whether it is on one of home's pages and moves as they turn. In a
   /// shared bottom row or an open folder it stays.
@@ -34,7 +38,7 @@ class HomeIconLocator {
   final _holds = <String, int>{};
 
   HomeIconTarget? Function(DenialWindow window)? _find;
-  bool Function(String itemId)? _onPage;
+  HomeIconTarget? Function(String itemId)? _findItem;
 
   /// How many of home's pages have gone by to the left, parts of one
   /// included: what a transition over a page moves along with.
@@ -47,25 +51,25 @@ class HomeIconLocator {
   /// Home answers for the icons it shows; one surface at a time.
   void attach(
     HomeIconTarget? Function(DenialWindow window) find, {
-    required bool Function(String itemId) onPage,
+    required HomeIconTarget? Function(String itemId) item,
   }) {
     _find = find;
-    _onPage = onPage;
+    _findItem = item;
   }
 
   void detach(HomeIconTarget? Function(DenialWindow window) find) {
     if (!identical(_find, find)) return;
     _find = null;
-    _onPage = null;
+    _findItem = null;
   }
 
   /// The visible home icon of [window]'s application: on the current page,
   /// or in the open folder. Null when home does not show it.
   HomeIconTarget? iconFor(DenialWindow window) => _find?.call(window);
 
-  /// Whether the icon of [itemId], which an app opens from, moves as home's
-  /// pages turn ([HomeIconTarget.paged]).
-  bool onPage(String itemId) => _onPage?.call(itemId) ?? false;
+  /// The visible icon of the app [itemId], which it opens from. Null when that
+  /// is one in the drawer.
+  HomeIconTarget? iconOf(String itemId) => _findItem?.call(itemId);
 
   /// Hides [itemId] until each transition that hid it has revealed it.
   void hide(String itemId) {

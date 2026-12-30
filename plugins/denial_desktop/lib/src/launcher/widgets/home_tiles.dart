@@ -17,14 +17,14 @@ class HomeGridItemCard extends ConsumerWidget {
     super.key,
     required this.item,
     this.merging = false,
-    this.iconHidden = false,
+    this.inFlight = false,
     this.allowMerge = true,
     this.isThumbnail = false,
   });
 
   final HomeGridItem item;
   final bool merging;
-  final bool iconHidden;
+  final bool inFlight;
   final bool allowMerge;
   final bool isThumbnail;
 
@@ -41,7 +41,7 @@ class HomeGridItemCard extends ConsumerWidget {
       HomeGridItemType.app || HomeGridItemType.folder => HomeAppTile(
         item: item,
         merging: merging,
-        iconHidden: iconHidden,
+        inFlight: inFlight,
         allowMerge: allowMerge,
         iconSize: ref.watch(homeIconSizeProvider),
         labelSize: ref.watch(

@@ -34,6 +34,15 @@ abstract final class HomeTileMetrics {
     width: iconSize,
     height: iconSize,
   );
+
+  /// Where a tile anchored in [cell] draws its name; a larger one reaches
+  /// below it.
+  static Rect labelRectIn(Rect cell) => Rect.fromLTWH(
+    cell.left,
+    cell.top + iconBox + labelGap,
+    cell.width,
+    label,
+  );
 }
 
 /// The size home and its drawer draw an app's or folder's icon at: the
