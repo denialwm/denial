@@ -31,9 +31,9 @@ middle. A camera behind the pixels changes nothing there. The corners themselves
 have [a file of their own](SCREEN_CORNERS.md), and so does
 [the bar's height](STATUS_BAR.md), for a camera that reaches below it.
 
-The desktop's bar on the phone's own screen keeps its cards beside a camera that is
-towards one of its ends, whichever edge the bar is on and however the phone is
-turned.
+The desktop's bar on the phone's own screen keeps everything beside the camera,
+whichever edge the bar is on and however the phone is turned. With a camera in the
+middle the workspaces and the tray are before it and the cards after it.
 
 `frontCameraProvider` in `environment.dart` gives it to plugins, as fractions of the
 upright screen, so it holds at any scale. `holeIn` says where the hole is in an
