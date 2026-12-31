@@ -41,7 +41,7 @@ same as before. No file is written.
 
 ## The island
 
-The island is a black shape around the camera of a phone or tablet. It is there
+The island is a black shape at the top of a phone or tablet. It is there
 only while there is something to show: a notification, a call, a screen
 recording, music, the flashlight, a charger, an unlock. A tap makes it a card with
 controls, a swipe up sends it away, and a pull down still opens the shade. While
@@ -55,10 +55,17 @@ one for each kind of thing. Without its notifications, Denial's banner shows the
 as before. When another plugin brings a version of the top of the screen and the
 user picks it, that one shows instead.
 
-The island sits around the camera of a phone that says where it is
-([FRONT_CAMERA.md](../../docs/hardware/FRONT_CAMERA.md)), and in line with the clock
-on one that does not, or whose camera is in a corner. **Position** moves it down or
-up from there. A ring shows on it while it moves, and when the island is turned on.
+The island is a wide pill in the middle of the screen, not a small square and not
+only a cover for the camera. It sits around a camera that is in the middle, where
+the phone says so ([FRONT_CAMERA.md](../../docs/hardware/FRONT_CAMERA.md)), and in
+line with the clock on every other phone. **Position** moves it down or up from
+there. A ring shows on it while it moves, and when the island is turned on.
+
+It does not move to a camera in a corner. The clock is there, and a card opens from
+the middle. Whoever wants something around such a camera can draw it in a plugin of
+their own, with `topOverlay`
+([PLUGIN_DEVELOPMENT.md](../../docs/PLUGIN_DEVELOPMENT.md)) and the camera's place
+from `frontCameraProvider`.
 
 ## Animations
 

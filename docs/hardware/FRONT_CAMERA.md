@@ -33,6 +33,8 @@ have [a file of their own](SCREEN_CORNERS.md), and so does
 [the bar's height](STATUS_BAR.md), for a camera that reaches below it.
 
 `frontCameraProvider` in `environment.dart` gives it to plugins, as fractions of the
-screen, so it holds at any scale. Mix's island sits around the camera with it, and
-is glass from the start on a phone whose camera is under the display. What the user
-sets on the island's page counts from there.
+screen, so it holds at any scale. Mix's island sits around a camera in the middle
+with it, and is glass from the start on a phone whose camera is under the display.
+What the user sets on the island's page counts from there. With a camera in a corner
+the island stays in the middle, on purpose: [Mix's README](../../plugins/denial_mix/README.md#the-island)
+says why.
