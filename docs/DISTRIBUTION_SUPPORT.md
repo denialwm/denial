@@ -28,7 +28,7 @@ Alpine APKs and the NixOS binary cache are x86-64 only.
 | Fedora 45 | Installs; session not yet validated | ✅ |
 | openSUSE Tumbleweed | ✅ | ❌ |
 | Alpine Linux 3.24 | ✅ | ✅ |
-| NixOS 26.05 | ✅ | Best effort |
+| NixOS 26.05 | ✅ | ✅ (cache filled on a best-effort basis) |
 | Void Linux | ✅ | ❌ |
 
 Debian-family, Fedora, and openSUSE package adapters consume one byte-identical
