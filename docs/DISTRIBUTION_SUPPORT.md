@@ -28,7 +28,7 @@ Alpine APKs and the NixOS binary cache are x86-64 only.
 | Fedora 45 | Installs; session not yet validated | ✅ |
 | openSUSE Tumbleweed | ✅ | ❌ |
 | Alpine Linux 3.24 | ✅ | ✅ |
-| NixOS 26.05 | ✅ | ✅ |
+| NixOS 26.05 | ✅ | Best effort |
 | Void Linux | ✅ | ❌ |
 
 Debian-family, Fedora, and openSUSE package adapters consume one byte-identical
@@ -39,11 +39,13 @@ produces local RPMs but is not yet part of a published Zypper repository or
 GitHub Release. Arch Linux, CachyOS, and Omarchy use the signed Pacman
 repository. Alpine packages are retained as signed direct GitHub Release
 downloads; a native RSA-signed APK repository is not published yet.
-NixOS has a first-party source flake and NixOS module. Its packages are served
-from the public [`denial.cachix.org`](https://denial.cachix.org) binary cache;
-there is no conventional Nix binary repository to configure separately. Void
-does not yet have a first-party binary repository. The packaging boundary
-remains reusable for other distributions.
+NixOS has a first-party source flake and NixOS module, and builds Denial from
+source. The public [`denial.cachix.org`](https://denial.cachix.org) binary
+cache saves that build when it holds the release. We fill it by hand, on a
+best-effort basis: a release can come late or be missing, and Nix then compiles
+everything itself, the Flutter engine included. Void does not yet have a
+first-party binary repository. The packaging boundary remains reusable for
+other distributions.
 
 Ubuntu 26.04 LTS works according to user reports, including
 [daily use on an ARM64 tablet](https://github.com/denialwm/denial/issues/297)
