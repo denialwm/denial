@@ -54,6 +54,8 @@ const DEFAULT_HOLD: Duration = Duration::from_millis(1500);
 const DEFAULT_DEMOTE_DELAY: Duration = Duration::from_millis(2000);
 const DEFAULT_FOCUS_MINIMUM: u32 = 256;
 const HOMOGENEOUS_BOOST: u32 = 512;
+/// Readings of a thread listing before [`thread_ids`] takes what it has.
+const THREAD_LISTING_READS: usize = 8;
 const MAX_TREE_PROCESSES: usize = 512;
 /// How long a process's frame threads are reused without rescanning
 /// `/proc/PID/task`. Focus that briefly visits the shell, such as an overview
@@ -437,6 +439,7 @@ impl Process {
 
 struct StatFields {
     ppid: libc::pid_t,
+    threads: usize,
     start: u64,
 }
 
@@ -448,8 +451,14 @@ fn parse_stat(stat: &str) -> Option<(&str, StatFields)> {
     let comm = stat.get(open + 1..close)?;
     let mut fields = stat.get(close + 1..)?.split_whitespace();
     let ppid = fields.nth(1)?.parse().ok()?;
-    let start = fields.nth(17)?.parse().ok()?;
-    Some((comm, StatFields { ppid, start }))
+    let threads = fields.nth(15)?.parse().ok()?;
+    let start = fields.nth(1)?.parse().ok()?;
+    let fields = StatFields {
+        ppid,
+        threads,
+        start,
+    };
+    Some((comm, fields))
 }
 
 /// Recognizes threads whose work feeds every frame of a focused application,
@@ -1394,7 +1403,35 @@ fn scan_all_process_children_from(proc_root: &Path) -> HashMap<libc::pid_t, Vec<
     children
 }
 
-fn thread_ids(pid: libc::pid_t) -> Vec<libc::pid_t> {
+/// The live threads of `pid`.
+///
+/// The kernel cuts a listing of `/proc/PID/task` short when a thread exits
+/// while it is read, and leaves out live threads that come after it. So the
+/// process's own count follows each reading: the threads found that still
+/// exist after it were all in that count, and when they make it up none is
+/// missing. Until then the next reading adds what it finds.
+pub(super) fn thread_ids(pid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut found = Vec::new();
+    for _ in 0..THREAD_LISTING_READS {
+        found.append(&mut listed_thread_ids(pid));
+        found.sort_unstable();
+        found.dedup();
+        let count = thread_count(pid);
+        found.retain(|&tid| thread_exists(pid, tid));
+        if count.is_none_or(|count| found.len() >= count) {
+            break;
+        }
+    }
+    found
+}
+
+fn thread_count(pid: libc::pid_t) -> Option<usize> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(parse_stat(&stat)?.1.threads)
+}
+
+/// One reading of `/proc/PID/task`, which may lack live threads.
+fn listed_thread_ids(pid: libc::pid_t) -> Vec<libc::pid_t> {
     let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
     };
@@ -1404,15 +1441,17 @@ fn thread_ids(pid: libc::pid_t) -> Vec<libc::pid_t> {
         .collect()
 }
 
+fn thread_exists(pid: libc::pid_t, tid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 is never delivered; tgkill only looks the thread up.
+    let result = unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 fn threads(pid: libc::pid_t) -> Vec<(libc::pid_t, String)> {
-    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return Vec::new();
-    };
-    tasks
-        .flatten()
-        .filter_map(|task| {
-            let tid = task.file_name().to_str()?.parse().ok()?;
-            let name = fs::read_to_string(task.path().join("comm")).ok()?;
+    thread_ids(pid)
+        .into_iter()
+        .filter_map(|tid| {
+            let name = fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm")).ok()?;
             Some((tid, name.trim_end().to_owned()))
         })
         .collect()
@@ -1607,6 +1646,7 @@ mod tests {
         let (comm, fields) = parse_stat(stat).unwrap();
         assert_eq!(comm, "Web (Content) x");
         assert_eq!(fields.ppid, 17);
+        assert_eq!(fields.threads, 9);
         assert_eq!(fields.start, 123456);
     }
 
@@ -1645,6 +1685,37 @@ mod tests {
         // SAFETY: gettid has no arguments and cannot fail.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
         assert!(thread_ids(pid).contains(&tid));
+    }
+
+    /// Threads list themselves while older ones exit, where the kernel leaves
+    /// a newer one out of some readings.
+    #[test]
+    fn thread_ids_keeps_live_threads_while_older_ones_exit() {
+        fn round(pid: libc::pid_t) -> bool {
+            std::thread::scope(|scope| {
+                for step in 0..6 {
+                    scope.spawn(move || {
+                        let started = Instant::now();
+                        while started.elapsed() < Duration::from_micros(60 + 15 * step) {
+                            std::hint::spin_loop();
+                        }
+                    });
+                }
+                let asking = scope.spawn(|| {
+                    // SAFETY: gettid has no arguments and cannot fail.
+                    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as libc::pid_t;
+                    (0..12).all(|_| thread_ids(pid).contains(&tid))
+                });
+                asking.join().unwrap()
+            })
+        }
+
+        let pid = std::process::id() as libc::pid_t;
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| assert!((0..60).all(|_| round(pid))));
+            }
+        });
     }
 
     #[test]
@@ -1844,18 +1915,27 @@ mod tests {
                 .expect("sh starts");
             let pid = shell.id() as libc::pid_t;
             let deadline = Instant::now() + Duration::from_secs(5);
-            let job = loop {
-                if let Some(job) = ProcessTree::new().children_of(pid).into_iter().next() {
-                    break job;
+            // Where /proc hides other users' processes (hidepid, as on the
+            // builder), a live process reads as missing for some microseconds
+            // while it starts a program. Once the job is `sleep`, both the
+            // shell and the job have done that.
+            let started = |name: &str, pid| {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let (comm, fields) = parse_stat(&stat)?;
+                (comm == name).then_some(Process {
+                    pid,
+                    start: fields.start,
+                })
+            };
+            let (root, job) = loop {
+                let job = ProcessTree::new().children_of(pid).into_iter().next();
+                if let Some(job) = job.and_then(|job| started("sleep", job)) {
+                    break (started("sh", pid).expect("the shell runs its job"), job);
                 }
                 assert!(Instant::now() < deadline, "the job never started");
                 std::thread::sleep(Duration::from_millis(10));
             };
-            Self {
-                root: Process::identify(pid).unwrap(),
-                job: Process::identify(job).unwrap(),
-                shell,
-            }
+            Self { shell, root, job }
         }
     }
 

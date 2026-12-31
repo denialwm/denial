@@ -125,6 +125,8 @@ export 'src/state/shortcut_configuration.dart'
         shortcutConfigurationProvider;
 export 'src/state/stay_awake.dart' show StayAwakeController, stayAwakeProvider;
 export 'src/state/suspend_modes.dart' show suspendModeCapabilitiesProvider;
+export 'src/state/next_alarm.dart'
+    show NextAlarmController, clockServiceBusProvider, nextAlarmProvider;
 export 'src/state/power_source.dart'
     show PowerSource, PowerSourceController, powerSourceProvider;
 export 'src/state/system_status.dart'

@@ -72,7 +72,9 @@ void main() {
     );
     // The uncovered cell does not count.
     expect(sample.luminance(), closeTo(0.5, 1e-9));
-    expect(sample.luminanceRange(), (0.0, closeTo(1, 1e-9)));
+    final (darkest, brightest) = sample.luminanceRange();
+    expect(darkest, 0);
+    expect(brightest, closeTo(1, 1e-9));
     expect(sample.busyness(), closeTo(1, 1e-9));
     expect(sample.mean(const Rect.fromLTRB(2 / 3, 0, 1, 1)), BackdropCell.none);
   });

@@ -342,6 +342,7 @@ class ShellAppearanceSettings {
     this.colorSchemePreference = DesktopColorSchemePreference.preferDark,
     this.accentSource = ShellAccentSource.custom,
     this.customAccentColor = const Color(0xff6b3f73),
+    this.wallpaperAccentColor,
     this.fontFamily = '',
     this.windowCornerRadiusScale = 0.5,
     this.interfaceCornerRadiusScale = 1.2,
@@ -374,6 +375,11 @@ class ShellAppearanceSettings {
   final DesktopColorSchemePreference colorSchemePreference;
   final ShellAccentSource accentSource;
   final Color customAccentColor;
+
+  /// The accent picked among the wallpaper's colors
+  /// (`appearance.wallpaperAccentColor`). Null, or a color the wallpaper does
+  /// not offer, takes the wallpaper's own.
+  final Color? wallpaperAccentColor;
   final String fontFamily;
 
   /// The corners of windows, on every screen, and the outermost corners of
@@ -423,11 +429,15 @@ class ShellAppearanceSettings {
   final double homeLabelSize;
 
   static const double defaultHomeLabelSize = 13;
+  static const double minHomeLabelSize = 11;
+  static const double maxHomeLabelSize = 18;
 
   /// The size of the icons on a phone's home screen and drawer, relative to
   /// their full size (`appearance.homeIconScale`). The grid and the names
   /// stay as they are.
   final double homeIconScale;
+
+  static const double minHomeIconScale = 0.7;
 
   /// Icons in a row on a phone's home screen and drawer while it is upright
   /// (`appearance.homeColumns`); 0 picks them from the screen's width. A
@@ -464,6 +474,7 @@ class ShellAppearanceSettings {
     DesktopColorSchemePreference? colorSchemePreference,
     ShellAccentSource? accentSource,
     Color? customAccentColor,
+    Color? wallpaperAccentColor,
     String? fontFamily,
     double? windowCornerRadiusScale,
     double? interfaceCornerRadiusScale,
@@ -497,6 +508,7 @@ class ShellAppearanceSettings {
           colorSchemePreference ?? this.colorSchemePreference,
       accentSource: accentSource ?? this.accentSource,
       customAccentColor: customAccentColor ?? this.customAccentColor,
+      wallpaperAccentColor: wallpaperAccentColor ?? this.wallpaperAccentColor,
       fontFamily: fontFamily ?? this.fontFamily,
       windowCornerRadiusScale:
           windowCornerRadiusScale ?? this.windowCornerRadiusScale,
@@ -536,11 +548,12 @@ class ShellAppearanceSettings {
     );
   }
 
-  Map<String, Object> toJson() {
-    return <String, Object>{
+  Map<String, Object?> toJson() {
+    return <String, Object?>{
       'colorSchemePreference': colorSchemePreference.name,
       'accentSource': accentSource.name,
       'customAccentColor': customAccentColor.toARGB32(),
+      'wallpaperAccentColor': wallpaperAccentColor?.toARGB32(),
       'fontFamily': fontFamily,
       'windowCornerRadiusScale': windowCornerRadiusScale,
       'interfaceCornerRadiusScale': interfaceCornerRadiusScale,
@@ -578,6 +591,7 @@ class ShellAppearanceSettings {
         other.colorSchemePreference == colorSchemePreference &&
         other.accentSource == accentSource &&
         other.customAccentColor == customAccentColor &&
+        other.wallpaperAccentColor == wallpaperAccentColor &&
         other.fontFamily == fontFamily &&
         other.windowCornerRadiusScale == windowCornerRadiusScale &&
         other.interfaceCornerRadiusScale == interfaceCornerRadiusScale &&
@@ -622,6 +636,7 @@ class ShellAppearanceSettings {
     backdropBlurOpacityThreshold,
     glass,
     Object.hash(
+      wallpaperAccentColor,
       applicationThemingEnabled,
       liquidAnimations,
       hideGesturePills,
@@ -1726,6 +1741,7 @@ class ShellSoundSettings {
     this.swipeVibration = false,
     this.vibration = true,
     this.vibrationStrength = vibrationStrengthDefault,
+    this.silent = false,
     this.ringVolume = ringVolumeDefault,
     this.notificationVolume = notificationVolumeDefault,
     this.alarmVolume = alarmVolumeDefault,
@@ -1745,6 +1761,10 @@ class ShellSoundSettings {
   /// How strongly, as a share of the phone's calibrated feel.
   final double vibrationStrength;
 
+  /// Calls and notifications vibrate and make no sound, whatever their
+  /// volumes. Alarms, timers and media keep theirs.
+  final bool silent;
+
   /// Incoming-call ring volume, 0 (silent) to 1 (full).
   final double ringVolume;
 
@@ -1759,6 +1779,7 @@ class ShellSoundSettings {
     bool? swipeVibration,
     bool? vibration,
     double? vibrationStrength,
+    bool? silent,
     double? ringVolume,
     double? notificationVolume,
     double? alarmVolume,
@@ -1768,6 +1789,7 @@ class ShellSoundSettings {
       swipeVibration: swipeVibration ?? this.swipeVibration,
       vibration: vibration ?? this.vibration,
       vibrationStrength: vibrationStrength ?? this.vibrationStrength,
+      silent: silent ?? this.silent,
       ringVolume: ringVolume ?? this.ringVolume,
       notificationVolume: notificationVolume ?? this.notificationVolume,
       alarmVolume: alarmVolume ?? this.alarmVolume,
@@ -1779,6 +1801,7 @@ class ShellSoundSettings {
     'swipeVibration': swipeVibration,
     'vibration': vibration,
     'vibrationStrength': vibrationStrength,
+    'silent': silent,
     'ringVolume': ringVolume,
     'notificationVolume': notificationVolume,
     'alarmVolume': alarmVolume,
@@ -1803,6 +1826,7 @@ class ShellSoundSettings {
         vibrationStrengthMinimum,
         vibrationStrengthMaximum,
       ),
+      silent: json['silent'] is bool ? json['silent'] as bool : defaults.silent,
       ringVolume: _number(
         json['ringVolume'],
         defaults.ringVolume,
@@ -1831,6 +1855,7 @@ class ShellSoundSettings {
         other.swipeVibration == swipeVibration &&
         other.vibration == vibration &&
         other.vibrationStrength == vibrationStrength &&
+        other.silent == silent &&
         other.ringVolume == ringVolume &&
         other.notificationVolume == notificationVolume &&
         other.alarmVolume == alarmVolume;
@@ -1842,6 +1867,7 @@ class ShellSoundSettings {
     swipeVibration,
     vibration,
     vibrationStrength,
+    silent,
     ringVolume,
     notificationVolume,
     alarmVolume,
@@ -2564,6 +2590,9 @@ class ShellSettings {
           appearanceJson['customAccentColor'],
           defaults.appearance.customAccentColor,
         ),
+        wallpaperAccentColor: _nullableColor(
+          appearanceJson['wallpaperAccentColor'],
+        ),
         fontFamily: _fontFamily(
           appearanceJson['fontFamily'],
           defaults.appearance.fontFamily,
@@ -2637,13 +2666,13 @@ class ShellSettings {
         homeLabelSize: _number(
           appearanceJson['homeLabelSize'],
           defaults.appearance.homeLabelSize,
-          11,
-          18,
+          ShellAppearanceSettings.minHomeLabelSize,
+          ShellAppearanceSettings.maxHomeLabelSize,
         ),
         homeIconScale: _number(
           appearanceJson['homeIconScale'],
           defaults.appearance.homeIconScale,
-          0.7,
+          ShellAppearanceSettings.minHomeIconScale,
           1,
         ),
         homeColumns: _homeColumns(
@@ -3240,12 +3269,16 @@ T? _nullableEnumValue<T extends Enum>(List<T> values, Object? value) {
 }
 
 Color _color(Object? value, Color fallback) {
+  return _nullableColor(value) ?? fallback;
+}
+
+Color? _nullableColor(Object? value) {
   if (value is! num) {
-    return fallback;
+    return null;
   }
   final argb = value.toInt();
   if (argb < 0 || argb > 0xffffffff) {
-    return fallback;
+    return null;
   }
   return Color(argb).withAlpha(0xff);
 }

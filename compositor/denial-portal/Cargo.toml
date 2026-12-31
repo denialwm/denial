@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 async-channel = "=2.5.0"
+async-lock = "=3.4.2"
 denial-core = { path = "../core", features = ["log-filter"] }
 libc = "0.2"
 serde_json = "=1.0.151"

@@ -117,6 +117,7 @@ fn make_output(display: &DisplayHandle, id: u64, name: &str) -> WaylandOutput {
         output,
         global,
         logical_geometry: Rectangle::new((0, 0).into(), (1920, 1080).into()),
+        status_inset: super::super::status_bar::USUAL_HEIGHT,
         capture_source: Rectangle::from_size((1920, 1080).into()),
         capture_size: Size::from((1920, 1080)),
         powered: true,

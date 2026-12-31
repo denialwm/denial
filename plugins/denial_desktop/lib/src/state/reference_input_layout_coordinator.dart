@@ -36,13 +36,14 @@ class ReferenceInputLayoutCoordinator {
     required ReferenceShellState state,
     required Size viewSize,
     required ShellInteractionSnapshot interactions,
+    required double statusBar,
     double edgePanelProgress = 0.0,
     double edgePanelViewportScroll = 0.0,
     double topInset = 0.0,
     bool appsMoving = false,
     bool resizeApps = false,
     required OskShape keyboardShape,
-    DenialWindow? overLockWindow,
+    DenialWindow? lockFrontWindow,
     DenialWindow? lockCameraWindow,
     HomeWidgetRegionsSnapshot homeWidgetRegions =
         HomeWidgetRegionsSnapshot.empty,
@@ -85,21 +86,19 @@ class ReferenceInputLayoutCoordinator {
               region.shift(-_sceneOrigin).intersect(Offset.zero & viewSize),
         ];
     // The window over the lock screen takes its touches; the keyboard stays
-    // with the lock screen. The camera keeps the gestures that leave it.
-    if (state.lockLayerVisible && overLockWindow != null) {
-      final leaves = overLockWindow == lockCameraWindow;
+    // with the lock screen. The swipe up that leaves it is the shell's, and
+    // over the camera so are those from the sides.
+    if (state.lockLayerVisible && lockFrontWindow != null) {
       _publishInputLayout(
         viewSize: viewSize,
-        shellRegions: <Rect>[
-          if (leaves) ReferenceShellMetrics.gestureRect(viewSize),
-        ],
-        edgeSwipeRegions: leaves
-            ? _backGestureRegions(viewSize, viewSize.height)
+        shellRegions: <Rect>[ReferenceShellMetrics.gestureRect(viewSize)],
+        edgeSwipeRegions: lockFrontWindow == lockCameraWindow
+            ? _backGestureRegions(viewSize, statusBar, viewSize.height)
             : const <InputEdgeSwipeRegion>[],
         windows: _inputRegionsForWindow(
-          window: overLockWindow,
+          window: lockFrontWindow,
           viewSize: viewSize,
-          fitWidth: resizeApps && overLockWindow.keyboardInset,
+          fitWidth: resizeApps && lockFrontWindow.keyboardInset,
           contentOffset: 0.0,
           inputBottom: viewSize.height,
           topInset: 0.0,
@@ -142,6 +141,7 @@ class ReferenceInputLayoutCoordinator {
           viewSize,
           overlay.geometry!.size,
           resolvedEdgePanelProgress,
+          statusBar: statusBar,
           shortcuts: shortcuts,
           shape: keyboardShape,
         ),
@@ -221,13 +221,13 @@ class ReferenceInputLayoutCoordinator {
       if (shellOwnsCanvas && !homeWidgetsInteractive)
         canvas
       else if (homeWidgetsInteractive) ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (!pillsEdge) ...[
           ReferenceShellMetrics.gestureRect(viewSize),
           ReferenceShellMetrics.edgePanelGestureRect(viewSize),
         ],
       ] else if (edgePanelActive) ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (edgePanelRect.height > 0.0) edgePanelRect,
         if (edgePanelRect.top >
             ReferenceShellMetrics.gestureKeyboardRect(viewSize).top)
@@ -239,7 +239,7 @@ class ReferenceInputLayoutCoordinator {
             shape: keyboardShape,
           ),
       ] else ...[
-        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize),
+        if (!statusEdge) ReferenceShellMetrics.statusRect(viewSize, statusBar),
         if (!pillsEdge) ...[
           ReferenceShellMetrics.gestureRect(viewSize),
           ReferenceShellMetrics.edgePanelGestureRect(viewSize),
@@ -267,10 +267,10 @@ class ReferenceInputLayoutCoordinator {
     final edgeSwipeRegions = shellOwnsCanvas
         ? const <InputEdgeSwipeRegion>[]
         : <InputEdgeSwipeRegion>[
-            ..._backGestureRegions(viewSize, inputBottom),
+            ..._backGestureRegions(viewSize, statusBar, inputBottom),
             if (statusEdge)
               InputEdgeSwipeRegion(
-                rect: ReferenceShellMetrics.statusRect(viewSize),
+                rect: ReferenceShellMetrics.statusRect(viewSize, statusBar),
                 edge: InputEdge.top,
               ),
             if (pillsEdge && !edgePanelActive)
@@ -335,10 +335,12 @@ class ReferenceInputLayoutCoordinator {
 
   static List<InputEdgeSwipeRegion> _backGestureRegions(
     Size viewSize,
+    double statusBar,
     double bottom,
   ) {
     final strips = ReferenceShellMetrics.backGestureRects(
       viewSize,
+      statusBar: statusBar,
       bottom: bottom,
     );
     return <InputEdgeSwipeRegion>[

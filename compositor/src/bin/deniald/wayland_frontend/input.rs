@@ -367,6 +367,7 @@ pub(super) struct ShellKeyStroke {
 }
 
 const XKB_KEYCODE_OFFSET: u32 = 8;
+const LEFT_SHIFT: u32 = 42;
 
 /// The keys a character is typed with: the main block, keypad aside, so
 /// digits and signs come from the row a hand would use. The key between
@@ -621,7 +622,6 @@ fn inject_shell_key_stroke(
     time: InputTime,
 ) -> bool {
     const LEFT_CTRL: u32 = 29;
-    const LEFT_SHIFT: u32 = 42;
 
     let keycode = Keycode::new(stroke.evdev_keycode + XKB_KEYCODE_OFFSET);
     if keyboard.pressed_keys().contains(&keycode) {
@@ -694,6 +694,57 @@ pub(super) fn inject_shell_key_transition(
         )
     };
     accepted && process_keyboard_transition(state, keycode, key_state, time)
+}
+
+/// Presses the shell keyboard's Shift for the keys and taps that follow it,
+/// or lets it go.
+pub(super) fn hold_shell_shift(
+    state: &mut RuntimeState,
+    keyboard: &KeyboardHandle<RuntimeState>,
+    key_state: KeyState,
+    time: InputTime,
+) -> bool {
+    // A locked session has its keys for its own screen only.
+    if state.secure_session_locked()
+        && !matches!(
+            keyboard.current_focus(),
+            Some(super::focus::KeyboardFocusTarget::Flutter)
+        )
+    {
+        return false;
+    }
+    let keycode = Keycode::new(LEFT_SHIFT + XKB_KEYCODE_OFFSET);
+    let seat_pressed = keyboard.pressed_keys().contains(&keycode);
+    if !route_shell_key_transition(
+        &mut state.frontend_mut().shell_keyboard_keys,
+        keycode.raw(),
+        key_state,
+        seat_pressed,
+    ) {
+        return false;
+    }
+    state.note_user_activity();
+    if !intercept_native_escape(state, keycode.raw(), key_state) {
+        let past_input_method = key_state == KeyState::Pressed && fcitx::takes_keys(state);
+        super::input_method::input_shell_shift(
+            state,
+            keyboard,
+            keycode,
+            key_state,
+            time,
+            past_input_method,
+        );
+        synchronize_active_keyboard_layout(state, keyboard);
+    }
+    true
+}
+
+/// The shell keyboard holds Shift down.
+pub(super) fn shell_shift_held(state: &RuntimeState) -> bool {
+    state
+        .frontend()
+        .shell_keyboard_keys
+        .contains(&(LEFT_SHIFT + XKB_KEYCODE_OFFSET))
 }
 
 /// Linux evdev `KEY_BACK`: a phone's hardware Back key. XKB names it
@@ -896,6 +947,16 @@ pub(crate) fn dispatch_shell_keyboard(
                     }
                 }
             }
+        }
+        super::super::wire::KeyboardCommand::Key { key, phase, .. }
+            if key == "Shift" && *phase != super::super::wire::KeyboardKeyPhase::Tap =>
+        {
+            let key_state = if *phase == super::super::wire::KeyboardKeyPhase::Pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            };
+            hold_shell_shift(state, &keyboard, key_state, time)
         }
         super::super::wire::KeyboardCommand::Key { key, ctrl, phase } => {
             let bypass_editor = key == "Super" || state.native_escape_shortcut.super_held();
@@ -2217,13 +2278,7 @@ pub(super) fn phone_panel_dark(state: &RuntimeState) -> bool {
         .wayland
         .as_ref()
         .and_then(|frontend| frontend.phone_output())
-        .is_some_and(|output| {
-            !state
-                .output_power_requests
-                .get(&output.id)
-                .copied()
-                .unwrap_or(output.powered)
-        })
+        .is_some_and(|output| !state.output_lit(output.id, output.powered))
 }
 
 /// Whether the mobile shell's phone panel is lit for its user: neither dark,
@@ -2862,13 +2917,7 @@ fn process_input_event(
                     // A dark panel's touchscreen is off with it, as a sleeping
                     // panel's is, while another output stays lit.
                     let powered = !touchscreen_on_dark_panel(frontend, &device)
-                        && output.is_none_or(|output| {
-                            state
-                                .output_power_requests
-                                .get(&output.id)
-                                .copied()
-                                .unwrap_or(output.powered)
-                        });
+                        && output.is_none_or(|output| state.output_lit(output.id, output.powered));
                     let mapping = output
                         .map(|output| (output.logical_geometry, output.transform))
                         .unwrap_or((frontend.touch_bounds, frontend.touch_transform));
@@ -2882,7 +2931,7 @@ fn process_input_event(
             // may wake this panel; raw DOWN/MOTION must not expose the lock UI.
             if state
                 .screen_off_touch
-                .suppress(device.sysname(), touch, powered)
+                .suppress(device.sysname(), output_id, touch, powered)
             {
                 return false;
             }
@@ -2965,6 +3014,38 @@ fn process_input_event(
     }
 
     process_flutter_input_event(state, event, touch_mapping)
+}
+
+/// Ends the touches of a display that went dark: the filter keeps their
+/// releases, so the shell and the clients would hold them down for good.
+pub(in super::super) fn cancel_darkened_touches(state: &mut RuntimeState) {
+    if !state.screen_off_touch.has_contacts() {
+        return;
+    }
+    let mut filter = std::mem::take(&mut state.screen_off_touch);
+    let darkened = filter.take_darkened(|id| {
+        state
+            .wayland
+            .as_ref()
+            .and_then(|frontend| frontend.outputs.iter().find(|output| output.id == id))
+            .is_some_and(|output| state.output_lit(output.id, output.powered))
+    });
+    state.screen_off_touch = filter;
+    if darkened.is_empty() {
+        return;
+    }
+    reset_input_devices(
+        state,
+        InputDeviceReset {
+            keyboard: false,
+            pointer: false,
+            touch: true,
+        },
+    );
+    info!(
+        contacts = darkened.len(),
+        "ended the touches of a dark screen"
+    );
 }
 
 pub(in super::super) fn reset_all_input_devices(state: &mut RuntimeState) {
@@ -3101,9 +3182,13 @@ fn reset_input_devices(state: &mut RuntimeState, reset: InputDeviceReset) {
         }
     }
 
-    if reset.keyboard {
-        frontend.shell_keyboard_keys.clear();
-    }
+    // Once this list is empty the shell keyboard's late releases go nowhere.
+    // Retiring its keys as well would swallow their next press.
+    let shell_keys = if reset.keyboard {
+        std::mem::take(&mut frontend.shell_keyboard_keys)
+    } else {
+        HashSet::new()
+    };
     let previously_retired_keys = if reset.keyboard {
         frontend.retired_keyboard_keys.clone()
     } else {
@@ -3111,7 +3196,9 @@ fn reset_input_devices(state: &mut RuntimeState, reset: InputDeviceReset) {
     };
     if let Some(keyboard) = keyboard.as_ref() {
         for keycode in keyboard.pressed_keys() {
-            frontend.retired_keyboard_keys.insert(keycode.raw());
+            if !shell_keys.contains(&keycode.raw()) {
+                frontend.retired_keyboard_keys.insert(keycode.raw());
+            }
         }
     }
     if let Some(pointer) = pointer {
@@ -3772,6 +3859,17 @@ fn execute_shortcut_disposition_at(
                 let monitor_id = prepare_shell_overlay_action(state, _position);
                 state.queue_shell_action(super::super::wire::ShellAction::Overview, monitor_id);
             }
+            true
+        }
+        ShortcutDisposition::RequestOpenOverview => {
+            let monitor_id = prepare_shell_overlay_action(state, _position);
+            state.queue_shell_action(super::super::wire::ShellAction::OpenOverview, monitor_id);
+            true
+        }
+        // The shell knows whether one is open. Without one, an app holding
+        // the pointer keeps it.
+        ShortcutDisposition::RequestCloseOverview => {
+            state.queue_shell_action(super::super::wire::ShellAction::CloseOverview, None);
             true
         }
         direction @ (ShortcutDisposition::RequestPreviousWorkspace

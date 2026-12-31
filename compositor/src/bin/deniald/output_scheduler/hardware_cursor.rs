@@ -146,6 +146,10 @@ impl HardwareCursor {
         })
     }
 
+    pub(super) fn plane(&self) -> smithay::reexports::drm::control::plane::Handle {
+        self.plane.object
+    }
+
     fn command(&self, position: Option<&Position>) -> volition::CursorCommit {
         let mut values = [0; 10];
         if let Some(p) = position {

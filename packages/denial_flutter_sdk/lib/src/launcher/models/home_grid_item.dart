@@ -3,6 +3,54 @@ import 'desktop_app.dart';
 
 enum HomeGridItemType { clock, app, folder, widget }
 
+/// What a clock on home looks like. Its item id holds the name, so a layout
+/// from a shell with more faces loads without the ones this one lacks.
+enum HomeClockFace {
+  /// Time, date and battery: the clock home starts with.
+  classic(width: 220, rowSpan: 1, minColSpan: 2, maxColSpan: 4, maxRowSpan: 3),
+
+  /// One line: time and date, and the weather across from them.
+  glance(width: 440, rowSpan: 1, minColSpan: 3, maxColSpan: 5, maxRowSpan: 1),
+
+  /// A card with the time, date, weather and next alarm.
+  today(width: 440, rowSpan: 2, minColSpan: 2, maxColSpan: 5, maxRowSpan: 3),
+
+  /// Two hands, and the next alarm on the rim.
+  dial(width: 220, rowSpan: 2, minColSpan: 1, maxColSpan: 4, maxRowSpan: 4),
+
+  /// Large hours over minutes.
+  stack(width: 220, rowSpan: 2, minColSpan: 2, maxColSpan: 4, maxRowSpan: 4),
+
+  /// The weather first, on its sky.
+  sky(width: 220, rowSpan: 2, minColSpan: 2, maxColSpan: 4, maxRowSpan: 3);
+
+  const HomeClockFace({
+    required this.width,
+    required this.rowSpan,
+    required this.minColSpan,
+    required this.maxColSpan,
+    required this.maxRowSpan,
+  });
+
+  /// The width it is drawn for, which [colSpanIn] turns into columns.
+  final double width;
+
+  /// The rows it takes when it is placed.
+  final int rowSpan;
+
+  final int minColSpan;
+  final int maxColSpan;
+  final int maxRowSpan;
+
+  /// The columns it takes when it is placed among cells [tileWidth] wide and
+  /// [gap] apart: a tablet's wider cells need fewer.
+  int colSpanIn(double tileWidth, double gap) =>
+      ((width + gap) / (tileWidth + gap))
+          .ceil()
+          .clamp(minColSpan, maxColSpan)
+          .toInt();
+}
+
 /// Home keeps one layout for each orientation, so arranging one never
 /// rearranges the other.
 enum HomeOrientation { portrait, landscape }
@@ -56,6 +104,12 @@ class HomeLayoutSlot {
   final String? instanceId;
   final String? providerId;
   final String? widgetKind;
+
+  /// Saved from an item both orientations hold ([HomeGridItem.resizable]).
+  bool get inBothOrientations =>
+      instanceId != null ||
+      id == HomeGridItem.clockId ||
+      id.startsWith(HomeGridItem.clockIdPrefix);
 }
 
 class HomeGridItem {
@@ -68,6 +122,7 @@ class HomeGridItem {
     this.localApp,
     this.folderName,
     this.folderApps = const <HomeGridItem>[],
+    this.clockFace,
     this.widgetInstanceId,
     this.widgetProviderId,
     this.widgetKind,
@@ -77,15 +132,37 @@ class HomeGridItem {
     this.widgetMaxRowSpan = largestRowSpan,
   });
 
+  /// The clock home starts with, or one the user added, whose [id] is
+  /// [clockIdPrefix], the name of [face] and a part of its own.
   factory HomeGridItem.clock({
-    int colSpan = defaultClockColSpan,
-    int rowSpan = defaultClockRowSpan,
+    String id = clockId,
+    HomeClockFace face = HomeClockFace.classic,
+    int colSpan = 2,
+    int rowSpan = 1,
   }) {
     return HomeGridItem._(
       type: HomeGridItemType.clock,
-      id: clockId,
-      colSpan: colSpan.clamp(clockMinColSpan, clockMaxColSpan).toInt(),
-      rowSpan: rowSpan.clamp(clockMinRowSpan, clockMaxRowSpan).toInt(),
+      id: id,
+      colSpan: colSpan.clamp(face.minColSpan, face.maxColSpan).toInt(),
+      rowSpan: rowSpan.clamp(1, face.maxRowSpan).toInt(),
+      clockFace: face,
+    );
+  }
+
+  /// The clock saved as [slot]; null when it is no clock, or one with a face
+  /// this shell does not have.
+  static HomeGridItem? savedClock(HomeLayoutSlot slot) {
+    final face = slot.id == clockId
+        ? HomeClockFace.classic
+        : slot.id.startsWith(clockIdPrefix)
+        ? HomeClockFace.values.asNameMap()[slot.id.split(':')[1]]
+        : null;
+    if (face == null) return null;
+    return HomeGridItem.clock(
+      id: slot.id,
+      face: face,
+      colSpan: slot.colSpan ?? face.minColSpan,
+      rowSpan: slot.rowSpan ?? face.rowSpan,
     );
   }
 
@@ -158,15 +235,9 @@ class HomeGridItem {
   }
 
   static const String clockId = 'widget:clock';
+  static const String clockIdPrefix = 'clock:';
   static const String folderIdPrefix = 'folder:';
   static const String widgetIdPrefix = 'extwidget:';
-
-  static const int defaultClockColSpan = 2;
-  static const int defaultClockRowSpan = 1;
-  static const int clockMinColSpan = 2;
-  static const int clockMaxColSpan = 4;
-  static const int clockMinRowSpan = 1;
-  static const int clockMaxRowSpan = 3;
 
   /// The largest span of any item. Cell lookups search no further back.
   static const int largestColSpan = 14;
@@ -180,6 +251,9 @@ class HomeGridItem {
   final LocalFlutterApplication? localApp;
   final String? folderName;
   final List<HomeGridItem> folderApps;
+
+  /// The look of a clock; null for every other item.
+  final HomeClockFace? clockFace;
   final String? widgetInstanceId;
   final String? widgetProviderId;
   final String? widgetKind;
@@ -189,10 +263,12 @@ class HomeGridItem {
   final int widgetMaxRowSpan;
 
   bool get isApp => type == HomeGridItemType.app;
+  bool get isClock => type == HomeGridItemType.clock;
   bool get isFolder => type == HomeGridItemType.folder;
   bool get isWidget => type == HomeGridItemType.widget;
-  bool get resizable =>
-      type == HomeGridItemType.clock || type == HomeGridItemType.widget;
+
+  /// A clock or widget: both orientations hold it until it is removed.
+  bool get resizable => isClock || isWidget;
 
   /// The applications this item launches: itself, or a folder's contents.
   Iterable<HomeGridItem> get apps => switch (type) {
@@ -202,22 +278,22 @@ class HomeGridItem {
   };
 
   int get minColSpan => switch (type) {
-    HomeGridItemType.clock => clockMinColSpan,
+    HomeGridItemType.clock => clockFace!.minColSpan,
     HomeGridItemType.widget => widgetMinColSpan,
     HomeGridItemType.app || HomeGridItemType.folder => 1,
   };
   int get maxColSpan => switch (type) {
-    HomeGridItemType.clock => clockMaxColSpan,
+    HomeGridItemType.clock => clockFace!.maxColSpan,
     HomeGridItemType.widget => widgetMaxColSpan,
     HomeGridItemType.app || HomeGridItemType.folder => 1,
   };
   int get minRowSpan => switch (type) {
-    HomeGridItemType.clock => clockMinRowSpan,
+    HomeGridItemType.clock => 1,
     HomeGridItemType.widget => widgetMinRowSpan,
     HomeGridItemType.app || HomeGridItemType.folder => 1,
   };
   int get maxRowSpan => switch (type) {
-    HomeGridItemType.clock => clockMaxRowSpan,
+    HomeGridItemType.clock => clockFace!.maxRowSpan,
     HomeGridItemType.widget => widgetMaxRowSpan,
     HomeGridItemType.app || HomeGridItemType.folder => 1,
   };
@@ -239,7 +315,12 @@ class HomeGridItem {
         maxRowSpan: widgetMaxRowSpan,
       );
     }
-    return HomeGridItem.clock(colSpan: colSpan, rowSpan: rowSpan);
+    return HomeGridItem.clock(
+      id: id,
+      face: clockFace!,
+      colSpan: colSpan,
+      rowSpan: rowSpan,
+    );
   }
 
   HomeGridItem withWidgetSpanBounds({

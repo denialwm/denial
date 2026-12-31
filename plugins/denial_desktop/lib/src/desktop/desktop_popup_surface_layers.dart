@@ -23,6 +23,7 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
     this.unalignedFrameOrigin,
     required this.minimized,
     required this.offscreenMinimized,
+    required this.absorbed,
     required this.overviewActive,
     required this.overview,
     required this.switching,
@@ -38,6 +39,7 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
   final Offset? unalignedFrameOrigin;
   final bool minimized;
   final bool offscreenMinimized;
+  final bool absorbed;
   final bool overviewActive;
   final bool overview;
   final bool switching;
@@ -161,12 +163,13 @@ class DesktopPopupSurfaceLayers extends StatelessWidget {
           child: IgnorePointer(
             child: AnimatedOpacity(
               duration: duration,
-              curve: minimized
+              curve: minimized || absorbed
                   ? Motion.md3EmphasizedAccelerate
                   : Motion.md3EmphasizedDecelerate,
               opacity: desktopWindowPresentationOpacity(
                 transparencyMode: ShellTheme.of(context).transparencyMode,
                 minimized: minimized,
+                absorbed: absorbed,
                 desktopWidget: false,
                 windowOpacity: 1.0,
               ),

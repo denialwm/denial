@@ -214,6 +214,7 @@ impl WaylandFrontend {
                 output,
                 global,
                 logical_geometry: output_logical_bounds(spec),
+                status_inset: status_bar::height_on(spec),
                 capture_source: Rectangle::from_size(
                     (
                         i32::try_from(capture.pixel_size.width)?,
@@ -407,7 +408,6 @@ impl WaylandFrontend {
                 .iter()
                 .map(|output| (output.id, 1))
                 .collect(),
-            workspace_focus_history: HashMap::new(),
             window_placements,
             window_rules: Vec::new(),
             _output_manager_state: output_manager_state,
@@ -438,6 +438,7 @@ impl WaylandFrontend {
             mobile_splits: Default::default(),
             last_press_output: None,
             last_phone_press_at: None,
+            recent_presses: Default::default(),
             dark_panels: Vec::new(),
             idle_inhibitors,
             idle_inhibition_dirty: true,
@@ -474,6 +475,7 @@ impl WaylandFrontend {
             pointer_location,
             pointer_frame_has_relative: false,
             cursor_status: CursorImageStatus::default_named(),
+            pen_cursor: None,
             atlas_origin,
             atlas_scale,
         };

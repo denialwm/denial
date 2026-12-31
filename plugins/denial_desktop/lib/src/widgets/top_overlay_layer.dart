@@ -55,6 +55,7 @@ class _TopOverlay extends ConsumerWidget {
           statusBar: statusBarLine(context, row),
           room: statusBarRoom(context, row, reach),
           statusBarShown: statusBarShown,
+          takeRoom: ref.watch(statusBarTakenProvider).take,
           openNotification: (id) => openNotification(ref, id),
           banner: notification == null || locked
               ? null

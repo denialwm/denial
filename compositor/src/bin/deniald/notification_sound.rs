@@ -78,13 +78,13 @@ pub(super) fn sounds_for(event: &NotificationEvent, policy: Policy<'_>) -> Vec<S
     let own = [&notification.sound_file, &notification.sound_name]
         .into_iter()
         .find_map(|sound| Sound::named(sound));
-    let posted = match event.kind {
+    let posted = notification.sound.unwrap_or(match event.kind {
         // A quiet one, or one a restarted shell is told of again.
         NotificationEventKind::Added => notification.alert,
         // The words may be the same as before: two messages can be.
         NotificationEventKind::Replaced => own.is_some(),
         NotificationEventKind::Closed => false,
-    };
+    });
     // A desktop has no default tone, and no sound at all without a tone.
     let chosen = Sound::named(policy.tone);
     let enabled = policy.phone || chosen.is_some();

@@ -376,6 +376,26 @@ impl WaylandFrontend {
             })
     }
 
+    /// Whether a window is in front of the lock screen: it shows over it and
+    /// the shell gives it touches. The shell keeps them all while the lock
+    /// screen's PIN page is open over that window.
+    pub(super) fn lock_screen_has_window(&self) -> bool {
+        let Some(window_id) = self
+            .minimized_windows
+            .over_lock
+            .as_ref()
+            .and_then(|root| self.surfaces.stable_id(root))
+        else {
+            return false;
+        };
+        self.input_layout.as_ref().is_some_and(|layout| {
+            layout
+                .windows
+                .iter()
+                .any(|region| region.window_id == window_id && region.hit_test_enabled())
+        })
+    }
+
     /// The window of `app_id`, as it names itself.
     pub(super) fn window_of_app(&self, app_id: &str) -> Option<Window> {
         self.space

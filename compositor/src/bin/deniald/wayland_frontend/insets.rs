@@ -115,11 +115,6 @@ fn initial_desktop_geometry(
     topology::centered_transient_geometry(size, bounds, bounds)
 }
 
-/// Matches the mobile status bar's logical height. Output scaling is applied
-/// by the ordinary client configure/viewport and native texture projection.
-/// A full-screen window gets no inset: the shell hides the bar over it.
-pub(super) const MOBILE_STATUS_INSET: i32 = 48;
-
 /// The strip the home pill and its gesture take at the bottom of a phone
 /// window: twice the pill's centre line (`gesturePillCentre` in the shell).
 pub(super) const MOBILE_HOME_INSET: u32 = 24;
@@ -327,11 +322,15 @@ impl WaylandFrontend {
         if self.mobile_fullscreen(&root) || self.surface_in_mobile_split(&root.id()) {
             return (0, 0);
         }
-        if let Some(window) = self.window_for_root_surface(&root)
-            && self.mobile_window_geometry(&window).is_none()
+        let window = self.window_for_root_surface(&root);
+        if let Some(window) = &window
+            && self.mobile_window_geometry(window).is_none()
         {
             return (0, 0);
         }
+        let top = self
+            .mobile_output(window.as_ref())
+            .map_or(status_bar::USUAL_HEIGHT, |output| output.status_inset);
         // A window resized above the keyboard ends where the keyboard
         // starts, so the home pill sits over the keyboard instead.
         let bottom = if self.keyboard_insets.resized.as_ref() == Some(&root) {
@@ -340,7 +339,7 @@ impl WaylandFrontend {
             MOBILE_HOME_INSET
         };
         (
-            super::app_scale::client_length(surface, MOBILE_STATUS_INSET as u32),
+            super::app_scale::client_length(surface, top.unsigned_abs()),
             super::app_scale::client_length(surface, bottom),
         )
     }
@@ -588,6 +587,19 @@ impl WaylandFrontend {
         true
     }
 
+    /// The output `window` fills in the mobile presentation: the one it is
+    /// on, or the phone's, which a window not placed yet gets.
+    pub(super) fn mobile_output(&self, window: Option<&Window>) -> Option<&WaylandOutput> {
+        window
+            .and_then(|window| self.output_for_geometry(self.window_geometry_target(window)))
+            .or_else(|| self.phone_output())
+            .or_else(|| self.fallback_output())
+    }
+
+    /// Where the mobile presentation has `window`: below the status bar,
+    /// unless it fills the screen or lays itself out around the bar. Output
+    /// scaling is applied by the ordinary client configure/viewport and native
+    /// texture projection.
     pub(super) fn mobile_window_geometry(
         &self,
         window: &Window,
@@ -615,19 +627,16 @@ impl WaylandFrontend {
         if system_ui {
             return None;
         }
-        let output = self.output_for_geometry(self.window_geometry_target(window));
+        let output = self.mobile_output(Some(window))?;
         // A window on a desk keeps desktop placement.
-        if output.is_some_and(|output| self.output_is_desk(output)) {
+        if self.output_is_desk(output) {
             return None;
         }
-        let mut geometry = output
-            .or_else(|| self.phone_output())
-            .map(|output| output.logical_geometry)
-            .or_else(|| self.fallback_output_geometry())?;
+        let mut geometry = output.logical_geometry;
         let top = if self_managed(&root) || self.mobile_fullscreen(&root) {
             0
         } else {
-            MOBILE_STATUS_INSET.min((geometry.size.h - 1).max(0))
+            output.status_inset.min((geometry.size.h - 1).max(0))
         };
         geometry.loc.y += top;
         geometry.size.h -= top;

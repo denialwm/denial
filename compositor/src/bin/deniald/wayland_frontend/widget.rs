@@ -2569,8 +2569,9 @@ impl WaylandFrontend {
                     &mut layers,
                     textures,
                 );
+                let visibility = self.frame_visibility(widget_id, expects_sample);
                 for texture in &mut textures[first_texture..] {
-                    texture.hidden = !expects_sample;
+                    texture.visibility = visibility;
                 }
                 if layers.iter().any(|layer| layer.texture_id > 0) {
                     live_surface = true;

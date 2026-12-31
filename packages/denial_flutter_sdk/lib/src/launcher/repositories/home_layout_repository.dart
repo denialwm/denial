@@ -61,9 +61,13 @@ class HomeSavedLayouts {
 }
 
 class HomeLayoutRepository {
-  const HomeLayoutRepository({required this._paths});
+  HomeLayoutRepository({required this._paths});
 
   final RuntimePaths _paths;
+
+  /// What to save next, while a save runs: only the newest matters.
+  String? _next;
+  Future<void>? _saving;
 
   Future<HomeSavedLayouts> readSavedLayouts() async {
     File? file;
@@ -136,35 +140,51 @@ class HomeLayoutRepository {
     }
   }
 
-  Future<void> saveLayouts(HomeSavedLayouts saved) async {
+  /// Saves [saved] once the save before it is done, whole or not at all: home
+  /// changes several times in a moment, and two saves writing one file leave
+  /// neither.
+  Future<void> saveLayouts(HomeSavedLayouts saved) {
     List<Object?> encode(List<HomeLayoutSlot?> slots) =>
         slots.map(_encodeSlot).toList(growable: false);
-    try {
-      final file = await _paths.layoutFile();
-      final payload = jsonEncode({
-        'version': 6,
-        for (final MapEntry(:key, :value) in saved.layouts.entries)
-          key.name: encode(value),
-        if (saved.unassigned case final slots?) 'slots': encode(slots),
-        if (saved.grids.isNotEmpty)
-          'grids': {
-            for (final MapEntry(:key, :value) in saved.grids.entries)
-              key.name: {'columns': value.columns, 'rows': value.rows},
-          },
-        if (saved.pages.isNotEmpty)
-          'pages': {
-            for (final MapEntry(:key, :value) in saved.pages.entries)
-              key.name: value,
-          },
-        'drawer': saved.drawer,
-        if (saved.offHome.isNotEmpty) 'offHome': saved.offHome,
-        if (!saved.newAppsOnHome) 'newAppsOnHome': false,
-        'sharedBottomRow': saved.sharedBottomRow,
-      });
-      await file.writeAsString('$payload\n', flush: true);
-    } on Object {
-      // Layout persistence is best effort; the in-memory layout remains valid.
+    _next = jsonEncode({
+      'version': 6,
+      for (final MapEntry(:key, :value) in saved.layouts.entries)
+        key.name: encode(value),
+      if (saved.unassigned case final slots?) 'slots': encode(slots),
+      if (saved.grids.isNotEmpty)
+        'grids': {
+          for (final MapEntry(:key, :value) in saved.grids.entries)
+            key.name: {'columns': value.columns, 'rows': value.rows},
+        },
+      if (saved.pages.isNotEmpty)
+        'pages': {
+          for (final MapEntry(:key, :value) in saved.pages.entries)
+            key.name: value,
+        },
+      'drawer': saved.drawer,
+      if (saved.offHome.isNotEmpty) 'offHome': saved.offHome,
+      if (!saved.newAppsOnHome) 'newAppsOnHome': false,
+      'sharedBottomRow': saved.sharedBottomRow,
+    });
+    return _saving ??= _save();
+  }
+
+  Future<void> _save() async {
+    while (true) {
+      final payload = _next;
+      if (payload == null) break;
+      _next = null;
+      try {
+        final file = await _paths.layoutFile();
+        final temporary = File('${file.path}.tmp');
+        await temporary.writeAsString('$payload\n', flush: true);
+        await temporary.rename(file.path);
+      } on Object {
+        // Layout persistence is best effort; the in-memory layout remains
+        // valid.
+      }
     }
+    _saving = null;
   }
 
   HomeLayoutSlot? _decodeSlot(Object? item) {

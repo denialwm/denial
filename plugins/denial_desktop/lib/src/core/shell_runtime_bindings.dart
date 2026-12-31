@@ -1,5 +1,6 @@
 import 'package:denial_desktop/src/state/notification_groups.dart';
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
+import 'package:denial_desktop/src/widgets/notification_artwork_preloader.dart';
 import 'package:denial_desktop/src/widgets/notification_open.dart';
 import 'package:denial_desktop/src/state/phone_desk.dart';
 import 'package:denial_desktop/src/state/reference_shell_profile.dart';
@@ -62,6 +63,9 @@ class ShellRuntimeBindings extends ConsumerStatefulWidget {
 class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
   StreamSubscription<void>? _powerMenuRequests;
   StreamSubscription<DenialShellActionEvent>? _shellActions;
+  StreamSubscription<bool>? _ambientDisplay;
+  late final AppLifecycleListener _lifecycle;
+  late final _notificationArtwork = NotificationArtworkPreloader(ref);
 
   @override
   void didUpdateWidget(ShellRuntimeBindings oldWidget) {
@@ -130,12 +134,48 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
         ref.read(shellClientPointerPressesProvider.notifier).notePress();
       }
     });
+    _lifecycle = AppLifecycleListener(onStateChange: (_) => _syncScreen());
+    _ambientDisplay = ref
+        .read(denialBridgeProvider)
+        .ambientDisplay
+        .listen((_) => _syncScreen());
+    // A phone can start locked. Not while the tree is being built.
+    scheduleMicrotask(_syncScreen);
+  }
+
+  /// deniald reports Flutter's `hidden` while every output is off. The
+  /// always-on picture counts as dark too: it lights the panel for a frame
+  /// each minute. A lit desk beside the phone does not go dark with it.
+  void _syncScreen() {
+    if (!mounted) return;
+    final hidden =
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.hidden;
+    final ambient = ref.read(denialBridgeProvider).ambientDisplayActive;
+    if (hidden || ambient) {
+      // Locking closes the keyboard, but the screen may have been locked
+      // already, or stay unlocked.
+      ref.read(referenceShellProvider.notifier).dismissEdgePanel();
+    }
+    final alwaysOn = ambient && !widget.deskBeside;
+    final dark = widget.mobilePresentation && (hidden || alwaysOn);
+    _notificationArtwork.follow(dark: dark);
+    ref
+        .read(desktopNotificationsProvider.notifier)
+        .followScreen(
+          dark: dark,
+          locked:
+              widget.mobilePresentation &&
+              ref.read(referenceShellProvider).lockLayerVisible,
+        );
   }
 
   @override
   void dispose() {
     unawaited(_powerMenuRequests?.cancel());
     unawaited(_shellActions?.cancel());
+    unawaited(_ambientDisplay?.cancel());
+    _lifecycle.dispose();
+    _notificationArtwork.dispose();
     super.dispose();
   }
 
@@ -148,6 +188,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
     ref.listen<bool>(
       referenceShellProvider.select((state) => state.lockLayerVisible),
       (_, lockLayerVisible) {
+        _syncScreen();
         if (!lockLayerVisible) {
           openLockNotification(ref);
           return;
@@ -275,6 +316,7 @@ class _ShellRuntimeBindingsState extends ConsumerState<ShellRuntimeBindings> {
         ref
             .read(denialBridgeProvider)
             .publishThemeAccent(accent.color.toARGB32());
+        unawaited(ref.read(wallpaperAccentStoreProvider).write(accent.choices));
       }
     });
   }

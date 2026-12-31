@@ -7,7 +7,7 @@
 //! under opaque draws and no output's last composed frame showed it. A
 //! texture off an output is not hidden there: another output shows it. An
 //! output whose last frame the composer did not draw hides nothing and keeps
-//! showing what its last composed frame showed.
+//! showing what its last composed frame showed, until the output is gone.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -95,6 +95,16 @@ impl Views<'_> {
         any_texture && !any_shown
     }
 
+    /// Whether no output's last composed frame showed a texture `belongs`
+    /// accepts. False when no output is accounted for: nothing is known then.
+    pub fn none_shown(&self, mut belongs: impl FnMut(i64) -> bool) -> bool {
+        !self.0.is_empty()
+            && !self
+                .0
+                .iter()
+                .any(|view| view.shown.iter().any(|&texture_id| belongs(texture_id)))
+    }
+
     /// Whether some output's last composed frame showed a texture visited by
     /// `visit`.
     pub fn seen_by(&self, visit: impl FnOnce(&mut dyn FnMut(i64))) -> bool {
@@ -150,6 +160,18 @@ pub fn forget(view_id: i64) {
         && !view.hidden.is_empty()
     {
         view.hidden.clear();
+        GENERATION.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Only the views `exists` accepts are left. An output that is gone shows and
+/// hides nothing, and no later frame of it would say so. Called while no
+/// engine draws, so that none brings it back.
+pub fn retain_views(mut exists: impl FnMut(i64) -> bool) {
+    let mut views = views();
+    let before = views.len();
+    views.retain(|view| exists(view.view_id));
+    if views.len() != before {
         GENERATION.fetch_add(1, Ordering::Release);
     }
 }
@@ -229,7 +251,26 @@ mod tests {
         assert!(seen(&[10]));
         assert!(!seen(&[20]));
         assert!(!seen(&[]));
-        composed(1, &[], &[]);
-        composed(2, &[], &[]);
+        let none_shown = |ids: &[i64]| with_views(|views| views.none_shown(|id| ids.contains(&id)));
+        assert!(!none_shown(&[10, 20]));
+        assert!(none_shown(&[20, 50]));
+        // Output 1 is unplugged: what it showed last is on no screen, and
+        // what it hid is hidden nowhere.
+        composed(1, &[10], &[20]);
+        composed(2, &[30], &[]);
+        assert!(!none_shown(&[10]));
+        assert!(all_hidden(&[20]));
+        let known = generation();
+        retain_views(|view_id| view_id == 2);
+        assert!(none_shown(&[10]));
+        assert!(!seen(&[10]));
+        assert!(!all_hidden(&[20]));
+        assert!(seen(&[30]));
+        assert_ne!(generation(), known);
+        // The same outputs again change nothing.
+        let known = generation();
+        retain_views(|view_id| view_id == 2);
+        assert_eq!(generation(), known);
+        retain_views(|_| false);
     }
 }

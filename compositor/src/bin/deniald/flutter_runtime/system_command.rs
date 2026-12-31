@@ -7,12 +7,13 @@ use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
@@ -24,6 +25,8 @@ use crate::settings::{
 use crate::x11_input_method::discover_xim_modifier;
 
 pub const CHANNEL: &CStr = c"denial/system_command";
+/// To the shell: [`LaunchEnd::packet`].
+pub(super) const LAUNCH_END_CHANNEL: &CStr = c"denial/launch_end";
 
 const HEADER_SIZE: usize = 1 + size_of::<u64>() + size_of::<u32>();
 const MAX_PACKET_SIZE: usize = 64 * 1024;
@@ -33,6 +36,21 @@ const MAX_TRACKED_APPLICATIONS: usize = 64;
 const MAX_PENDING_APPLICATION_LAUNCHES: usize = 64;
 /// How often the reaper checks a child it could not open a pidfd for.
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long the shell waits for a launched application's window at most
+/// (`_launchRequestTimeout`). A program that ends later tells it nothing.
+const LAUNCH_WINDOW_WAIT: Duration = Duration::from_secs(15);
+/// Programs that ask a service for an application and end while it still
+/// starts.
+const SERVICE_CLIENTS: &[&str] = &[
+    "busctl",
+    "dbus-send",
+    "droidloomctl",
+    "gapplication",
+    "gdbus",
+    "gtk-launch",
+    "systemd-run",
+    "waydroid",
+];
 const LAUNCH_APPLICATION: u8 = 0;
 const LAUNCH_DESKTOP_APPLICATION: u8 = 1;
 const TAKE_SCREENSHOT: u8 = 2;
@@ -275,10 +293,37 @@ impl Drop for LaunchPermit<'_> {
 
 static LAUNCH_LIMITER: LaunchLimiter = LaunchLimiter::new(MAX_TRACKED_APPLICATIONS);
 
+/// A launch the shell asked for ended before its window came. `failed` says
+/// that none will; otherwise only an application that ran before can still
+/// open one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LaunchEnd {
+    request_id: NonZeroU64,
+    failed: bool,
+}
+
+impl LaunchEnd {
+    pub(super) fn packet(self) -> [u8; 9] {
+        let mut packet = [0; 9];
+        packet[..8].copy_from_slice(&self.request_id.get().to_le_bytes());
+        packet[8] = u8::from(self.failed);
+        packet
+    }
+
+    /// Hands it to the event loop. A shell that is gone waits for nothing.
+    fn report(self, ends: &Sender<Self>) {
+        if ends.send(self).is_ok() {
+            crate::loop_wake::wake();
+        }
+    }
+}
+
 pub struct SystemCommandHandler {
     wayland_display: Option<OsString>,
     x11_display: Option<OsString>,
     output_control_socket: Option<OsString>,
+    launch_end_sender: Sender<LaunchEnd>,
+    launch_ends: Receiver<LaunchEnd>,
     pending_application_launches: VecDeque<PendingApplicationLaunch>,
     logout_requested: bool,
     restart_requested: bool,
@@ -292,10 +337,13 @@ impl SystemCommandHandler {
         x11_display: Option<OsString>,
         output_control_socket: Option<OsString>,
     ) -> Self {
+        let (launch_end_sender, launch_ends) = mpsc::channel();
         Self {
             wayland_display,
             x11_display,
             output_control_socket,
+            launch_end_sender,
+            launch_ends,
             pending_application_launches: VecDeque::new(),
             logout_requested: false,
             restart_requested: false,
@@ -362,6 +410,10 @@ impl SystemCommandHandler {
 
     pub(super) fn take_application_launch(&mut self) -> Option<PendingApplicationLaunch> {
         self.pending_application_launches.pop_front()
+    }
+
+    pub(super) fn take_launch_end(&self) -> Option<LaunchEnd> {
+        self.launch_ends.try_recv().ok()
     }
 
     pub(super) fn start_application(
@@ -449,11 +501,19 @@ impl SystemCommandHandler {
         }
         let launcher = self.clone_launch_context();
         let activation_token = activation_token.map(str::to_owned);
+        let launch_request_id = launch.launch_request_id;
         dispatch_application_launch(move || {
             if let Err(error) =
                 launcher.run_launch(launch, expand_home, activation_token.as_deref(), source)
             {
                 warn!(%error, source, "could not launch application");
+                if let Some(request_id) = launch_request_id {
+                    LaunchEnd {
+                        request_id,
+                        failed: true,
+                    }
+                    .report(&launcher.launch_end_sender);
+                }
             }
         })
     }
@@ -477,6 +537,12 @@ impl SystemCommandHandler {
                 activation_token,
             },
             &session,
+            launch.launch_request_id.map(|request_id| AwaitedLaunch {
+                request_id,
+                started: Instant::now(),
+                asks_service: asks_service(&launch.arguments),
+                ends: self.launch_end_sender.clone(),
+            }),
         )?;
         info!(
             pid,
@@ -489,11 +555,14 @@ impl SystemCommandHandler {
     }
 
     fn clone_launch_context(&self) -> Self {
-        Self::new(
-            self.wayland_display.clone(),
-            self.x11_display.clone(),
-            self.output_control_socket.clone(),
-        )
+        Self {
+            launch_end_sender: self.launch_end_sender.clone(),
+            ..Self::new(
+                self.wayland_display.clone(),
+                self.x11_display.clone(),
+                self.output_control_socket.clone(),
+            )
+        }
     }
 
     fn session_environment(&self) -> Result<SessionEnvironment<'_>, DispatchError> {
@@ -774,6 +843,7 @@ struct SessionEnvironment<'a> {
 fn launch_application(
     launch: ApplicationLaunch<'_>,
     session: &SessionEnvironment<'_>,
+    awaited: Option<AwaitedLaunch>,
 ) -> Result<u32, DispatchError> {
     // Start the reaper first. If the system cannot create that one persistent
     // thread, no process is launched that Denial would be unable to reap.
@@ -819,6 +889,7 @@ fn launch_application(
         _permit: permit,
         reaped: false,
         exited: None,
+        awaited,
     };
     match reaper.send(tracked) {
         Ok(()) => return Ok(pid),
@@ -1171,6 +1242,60 @@ struct TrackedChild {
     reaped: bool,
     /// Readable once the child exits; the reaper opens it on arrival.
     exited: Option<OwnedFd>,
+    awaited: Option<AwaitedLaunch>,
+}
+
+/// A launch whose window the shell waits for.
+struct AwaitedLaunch {
+    request_id: NonZeroU64,
+    started: Instant,
+    asks_service: bool,
+    ends: Sender<LaunchEnd>,
+}
+
+impl AwaitedLaunch {
+    /// The launched process ended. The shell is not told while a window may
+    /// still take its time: what the program left running, or the service it
+    /// asked, can open one much later.
+    fn ended(self, status: ExitStatus) {
+        if self.started.elapsed() > LAUNCH_WINDOW_WAIT {
+            return;
+        }
+        let failed = !status.success();
+        if failed || !(self.asks_service || launch_still_runs(self.request_id)) {
+            LaunchEnd {
+                request_id: self.request_id,
+                failed,
+            }
+            .report(&self.ends);
+        }
+    }
+}
+
+/// Every argument counts: `env` and other wrappers come before the program.
+fn asks_service(arguments: &[String]) -> bool {
+    arguments.iter().any(|argument| {
+        Path::new(argument)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| SERVICE_CLIENTS.contains(&name))
+    })
+}
+
+/// Whether a process of launch `request_id` runs, detached or not: all of them
+/// inherit its environment.
+fn launch_still_runs(request_id: NonZeroU64) -> bool {
+    let mark = format!("DENIAL_LAUNCH_REQUEST_ID={request_id}");
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        std::fs::read(process.path().join("environ")).is_ok_and(|environment| {
+            environment
+                .split(|byte| *byte == 0)
+                .any(|variable| variable == mark.as_bytes())
+        })
+    })
 }
 
 struct ReaperChildren(Vec<TrackedChild>);
@@ -1347,6 +1472,9 @@ fn reap_children(receiver: Receiver<TrackedChild>, arrivals: &OwnedFd) {
                 Ok(Some(status)) => {
                     tracked.reaped = true;
                     debug!(pid = tracked.child.id(), %status, "application process exited");
+                    if let Some(awaited) = tracked.awaited.take() {
+                        awaited.ended(status);
+                    }
                     false
                 }
                 Ok(None) => true,
@@ -1434,4 +1562,69 @@ fn wait_for_exit_or_arrival(arrivals: &OwnedFd, children: &[TrackedChild]) {
             size_of::<u64>(),
         )
     };
+}
+
+#[cfg(test)]
+mod launch_end_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::process::ExitStatusExt;
+
+    fn end_of(request_id: u64, arguments: &[&str], status: i32) -> Option<LaunchEnd> {
+        let arguments = arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect::<Vec<_>>();
+        let (ends, reported) = mpsc::channel();
+        AwaitedLaunch {
+            request_id: NonZeroU64::new(request_id).unwrap(),
+            started: Instant::now(),
+            asks_service: asks_service(&arguments),
+            ends,
+        }
+        .ended(ExitStatus::from_raw(status));
+        reported.try_recv().ok()
+    }
+
+    #[test]
+    fn the_shell_hears_of_an_end_only_when_no_slow_window_can_follow() {
+        const REQUEST: u64 = u64::MAX - 516;
+        const FAILURE: i32 = 1 << 8;
+        let request_id = NonZeroU64::new(REQUEST).unwrap();
+        let end = |failed| Some(LaunchEnd { request_id, failed });
+
+        assert_eq!(end_of(REQUEST, &["program"], 0), end(false));
+        assert_eq!(end_of(REQUEST, &["program"], FAILURE), end(true));
+        assert_eq!(end_of(REQUEST, &["program"], libc::SIGSEGV), end(true));
+
+        let client = ["env", "A=1", "/usr/bin/droidloomctl", "launch", "app"];
+        assert_eq!(end_of(REQUEST, &client, 0), None);
+        assert_eq!(end_of(REQUEST, &client, FAILURE), end(true));
+
+        // What the program left behind may still open the window.
+        let cat = std::env::var("DENIAL_TEST_CAT").unwrap_or_else(|_| "cat".to_owned());
+        let mut left = Command::new(cat)
+            .env("DENIAL_LAUNCH_REQUEST_ID", REQUEST.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its environment reads as empty until it runs: wait for an answer.
+        left.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        left.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let while_running = end_of(REQUEST, &["program"], 0);
+        drop(left.stdin.take());
+        left.wait().unwrap();
+        assert_eq!(while_running, None);
+        assert_eq!(end_of(REQUEST, &["program"], 0), end(false));
+    }
+
+    #[test]
+    fn a_launch_end_packs_the_request_and_the_failure() {
+        let end = LaunchEnd {
+            request_id: NonZeroU64::new(0x0102).unwrap(),
+            failed: true,
+        };
+        assert_eq!(end.packet(), [2, 1, 0, 0, 0, 0, 0, 0, 1]);
+    }
 }

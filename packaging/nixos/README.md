@@ -110,8 +110,25 @@ disable these defaults:
 }
 ```
 
-The module gives `xdg-desktop-portal-wlr` Denial's own screen-share picker, by
-its absolute path in the package, in place of its default Slurp chooser.
+On a phone or tablet, choose the mobile shell:
+
+```nix
+programs.denial.mobile.enable = true;
+```
+
+It gives every login `DENIAL_SHELL_PROFILE=mobile`, which Denial reads when its
+session starts; a different value in `/etc/denial/session.conf` wins. DDC
+monitor controls are then off unless `ddc.enable` is set, because I2C access on
+such a device can reach its charger and touchscreen. The module still leaves
+starting the session to the system. Where no display manager asks for the
+password, start Denial locked, with `denial-session --start-locked`:
+[Session startup and locking](../../docs/SESSION_STARTUP.md) has a greetd
+example. The option has been evaluated but not run on a device, and the flake
+has no AArch64 package yet (see the end of this page).
+
+The module has `xdg-desktop-portal-wlr` ask Denial's portal which source to
+share, by its absolute path in the package, in place of its default Slurp
+chooser. The portal shows Denial's own picker.
 
 Denial resolves its compositor, control client, Settings executable, Flutter
 bundle, and packaged defaults from the installed package prefix. A Nix store

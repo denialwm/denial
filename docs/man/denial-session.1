@@ -54,7 +54,11 @@ in a service drop-in).
 .TP
 .B \-\-start-locked
 Start with Denial's native authentication gate locked. Use this for direct or
-autologin sessions that were not authenticated by a display manager.
+autologin sessions that were not authenticated by a display manager. Where the
+service that starts Denial keeps the directory
+.I /run/denial
+for the session's user, only the first start after a boot is locked; a later
+one comes back locked or unlocked, as the session was.
 .PP
 All other arguments are forwarded to
 .BR deniald (1).

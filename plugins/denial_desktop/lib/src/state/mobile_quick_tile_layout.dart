@@ -12,6 +12,7 @@ abstract final class MobileQuickTileIds {
   static const String mobileData = 'builtin:mobile_data';
   static const String powerProfile = 'builtin:power_profile';
   static const String dnd = 'builtin:dnd';
+  static const String silent = 'builtin:silent';
   static const String autoRotate = 'builtin:auto_rotate';
   static const String screenRecording = 'builtin:screen_recording';
   static const String desktopMode = 'builtin:desktop_mode';
@@ -31,6 +32,7 @@ abstract final class MobileQuickTileIds {
     mobileData,
     powerProfile,
     dnd,
+    silent,
     autoRotate,
     screenRecording,
     desktopMode,

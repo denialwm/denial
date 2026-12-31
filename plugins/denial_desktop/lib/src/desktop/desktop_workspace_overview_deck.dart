@@ -422,9 +422,9 @@ class _RenderPlaced extends RenderShiftedBox {
     (child.parentData! as BoxParentData).offset = rect.topLeft;
     _overflows =
         rect.left < 0.0 ||
-        rect.left + child.size.width > size.width ||
+        rect.right > size.width ||
         rect.top < 0.0 ||
-        rect.top + child.size.height > size.height;
+        rect.bottom > size.height;
   }
 
   @override

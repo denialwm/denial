@@ -66,7 +66,7 @@ enum IconShape {
 enum IconColors { accent, tinted, gray, glass }
 
 /// What [restyleIcon] makes of an icon. Colors are 0xAARRGGBB, and 0 where
-/// [colors] does not use them, so a new accent leaves such icons alone.
+/// [colors] does not use them, so a new highlight leaves such icons alone.
 final class IconStyle {
   const IconStyle({
     this.shape,
@@ -74,6 +74,8 @@ final class IconStyle {
     required this.plate,
     required this.glyph,
     required this.tint,
+    required this.purple,
+    required this.lavender,
   });
 
   /// Null keeps the icon's own outline.
@@ -82,12 +84,17 @@ final class IconStyle {
   /// Null keeps the icon's own colors.
   final IconColors? colors;
 
-  /// The accent's pair for [IconColors.accent].
+  /// The highlight's pair for [IconColors.accent].
   final int plate;
   final int glyph;
 
-  /// The accent itself, for [IconColors.tinted].
+  /// The highlight itself, for [IconColors.tinted].
   final int tint;
+
+  /// What takes the place of the strong purple and of the lavender in an icon of
+  /// Denial's own apps. The dark icons have no strong purple: 0.
+  final int purple;
+  final int lavender;
 
   @override
   bool operator ==(Object other) =>
@@ -96,10 +103,13 @@ final class IconStyle {
       other.colors == colors &&
       other.plate == plate &&
       other.glyph == glyph &&
-      other.tint == tint;
+      other.tint == tint &&
+      other.purple == purple &&
+      other.lavender == lavender;
 
   @override
-  int get hashCode => Object.hash(shape, colors, plate, glyph, tint);
+  int get hashCode =>
+      Object.hash(shape, colors, plate, glyph, tint, purple, lavender);
 }
 
 /// Draws an icon of [side] by [side] pixels again in [style]. Pixels are RGBA
@@ -109,6 +119,12 @@ Uint8List restyleIcon(Uint8List pixels, int side, IconStyle style) {
   for (var i = 0; i < icon.length; i++) {
     icon[i] = pixels[i] / 255;
   }
+  if (style.purple != 0) {
+    _replacePurples(icon, _Rgba(style.purple), _Rgba(style.lavender));
+  } else if (style.lavender != 0) {
+    _replaceLavender(icon, _Rgba(style.lavender));
+  }
+  if (style.shape == null && style.colors == null) return _bytes(icon);
   final art = _Art.of(icon, side);
   if (art == null) return pixels;
   final Float32List drawn;
@@ -539,6 +555,97 @@ void _recolor(Float32List icon, _Rgba? tint) {
     icon[i] = shade(tint.r) * alpha;
     icon[i + 1] = shade(tint.g) * alpha;
     icon[i + 2] = shade(tint.b) * alpha;
+  }
+}
+
+/// Puts [color] in place of the lavender in a dark icon of Denial's own set.
+///
+/// Such an icon is flat: white and lavender #C7B7FA on a tile of #1D1B27, so
+/// each pixel is a mix of the three, and how much of it is lavender comes out
+/// of its color. Edges stay as smooth as they are. An icon with any other color
+/// in it is not of the set and stays as it is.
+void _replaceLavender(Float32List icon, _Rgba color) {
+  final shares = Float32List(icon.length ~/ 4);
+  var lavender = 0;
+  var foreign = 0;
+  for (var i = 0; i < icon.length; i += 4) {
+    final alpha = icon[i + 3];
+    if (alpha == 0) continue;
+    final green = icon[i + 1];
+    // Counted in 255ths: from green to blue, white adds nothing, the tile 12
+    // and lavender 67; the tile is as much as is missing to white in green,
+    // 228, less the 72 missing in lavender.
+    final missing = alpha - green;
+    final share = (icon[i + 2] - green - missing * 12 / 228) * 255 / 63.2;
+    final tile = (missing * 255 - share * 72) / 228;
+    final red = (icon[i] - green) * 255;
+    if ((red - tile * 2 - share * 16).abs() > 8 || share > 1.05) foreign++;
+    if (share > 0.95) lavender++;
+    shares[i ~/ 4] = share.clamp(0.0, 1.0);
+  }
+  if (lavender < shares.length / 200 || foreign > shares.length / 1000) return;
+  for (var i = 0; i < icon.length; i += 4) {
+    final share = shares[i ~/ 4];
+    icon[i] += share * (color.r - 0xC7 / 255);
+    icon[i + 1] += share * (color.g - 0xB7 / 255);
+    icon[i + 2] += share * (color.b - 0xFA / 255);
+  }
+}
+
+/// Puts [strong] in place of the strong purple and [pale] in place of the
+/// lavender in a light icon of Denial's own set.
+///
+/// Such an icon is flat too: purple #8B6AD6, also in its shadow, and lavender
+/// #C7B7FA on a white tile. What a pixel lacks to white is then so much of what
+/// each of the two lacks, which the least squares over its three channels find.
+void _replacePurples(Float32List icon, _Rgba strong, _Rgba pale) {
+  // What the two lack to white, in 255ths, and their products.
+  const purple = (116, 149, 41);
+  const lavender = (56, 72, 5);
+  const pp = 37338, pl = 17429, ll = 8345;
+  const scale = 255 / (pp * ll - pl * pl);
+  final shares = Float32List(icon.length ~/ 2);
+  final pixels = icon.length ~/ 4;
+  var purples = 0;
+  var lavenders = 0;
+  var foreign = 0;
+  for (var i = 0; i < icon.length; i += 4) {
+    final alpha = icon[i + 3];
+    if (alpha == 0) continue;
+    final red = alpha - icon[i];
+    final green = alpha - icon[i + 1];
+    final blue = alpha - icon[i + 2];
+    final p = red * purple.$1 + green * purple.$2 + blue * purple.$3;
+    final l = red * lavender.$1 + green * lavender.$2 + blue * lavender.$3;
+    final inPurple = (p * ll - l * pl) * scale;
+    final inLavender = (l * pp - p * pl) * scale;
+    bool off(double lacks, int purple, int lavender) =>
+        (lacks * 255 - inPurple * purple - inLavender * lavender).abs() > 8;
+    if (off(red, purple.$1, lavender.$1) ||
+        off(green, purple.$2, lavender.$2) ||
+        off(blue, purple.$3, lavender.$3) ||
+        inPurple < -0.15 ||
+        inLavender < -0.15 ||
+        inPurple + inLavender > 1.15) {
+      foreign++;
+    }
+    if (inPurple > 0.9) purples++;
+    if (inLavender > 0.9) lavenders++;
+    shares[i ~/ 2] = inPurple.clamp(0.0, 1.0);
+    shares[i ~/ 2 + 1] = inLavender.clamp(0.0, 1.0);
+  }
+  if (math.min(purples, lavenders) < pixels / 200 || foreign > pixels / 1000) {
+    return;
+  }
+  for (var i = 0; i < icon.length; i += 4) {
+    final alpha = icon[i + 3];
+    final inPurple = shares[i ~/ 2];
+    final inLavender = shares[i ~/ 2 + 1];
+    double mix(double strong, double pale) =>
+        alpha - inPurple * (1 - strong) - inLavender * (1 - pale);
+    icon[i] = mix(strong.r, pale.r);
+    icon[i + 1] = mix(strong.g, pale.g);
+    icon[i + 2] = mix(strong.b, pale.b);
   }
 }
 

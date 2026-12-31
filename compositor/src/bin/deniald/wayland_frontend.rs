@@ -111,12 +111,13 @@ use tracing::{error, info, warn};
 use super::PendingWindowEvent;
 use super::RuntimeState;
 use super::flutter_runtime::{
-    BufferDamage, ExternalTextureFrame, ShmSnapshotPool,
+    BufferDamage, ExternalTextureFrame, FrameVisibility, ShmSnapshotPool,
 };
 use super::frame_scheduler::FrameTick;
 use super::local_windows::{LocalFlutterWindows, LocalWindowError};
 use super::native_shortcut::ShortcutManager;
 use super::settings::SettingsManager;
+use super::status_bar;
 #[cfg(feature = "xwayland")]
 use super::window_grab::pointer_grab_drives_window;
 use super::window_grab::{
@@ -139,6 +140,8 @@ mod app_scale;
 mod app_specific;
 #[path = "wayland_frontend/attention.rs"]
 mod attention;
+#[path = "wayland_frontend/client_input.rs"]
+mod client_input;
 #[path = "wayland_frontend/own_dialogs.rs"]
 mod own_dialogs;
 #[path = "wayland_frontend/clipboard.rs"]
@@ -285,7 +288,7 @@ use focus::{ClientSurface, KeyboardFocusTarget};
 use handlers::{MAX_WAYLAND_CLIENTS, WaylandClientBudget};
 use idle_inhibit::IdleInhibitors;
 use input::{ClientInputRoute, RoutedPointerTarget};
-pub(super) use input::{init_libinput, reset_all_input_devices};
+pub(super) use input::{cancel_darkened_touches, init_libinput, reset_all_input_devices};
 pub(super) use input::{
     install_keyboard_settings, install_mouse_settings, install_touchpad_settings,
 };
@@ -710,7 +713,6 @@ pub(super) struct WaylandFrontend {
     workspaces_enabled: bool,
     workspace_count: u8,
     active_workspaces: HashMap<OutputId, u8>,
-    workspace_focus_history: HashMap<(OutputId, u8), u64>,
     window_placements: WindowPlacementStore,
     window_rules: Vec<window_rules::WindowRule>,
     pub _output_manager_state: OutputManagerState,
@@ -746,6 +748,7 @@ pub(super) struct WaylandFrontend {
     /// When the user last pressed on the phone's screen (or a key while the
     /// phone had focus), for mobile activation grace.
     last_phone_press_at: Option<std::time::Instant>,
+    recent_presses: client_input::RecentPresses,
     idle_inhibitors: IdleInhibitors,
     idle_inhibition_dirty: bool,
     /// Windows were shown, hidden, opened or closed since bypass charging
@@ -788,6 +791,8 @@ pub(super) struct WaylandFrontend {
     /// The pointer's focus got relative motion in the frame being sent.
     pointer_frame_has_relative: bool,
     cursor_status: CursorImageStatus,
+    /// The pen's cursor, while the pen has the cursor.
+    pen_cursor: Option<cursor_state::PenCursor>,
     atlas_origin: Point<f64, Logical>,
     atlas_scale: f64,
 }
@@ -824,6 +829,8 @@ struct WaylandOutput {
     output: Output,
     global: GlobalId,
     logical_geometry: Rectangle<i32, Logical>,
+    /// The mobile status bar's height here, in the output's logical pixels.
+    status_inset: i32,
     capture_source: Rectangle<i32, Physical>,
     capture_size: Size<i32, Physical>,
     powered: bool,

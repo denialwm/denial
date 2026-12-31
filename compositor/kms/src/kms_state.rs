@@ -198,11 +198,110 @@ impl Scanout {
                 .all(|overlay| overlay.plane.takes_in_fence())
     }
 
-    /// Turns the output off. Smithay turns off only the planes it commits,
-    /// so the overlay goes after the CRTC: turned off first, it takes the
-    /// shell off a lit screen, and a panel that keeps its last picture (the
-    /// always-on display) keeps the frame without it.
+    /// Hands KMS the commit that turns the output off and returns: the panel
+    /// powers down on the driver's own time, and a page-flip event says when
+    /// it is dark. Every plane goes in the one commit, with the `cursor`
+    /// plane: a commit of its own would wait for the panel.
+    ///
+    /// Smithay still takes the output for lit, as it last configured it.
+    /// `begin_power_on` returns to that state, and `power_off` corrects it.
+    pub fn begin_power_off(&self, cursor: Option<plane::Handle>) -> Result<(), Box<dyn Error>> {
+        let drm = self.nonblocking_modesets()?;
+        let mut request = AtomicModeReq::new();
+        for connector in self.surface.current_connectors() {
+            set_named_properties(&mut request, drm, connector, &[("CRTC_ID", 0)], &[])?;
+        }
+        set_named_properties(
+            &mut request,
+            drm,
+            self.surface.crtc(),
+            &[("ACTIVE", 0), ("MODE_ID", 0)],
+            &[("VRR_ENABLED", 0)],
+        )?;
+        let overlays = || {
+            self.overlays
+                .iter()
+                .filter_map(OnceCell::get)
+                .filter(|overlay| overlay.on.get())
+        };
+        for plane in std::iter::once(self.surface.plane())
+            .chain(overlays().map(|overlay| overlay.plane.object))
+            .chain(cursor)
+        {
+            let off = [("FB_ID", 0), ("CRTC_ID", 0)];
+            set_named_properties(&mut request, drm, plane, &off, &[])?;
+        }
+        drm.atomic_commit(NONBLOCKING_MODESET, request)?;
+        overlays().for_each(|overlay| overlay.on.set(false));
+        Ok(())
+    }
+
+    /// Lights an output `begin_power_off` turned off, with `state` on its
+    /// primary plane, and returns: a page-flip event says when the panel
+    /// shows it. Refused when Smithay has something new to configure, which
+    /// only its own commit does.
+    pub fn begin_power_on(&self, state: &PlaneState<'_>) -> Result<(), Box<dyn Error>> {
+        let drm = self.nonblocking_modesets()?;
+        if self.surface.commit_pending() {
+            return Err("the output's configuration changed while it was off".into());
+        }
+        let crtc = self.surface.crtc();
+        let plane = lit_plane_properties(crtc, state)
+            .ok_or("the output's frame needs more than its primary plane as it is")?;
+        let mut request = AtomicModeReq::new();
+        let on = [("CRTC_ID", u64::from(u32::from(crtc)))];
+        for connector in self.surface.pending_connectors() {
+            set_named_properties(&mut request, drm, connector, &on, &[])?;
+        }
+        set_named_properties(
+            &mut request,
+            drm,
+            state.handle,
+            &plane.required,
+            &plane.optional,
+        )?;
+        let mode = drm
+            .create_property_blob(&self.surface.pending_mode())?
+            .as_blob()
+            .ok_or("mode blob has the wrong type")?;
+        let committed = set_named_properties(
+            &mut request,
+            drm,
+            crtc,
+            &[("ACTIVE", 1), ("MODE_ID", mode)],
+            &[("VRR_ENABLED", u64::from(self.surface.vrr_enabled()))],
+        )
+        .and_then(|()| Ok(drm.atomic_commit(NONBLOCKING_MODESET, request)?));
+        // The committed CRTC state holds its own reference to the blob.
+        let _ = drm.destroy_property_blob(mode);
+        committed
+    }
+
+    /// The device, when its driver takes a modeset that does not block.
+    /// amdgpu is left out: Smithay keeps its own modesets blocking for the
+    /// flips that driver is reported to lose after one, and its check waits
+    /// for every CRTC anyway.
+    fn nonblocking_modesets(&self) -> Result<&DrmDeviceFd, Box<dyn Error>> {
+        let drm = self.surface.device_fd();
+        if !self.surface.is_active() {
+            return Err("the DRM device is paused".into());
+        }
+        if is_amdgpu(drm) {
+            return Err("amdgpu modesets block".into());
+        }
+        Ok(drm)
+    }
+
+    /// Turns the output off, waiting for the panel. Smithay turns off only
+    /// the planes it commits, so the overlay goes after the CRTC: turned off
+    /// first, it takes the shell off a lit screen, and a panel that keeps its
+    /// last picture (the always-on display) keeps the frame without it.
     pub fn power_off(&self) -> Result<(), DrmError> {
+        if !self.powered {
+            // `begin_power_off` went past Smithay, which would take back
+            // connectors another CRTC may show by now.
+            self.surface.reset_state()?;
+        }
         self.surface.clear()?;
         for overlay in &self.overlays {
             if let Some(overlay) = overlay.get().filter(|overlay| overlay.on.get()) {
@@ -220,6 +319,85 @@ impl Scanout {
         }
         Ok(())
     }
+}
+
+/// A modeset the ioctl only checks and queues. Its page-flip event comes when
+/// the panel shows the new state, or, for a CRTC turned off, when it is dark.
+/// Meanwhile the CRTC refuses other nonblocking commits with `EBUSY`, and a
+/// blocking one waits for the panel.
+const NONBLOCKING_MODESET: AtomicCommitFlags = AtomicCommitFlags::ALLOW_MODESET
+    .union(AtomicCommitFlags::NONBLOCK)
+    .union(AtomicCommitFlags::PAGE_FLIP_EVENT);
+
+/// Adds `object`'s properties to `request` by name: each of `required`, and
+/// those of `optional` the driver has.
+fn set_named_properties<H>(
+    request: &mut AtomicModeReq,
+    drm: &DrmDeviceFd,
+    object: H,
+    required: &[(&str, u64)],
+    optional: &[(&str, u64)],
+) -> Result<(), Box<dyn Error>>
+where
+    H: ResourceHandle + Copy + fmt::Debug,
+{
+    let mut missing = required.len();
+    for (handle, _) in drm.get_properties(object)? {
+        let info = drm.get_property(handle)?;
+        let named = |set: &[(&str, u64)]| {
+            set.iter()
+                .find(|(name, _)| info.name().to_str() == Ok(*name))
+                .map(|(_, value)| *value)
+        };
+        let value = named(required).inspect(|_| missing -= 1);
+        if let Some(value) = value.or_else(|| named(optional)) {
+            request.add_raw_property(object.into(), handle, value);
+        }
+    }
+    if missing > 0 {
+        return Err(format!("{object:?} lacks one of the atomic properties {required:?}").into());
+    }
+    Ok(())
+}
+
+/// What a primary plane shows, by property name.
+#[derive(Debug, PartialEq)]
+struct LitPlaneProperties {
+    required: [(&'static str, u64); 10],
+    optional: [(&'static str, u64); 4],
+}
+
+/// The properties Smithay commits for `state`, which carries neither damage
+/// nor a fence nor a rotation. None when it does.
+fn lit_plane_properties(crtc: crtc::Handle, state: &PlaneState<'_>) -> Option<LitPlaneProperties> {
+    let config = state.config.as_ref().filter(|config| {
+        config.transform == Transform::Normal
+            && config.damage_clips.is_none()
+            && config.fence.is_none()
+    })?;
+    let fixed = |value: f64| (value * f64::from(1 << 16)).round() as u64;
+    let pixels = |value: i32| i64::from(value) as u64;
+    let alpha = (config.alpha * f32::from(u16::MAX)).round() as u64;
+    Some(LitPlaneProperties {
+        required: [
+            ("CRTC_ID", u64::from(u32::from(crtc))),
+            ("FB_ID", u64::from(u32::from(config.fb))),
+            ("SRC_X", fixed(config.src.loc.x)),
+            ("SRC_Y", fixed(config.src.loc.y)),
+            ("SRC_W", fixed(config.src.size.w)),
+            ("SRC_H", fixed(config.src.size.h)),
+            ("CRTC_X", pixels(config.dst.loc.x)),
+            ("CRTC_Y", pixels(config.dst.loc.y)),
+            ("CRTC_W", pixels(config.dst.size.w)),
+            ("CRTC_H", pixels(config.dst.size.h)),
+        ],
+        optional: [
+            ("rotation", drm_rotation(OutputTransform::Normal)),
+            ("alpha", alpha),
+            ("FB_DAMAGE_CLIPS", 0),
+            ("IN_FENCE_FD", pixels(-1)),
+        ],
+    })
 }
 
 pub struct PreviousScanoutState {

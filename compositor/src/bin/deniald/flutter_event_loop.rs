@@ -369,9 +369,11 @@ struct Session<'a, 'event_loop> {
     pending_sensor_rotation: OutputTransform,
     /// The turn the user took while rotation is locked, until the lock holds it.
     taken_rotation: Option<OutputTransform>,
-    turn_frame: orientation_sensor::TurnFrame,
+    pending_turn: orientation_sensor::PendingTurn,
     sensors: services::Sensors,
     outputs_disconnected: bool,
+    /// Gamma changes wait for a modeset to end.
+    dimming_deferred: bool,
     deadline: Option<Instant>,
     frame_limit: Option<u64>,
     raster_frames: u64,
@@ -540,9 +542,12 @@ impl Session<'_, '_> {
         timeout = events.idle_policy.limit_dispatch_timeout(now, timeout);
         timeout = events.power_button.limit_dispatch_timeout(now, timeout);
         timeout = events.dpms_topology.limit_dispatch_timeout(now, timeout);
-        timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        // The always-on display waits while a panel powers up or down.
+        if !scheduler.switching_power() {
+            timeout = events.ambient_display.limit_dispatch_timeout(now, timeout);
+        }
         timeout = events.wake_orientation.limit_dispatch_timeout(now, timeout);
-        timeout = self.turn_frame.limit_dispatch_timeout(now, timeout);
+        timeout = self.pending_turn.limit_dispatch_timeout(now, timeout);
         timeout = self.heap_trim.limit_dispatch_timeout(now, timeout);
         if let Some(release) = events.frontend().capture_snapshots_release_at() {
             timeout = timeout.min(release.saturating_duration_since(now));
@@ -576,6 +581,7 @@ impl Session<'_, '_> {
             || !events.flutter_events.is_empty()
             || !events.volition_events.is_empty()
             || (!events.completed_page_flips.is_empty() && self.volition_events.has_pending())
+            || (self.dimming_deferred && !scheduler.modeset_in_flight())
         {
             timeout = Duration::ZERO;
         }
@@ -595,7 +601,12 @@ impl Session<'_, '_> {
                 next_iteration_now = None;
                 continue;
             }
-            self.synchronize_software_dimming()?;
+            // Its commits block, and would wait for a panel that is powering
+            // up or down.
+            self.dimming_deferred = self.scheduler.modeset_in_flight();
+            if !self.dimming_deferred {
+                self.synchronize_software_dimming()?;
+            }
             self.synchronize_backdrop_samples()?;
             self.events.frontend_mut().reap_capture_source_reads();
             let iteration_now = next_iteration_now.take().unwrap_or_else(Instant::now);
@@ -698,6 +709,11 @@ impl Session<'_, '_> {
                     continue;
                 }
                 self.publish_completed_flutter_frames()?;
+                if self.pending_turn_begins(iteration_now) {
+                    // The flip or the frame handled above was the last one a
+                    // turn waited for: it begins before the next tick.
+                    continue;
+                }
                 self.service_direct_slot()?;
 
                 // The output timeline is driven by its own dispatch deadline.
@@ -791,7 +807,7 @@ impl Session<'_, '_> {
             // power step above: go round again now, not at the next unrelated
             // wake, which left a new always-on picture waiting for the one
             // after it.
-            if self.flutter.ambient_display_message_pending() {
+            if self.flutter.ambient_display_message_pending() && !self.scheduler.switching_power() {
                 continue;
             }
             // Apply scene work-area changes before its input layout can switch
@@ -1359,9 +1375,10 @@ pub(super) fn run_flutter_event_loop(
         active_output_confirmation: None,
         pending_sensor_rotation,
         taken_rotation: None,
-        turn_frame: orientation_sensor::TurnFrame::default(),
+        pending_turn: orientation_sensor::PendingTurn::default(),
         sensors,
         outputs_disconnected: false,
+        dimming_deferred: false,
         deadline,
         frame_limit,
         raster_frames: 0,

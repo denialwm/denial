@@ -11,11 +11,13 @@ export 'src/wallpaper/state/wallpaper_accent.dart'
     show
         WallpaperAccentController,
         WallpaperAccentExtractor,
-        dominantVibrantColor,
-        extractWallpaperAccent,
+        extractWallpaperAccents,
         shellAccentProvider,
+        vibrantColors,
         wallpaperAccentExtractorProvider,
         wallpaperAccentProvider;
+export 'src/wallpaper/state/wallpaper_accent_store.dart'
+    show WallpaperAccentStore, wallpaperAccentStoreProvider;
 export 'src/wallpaper/state/wallpaper_controller.dart'
     show
         WallpaperController,

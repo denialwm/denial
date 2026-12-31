@@ -14,6 +14,7 @@ abstract final class SystemControlProtocol {
     bool muted,
     bool limitReached,
     bool fromKey,
+    bool startingPoint,
   })?
   decodeAudioState(ByteData? data) {
     if (data == null || data.lengthInBytes < 1) return null;
@@ -25,6 +26,7 @@ abstract final class SystemControlProtocol {
       muted: data.lengthInBytes >= 6 && data.getUint8(5) != 0,
       limitReached: data.lengthInBytes >= 7 && data.getUint8(6) != 0,
       fromKey: data.lengthInBytes >= 8 && data.getUint8(7) != 0,
+      startingPoint: data.lengthInBytes >= 9 && data.getUint8(8) != 0,
     );
   }
 

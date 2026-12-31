@@ -82,7 +82,7 @@ final _bannerTimeoutProvider = Provider<_BannerTimeout>((ref) {
 
 /// A single mobile heads-up card. The top inset travels with the card, so its
 /// starting position is above the screen rather than clipped at the safe area.
-class _MobileBannerView extends StatefulWidget {
+class _MobileBannerView extends ConsumerStatefulWidget {
   const _MobileBannerView({
     required this.notification,
     required this.timeout,
@@ -96,10 +96,10 @@ class _MobileBannerView extends StatefulWidget {
   final bool interactive;
 
   @override
-  State<_MobileBannerView> createState() => _MobileBannerViewState();
+  ConsumerState<_MobileBannerView> createState() => _MobileBannerViewState();
 }
 
-class _MobileBannerViewState extends State<_MobileBannerView> {
+class _MobileBannerViewState extends ConsumerState<_MobileBannerView> {
   bool _ready = false;
 
   @override
@@ -121,7 +121,7 @@ class _MobileBannerViewState extends State<_MobileBannerView> {
   Widget build(BuildContext context) {
     final notification = widget.notification;
     final padding = MediaQuery.viewPaddingOf(context);
-    final top = padding.top + ReferenceShellMetrics.statusBarHeight + 8;
+    final top = padding.top + statusBarHeightOf(context, ref) + 8;
     final duration =
         MediaQuery.disableAnimationsOf(context) ||
             widget.previewMode == NotificationPreviewMode.hidden
@@ -281,6 +281,9 @@ class _MobileBannerCardState extends ConsumerState<_MobileBannerCard> {
           child: MobileNotificationCard(
             notification: notification,
             interactive: interactive,
+            sliding: NotificationSliding(
+              onHeld: (held) => held ? timeout.hold() : timeout.start(),
+            ),
             announce: true,
             previewMode: widget.previewMode,
             onDefaultAction: interactive

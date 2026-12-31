@@ -12,8 +12,9 @@ import 'package:denial_flutter_sdk/applications.dart'
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/models.dart';
 import 'package:denial_flutter_sdk/motion.dart'
-    show Motion, RectCenterSizeConverter, ShellSprings;
+    show Motion, RectCenterSizeConverter, SelectedListenable, ShellSprings;
 import 'package:denial_flutter_sdk/rendering.dart';
+import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/theme_engine.dart'
     show AppCard, AppFlight, AppMotion, appMotionProvider;
@@ -21,6 +22,7 @@ import 'package:denial_flutter_sdk/theme_engine.dart'
 import '../features/mobile/mobile_split_window_stage.dart';
 import '../launcher/home_grid_geometry.dart';
 import '../launcher/home_icon_locator.dart';
+import '../launcher/widgets/home_app_tile.dart';
 import '../launcher/widgets/home_item_icon.dart';
 import '../launcher/widgets/launcher_icon.dart';
 import '../launcher/widgets/rect_follower.dart';
@@ -29,8 +31,9 @@ import '../state/app_presence_motion.dart';
 import '../state/mobile_split_state.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
-import '../state/reference_shell_metrics.dart';
+import '../state/status_bar_height.dart';
 import 'overview/overview_geometry.dart';
+import 'shade/shade_progress.dart' show homeDrawerProgressProvider;
 
 enum _Heading { open, home }
 
@@ -71,6 +74,9 @@ final appLaunchGrowthProvider = Provider<ValueNotifier<double>>((ref) {
 /// already takes input. While a launch flies, the bottom gesture holds the
 /// card, and its release sends the card home or back to the screen with the
 /// finger's speed.
+///
+/// Home takes touches while an app flies back to it. The app moves along with
+/// its icon's page as the pages turn, and the app drawer rises over it.
 class AppFlightLayer extends ConsumerStatefulWidget {
   const AppFlightLayer({super.key});
 
@@ -82,6 +88,10 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     with TickerProviderStateMixin {
   /// The icon riding a new app's card, once the card fills the screen.
   static const double _placeholderIcon = 112;
+
+  /// How far past its icon's size a card has grown, in icons, once the icon's
+  /// name is gone.
+  static const double _nameFade = 1.5;
 
   static const _converter = RectCenterSizeConverter();
 
@@ -96,6 +106,8 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   late final HomeIconLocator _locator = ref.read(homeIconLocatorProvider);
   late final _launchGrowth = ref.read(appLaunchGrowthProvider);
   late final _presence = ref.read(appPresenceProvider);
+  late final Animation<double> _drawer;
+  late final SelectedListenable<bool> _drawerShows;
   late AppMotion _motion = ref.read(appMotionProvider);
   late final ValueListenable<Offset> _drag = _shell.gestureDrag;
 
@@ -120,9 +132,12 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   @override
   void initState() {
     super.initState();
+    _drawer = ref.read(homeDrawerProgressProvider);
+    _drawerShows = SelectedListenable(_drawer, () => _drawer.value > 0);
     _drag.addListener(_dragged);
     _shell.deck.recall.addListener(_recalled);
     _shell.deck.presenting.addListener(_deckMoved);
+    _locator.pagesPassed.addListener(_pagesTurned);
     ref.listenManual(appMotionProvider, (_, motion) => _motion = motion);
     ref.listenManual(
       referenceShellProvider.select(
@@ -182,6 +197,8 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     _drag.removeListener(_dragged);
     _shell.deck.recall.removeListener(_recalled);
     _shell.deck.presenting.removeListener(_deckMoved);
+    _locator.pagesPassed.removeListener(_pagesTurned);
+    _drawerShows.dispose();
     for (final flight in _flights) {
       if (flight.hiddenItem case final id?) _locator.reveal(id);
       flight.dispose();
@@ -277,6 +294,7 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     final hasIcon = origin == null && icon != null;
     final anchor = origin ?? icon ?? _launchCardRect();
     final item = hasIcon ? _homeItem(request.sourceItemId) : null;
+    final place = item == null ? null : _locator.iconOf(item.id);
     final flight = _Flight(
       vsync: this,
       requestId: request.requestId,
@@ -285,6 +303,9 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
       anchor: anchor,
       hasIcon: hasIcon,
       elsewhere: origin != null,
+      place: place,
+      nameArea: _nameAreaOf(place, anchor),
+      pagesPassed: _locator.pagesPassed.value,
       placeholder: request.targetObjectId == null,
       icon: item != null
           ? HomeItemIcon(item: item, rasterize: true)
@@ -295,6 +316,13 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     _head(flight, _Heading.open);
     return flight;
   }
+
+  /// Where the name in [place]'s tile is, from the corner of its icon at
+  /// [anchor].
+  Rect _nameAreaOf(HomeIconTarget? place, Rect anchor) => place == null
+      ? Rect.zero
+      : HomeTileMetrics.labelRectIn(_toLocal(place.tile))
+            .shift(-anchor.topLeft);
 
   HomeGridItem? _homeItem(String? id) {
     if (id == null) return null;
@@ -387,6 +415,9 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
       anchor: origin ?? icon ?? _homeCardRect(rect),
       hasIcon: hasIcon,
       elsewhere: origin != null,
+      place: hasIcon ? target : null,
+      nameArea: _nameAreaOf(target, icon ?? Rect.zero),
+      pagesPassed: _locator.pagesPassed.value,
       placeholder: false,
       icon: hasIcon ? HomeItemIcon(item: target!.item, rasterize: true) : null,
       from: rect,
@@ -486,16 +517,63 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     if (flight.heading != heading || flight.grabbed) {
       flight.presentAt = (grown: flight.grown, presence: flight.presence);
     }
+    final drift = _followIcon(flight);
     flight
       ..heading = heading
+      ..underDrawer = _drawer.value == 0
       ..grabbed = false
       ..rect.motion = _springFor(heading)
       ..setOffAt = flight.grown
       ..lead = _leadOf(flight);
+    if (drift != Offset.zero) {
+      velocity ??= flight.rect.velocities;
+      flight.rect.value = flight.rect.value.shift(drift);
+    }
     flight.rect.animateTo(
       heading == _Heading.open ? _full : flight.anchor,
       withVelocity: velocity == null ? null : _velocityRect(velocity),
     );
+  }
+
+  /// How far the pages have carried [flight] from where its spring has it. On
+  /// its way home it belongs to its icon's page; on its way to the screen it
+  /// does not, and only the icon it may yet return to moves.
+  Offset _driftOf(_Flight flight) =>
+      flight.paged && flight.heading == _Heading.home
+      ? _pagedSince(flight)
+      : Offset.zero;
+
+  Offset _pagedSince(_Flight flight) => Offset(
+    (flight.pagesPassed - _locator.pagesPassed.value) * _size.width,
+    0,
+  );
+
+  /// Has [flight], about to set off, start from where it shows and its anchor
+  /// from where the icon is now. Returns how far its spring is behind.
+  Offset _followIcon(_Flight flight) {
+    if (!flight.paged) return Offset.zero;
+    final drift = _driftOf(flight);
+    flight
+      ..anchor = flight.anchor.shift(_pagedSince(flight))
+      ..pagesPassed = _locator.pagesPassed.value;
+    if (drift != Offset.zero) {
+      flight
+        ..own = flight.own.copyWith(rect: flight.own.rect.shift(drift))
+        ..card = flight.card.copyWith(rect: flight.card.rect.shift(drift));
+    }
+    return drift;
+  }
+
+  /// Carries the apps flying home along with their pages.
+  void _pagesTurned() {
+    for (final flight in _flights) {
+      if (!flight.paged || flight.heading != _Heading.home) continue;
+      _place(
+        flight,
+        opacity: flight.pose.value.opacity,
+        iconSide: flight.iconRect.value.width,
+      );
+    }
   }
 
   /// Whatever the motion says, an app gets where it is going: the user waits
@@ -720,6 +798,8 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     final iconCovers = flight.hasIcon
         ? 1 - _ease((iconGrowth - 0.1) / 0.6)
         : 0.0;
+    // The name goes with the icon, and is there again as the card lands.
+    flight.nameOpacity.value = 1 - _ease(iconGrowth / _nameFade);
     final own = AppCard(rect, radius: radius, opacity: shown);
     final card = _cardOf(flight, own);
     flight
@@ -730,11 +810,6 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
         flight.window != null &&
         !flight.handedOver &&
         (!flight.placeholder || ready > 0);
-    flight.pose.value = WindowPose(
-      card.rect,
-      card.radius,
-      opacity: windowShown ? card.opacity : 0,
-    );
     flight.glassOpacity.value = card.opacity * waiting;
     flight.iconOpacity.value = math.max(
       iconCovers,
@@ -745,11 +820,10 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     final ride = flight.hasIcon
         ? lerpDouble(anchor, _placeholderIcon, grown)!
         : _placeholderIcon;
-    final side = lerpDouble(card.rect.shortestSide, ride, waiting)!;
-    flight.iconRect.value = Rect.fromCenter(
-      center: card.rect.center,
-      width: side,
-      height: side,
+    _place(
+      flight,
+      opacity: windowShown ? card.opacity : 0,
+      iconSide: lerpDouble(card.rect.shortestSide, ride, waiting)!,
     );
 
     if (flight.handedOver) {
@@ -764,6 +838,26 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     } else if (_atAnchor(flight)) {
       _land(flight);
     }
+  }
+
+  /// Draws [flight]'s card, and its icon at the card's centre, where the pages
+  /// have carried them.
+  void _place(
+    _Flight flight, {
+    required double opacity,
+    required double iconSide,
+  }) {
+    final rect = flight.card.rect.shift(_driftOf(flight));
+    flight.pose.value = WindowPose(rect, flight.card.radius, opacity: opacity);
+    flight.iconRect.value = Rect.fromCenter(
+      center: rect.center,
+      width: iconSide,
+      height: iconSide,
+    );
+    flight.nameRect.value = flight.nameArea.shift(
+      flight.anchor.topLeft +
+          (flight.paged ? _pagedSince(flight) : Offset.zero),
+    );
   }
 
   /// Updates [flight] once the shell has finished notifying the change that
@@ -841,6 +935,11 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
     final sceneOrigin =
         ref.watch(phoneDeskProvider)?.phoneRect.topLeft ?? Offset.zero;
     final homeIconSize = ref.watch(homeIconSizeProvider);
+    final homeLabelSize = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.appearance.homeLabelSize,
+      ),
+    );
     if (_flights.isEmpty) return const SizedBox.expand();
     final glass = WindowBackdropCache.maybeOf(context);
     final shading = ShellTheme.of(context).windowGlassShading;
@@ -860,26 +959,33 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
                   final name? => l10n.launchOpeningApplication(name),
                   null => null,
                 },
-                child: _FlightView(
+                child: _UnderDrawer(
                   flight: flight,
-                  splitCard: _splitCardForFlight(flight, deckCardsById),
-                  windowsOver: riding,
-                  sceneOrigin: sceneOrigin,
-                  viewSize: _size,
-                  homeIconSize: homeIconSize,
-                  over:
-                      riding[flight.window?.objectId] ?? const <DenialWindow>[],
-                  glass: glass == null
-                      ? FadeTransition(
-                          opacity: flight.glassFade,
-                          child: ColoredBox(color: launchSurface),
-                        )
-                      : WindowBackdropSlice(
-                          cache: glass,
-                          glass: shading,
-                          opacity: flight.glassOpacity,
-                          fadeOverlay: true,
-                        ),
+                  drawer: _drawer,
+                  drawerShows: _drawerShows,
+                  child: _FlightView(
+                    flight: flight,
+                    splitCard: _splitCardForFlight(flight, deckCardsById),
+                    windowsOver: riding,
+                    sceneOrigin: sceneOrigin,
+                    viewSize: _size,
+                    homeIconSize: homeIconSize,
+                    homeLabelSize: homeLabelSize,
+                    over:
+                        riding[flight.window?.objectId] ??
+                        const <DenialWindow>[],
+                    glass: glass == null
+                        ? FadeTransition(
+                            opacity: flight.glassFade,
+                            child: ColoredBox(color: launchSurface),
+                          )
+                        : WindowBackdropSlice(
+                            cache: glass,
+                            glass: shading,
+                            opacity: flight.glassOpacity,
+                            fadeOverlay: true,
+                          ),
+                  ),
                 ),
               ),
           ],
@@ -905,11 +1011,74 @@ class _AppFlightLayerState extends ConsumerState<AppFlightLayer>
   }
 }
 
+/// Cuts [flight] off where the app drawer's sheet begins.
+///
+/// The drawer is part of home, which apps fly over. A clip is a layer the
+/// flying window would draw through on every frame, so it is there only while
+/// the drawer shows.
+class _UnderDrawer extends StatelessWidget {
+  const _UnderDrawer({
+    required this.flight,
+    required this.drawer,
+    required this.drawerShows,
+    required this.child,
+  });
+
+  final _Flight flight;
+  final Animation<double> drawer;
+  final ValueListenable<bool> drawerShows;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    return ValueListenableBuilder<bool>(
+      valueListenable: drawerShows,
+      builder: (context, shows, child) => ClipRect(
+        clipper: _DrawerEdge(flight, drawer, dpr),
+        clipBehavior: shows ? Clip.hardEdge : Clip.none,
+        child: child,
+      ),
+      child: child,
+    );
+  }
+}
+
+/// All of the screen above the drawer's top edge, on the pixel where the
+/// drawer draws it.
+class _DrawerEdge extends CustomClipper<Rect> {
+  _DrawerEdge(this.flight, this.drawer, this.devicePixelRatio)
+    : super(reclip: drawer);
+
+  final _Flight flight;
+  final Animation<double> drawer;
+  final double devicePixelRatio;
+
+  @override
+  Rect getClip(Size size) {
+    final top = (1 - drawer.value) * size.height * devicePixelRatio;
+    return Rect.fromLTRB(
+      -size.width,
+      -size.height,
+      size.width * 2,
+      flight.underDrawer
+          ? top.roundToDouble() / devicePixelRatio
+          : size.height * 2,
+    );
+  }
+
+  @override
+  bool shouldReclip(_DrawerEdge oldClipper) =>
+      !identical(oldClipper.flight, flight) ||
+      !identical(oldClipper.drawer, drawer) ||
+      oldClipper.devicePixelRatio != devicePixelRatio;
+}
+
 /// One flight: the window (or composite split group), then the glass a new app
 /// opens on, then the icon. The window draws under the glass so its first frame
 /// can fade in where the glass was without fading the window itself, which
 /// would allocate a layer for a rectangle that changes every frame.
-class _FlightView extends StatelessWidget {
+class _FlightView extends ConsumerWidget {
   const _FlightView({
     required this.flight,
     required this.splitCard,
@@ -917,6 +1086,7 @@ class _FlightView extends StatelessWidget {
     required this.sceneOrigin,
     required this.viewSize,
     required this.homeIconSize,
+    required this.homeLabelSize,
     required this.over,
     required this.glass,
   });
@@ -927,6 +1097,7 @@ class _FlightView extends StatelessWidget {
   final Offset sceneOrigin;
   final Size viewSize;
   final double homeIconSize;
+  final double homeLabelSize;
 
   /// Windows riding on the flying app's card, such as its dialog.
   final List<DenialWindow> over;
@@ -935,13 +1106,31 @@ class _FlightView extends StatelessWidget {
   final Widget glass;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final contentPadding = EdgeInsets.only(
+      top: statusBarHeightOf(context, ref),
+    );
     final window = flight.window;
     final split = splitCard;
     final icon = flight.icon;
     return Stack(
       fit: StackFit.expand,
       children: [
+        // Home's, which stays under the card.
+        if (flight.place case final place?)
+          RectFollower(
+            rect: flight.nameRect,
+            size: flight.nameArea.size,
+            child: ExcludeSemantics(
+              child: FadeTransition(
+                opacity: flight.nameFade,
+                child: HomeTileName(
+                  HomeAppTile.nameOf(context, place.item),
+                  size: homeLabelSize,
+                ),
+              ),
+            ),
+          ),
         if (window != null && !flight.handedOver)
           WindowBackdropMotion(
             motion: flight.pose,
@@ -958,9 +1147,7 @@ class _FlightView extends StatelessWidget {
                   : over.isEmpty
                   ? WindowSurface(
                       window: window,
-                      contentPadding: const EdgeInsets.only(
-                        top: ReferenceShellMetrics.statusBarHeight,
-                      ),
+                      contentPadding: contentPadding,
                     )
                   : Stack(
                       fit: StackFit.expand,
@@ -971,9 +1158,7 @@ class _FlightView extends StatelessWidget {
                             window: shown,
                             // Glass would hide the app beneath.
                             applyBackdrop: shown == window,
-                            contentPadding: const EdgeInsets.only(
-                              top: ReferenceShellMetrics.statusBarHeight,
-                            ),
+                            contentPadding: contentPadding,
                           ),
                       ],
                     ),
@@ -1007,6 +1192,9 @@ class _Flight {
     required this.anchor,
     required this.hasIcon,
     required this.elsewhere,
+    required this.place,
+    required this.nameArea,
+    required this.pagesPassed,
     required this.placeholder,
     required this.icon,
     required Rect from,
@@ -1042,14 +1230,31 @@ class _Flight {
   /// The home item hidden while this flight draws it.
   String? get hiddenItem => hasIcon ? itemId : null;
 
-  /// The icon, or card, this flight grows from and returns to.
-  final Rect anchor;
+  /// The icon, or card, this flight grows from and returns to, where it was
+  /// as the flight last set off.
+  Rect anchor;
 
   /// Whether it is the icon, which turns into the app.
   final bool hasIcon;
 
   /// Whether the motion chose the place.
   final bool elsewhere;
+
+  /// The icon on home, unless it is one in the drawer.
+  final HomeIconTarget? place;
+
+  /// Whether the icon moves as home's pages turn.
+  bool get paged => place?.paged ?? false;
+
+  /// Where the icon's name is, from the corner of [anchor].
+  final Rect nameArea;
+
+  /// How many had gone by as the flight last set off.
+  double pagesPassed;
+
+  /// The app drawer rises over it. One that set off while the drawer was up
+  /// flies over the drawer.
+  bool underDrawer = true;
 
   /// A new app opens on glass until its first frame arrives.
   final bool placeholder;
@@ -1096,9 +1301,14 @@ class _Flight {
   final ValueNotifier<WindowPose> pose;
   final iconRect = ValueNotifier(Rect.zero);
   final iconOpacity = ValueNotifier(0.0);
+  final nameRect = ValueNotifier(Rect.zero);
+  final nameOpacity = ValueNotifier(0.0);
   final glassOpacity = ValueNotifier(0.0);
   late final Animation<double> iconFade = Animation.fromValueListenable(
     iconOpacity,
+  );
+  late final Animation<double> nameFade = Animation.fromValueListenable(
+    nameOpacity,
   );
   late final Animation<double> glassFade = Animation.fromValueListenable(
     glassOpacity,
@@ -1110,6 +1320,8 @@ class _Flight {
     pose.dispose();
     iconRect.dispose();
     iconOpacity.dispose();
+    nameRect.dispose();
+    nameOpacity.dispose();
     glassOpacity.dispose();
   }
 }

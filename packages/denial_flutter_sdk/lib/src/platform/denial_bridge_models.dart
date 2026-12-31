@@ -3,7 +3,15 @@ import '../models/audio.dart';
 enum DenialShellAction {
   applications,
   dashboard,
+
+  /// Opens the overview, or goes to the window selected in an open one.
   overview,
+
+  /// Nothing when the overview is already open.
+  openOverview,
+
+  /// Nothing when no overview is open.
+  closeOverview,
   windowSwitcherNext,
   windowSwitcherPrevious,
   windowSwitcherEnd,

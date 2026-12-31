@@ -207,6 +207,10 @@ tools/denial-pc flutter-test
 tools/denial-pc flutter-test test/platform/denial_wire_test.dart
 ```
 
+They run on `flutter_tester` from Denial's own engine, built without link-time
+optimization in its own output, `denial_host_test`. The first run, and the
+first after an engine change, compile it.
+
 The release compositor is written to:
 
 ```text

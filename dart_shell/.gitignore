@@ -4,3 +4,5 @@ build/
 # Denial embeds Flutter directly and does not use the generated GTK runner.
 /linux/
 test/**/failures/
+# Checks of one change (test/README.md).
+test/scratch/

@@ -17,6 +17,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import 'icon_pack.dart';
 import 'icon_pixels.dart';
+import 'icon_shades.dart';
 
 /// Application icons cut into one shape.
 final class ShapedAppIcon implements ShellComponent {
@@ -69,18 +70,36 @@ abstract final class AppIcons {
   );
   static const _pack = ChoiceOption('denial_mix.appIconPack', initial: _own);
 
+  /// The color that sets icons off; none is the accent color.
+  static const _highlight = ColorOption('denial_mix.appIconHighlight');
+  static const _denials = ChoiceOption(
+    'denial_mix.denialIcons',
+    initial: _light,
+  );
+  static const _denialsHighlighted = SwitchOption(
+    'denial_mix.denialIconsAccent',
+    initial: true,
+  );
+
+  static const String _light = 'light';
+  static const String _dark = 'dark';
+
   static IconColors? _readColors(Object? name) =>
       IconColors.values.where((colors) => colors.name == name).firstOrNull;
 
   /// The drawing of an icon when the user picked [shape]; null for Denial's.
   static ShellChange? change(Ref ref, ShellChange? shape) {
-    final (colors, pack) = ref.watch(
+    final (colors, pack, denialsChange) = ref.watch(
       shellSettingsProvider.select(
-        (settings) =>
-            (_readColors(_colors.read(settings)), _pack.read(settings)),
+        (settings) => (
+          _readColors(_colors.read(settings)),
+          _pack.read(settings),
+          _denials.read(settings) == _dark ||
+              _denialsHighlighted.read(settings),
+        ),
       ),
     );
-    final change = shape == null && colors != null
+    final change = shape == null && (colors != null || denialsChange)
         ? ShellPieces.appIcon.draw(_recolored)
         : shape as ShellChange<ShellDrawing<AppIconFacts>>?;
     if (pack == _own) return change;
@@ -95,6 +114,19 @@ abstract final class AppIcons {
     ShellPieceContext<AppIconFacts> piece,
   ) => _StyledAppIcon(shape: null, piece: piece);
 
+  /// Whether [path] is an icon of one of Denial's own apps, not a pack's
+  /// picture for one.
+  static bool _isDenials(String? path) =>
+      path != null &&
+      path.contains('/hicolor/') &&
+      path.startsWith('org.denialwm.', path.lastIndexOf('/') + 1);
+
+  /// The dark icon beside one of Denial's own at [path].
+  static String _darkOf(String path) {
+    final end = path.lastIndexOf('.');
+    return '${path.substring(0, end)}-dark${path.substring(end)}';
+  }
+
   static List<SettingsRow> rows(BuildContext context) {
     final l10n = context.l10n;
     final packs = IconPack.installed(context);
@@ -106,12 +138,31 @@ abstract final class AppIcons {
           _own: l10n.themeColorsOriginal,
           for (final colors in IconColors.values)
             colors.name: switch (colors) {
-              IconColors.accent => l10n.themeColorsAccent,
+              IconColors.accent => l10n.themeColorsHighlight,
               IconColors.tinted => l10n.themeColorsTinted,
               IconColors.gray => l10n.themeColorsGray,
               IconColors.glass => l10n.themeColorsGlass,
             },
         },
+      ),
+      SettingsRow(
+        _highlight,
+        label: l10n.themeAppIconHighlight,
+        description: l10n.themeAppIconHighlightDescription,
+        noColor: l10n.themeHighlightAccent,
+      ),
+      SettingsRow(
+        _denials,
+        label: l10n.themeDenialIcons,
+        choices: {
+          _light: l10n.themeDenialIconsLight,
+          _dark: l10n.themeDenialIconsDark,
+        },
+      ),
+      SettingsRow(
+        _denialsHighlighted,
+        label: l10n.themeDenialIconsHighlight,
+        description: l10n.themeDenialIconsHighlightDescription,
       ),
       if (packs.isNotEmpty)
         SettingsRow(
@@ -156,7 +207,8 @@ class _PackedAppIcon extends ConsumerWidget {
   }
 }
 
-/// An icon Mix drew again in the user's shape and colors.
+/// An icon Mix drew again in the user's shape and colors, or as it was where
+/// neither changes it.
 class _StyledAppIcon extends ConsumerWidget {
   const _StyledAppIcon({required this.shape, required this.piece});
 
@@ -167,6 +219,13 @@ class _StyledAppIcon extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final colors = AppIcons._readColors(AppIcons._colors.watch(ref));
     final AppIconFacts(:path, :symbol) = piece.facts;
+    final denials = AppIcons._isDenials(path);
+    final dark = denials && AppIcons._denials.watch(ref) == AppIcons._dark;
+    final highlighted =
+        denials && colors == null && AppIcons._denialsHighlighted.watch(ref);
+    if (shape == null && colors == null && !dark && !highlighted) {
+      return piece.original;
+    }
     // The shell fades from one theme to the next. An icon goes straight to the
     // colors it ends on, or every step of the fade would draw it again.
     final faded = context.shellTheme;
@@ -174,7 +233,10 @@ class _StyledAppIcon extends ConsumerWidget {
         context.findAncestorWidgetOfExactType<AnimatedShellTheme>()?.data ??
         faded;
     final accent = theme.accentPalette;
-    return Image(
+    final picked = AppIcons._highlight.watch(ref);
+    final highlight = picked ?? accent.primary;
+    final shades = highlighted ? IconShades.onWhite(highlight) : null;
+    Widget draw(String? path, Widget otherwise, {bool dark = false}) => Image(
       image: _StyledIcon(
         path: path,
         symbol: symbol,
@@ -182,19 +244,33 @@ class _StyledAppIcon extends ConsumerWidget {
         style: IconStyle(
           shape: shape,
           colors: colors,
-          plate: colors == IconColors.accent ? accent.container.toARGB32() : 0,
-          glyph: colors == IconColors.accent
-              ? accent.onContainer.toARGB32()
+          plate: colors == IconColors.accent
+              ? (picked ?? accent.container).toARGB32()
               : 0,
-          tint: colors == IconColors.tinted ? accent.primary.toARGB32() : 0,
+          glyph: colors != IconColors.accent
+              ? 0
+              : picked == null
+              ? accent.onContainer.toARGB32()
+              : IconShades.over(picked).toARGB32(),
+          tint: colors == IconColors.tinted ? highlight.toARGB32() : 0,
+          purple: dark ? 0 : shades?.strong.toARGB32() ?? 0,
+          lavender: !highlighted
+              ? 0
+              : dark
+              ? IconShades.onDark(highlight).toARGB32()
+              : shades!.pale.toARGB32(),
         ),
       ),
       fit: BoxFit.contain,
       filterQuality: FilterQuality.medium,
       gaplessPlayback: true,
       excludeFromSemantics: true,
-      errorBuilder: (_, _, _) => piece.original,
+      errorBuilder: (_, _, _) => otherwise,
     );
+
+    final icon = draw(path, piece.original);
+    // One without a dark icon beside it stays light.
+    return dark ? draw(AppIcons._darkOf(path!), icon, dark: true) : icon;
   }
 }
 

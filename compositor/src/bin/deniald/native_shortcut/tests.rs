@@ -646,6 +646,28 @@ fn a_mouse_button_is_a_shortcut_like_a_key() {
 }
 
 #[test]
+fn the_microphone_mute_key_is_a_shortcut_by_its_xf86_name() {
+    let mut file = default_shortcut_file();
+    file.shortcuts = vec![ShortcutBinding {
+        shortcut: "XF86AudioMicMute".into(),
+        target: ShortcutTarget::SpawnSh {
+            command: "toggle-microphone".into(),
+        },
+    }];
+    normalize_and_compile_shortcuts(&mut file).unwrap();
+    assert_eq!(file.shortcuts[0].shortcut, "MicrophoneMute");
+    let mut engine = ShortcutEngine::from_file(&file).unwrap();
+    assert_eq!(
+        engine.observe(KEY_MIC_MUTE, true),
+        ShortcutDisposition::SpawnSh("toggle-microphone".into())
+    );
+    assert_eq!(
+        engine.observe(KEY_MIC_MUTE, false),
+        ShortcutDisposition::Consume
+    );
+}
+
+#[test]
 fn a_click_and_plain_scrolling_cannot_be_a_shortcut() {
     for expression in ["WheelUp", "MouseMiddle"] {
         assert!(parse_shortcut(expression).is_err(), "{expression}");
@@ -718,7 +740,7 @@ fn key_unknown_does_not_take_the_super_tap_away() {
     file.shortcuts = vec![ShortcutBinding {
         shortcut: "Super".into(),
         target: ShortcutTarget::DenialAction {
-            action: ShortcutAction::OpenOverview,
+            action: ShortcutAction::ToggleOverview,
         },
     }];
     let mut engine = ShortcutEngine::from_file(&file).unwrap();
@@ -750,7 +772,7 @@ fn cancelling_a_virtual_modifier_hold_does_not_invoke_its_tap_action() {
     file.shortcuts = vec![ShortcutBinding {
         shortcut: "Super".into(),
         target: ShortcutTarget::DenialAction {
-            action: ShortcutAction::OpenOverview,
+            action: ShortcutAction::ToggleOverview,
         },
     }];
     let mut engine = ShortcutEngine::from_file(&file).unwrap();
@@ -806,4 +828,93 @@ fn monitor_focus_actions_are_unbound_and_survive_an_app_holding_shortcuts() {
         assert!(disposition.survives_shortcuts_inhibit());
         assert!(!disposition.repeats_with_timer());
     }
+}
+
+#[test]
+fn version_15_keeps_what_every_overview_binding_did() {
+    let binding = |shortcut: &str, action: &str| {
+        serde_json::json!({
+            "shortcut": shortcut,
+            "target": {"type": "denialAction", "action": action},
+        })
+    };
+    let mut file: ShortcutFile = serde_json::from_value(serde_json::json!({
+        "version": 14,
+        "revision": 4,
+        "shortcuts": [
+            binding("ThreeFingerSwipeUp", "openOverview"),
+            binding("Super+F12", "openOverview"),
+            binding("Super+K", "closeWindow"),
+        ],
+    }))
+    .unwrap();
+    // The two overview bindings; what the user removed stays removed.
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), Some(2));
+    assert_eq!(file.version, SHORTCUT_SCHEMA_VERSION);
+    assert_eq!(file.revision, 5);
+    assert_eq!(
+        serde_json::to_value(&file.shortcuts).unwrap(),
+        serde_json::json!([
+            binding("ThreeFingerSwipeUp", "toggleOverview"),
+            binding("Super+F12", "toggleOverview"),
+            binding("Super+K", "closeWindow"),
+        ])
+    );
+    let mut engine = ShortcutEngine::from_file(&file).unwrap();
+    assert_eq!(
+        engine.observe_gesture(ShortcutGesture::ThreeFingerSwipeUp),
+        ShortcutDisposition::RequestOverview
+    );
+
+    // From version 15 on, openOverview is the action that only opens it.
+    file.shortcuts[0].target = ShortcutTarget::DenialAction {
+        action: ShortcutAction::OpenOverview,
+    };
+    assert_eq!(migrate_shortcut_file(&mut file).unwrap(), None);
+    let mut engine = ShortcutEngine::from_file(&file).unwrap();
+    assert_eq!(
+        engine.observe_gesture(ShortcutGesture::ThreeFingerSwipeUp),
+        ShortcutDisposition::RequestOpenOverview
+    );
+}
+
+#[test]
+fn three_fingers_down_is_free_to_close_the_overview() {
+    let down = ShortcutGesture::ThreeFingerSwipeDown;
+    let mut file = default_shortcut_file();
+    let mut engine = ShortcutEngine::from_file(&file).unwrap();
+    assert_eq!(engine.observe_gesture(down), ShortcutDisposition::Forward);
+    assert_eq!(
+        engine.observe_gesture(ShortcutGesture::ThreeFingerSwipeUp),
+        ShortcutDisposition::RequestOverview
+    );
+
+    file.shortcuts.push(ShortcutBinding {
+        shortcut: "3-finger swipe down".into(),
+        target: ShortcutTarget::DenialAction {
+            action: ShortcutAction::CloseOverview,
+        },
+    });
+    normalize_and_compile_shortcuts(&mut file).unwrap();
+    assert_eq!(
+        file.shortcuts.last().unwrap().shortcut,
+        "ThreeFingerSwipeDown"
+    );
+    let mut engine = ShortcutEngine::from_file(&file).unwrap();
+    assert_eq!(
+        engine.observe_gesture(down),
+        ShortcutDisposition::RequestCloseOverview
+    );
+    for name in ["toggleOverview", "openOverview", "closeOverview"] {
+        assert!(
+            ShortcutAction::ALL
+                .iter()
+                .any(|action| serde_json::to_value(action).unwrap() == name)
+        );
+    }
+    assert!(
+        supported_inputs()
+            .iter()
+            .any(|input| input.canonical == "ThreeFingerSwipeDown")
+    );
 }

@@ -86,12 +86,11 @@ rustPlatform.buildRustPackage {
     mv $out/bin/denial-plugins $out/lib/denial-plugins/
     ln --symbolic ../lib/denial-apps/settings $out/bin/denial-settings
     ln --symbolic ../lib/denial-apps/polkit $out/bin/denial-polkit-agent
-    install -Dm644 org.denialwm.Settings.png \
-      $out/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png
+    install -Dm644 org.denialwm.Settings*.png \
+      --target-directory=$out/share/icons/hicolor/512x512/apps
     install -Dm644 ../../LICENSE.md ../../README.md \
       --target-directory=$out/share/licenses/denial/settings
-    install -Dm644 ../../LICENSES/Apache-2.0.txt ../../LICENSES/CC-BY-SA-4.0.txt \
-      ../../LICENSES/GPL-3.0-only.txt \
+    install -Dm644 ../../LICENSES/Apache-2.0.txt ../../LICENSES/GPL-3.0-only.txt \
       --target-directory=$out/share/licenses/denial/settings/LICENSES
     test -x $out/lib/denial-apps/settings
     test -x $out/lib/denial-apps/polkit
@@ -109,7 +108,6 @@ rustPlatform.buildRustPackage {
     license = with lib.licenses; [
       gpl3Plus
       asl20
-      cc-by-sa-40
     ];
     platforms = [ "x86_64-linux" ];
   };

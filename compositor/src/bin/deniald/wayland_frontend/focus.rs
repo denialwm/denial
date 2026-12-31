@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use smithay::backend::input::{InputTime, KeyState};
+use smithay::backend::input::{ButtonState, InputTime, KeyState};
 use smithay::desktop::PopupKind;
 use smithay::input::dnd::{DndFocus, OfferData, Source};
 use smithay::input::keyboard::{KeyboardHandle, KeyboardTarget, KeysymHandle, ModifiersState};
@@ -160,6 +160,14 @@ impl KeyboardTarget<RuntimeState> for KeyboardFocusTarget {
         serial: Serial,
         time: InputTime,
     ) {
+        // Alt alone goes to the app in front, also as part of the shortcut that
+        // leaves it: a modifier is not yet a use of the app.
+        if state == KeyState::Pressed
+            && !key.modified_sym().is_modifier_key()
+            && let Some(surface) = self.wl_surface()
+        {
+            note_client_press(data, &surface, serial);
+        }
         match self {
             Self::Wayland(surface) => {
                 input_timestamps::send(data, seat, InputDevice::Keyboard, surface, time);
@@ -287,6 +295,9 @@ impl PointerTarget<RuntimeState> for ClientSurface {
 
     fn button(&self, seat: &Seat<RuntimeState>, data: &mut RuntimeState, event: &ButtonEvent) {
         input_timestamps::send(data, seat, InputDevice::Pointer, &self.0, event.time);
+        if event.state == ButtonState::Pressed {
+            note_client_press(data, &self.0, event.serial);
+        }
         PointerTarget::button(&self.0, seat, data, event);
     }
 
@@ -398,9 +409,16 @@ fn set_pointer_frame_has_relative(state: &mut RuntimeState, value: bool) {
     }
 }
 
+fn note_client_press(state: &mut RuntimeState, surface: &WlSurface, serial: Serial) {
+    if let Some(frontend) = state.wayland.as_mut() {
+        frontend.note_client_press(surface, serial);
+    }
+}
+
 impl TouchTarget<RuntimeState> for ClientSurface {
     fn down(&self, seat: &Seat<RuntimeState>, data: &mut RuntimeState, event: &DownEvent) {
         input_timestamps::send(data, seat, InputDevice::Touch, &self.0, event.time);
+        note_client_press(data, &self.0, event.serial);
         TouchTarget::down(&self.0, seat, data, event);
     }
 
@@ -613,18 +631,33 @@ pub(super) fn clear_keyboard_focus(
 /// Window activation can race the Flutter layout update which releases an
 /// overlay. While the shell still captures the keyboard, retain the newest
 /// client target for the handoff instead of sending it an early `enter`.
+///
+/// Every way a window gets the keyboard ends here (a click, a shortcut, its
+/// opening, another window's closing), so this is where its workspace
+/// remembers it.
 pub(super) fn request_keyboard_focus(
     state: &mut RuntimeState,
     keyboard: &KeyboardHandle<RuntimeState>,
     focus: Option<KeyboardFocusTarget>,
     serial: Serial,
 ) {
+    if let Some(frontend) = state.wayland.as_mut()
+        && let Some(surface) = focus.as_ref().and_then(WaylandFocus::wl_surface)
+        && let Some(root) = frontend.owning_toplevel_surface(&surface)
+        && let Some(window_id) = frontend.window_id_for_surface(&root.id())
+    {
+        frontend.window_registry.note_focus(window_id);
+    }
     if state
         .wayland
         .as_ref()
         .is_some_and(|frontend| frontend.text_input.shell_captures_keyboard())
     {
         state.frontend_mut().shell_keyboard_focus = focus;
+        return;
+    }
+    if focus.is_none() {
+        clear_keyboard_focus(state, keyboard, serial);
         return;
     }
     keyboard.set_focus(state, focus, serial);

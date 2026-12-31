@@ -212,8 +212,8 @@ metadata.
 
 Full remote desktop combined with screen capture will eventually require
 coordinating Denial's RemoteDesktop backend with ScreenCast so PipeWire stream
-`mapping_id` values match EIS regions. The current wlr-only ScreenCast routing
-does not provide that coordination automatically.
+`mapping_id` values match EIS regions. `denial-portal` serves both interfaces,
+but a ScreenCast session is not joined to a RemoteDesktop one yet.
 
 ## 5. Absolute pointer and touch
 

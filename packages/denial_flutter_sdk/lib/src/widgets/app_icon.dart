@@ -78,16 +78,10 @@ class AppIconImage extends StatelessWidget {
             errorBuilder: (_, _, _) => const _FallbackAppIcon(),
           );
         }
-        final cacheWidth =
-            (logicalWidth * MediaQuery.devicePixelRatioOf(context))
-                .ceil()
-                .clamp(85, 512)
-                .toInt();
-        return Image.file(
-          File(path),
+        return Image(
+          image: _appIconPicture(context, path, logicalWidth),
           fit: BoxFit.contain,
           filterQuality: FilterQuality.medium,
-          cacheWidth: cacheWidth,
           gaplessPlayback: true,
           errorBuilder: (_, _, _) => const _FallbackAppIcon(),
         );
@@ -151,14 +145,14 @@ class _DeferredAppIconState extends State<DeferredAppIcon> {
     var failed = false;
     var fallbackReady = false;
     try {
-      await _precacheAppIcon(context, widget.iconPath);
+      await precacheAppIcon(context, widget.iconPath);
     } on Object {
       failed = true;
       if (!mounted || generation != _loadGeneration) {
         return;
       }
       try {
-        await _precacheAppIcon(context, null);
+        await precacheAppIcon(context, null);
         fallbackReady = true;
       } on Object {
         // The transparent placeholder remains if even the bundled fallback
@@ -218,7 +212,22 @@ class _DeferredIconLoadScheduler {
   }
 }
 
-Future<void> _precacheAppIcon(BuildContext context, String? iconPath) async {
+/// The picture in [path], which is not an SVG, as an icon [width] wide shows it.
+ImageProvider _appIconPicture(
+  BuildContext context,
+  String path,
+  double width,
+) => ResizeImage(
+  FileImage(File(path)),
+  width: (width * MediaQuery.devicePixelRatioOf(context)).ceil().clamp(85, 512),
+);
+
+/// Loads what an [AppIconImage] of [size] shows, ahead of it.
+Future<void> precacheAppIcon(
+  BuildContext context,
+  String? iconPath, {
+  double size = 54,
+}) async {
   final path = iconPath;
   if (path == null) {
     await const SvgAssetLoader(AppIconImage.fallbackAsset).loadBytes(context);
@@ -232,20 +241,10 @@ Future<void> _precacheAppIcon(BuildContext context, String? iconPath) async {
     return;
   }
 
-  const logicalSize = 54.0;
-  final cacheWidth = (logicalSize * MediaQuery.devicePixelRatioOf(context))
-      .ceil()
-      .clamp(85, 512)
-      .toInt();
-  final provider = ResizeImage.resizeIfNeeded(
-    cacheWidth,
-    null,
-    FileImage(File(path)),
-  );
   await precacheImage(
-    provider,
+    _appIconPicture(context, path, size),
     context,
-    size: const Size.square(logicalSize),
+    size: Size.square(size),
     onError: (_, _) {},
   );
 }

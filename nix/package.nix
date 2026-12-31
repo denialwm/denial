@@ -192,8 +192,8 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     ln --symbolic ${settingsApp}/lib/denial-apps $out/lib/denial-apps
     ln --symbolic ../lib/denial-apps/settings $out/bin/denial-settings
     install -Dm644 \
-      ${settingsApp}/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png \
-      $out/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png
+      ${settingsApp}/share/icons/hicolor/512x512/apps/org.denialwm.Settings*.png \
+      --target-directory=$out/share/icons/hicolor/512x512/apps
     install -d $out/share/licenses/denial
     cp --recursive ${settingsApp}/share/licenses/denial/settings \
       $out/share/licenses/denial/settings
@@ -267,7 +267,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     install -Dm644 ${packageSrc}/packaging/arch/xdg-desktop-portal-wlr-Denial \
       $out/etc/xdg/xdg-desktop-portal-wlr/Denial
     substituteInPlace $out/etc/xdg/xdg-desktop-portal-wlr/Denial \
-      --replace-fail '/usr/lib/denial-apps/polkit' "$out/lib/denial-apps/polkit"
+      --replace-fail '/usr/bin/denial-portal' "$out/bin/denial-portal"
     install -Dm644 ${packageSrc}/packaging/arch/session.conf \
       $out/etc/denial/session.conf
     install -Dm644 ${packageSrc}/packaging/arch/outputs.conf \

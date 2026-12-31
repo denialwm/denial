@@ -480,13 +480,13 @@ impl FlutterGlHandler {
             let plan = &versioned.plan;
             // Each buffer keeps the placement of its own commit until the
             // next one is drawn.
-            let mut all_hidden = !plan.layers.is_empty();
+            let mut undrawn = !plan.layers.is_empty();
             for layer in &plan.layers {
                 if let Some(&index) = frame_indices.get(&layer.texture_id) {
                     frames[index].layer = Some(layer.placement());
-                    all_hidden &= frames[index].hidden;
+                    undrawn &= frames[index].visibility == FrameVisibility::Undrawn;
                 } else {
-                    all_hidden = false;
+                    undrawn = false;
                 }
             }
             let (width, height, source_width, source_height) = plan.presented_dimensions();
@@ -497,7 +497,7 @@ impl FlutterGlHandler {
                 source_width,
                 source_height,
             });
-            if !all_hidden
+            if !undrawn
                 && previous != Some(versioned.revision)
                 && !changed.contains(&plan.texture_id)
             {

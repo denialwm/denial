@@ -1367,9 +1367,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get quickSettingsSavedNetworks => '已保存的网络';
 
   @override
-  String get quickSettingsNormal => '正常';
-
-  @override
   String quickSettingsNotificationsCount(int count) {
     return '通知 · $count';
   }
@@ -1402,6 +1399,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get quickSettingsStayAwakeOn => '直到锁定';
+
+  @override
+  String get quickSettingsDoNotDisturb => '免打扰';
 
   @override
   String get quickSettingsSilent => '静音';
@@ -2790,10 +2790,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get themeAppIconColors => '应用图标颜色';
 
   @override
-  String get themeAppIconPack => '应用图标包';
+  String get themeAppIconHighlight => '高亮色';
 
   @override
-  String get themeColorsAccent => '强调色';
+  String get themeAppIconHighlightDescription => '仅用于应用图标。';
+
+  @override
+  String get themeAppIconPack => '应用图标包';
 
   @override
   String get themeColorsGlass => '玻璃';
@@ -2802,10 +2805,31 @@ class AppLocalizationsZh extends AppLocalizations {
   String get themeColorsGray => '灰色';
 
   @override
+  String get themeColorsHighlight => '高亮';
+
+  @override
   String get themeColorsOriginal => '原始';
 
   @override
   String get themeColorsTinted => '着色';
+
+  @override
+  String get themeDenialIcons => 'Denial 应用图标';
+
+  @override
+  String get themeDenialIconsDark => '深色';
+
+  @override
+  String get themeDenialIconsHighlight => '高亮 Denial 应用';
+
+  @override
+  String get themeDenialIconsHighlightDescription => '仅在应用图标颜色为“原始”时生效。';
+
+  @override
+  String get themeDenialIconsLight => '浅色';
+
+  @override
+  String get themeHighlightAccent => '强调色';
 
   @override
   String get themeIsland => '岛';
@@ -5602,10 +5626,25 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeEditorNewAppsDetail => '关闭后，新应用只出现在应用抽屉中';
 
   @override
+  String get homeEditorNewAppsNeedsDrawer => '需要应用抽屉';
+
+  @override
   String get homeEditorSharedRow => '固定底栏';
 
   @override
   String get homeEditorSharedRowDetail => '切换页面时底栏保持不变';
+
+  @override
+  String get homeEditorIconsPerRow => '每行图标数';
+
+  @override
+  String get homeEditorIconsPerRowAuto => '自动';
+
+  @override
+  String get homeEditorIconSize => '图标大小';
+
+  @override
+  String get homeEditorNameSize => '名称大小';
 
   @override
   String get homeEditorDone => '完成';
@@ -5621,6 +5660,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get homeAppMenuRemoveFromFolder => '移出文件夹';
+
+  @override
+  String get homeUndoRemove => '撤销';
 
   @override
   String get powerActionRestartDenial => '重启 Denial';
@@ -5680,10 +5722,51 @@ class AppLocalizationsZh extends AppLocalizations {
   String get homeWidgetPickerTitle => '小组件';
 
   @override
-  String get homeWidgetPickerEmpty => '暂无可用小组件';
+  String get homeWidgetPickerRefresh => '刷新小组件';
 
   @override
-  String get homeWidgetPickerRefresh => '刷新小组件';
+  String get homeClocks => '时钟';
+
+  @override
+  String get homeClockClassic => '经典';
+
+  @override
+  String get homeClockClassicDetail => '时间、日期和电量';
+
+  @override
+  String get homeClockGlance => '一览';
+
+  @override
+  String get homeClockGlanceDetail => '一行显示时间、日期和天气';
+
+  @override
+  String get homeClockToday => '今日';
+
+  @override
+  String get homeClockTodayDetail => '日期、天气、时间和下一个闹钟';
+
+  @override
+  String get homeClockDial => '表盘';
+
+  @override
+  String get homeClockDialDetail => '指针、日期和下一个闹钟';
+
+  @override
+  String get homeClockStack => '叠放';
+
+  @override
+  String get homeClockStackDetail => '大号小时与分钟上下排列';
+
+  @override
+  String get homeClockSky => '天空';
+
+  @override
+  String get homeClockSkyDetail => '天气和时间';
+
+  @override
+  String homeClockNextAlarm(String time) {
+    return '下一个闹钟 $time';
+  }
 
   @override
   String get homeWidgetRemove => '移除';

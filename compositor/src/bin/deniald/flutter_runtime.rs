@@ -118,8 +118,8 @@ use output_pipeline::{
 use render_audit::{RenderAuditStage, RenderDamageAudit};
 pub use renderer::SampledBufferHoldBatch;
 pub(super) use renderer::{
-    BufferDamage, ExternalTextureFrame, OutputGeometryTransition, OutputRotationAdvance,
-    ShmSnapshotPool, ShmTextureFrame, SyncedWaylandScene,
+    BufferDamage, ExternalTextureFrame, FrameVisibility, OutputGeometryTransition,
+    OutputRotationAdvance, ShmSnapshotPool, ShmTextureFrame, SyncedWaylandScene,
 };
 use renderer::{
     FlutterGlHandler, ROTATION_HOLD_LIMIT, ROTATION_LIMIT, RuntimeRenderOutput,

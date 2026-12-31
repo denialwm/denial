@@ -215,7 +215,8 @@ class SystemLevelHudController extends Notifier<SystemLevelHudState?>
     _lastAudioMuted = update.muted;
     final suppressed = _audioSuppression.consume(update.requestSerial);
     // PulseAudio republishes the sink level for stream lifecycle events.
-    // Reconciliation reads establish the baseline without presenting the HUD.
+    // Reconciliation reads, and the level a new audio service or output comes
+    // with, establish the baseline without presenting the HUD.
     // A Pulse notification (including a profile switch or ringtone boost) must
     // not replace the call, ring or alarm slider. The first media key after hangup
     // can replace it.
@@ -227,6 +228,7 @@ class SystemLevelHudController extends Notifier<SystemLevelHudState?>
     if (showingNonMedia && !update.fromKey) return;
     if (!showingNonMedia &&
         (update.completesRead ||
+            update.startingPoint ||
             (previousLevel == level &&
                 previousMuted == update.muted &&
                 !update.limitReached) ||

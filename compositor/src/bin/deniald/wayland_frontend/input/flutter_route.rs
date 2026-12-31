@@ -539,13 +539,6 @@ pub(super) fn process_flutter_input_event(
                     // screen: a touch does not activate the window.
                     let scene_changed =
                         !secure_locked && activate_client_route(state, &route, serial);
-                    if let Some(widget_id) = route.widget_id {
-                        state.frontend_mut().widgets.note_input_serial(
-                            widget_id,
-                            serial,
-                            std::time::Instant::now(),
-                        );
-                    }
                     state.frontend_mut().text_input.note_client_touch();
                     let (focus, location) = route.touch_at(position);
                     touch.down(
@@ -2272,13 +2265,6 @@ pub(in super::super) fn route_pointer_button(
                 && let InputTarget::Client(route) = &target
             {
                 let frontend = state.frontend_mut();
-                if let Some(widget_id) = route.widget_id {
-                    frontend.widgets.note_input_serial(
-                        widget_id,
-                        serial,
-                        std::time::Instant::now(),
-                    );
-                }
                 frontend.remember_client_pointer_press(route, serial, button_code);
                 if !pointer_grabbed {
                     frontend.client_pointer_capture = Some(route.clone());

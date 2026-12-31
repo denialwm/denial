@@ -19,6 +19,55 @@ final overLockWindowProvider = Provider<DenialWindow?>(
       ref.watch(_ringingWindowProvider) ?? ref.watch(lockCameraWindowProvider),
 );
 
+/// Whether the person swiped a call's or an alarm's window aside for the lock
+/// screen's PIN page. Denial keeps it over the lock screen, so its app runs
+/// on and hears nothing of it; the window comes back as the page closes.
+final overLockAsideProvider = NotifierProvider<OverLockAside, bool>(
+  OverLockAside.new,
+);
+
+class OverLockAside extends Notifier<bool> {
+  @override
+  bool build() {
+    // Another window starts in front, and what rings anew comes back there.
+    final app = ref
+        .watch(
+          overLockWindowProvider.select(
+            (window) => (window?.objectId, window?.appId),
+          ),
+        )
+        .$2;
+    ref.listen<int?>(
+      desktopNotificationsProvider.select(
+        (notifications) => notifications.active.values
+            .where(
+              (notification) =>
+                  (notification.incomingCall || notification.ringingAlarm) &&
+                  notification.desktopEntry == app,
+            )
+            .lastOrNull
+            ?.id,
+      ),
+      (_, ringing) {
+        if (ringing != null) state = false;
+      },
+    );
+    return false;
+  }
+
+  void putAside() => state = true;
+
+  void bringBack() => state = false;
+}
+
+/// [overLockWindowProvider] while it is in front of the lock screen and takes
+/// its touches: not once it is put aside.
+final lockFrontWindowProvider = Provider<DenialWindow?>(
+  (ref) => ref.watch(overLockAsideProvider)
+      ? null
+      : ref.watch(overLockWindowProvider),
+);
+
 /// The camera's window while Denial lets it over the lock screen. An unlock
 /// under it leaves it in place until the lock screen has gone, so that the
 /// view never blinks.

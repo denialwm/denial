@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui' as ui;
@@ -21,6 +22,13 @@ class NotificationIconRequest {
     required this.desktopEntry,
     required this.appName,
   });
+
+  NotificationIconRequest.of(DesktopNotification notification)
+    : this(
+        appIcon: notification.appIcon,
+        desktopEntry: notification.desktopEntry,
+        appName: notification.appName,
+      );
 
   final String appIcon;
   final String desktopEntry;
@@ -99,15 +107,22 @@ class NotificationAppIcon extends ConsumerWidget {
       return const AppIconImage(iconPath: null);
     }
     final resolved = ref.watch(
-      notificationIconPathProvider(
-        NotificationIconRequest(
-          appIcon: notification.appIcon,
-          desktopEntry: notification.desktopEntry,
-          appName: notification.appName,
-        ),
-      ),
+      notificationIconPathProvider(NotificationIconRequest.of(notification)),
     );
-    final path = resolved.value;
+    return NotificationIconImage(path: resolved.value);
+  }
+}
+
+/// The icon a notification's application has in [path], as the theme draws it;
+/// a stand-in without one.
+class NotificationIconImage extends ConsumerWidget {
+  const NotificationIconImage({required this.path, super.key});
+
+  final String? path;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final path = this.path;
     final image = AppIconImage(iconPath: path);
     // A notification may show a symbol of its own in place of its app's icon.
     final app = path != null && ShellPieceSlot.drawn(ref, ShellPieces.appIcon)
@@ -137,7 +152,7 @@ class NotificationArtwork extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final image = notification.imageData;
-    final imagePath = _localImagePath(notification.imagePath);
+    final imagePath = notificationImageFile(notification.imagePath);
     Widget content;
     if (preferContentImage && image != null) {
       // The app icon stands in only until the image decodes, or when it
@@ -147,19 +162,14 @@ class NotificationArtwork extends ConsumerWidget {
         placeholder: NotificationAppIcon(notification: notification),
       );
     } else if (preferContentImage && imagePath != null) {
-      final cacheSize = (size * MediaQuery.devicePixelRatioOf(context))
-          .ceil()
-          .clamp(32, 512);
       final bytes = ref.watch(notificationStaticImageProvider(imagePath));
       final data = bytes.value;
       content = data == null
           ? NotificationAppIcon(notification: notification)
-          : Image.memory(
-              data,
+          : Image(
+              image: notificationStaticImage(context, data, size),
               fit: BoxFit.cover,
               filterQuality: FilterQuality.medium,
-              cacheWidth: cacheSize,
-              cacheHeight: cacheSize,
               gaplessPlayback: true,
               errorBuilder: (_, _, _) =>
                   NotificationAppIcon(notification: notification),
@@ -182,7 +192,21 @@ class NotificationArtwork extends ConsumerWidget {
   }
 }
 
-String? _localImagePath(String value) {
+/// The picture in a file's [bytes] as a [NotificationArtwork] of [size] shows it.
+ImageProvider notificationStaticImage(
+  BuildContext context,
+  Uint8List bytes,
+  double size,
+) {
+  final pixels = (size * MediaQuery.devicePixelRatioOf(context)).ceil().clamp(
+    32,
+    512,
+  );
+  return ResizeImage(MemoryImage(bytes), width: pixels, height: pixels);
+}
+
+/// The file a notification's image path names, if it is on this computer.
+String? notificationImageFile(String value) {
   final trimmed = value.trim();
   if (trimmed.isEmpty) {
     return null;
@@ -212,96 +236,88 @@ class _RawNotificationImage extends StatefulWidget {
 }
 
 class _RawNotificationImageState extends State<_RawNotificationImage> {
-  ui.Image? _decoded;
-  int _decodeGeneration = 0;
+  /// From then on the last picture stays until the next one is decoded.
+  bool _drawn = false;
 
   @override
-  void initState() {
-    super.initState();
-    _decode();
-  }
+  Widget build(BuildContext context) => Image(
+    image: NotificationPixels(widget.image),
+    fit: BoxFit.cover,
+    filterQuality: FilterQuality.medium,
+    gaplessPlayback: true,
+    frameBuilder: (_, picture, frame, _) =>
+        (_drawn |= frame != null) ? picture : widget.placeholder,
+    errorBuilder: (_, _, _) => widget.placeholder,
+  );
+}
+
+/// The raw picture a notification carries. The image cache has it once, however
+/// often a notification comes again with the same one.
+@immutable
+class NotificationPixels extends ImageProvider<NotificationPixels> {
+  const NotificationPixels(this.image);
+
+  final DesktopNotificationImageData image;
 
   @override
-  void didUpdateWidget(covariant _RawNotificationImage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.image, widget.image)) {
-      _decode();
-    }
-  }
+  Future<NotificationPixels> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture(this);
 
-  Future<void> _decode() async {
-    final generation = ++_decodeGeneration;
-    final pixels = _rgbaPixels(widget.image);
-    if (pixels == null) {
-      _replaceDecoded(null, generation);
-      return;
-    }
+  @override
+  ImageStreamCompleter loadImage(
+    NotificationPixels key,
+    ImageDecoderCallback decode,
+  ) => OneFrameImageStreamCompleter(key._decode());
 
+  Future<ImageInfo> _decode() async {
     ui.ImmutableBuffer? buffer;
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
-    ui.Image? decoded;
     try {
+      final pixels = _rgbaPixels(image);
+      if (pixels == null) {
+        throw const FormatException('not a picture a notification may carry');
+      }
       buffer = await ui.ImmutableBuffer.fromUint8List(pixels);
       descriptor = ui.ImageDescriptor.raw(
         buffer,
-        width: widget.image.width,
-        height: widget.image.height,
-        rowBytes: widget.image.width * 4,
+        width: image.width,
+        height: image.height,
+        rowBytes: image.width * 4,
         pixelFormat: ui.PixelFormat.rgba8888,
       );
-      final longest = widget.image.width > widget.image.height
-          ? widget.image.width
-          : widget.image.height;
+      final longest = image.width > image.height ? image.width : image.height;
       final scale = longest > 512 ? 512 / longest : 1.0;
       codec = await descriptor.instantiateCodec(
-        targetWidth: (widget.image.width * scale).round().clamp(1, 512),
-        targetHeight: (widget.image.height * scale).round().clamp(1, 512),
+        targetWidth: (image.width * scale).round().clamp(1, 512),
+        targetHeight: (image.height * scale).round().clamp(1, 512),
       );
-      decoded = (await codec.getNextFrame()).image;
-    } on Object catch (error) {
-      debugPrint(
-        'Unable to decode bounded notification image: ${error.runtimeType}',
-      );
-      decoded?.dispose();
-      decoded = null;
+      return ImageInfo(image: (await codec.getNextFrame()).image);
+    } on Object {
+      // As with a file that cannot be read, the cache does not wait for it.
+      scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(this));
+      rethrow;
     } finally {
       codec?.dispose();
       descriptor?.dispose();
       buffer?.dispose();
     }
-    _replaceDecoded(decoded, generation);
-  }
-
-  void _replaceDecoded(ui.Image? image, int generation) {
-    if (!mounted || generation != _decodeGeneration) {
-      image?.dispose();
-      return;
-    }
-    final previous = _decoded;
-    setState(() => _decoded = image);
-    previous?.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
-    final decoded = _decoded;
-    if (decoded == null) {
-      return widget.placeholder;
-    }
-    return RawImage(
-      image: decoded,
-      fit: BoxFit.cover,
-      filterQuality: FilterQuality.medium,
-    );
-  }
+  bool operator ==(Object other) =>
+      other is NotificationPixels &&
+      (identical(other.image, image) ||
+          other.image.width == image.width &&
+              other.image.height == image.height &&
+              other.image.rowStride == image.rowStride &&
+              other.image.channels == image.channels &&
+              other.image.bitsPerSample == image.bitsPerSample &&
+              listEquals(other.image.data, image.data));
 
   @override
-  void dispose() {
-    _decodeGeneration += 1;
-    _decoded?.dispose();
-    super.dispose();
-  }
+  int get hashCode =>
+      Object.hash(image.width, image.height, image.rowStride, image.channels);
 }
 
 Uint8List? _rgbaPixels(DesktopNotificationImageData image) {

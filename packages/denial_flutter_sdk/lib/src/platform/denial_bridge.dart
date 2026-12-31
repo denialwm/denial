@@ -125,6 +125,7 @@ class DenialBridge {
       BridgeSessionClient.ambientDisplayChannel: _session.handleAmbientDisplay,
       BridgeSessionClient.displayPowerChannel: _session.handleDisplayPower,
       BridgeSessionClient.stayAwakeChannel: _session.handleStayAwake,
+      BridgeSessionClient.launchEndChannel: _session.handleLaunchEnd,
       BridgeUserVerificationClient.channel: _userVerification.handleMessage,
     });
   }
@@ -900,6 +901,12 @@ class DenialBridge {
   /// could not be sent.
   bool launchApplication(List<String> argv, {int? launchRequestId}) =>
       _session.launchApplication(argv, launchRequestId: launchRequestId);
+
+  /// Launches with a request id that ended before their window came. After a
+  /// failure none will come; otherwise only an application that ran before can
+  /// still open one. A program that left something running, or that asked a
+  /// service for the application, is not reported: its window may take long.
+  Stream<({int requestId, bool failed})> get launchEnds => _session.launchEnds;
 
   bool launchDesktopApplication(
     String desktopFileId,

@@ -555,9 +555,37 @@ fn interest_flags(interest: Event, mode: PollMode) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::sync::Arc;
 
-    const BACKENDS: [PollerBackend; 2] = [PollerBackend::Epoll, PollerBackend::IoUring];
+    /// The backends this kernel runs. Without `io_uring` a test covers epoll
+    /// alone and says so, past the harness that hides a passing test's output.
+    fn backends() -> &'static [PollerBackend] {
+        const ALL: [PollerBackend; 2] = [PollerBackend::Epoll, PollerBackend::IoUring];
+        let Some(refusal) = io_uring_refusal() else {
+            return &ALL;
+        };
+        let thread = std::thread::current();
+        let test = thread.name().unwrap_or("test");
+        let notice = format!("{test}: io_uring skipped: {refusal}\n");
+        io::stderr().write_all(notice.as_bytes()).unwrap();
+        &ALL[..1]
+    }
+
+    /// Why this kernel runs no `io_uring` at all: built without it, turned off
+    /// or, as in Lix's build sandbox, refused. The kernel is not asked for one
+    /// of our rings: turning that down stays a failure.
+    fn io_uring_refusal() -> Option<io::Error> {
+        // SAFETY: Without parameters the call creates nothing and always fails.
+        let rc = unsafe { libc::syscall(libc::SYS_io_uring_setup, 0, std::ptr::null_mut::<u8>()) };
+        assert_eq!(rc, -1);
+        let error = io::Error::last_os_error();
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+        )
+        .then_some(error)
+    }
 
     fn pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [0; 2];
@@ -602,12 +630,16 @@ mod tests {
     #[test]
     fn default_poller_uses_io_uring_on_supported_kernel() {
         let poller = Poller::new_with_backend(PollerBackend::Auto).unwrap();
-        assert_eq!(poller.backend_name(), "io_uring");
+        let expected = match io_uring_refusal() {
+            None => "io_uring",
+            Some(_) => "epoll",
+        };
+        assert_eq!(poller.backend_name(), expected);
     }
 
     #[test]
     fn notify_wakes_one_wait_and_rearms() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Poller::new_with_backend(backend).unwrap();
             let mut events = Events::new();
             for _ in 0..3 {
@@ -630,7 +662,7 @@ mod tests {
 
     #[test]
     fn notify_from_another_thread_wakes_a_blocking_wait() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
             let notifier = Arc::clone(&poller);
             let thread = std::thread::spawn(move || {
@@ -650,7 +682,7 @@ mod tests {
 
     #[test]
     fn timeout_is_never_early() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Poller::new_with_backend(backend).unwrap();
             let mut events = Events::new();
             for micros in [100, 1500, 2300] {
@@ -667,7 +699,7 @@ mod tests {
 
     #[test]
     fn the_longest_timeout_does_not_end_at_once() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
             let waker = Arc::clone(&poller);
             let start = Instant::now();
@@ -699,7 +731,7 @@ mod tests {
 
     #[test]
     fn modes_report_as_epoll_does() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Poller::new_with_backend(backend).unwrap();
             let (level_read, level_write) = pipe();
             let (once_read, once_write) = pipe();
@@ -760,7 +792,7 @@ mod tests {
 
     #[test]
     fn writable_and_hangup() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Poller::new_with_backend(backend).unwrap();
             let (read, write) = pipe();
             // SAFETY: `write` stays open until deleted below.
@@ -794,7 +826,7 @@ mod tests {
 
     #[test]
     fn notifier_key_is_reserved() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Poller::new_with_backend(backend).unwrap();
             let (read, _write) = pipe();
             // SAFETY: `read` stays open across the call (which fails immediately).
@@ -805,7 +837,7 @@ mod tests {
 
     #[test]
     fn rapid_1000_fds_add_signal_delete_close_and_fd_reuse() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Poller::new_with_backend(backend).unwrap();
             let mut events = Events::new();
             // Repeatedly create, add, signal, wait, delete, and close 1000 transient
@@ -861,7 +893,7 @@ mod tests {
 
     #[test]
     fn batch_exceeding_sq_capacity_delivers_all_events() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Poller::new_with_backend(backend).unwrap();
             let count = 400usize; // Exceeds SQ_ENTRIES (256) in a single wait().
             let fds: Vec<OwnedFd> = (0..count).map(|_| eventfd()).collect();
@@ -897,7 +929,7 @@ mod tests {
 
     #[test]
     fn cross_thread_add_wakes_blocking_wait() {
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
             let (read, write) = pipe();
             put(&write);
@@ -927,7 +959,7 @@ mod tests {
     #[test]
     fn multi_thread_waiter_migration_works() {
         // Simulates async-io's pattern where different threads sequentially call `wait()`.
-        for backend in BACKENDS {
+        for &backend in backends() {
             let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
             let fd = eventfd();
             // SAFETY: `fd` stays open until deleted at the end of this test.
@@ -962,7 +994,7 @@ mod tests {
         // async-io waits on whichever thread is idle. The kernel cancels the
         // polls a thread submitted when that thread ends, as each closed D-Bus
         // connection's does; the other sources must keep waking the poller.
-        for backend in BACKENDS {
+        for &backend in backends() {
             for mode in [PollMode::Oneshot, PollMode::Level, PollMode::Edge] {
                 let poller = Arc::new(Poller::new_with_backend(backend).unwrap());
                 let fd = eventfd();

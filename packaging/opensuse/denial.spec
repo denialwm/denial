@@ -153,7 +153,7 @@ fi
 /usr/share/wayland-sessions/denial.desktop
 /usr/share/applications/org.denialwm.Settings.desktop
 /usr/share/applications/org.denialwm.Welcome.desktop
-/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png
+/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings*.png
 /usr/share/xdg-desktop-portal/denial-portals.conf
 /usr/share/xdg-desktop-portal/portals/denial.portal
 /usr/share/polkit-1/rules.d/50-denial-protect.rules

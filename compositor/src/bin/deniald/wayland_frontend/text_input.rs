@@ -1541,10 +1541,16 @@ impl WaylandFrontend {
         };
         Some(match editor.endpoint {
             EditorEndpoint::Wayland {
-                resource, serial, ..
-            } => self
-                .text_input
-                .apply_input_method(&resource, serial, &transaction, true),
+                resource,
+                serial,
+                surface,
+            } => {
+                if transaction.writes() {
+                    self.note_client_text(&surface);
+                }
+                self.text_input
+                    .apply_input_method(&resource, serial, &transaction, true)
+            }
             EditorEndpoint::Flutter {
                 generation,
                 client_id,

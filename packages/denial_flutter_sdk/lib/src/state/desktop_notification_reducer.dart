@@ -11,10 +11,12 @@ final class DesktopNotificationReducer {
 
   int _nextSequence = 1;
 
+  /// Without [popUp], a notification goes to history alone, unless it rings.
   ({DesktopNotificationsState state, int? evictedId}) apply(
     DesktopNotificationsState state,
-    DesktopNotificationEvent event,
-  ) {
+    DesktopNotificationEvent event, {
+    bool popUp = true,
+  }) {
     var active = state.active;
     var history = state.history;
     var banners = state.bannerQueue;
@@ -48,8 +50,8 @@ final class DesktopNotificationReducer {
       // An alert takes over its group's banner: one banner per group.
       final showBanner =
           !notification.historyOnly &&
-          (!state.doNotDisturb ||
-              notification.urgency == DesktopNotificationUrgency.critical);
+          !state.silences(notification) &&
+          (popUp || notification.ringing);
       if (!showBanner) {
         banners = _removeBanner(banners, id);
       } else if (notification.alert) {
@@ -111,6 +113,17 @@ final class DesktopNotificationReducer {
       ),
       evictedId: evictedId,
     );
+  }
+
+  /// Ends every banner but one that rings.
+  DesktopNotificationsState endBanners(DesktopNotificationsState state) {
+    final ringing = [
+      for (final id in state.bannerQueue)
+        if (state.active[id]?.ringing ?? false) id,
+    ];
+    return ringing.length == state.bannerQueue.length
+        ? state
+        : state.copyWith(bannerQueue: UnmodifiableListView(ringing));
   }
 
   List<int> _removeBanner(List<int> banners, int id) {

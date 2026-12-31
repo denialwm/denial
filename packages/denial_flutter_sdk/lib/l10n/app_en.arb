@@ -1997,10 +1997,6 @@
   "@quickSettingsSavedNetworks": {
     "description": "Section heading in a quick tile connection dialog."
   },
-  "quickSettingsNormal": "Normal",
-  "@quickSettingsNormal": {
-    "description": "English UI text for quickSettingsNormal."
-  },
   "quickSettingsNotificationsCount": "Notifications · {count}",
   "@quickSettingsNotificationsCount": {
     "description": "English UI text for quickSettingsNotificationsCount.",
@@ -2051,9 +2047,13 @@
   "@quickSettingsStayAwakeOn": {
     "description": "Stay awake tile subtitle while it keeps the screen on: it ends when the device locks."
   },
+  "quickSettingsDoNotDisturb": "Do not disturb",
+  "@quickSettingsDoNotDisturb": {
+    "description": "Quick-settings tile: notifications stay out of sight and make no sound."
+  },
   "quickSettingsSilent": "Silent",
   "@quickSettingsSilent": {
-    "description": "English UI text for quickSettingsSilent."
+    "description": "Quick-settings tile: calls and notifications vibrate and make no sound."
   },
   "settingsAboutArchitecture": "Flutter is not an overlay placed on top of another compositor. It is part of the compositor’s foundation.",
   "@settingsAboutArchitecture": {
@@ -3931,13 +3931,17 @@
   "@themeAppIconColors": {
     "description": "Setting for the colors of application icons."
   },
+  "themeAppIconHighlight": "Highlight color",
+  "@themeAppIconHighlight": {
+    "description": "Setting: the color that sets application icons off, apart from the accent color of the desktop."
+  },
+  "themeAppIconHighlightDescription": "For app icons only.",
+  "@themeAppIconHighlightDescription": {
+    "description": "Under that setting: it changes application icons and nothing else."
+  },
   "themeAppIconPack": "App icon pack",
   "@themeAppIconPack": {
     "description": "Setting for the icon theme application icons come from."
-  },
-  "themeColorsAccent": "Accent",
-  "@themeColorsAccent": {
-    "description": "Choice for the colors of application icons: a symbol and its plate in the accent color."
   },
   "themeColorsGlass": "Glass",
   "@themeColorsGlass": {
@@ -3947,13 +3951,41 @@
   "@themeColorsGray": {
     "description": "Choice for the colors of application icons: shades of gray."
   },
+  "themeColorsHighlight": "Highlight",
+  "@themeColorsHighlight": {
+    "description": "Choice for the colors of application icons: a symbol and its plate in the highlight color."
+  },
   "themeColorsOriginal": "Original",
   "@themeColorsOriginal": {
     "description": "Choice for the colors and the pack of application icons that keeps the icons as their applications made them."
   },
   "themeColorsTinted": "Tinted",
   "@themeColorsTinted": {
-    "description": "Choice for the colors of application icons: shades of the accent color."
+    "description": "Choice for the colors of application icons: shades of the highlight color."
+  },
+  "themeDenialIcons": "Denial''s app icons",
+  "@themeDenialIcons": {
+    "description": "Setting: whether the icons of Denial's own applications are light or dark."
+  },
+  "themeDenialIconsDark": "Dark",
+  "@themeDenialIconsDark": {
+    "description": "Choice for the icons of Denial's own applications: white symbols on a dark tile."
+  },
+  "themeDenialIconsHighlight": "Highlight Denial''s apps",
+  "@themeDenialIconsHighlight": {
+    "description": "Setting: the purple in the icons of Denial's own applications becomes the highlight color."
+  },
+  "themeDenialIconsHighlightDescription": "While app icon colors are original.",
+  "@themeDenialIconsHighlightDescription": {
+    "description": "Under that setting: it counts only while the setting for the colors of application icons is on the choice Original."
+  },
+  "themeDenialIconsLight": "Light",
+  "@themeDenialIconsLight": {
+    "description": "Choice for the icons of Denial's own applications: dark symbols on a white tile, also in the dark theme."
+  },
+  "themeHighlightAccent": "Accent color",
+  "@themeHighlightAccent": {
+    "description": "What the setting for the highlight color of application icons shows until the user picks a color: the accent color of the desktop."
   },
   "themeIsland": "Island",
   "@themeIsland": {
@@ -7546,10 +7578,20 @@
   "@homeEditorNewApps": {"description": "Home page editor: switch that puts newly installed apps on home; off, they show only in the app drawer."},
   "homeEditorNewAppsDetail": "Off, new apps wait in the drawer",
   "@homeEditorNewAppsDetail": {"description": "Home page editor: what the new apps on home switch does."},
+  "homeEditorNewAppsNeedsDrawer": "Needs the app drawer",
+  "@homeEditorNewAppsNeedsDrawer": {"description": "Home menu: under New apps on home while the app drawer is off, when every app is on home anyway and the switch does nothing. Short: one line on a tile."},
   "homeEditorSharedRow": "Fixed bottom row",
   "@homeEditorSharedRow": {"description": "Home page editor: switch that keeps the bottom row of icons the same on every page."},
   "homeEditorSharedRowDetail": "The bottom row stays put when you change page",
   "@homeEditorSharedRowDetail": {"description": "Home page editor: what the fixed bottom row switch does."},
+  "homeEditorIconsPerRow": "Icons per row",
+  "@homeEditorIconsPerRow": {"description": "Home menu: how many icons share a row on the home screen, picked from a row of numbers."},
+  "homeEditorIconsPerRowAuto": "Auto",
+  "@homeEditorIconsPerRowAuto": {"description": "Home menu: the first choice for icons per row, which lets the screen's width decide. One short word on a small key."},
+  "homeEditorIconSize": "Icon size",
+  "@homeEditorIconSize": {"description": "Home menu: slider for the size of the app icons on the home screen."},
+  "homeEditorNameSize": "Name size",
+  "@homeEditorNameSize": {"description": "Home menu: slider for the text size of the app names under the icons on the home screen."},
   "homeEditorDone": "Done",
   "@homeEditorDone": {"description": "Home page editor: button that closes the editor."},
   "homeDrawerSemantics": "All apps",
@@ -7560,6 +7602,8 @@
   "@homeAppMenuRemoveFromHome": {"description": "Row of the menu a hold on a home app opens, while the app drawer is on: takes the app off home; the drawer keeps it."},
   "homeAppMenuRemoveFromFolder": "Remove from folder",
   "@homeAppMenuRemoveFromFolder": {"description": "Row of the menu a hold on an app inside a home folder opens: moves the app out of the folder onto the page."},
+  "homeUndoRemove": "Undo",
+  "@homeUndoRemove": {"description": "Button above the page dots of home for a few seconds after an app was taken off home: puts it back where it was."},
   "powerActionRestartDenial": "Restart Denial",
   "@powerActionRestartDenial": {"description": "Power action that starts Denial again in the same session, closing open apps."},
   "powerActionRestartDenialDescription": "Start Denial again; open apps close",
@@ -7598,10 +7642,43 @@
   "@homeEditorWidgetsDetail": {"description": "Home page editor: description of the widgets picker action."},
   "homeWidgetPickerTitle": "Widgets",
   "@homeWidgetPickerTitle": {"description": "Title of the home screen widget picker sheet."},
-  "homeWidgetPickerEmpty": "No widgets available",
-  "@homeWidgetPickerEmpty": {"description": "Shown in the widget picker when no widget providers have installed widgets."},
   "homeWidgetPickerRefresh": "Refresh widgets",
   "@homeWidgetPickerRefresh": {"description": "Accessible label for the refresh button in the widget picker."},
+  "homeClocks": "Clock",
+  "@homeClocks": {"description": "Heading over the shell's own clocks in the home screen widget picker."},
+  "homeClockClassic": "Classic",
+  "@homeClockClassic": {"description": "Name of the clock widget the home screen starts with."},
+  "homeClockClassicDetail": "Time, date and battery",
+  "@homeClockClassicDetail": {"description": "What the Classic clock widget shows."},
+  "homeClockGlance": "Glance",
+  "@homeClockGlance": {"description": "Name of the one-line clock widget with the weather."},
+  "homeClockGlanceDetail": "Time, date and weather in one line",
+  "@homeClockGlanceDetail": {"description": "What the Glance clock widget shows."},
+  "homeClockToday": "Today",
+  "@homeClockToday": {"description": "Name of the clock widget with the date, weather, time and next alarm."},
+  "homeClockTodayDetail": "Date, weather, time and next alarm",
+  "@homeClockTodayDetail": {"description": "What the Today clock widget shows."},
+  "homeClockDial": "Dial",
+  "@homeClockDial": {"description": "Name of the clock widget with hands."},
+  "homeClockDialDetail": "Hands, date and next alarm",
+  "@homeClockDialDetail": {"description": "What the Dial clock widget shows."},
+  "homeClockStack": "Stack",
+  "@homeClockStack": {"description": "Name of the clock widget with large hours over minutes."},
+  "homeClockStackDetail": "Large hours over minutes",
+  "@homeClockStackDetail": {"description": "What the Stack clock widget shows."},
+  "homeClockSky": "Sky",
+  "@homeClockSky": {"description": "Name of the clock widget that shows the weather first."},
+  "homeClockSkyDetail": "Weather and time",
+  "@homeClockSkyDetail": {"description": "What the Sky clock widget shows."},
+  "homeClockNextAlarm": "Next alarm {time}",
+  "@homeClockNextAlarm": {
+    "description": "Accessible label for the next alarm on a clock widget, where time may start with a short weekday.",
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
   "homeWidgetRemove": "Remove",
   "@homeWidgetRemove": {"description": "Action button on the widget resize frame that removes the widget from home."},
   "homeWidgetConfigure": "Configure",

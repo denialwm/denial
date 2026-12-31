@@ -1688,6 +1688,28 @@ impl WaylandFrontend {
         })
     }
 
+    /// Where a new frame of the window or widget `window_id` shows, given
+    /// whether the shell lists it as visible. The list follows input, and the
+    /// shell also draws windows that take none, such as the app in Recents:
+    /// only what the composer drew says that a window is on no screen.
+    pub(super) fn frame_visibility(&self, window_id: u64, listed: bool) -> FrameVisibility {
+        if listed {
+            return FrameVisibility::Listed;
+        }
+        let undrawn = crate::client_visibility::with_views(|views| {
+            views.none_shown(|texture_id| {
+                let surface_id = texture_id as u64;
+                surface_id == window_id
+                    || self.scene_surface_windows.get(&surface_id) == Some(&window_id)
+            })
+        });
+        if undrawn {
+            FrameVisibility::Undrawn
+        } else {
+            FrameVisibility::Unlisted
+        }
+    }
+
     /// Build source updates only for surfaces whose already-published layout
     /// is unchanged. `None` requests a conservative full scene rebuild.
     pub fn flutter_dirty_textures(
@@ -1711,7 +1733,7 @@ impl WaylandFrontend {
                 self.scene_textures_scratch = textures;
                 return None;
             };
-            frame.hidden = !expects_sample;
+            frame.visibility = self.frame_visibility(window_id, expects_sample);
             textures.push(frame);
         }
         Some(textures)
@@ -1993,7 +2015,7 @@ impl WaylandFrontend {
                         if let Some(mut frame) =
                             self.external_texture_frame(layer.surface_id, shown)
                         {
-                            frame.hidden = !shown;
+                            frame.visibility = self.frame_visibility(stable_id, shown);
                             textures.push(frame);
                         }
                     }
@@ -2078,8 +2100,9 @@ impl WaylandFrontend {
                     &mut textures,
                 );
             }
+            let visibility = self.frame_visibility(stable_id, expects_sample);
             for texture in &mut textures[first_texture..] {
-                texture.hidden = !expects_sample;
+                texture.visibility = visibility;
             }
 
             let window_opacity = protocol_facts.opacity;
@@ -2668,8 +2691,9 @@ impl WaylandFrontend {
                     &mut layers,
                     &mut textures,
                 );
+                let visibility = self.frame_visibility(stable_id, expects_sample);
                 for texture in &mut textures[first_texture..] {
-                    texture.hidden = !expects_sample;
+                    texture.visibility = visibility;
                 }
                 if layers.is_empty() {
                     continue;

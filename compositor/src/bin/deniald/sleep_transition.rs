@@ -13,6 +13,10 @@ pub(super) struct SleepTransitionState {
 }
 
 impl SleepTransitionState {
+    pub(super) fn preparing(&self) -> bool {
+        self.preparing
+    }
+
     fn prepare(
         &mut self,
         outputs: impl IntoIterator<Item = (OutputId, bool, Option<bool>)>,
@@ -96,6 +100,9 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
         system_controls::SleepTransition::Preparing => {
             ensure_session_locked(events);
             events.end_stay_awake();
+            events
+                .ambient_display
+                .on_sleep_prepare(&mut events.output_power_requests);
             let outputs = scanouts
                 .iter()
                 .map(|scanout| {
@@ -134,9 +141,15 @@ pub(super) fn synchronize_sleep_transition(scanouts: &[Scanout], events: &mut Ru
                 .take()
                 .zip(sleeps())
                 .is_some_and(|(before, now)| now > before);
+            let now = Instant::now();
             events
-                .idle_policy
-                .note_resume(Instant::now(), mobile_shell && slept);
+                .ambient_display
+                .on_sleep_resume(now, std::time::SystemTime::now());
+            events.idle_policy.note_resume_connected(
+                now,
+                mobile_shell && slept,
+                mobile_shell && slept && wireless_link_up(),
+            );
             let requests = events.sleep_transition.resume(!mobile_shell);
             if mobile_shell {
                 info!(
@@ -183,6 +196,20 @@ fn sleeps() -> Option<u64> {
         .trim()
         .parse()
         .ok()
+}
+
+/// Whether any Wi-Fi interface is up, as one is that stayed associated across
+/// sleep (WoWLAN).
+pub(super) fn wireless_link_up() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.join("wireless").exists()
+            && std::fs::read_to_string(path.join("operstate"))
+                .is_ok_and(|state| state.trim() == "up")
+    })
 }
 
 fn ensure_session_locked(events: &mut RuntimeState) {

@@ -387,8 +387,9 @@ no suitable hardware is connected.
 `denial-portal` owns
 `org.freedesktop.impl.portal.desktop.denial` and implements
 `org.freedesktop.impl.portal.Settings`,
-`org.freedesktop.impl.portal.Access` and
-`org.freedesktop.impl.portal.RemoteDesktop` at
+`org.freedesktop.impl.portal.Access`,
+`org.freedesktop.impl.portal.RemoteDesktop` and
+`org.freedesktop.impl.portal.ScreenCast` at
 `/org/freedesktop/portal/desktop`. Its authoritative appearance keys are
 `org.freedesktop.appearance/color-scheme` and `accent-color`; unknown keys
 return the standard portal `NotFound` error. Portal routing selects
@@ -411,9 +412,11 @@ automation tools use. Start asks the user through the same dialog. An app
 with an ID can be answered for good: the portal permission store keeps its
 answer in table `denial`, entry `remote-desktop`, by app ID, as for keyboard
 shortcuts inhibition below, and a remembered answer covers whatever devices
-the app asks for. An app without an ID is asked every time. Settings > Remote
-control lists the asked apps and changes their stored answers. ConnectToEIS
-asks deniald over the portal socket
+the app asks for. An app without an ID is asked every time, unless it asks to
+persist (`persist_mode`) and the user turns on the switch that offers: the
+portal frontend then keeps the allowed devices and gives the app a token that
+lets it back in for them. Settings > Remote control lists the asked apps and
+those let back in, and changes their stored answers. ConnectToEIS asks deniald over the portal socket
 (`ConnectEis`), which makes a socket pair, serves EIS on one end in its frame
 loop and returns the other as `SCM_RIGHTS`; the portal passes it to the app.
 The connection offers only the devices the user allowed: a keyboard with the
@@ -423,8 +426,12 @@ physical input routes, so focus, grabs and shortcuts apply, and are dropped
 while the session is locked. Closing the session sends `CloseEis`, and the
 portal leaving ends every connection; keys and buttons still held are
 released. The `Notify*` methods and screen sharing inside a remote-desktop
-session are not offered: ScreenCast stays with the wlroots backend, which
-cannot join a RemoteDesktop session.
+session are not offered.
+
+ScreenCast asks what an app may record, one source or several, and whether it
+may record the same again without a question. xdg-desktop-portal-wlr captures
+the sources and makes the PipeWire streams; [Screen capture](SCREEN_CAPTURE.md)
+describes how the two work together.
 
 ### Keyboard shortcuts inhibition
 
@@ -451,10 +458,12 @@ snapshot and wakes a worker; it never waits for D-Bus or the helper. The
 embedded Flutter shell is the sole source of resolved accent state because it
 owns wallpaper extraction. The portal worker atomically caches the last
 resolved accent under `$XDG_STATE_HOME/denial`, avoiding a fallback-color flash
-on restart without adding frame-loop I/O. The helper connects and receives its
-initial snapshot before claiming its bus name, ignores stale revisions, and
-emits `SettingChanged` only for values that changed. It exits when `deniald`
-disconnects.
+on restart without adding frame-loop I/O. The shell keeps the colors the
+wallpaper offers as the accent beside it, in `wallpaper-accents.json`, where
+Settings reads them; the one picked is `appearance.wallpaperAccentColor`. The
+helper connects and receives its initial snapshot before claiming its bus name,
+ignores stale revisions, and emits `SettingChanged` only for values that
+changed. It exits when `deniald` disconnects.
 
 Neither Flutter nor `denial-portal` reads or writes the settings file. That
 keeps validation, migration, persistence, effective brightness, and portal

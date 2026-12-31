@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use denial_core::topology::{OutputId, OutputTransform, PixelRect, PixelSize, RenderViewId};
 use denial_core::volition::{self, CommitId, PlaneCommit, PlaneProperties, Submission, Volition};
-use smithay::backend::drm::DrmDevice;
+use smithay::backend::drm::{DrmDevice, DrmError};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::reexports::calloop::ping::Ping;
 use tracing::{debug, info, warn};
@@ -18,6 +18,7 @@ use super::flutter_runtime::{
 use super::frame_scheduler::{CaptureCursorDemand, FrameCursor, FrameTick, OutputFrameRequest};
 use super::kms_render::output_plane_state;
 use super::kms_state::{OutputSwapchains, Scanout, ScanoutAllocator, is_amdgpu};
+use super::orientation_sensor::OutputFrames;
 use super::{
     DPMS_WAKE_TOPOLOGY_GRACE, PresentedOutput, RuntimeState, cpu_scheduling, render_audit_enabled,
 };
@@ -661,6 +662,13 @@ impl OutputPipelineFrames {
         self.ready.take()
     }
 
+    /// The newest frame drawn that is not on screen yet.
+    fn newest(&self) -> Option<&OutputFrame> {
+        self.ready
+            .as_ref()
+            .or_else(|| self.in_flight.as_ref().map(InFlightFrame::frame))
+    }
+
     fn has_work(&self) -> bool {
         self.ready.is_some() || self.in_flight.is_some()
     }
@@ -674,13 +682,31 @@ pub(super) struct PresentationStall {
     pub(super) elapsed: Duration,
 }
 
-fn presentation_stall_age(submitted_at: Instant, now: Instant) -> Option<Duration> {
-    let elapsed = now.saturating_duration_since(submitted_at);
-    (elapsed >= PRESENTATION_STALL_TIMEOUT).then_some(elapsed)
+/// How long a commit may take to reach the screen. A modeset powers a panel
+/// or trains a link first, and may hold the other outputs' flips meanwhile.
+const fn presentation_stall_timeout(modeset_in_flight: bool) -> Duration {
+    if modeset_in_flight {
+        DPMS_WAKE_RECOVERY_TIMEOUT
+    } else {
+        PRESENTATION_STALL_TIMEOUT
+    }
 }
 
-fn presentation_watchdog_remaining(submitted_at: Instant, now: Instant) -> Duration {
-    PRESENTATION_STALL_TIMEOUT.saturating_sub(now.saturating_duration_since(submitted_at))
+fn presentation_stall_age(
+    submitted_at: Instant,
+    now: Instant,
+    timeout: Duration,
+) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(submitted_at);
+    (elapsed >= timeout).then_some(elapsed)
+}
+
+fn presentation_watchdog_remaining(
+    submitted_at: Instant,
+    now: Instant,
+    timeout: Duration,
+) -> Duration {
+    timeout.saturating_sub(now.saturating_duration_since(submitted_at))
 }
 
 #[derive(Debug, Default)]
@@ -970,6 +996,8 @@ struct OutputPipeline {
     scanning_cursor: FrameCursor,
     frames: OutputPipelineFrames,
     powering_off: bool,
+    /// Set once the commit that turns the output off went to KMS.
+    kms_power_off: Option<KmsPowerOff>,
     wake_modeset: Option<WakeModeset>,
     wake_frame_pending: bool,
     request: PlaneCommit,
@@ -1116,6 +1144,12 @@ fn pipeline_direct_bypass_eligible(inputs: DirectBypassPipelineInputs) -> bool {
 }
 
 impl OutputPipeline {
+    /// Whether KMS is powering this output's panel up or down.
+    fn modeset_in_flight(&self) -> bool {
+        matches!(self.kms_power_off, Some(KmsPowerOff::InFlight(_)))
+            || (self.wake_frame_pending && self.frames.in_flight.is_some())
+    }
+
     /// Updates the unsignaled-commit latch (`ScanoutLatch`) to match `direct`.
     fn sync_latched(&mut self, direct: Option<&denial_stagecraft::plane_candidates::Direct>) {
         let latch = direct
@@ -1339,6 +1373,40 @@ impl WakeModeset {
             first_failure,
             recovery_required: now.saturating_duration_since(failed_since)
                 >= DPMS_WAKE_RECOVERY_TIMEOUT,
+        }
+    }
+}
+
+/// How far KMS is with turning an output off. The output stays in the
+/// scheduler, and lit to the rest of Denial, until its panel is dark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KmsPowerOff {
+    /// KMS took the commit then; its page-flip event is still to come.
+    InFlight(Instant),
+    Dark,
+}
+
+impl KmsPowerOff {
+    /// Takes the CRTC's page-flip event, if it is the one that ends the
+    /// power-off: how long the panel took. No frame is in flight then, and
+    /// none may be retired by it.
+    fn completed(&mut self, now: Instant) -> Option<Duration> {
+        let Self::InFlight(since) = *self else {
+            return None;
+        };
+        *self = Self::Dark;
+        Some(now.saturating_duration_since(since))
+    }
+
+    /// Whether the panel is dark, or KMS had its time to say so: a dark
+    /// output has no frozen frame to recover, and a wake must not wait for
+    /// an event that never comes.
+    fn over(&self, now: Instant) -> bool {
+        match *self {
+            Self::InFlight(since) => {
+                presentation_stall_age(since, now, presentation_stall_timeout(true)).is_some()
+            }
+            Self::Dark => true,
         }
     }
 }
@@ -2464,6 +2532,7 @@ impl OutputScheduler {
                     scanning_cursor: FrameCursor::Absent,
                     frames: OutputPipelineFrames::default(),
                     powering_off: false,
+                    kms_power_off: None,
                     wake_modeset: None,
                     wake_frame_pending: false,
                     request: plane_commit(scanout, pool.size)?,
@@ -3786,10 +3855,19 @@ impl OutputScheduler {
                     .ok_or("DPMS wake output lost its native buffer pool")?;
                 let state = output_plane_state(scanout, framebuffer, pool.size);
                 let queued_at = frame.delivery.is_some().then(Instant::now);
-                let transition = scanout
-                    .surface
-                    .test_state([state.clone()], true)
-                    .and_then(|()| scanout.surface.commit([state], true));
+                // Powering a panel up takes a quarter of a second or more,
+                // which a blocking commit would spend in this thread.
+                let transition = scanout.begin_power_on(&state).or_else(|reason| {
+                    debug!(
+                        output = scanout.output.name,
+                        %reason,
+                        "powering on the output with a blocking commit"
+                    );
+                    scanout
+                        .surface
+                        .test_state([state.clone()], true)
+                        .and_then(|()| scanout.surface.commit([state], true))
+                });
                 if let Err(error) = transition {
                     let wake = pipeline
                         .wake_modeset
@@ -3832,7 +3910,7 @@ impl OutputScheduler {
                 debug_assert_eq!(submitted_frame, frame_index);
                 pipeline.wake_modeset = None;
                 pipeline.latch_lead.reset();
-                // Smithay's commit set the user's mode.
+                // The commit set the user's mode.
                 if let Some(mode) = refresh
                     .iter_mut()
                     .find(|(id, _)| *id == pipeline.output_id)
@@ -4065,6 +4143,9 @@ impl OutputScheduler {
                 ready_fence.fence = Arc::into_inner(fence);
             }
         }
+        if !directly_submitted.is_empty() {
+            self.volition.note_modeset(true);
+        }
         if let Some(frontend) = events.wayland.as_mut()
             && !directly_submitted.is_empty()
         {
@@ -4174,6 +4255,7 @@ impl OutputScheduler {
         }
         let mut processing_error = None;
         let mut feedback_delivered = false;
+        let mut modeset_ended = false;
         // Process only the completions present when this pass began. A
         // completion deferred behind Volition's independent Submitted queue
         // must remain queued for the next calloop dispatch instead of being
@@ -4190,6 +4272,19 @@ impl OutputScheduler {
                 continue;
             };
             let pipeline = &mut self.pipelines[pipeline_index];
+            if let Some(took) = pipeline
+                .kms_power_off
+                .as_mut()
+                .and_then(|power_off| power_off.completed(Instant::now()))
+            {
+                modeset_ended = true;
+                info!(
+                    output = scanouts[pipeline.scanout_index].output.name,
+                    took_ms = took.as_millis(),
+                    "KMS finished powering off the output"
+                );
+                continue;
+            }
             let presented = match pipeline.frames.retire_completion() {
                 CompletionRetirement::Retired(frame) => frame,
                 CompletionRetirement::Deferred => {
@@ -4263,7 +4358,14 @@ impl OutputScheduler {
                 frontend
                     .screencopy_output_presented(pipeline.output_id, presented.capture_revision);
             }
-            pipeline.wake_frame_pending = false;
+            if std::mem::take(&mut pipeline.wake_frame_pending) {
+                modeset_ended = true;
+                info!(
+                    output = scanouts[pipeline.scanout_index].output.name,
+                    took_ms = presented.submitted_at.elapsed().as_millis(),
+                    "KMS finished powering on the output"
+                );
+            }
 
             // A missed edge can leave the already-rendered successor targeting
             // the edge which just completed. Submitting that generation now
@@ -4442,6 +4544,9 @@ impl OutputScheduler {
             self.presented_outputs.push(presentation);
             self.presented_frames = self.presented_frames.saturating_add(1);
         }
+        if modeset_ended {
+            self.volition.note_modeset(self.modeset_in_flight());
+        }
         if feedback_delivered {
             events.frontend_mut().display_handle.flush_clients()?;
         }
@@ -4539,9 +4644,10 @@ impl OutputScheduler {
     /// let its supervisor start a fresh graphics stack instead of displaying
     /// one frozen frame.
     pub(super) fn presentation_stall(&self, now: Instant) -> Option<PresentationStall> {
+        let timeout = presentation_stall_timeout(self.modeset_in_flight());
         self.pipelines.iter().find_map(|pipeline| {
             let (frame, since) = pipeline.frames.in_flight_since()?;
-            let elapsed = presentation_stall_age(since, now)?;
+            let elapsed = presentation_stall_age(since, now, timeout)?;
             Some(PresentationStall {
                 scanout_index: pipeline.scanout_index,
                 framebuffer_index: frame.index,
@@ -4559,11 +4665,21 @@ impl OutputScheduler {
         now: Instant,
         timeout: Duration,
     ) -> Duration {
+        let stall = presentation_stall_timeout(self.modeset_in_flight());
         self.pipelines
             .iter()
-            .filter_map(|pipeline| pipeline.frames.in_flight_since())
-            .map(|(_, since)| presentation_watchdog_remaining(since, now))
+            .filter_map(|pipeline| match pipeline.kms_power_off {
+                Some(KmsPowerOff::InFlight(since)) => Some(since),
+                _ => pipeline.frames.in_flight_since().map(|(_, since)| since),
+            })
+            .map(|since| presentation_watchdog_remaining(since, now, stall))
             .fold(timeout, Duration::min)
+    }
+
+    /// Whether KMS is powering an output up or down. A blocking commit would
+    /// wait for it then.
+    pub(super) fn modeset_in_flight(&self) -> bool {
+        self.pipelines.iter().any(OutputPipeline::modeset_in_flight)
     }
 
     pub(super) fn shutdown_volition(&mut self) {
@@ -4573,7 +4689,7 @@ impl OutputScheduler {
     pub(super) fn has_pending_scanout_work(&self) -> bool {
         self.pipelines
             .iter()
-            .any(|pipeline| pipeline.frames.has_work())
+            .any(|pipeline| pipeline.frames.has_work() || pipeline.kms_power_off.is_some())
     }
 
     pub(super) fn begin_power_off(
@@ -4611,6 +4727,63 @@ impl OutputScheduler {
         }
         let submitted = pipeline.frames.in_flight.is_some();
         Ok(submitted)
+    }
+
+    /// Turns `output` off in KMS, once `begin_power_off` found it idle. The
+    /// panel takes a quarter of a second or more, so the commit does not wait
+    /// for it; `powered_off_output` names the output once it is dark.
+    pub(super) fn submit_power_off(
+        &mut self,
+        output: OutputId,
+        scanouts: &[Scanout],
+    ) -> Result<(), DrmError> {
+        let Some(pipeline) = self
+            .pipelines
+            .iter_mut()
+            .find(|pipeline| pipeline.output_id == output)
+        else {
+            return Ok(());
+        };
+        let scanout = &scanouts[pipeline.scanout_index];
+        pipeline.kms_power_off = Some(if pipeline.wake_modeset.is_some() {
+            // The frame that was to light it never reached KMS.
+            KmsPowerOff::Dark
+        } else {
+            let cursor = pipeline.cursor.as_ref().map(HardwareCursor::plane);
+            match scanout.begin_power_off(cursor) {
+                Ok(()) => KmsPowerOff::InFlight(Instant::now()),
+                Err(reason) => {
+                    debug!(
+                        output = scanout.output.name,
+                        %reason,
+                        "powering off the output with a blocking commit"
+                    );
+                    scanout.power_off()?;
+                    KmsPowerOff::Dark
+                }
+            }
+        });
+        self.volition.note_modeset(self.modeset_in_flight());
+        Ok(())
+    }
+
+    /// Whether an output's panel is on its way up or down, or dark and still
+    /// to be taken by `powered_off_output`. Whatever decides about display
+    /// power waits meanwhile: it only ever meets outputs that are lit or dark.
+    pub(super) fn switching_power(&self) -> bool {
+        self.modeset_in_flight()
+            || self
+                .pipelines
+                .iter()
+                .any(|pipeline| pipeline.kms_power_off.is_some())
+    }
+
+    /// An output KMS turned off, for the caller to hand to `power_off`.
+    pub(super) fn powered_off_output(&self, now: Instant) -> Option<OutputId> {
+        self.pipelines
+            .iter()
+            .find(|pipeline| pipeline.kms_power_off.is_some_and(|off| off.over(now)))
+            .map(|pipeline| pipeline.output_id)
     }
 
     pub(super) fn cancel_power_off(&mut self, output: OutputId, scanouts: &[Scanout]) {
@@ -4706,6 +4879,13 @@ impl OutputScheduler {
         }
 
         let mut pipeline = self.pipelines.remove(index);
+        if matches!(pipeline.kms_power_off, Some(KmsPowerOff::InFlight(_))) {
+            warn!(
+                output = scanouts[pipeline.scanout_index].output.name,
+                "KMS never said that the output it powered off is dark"
+            );
+            self.volition.note_modeset(self.modeset_in_flight());
+        }
         if let Some(ready) = pipeline.frames.take_ready() {
             let fences = self
                 .ready_fences
@@ -4801,6 +4981,27 @@ impl OutputScheduler {
         })
     }
 
+    /// How far `output` is with its frames, `drawing` while the renderer
+    /// draws one. An output that is off has none.
+    pub(super) fn output_frames(&self, output: OutputId, drawing: bool) -> OutputFrames {
+        let pipeline = self
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.output_id == output);
+        OutputFrames {
+            drawing,
+            queued: pipeline.is_some_and(|pipeline| pipeline.frames.has_work()),
+            direct: pipeline.is_some_and(|pipeline| {
+                !pipeline.powering_off
+                    && pipeline
+                        .frames
+                        .newest()
+                        .map_or(&pipeline.scanning_direct, |frame| &frame.direct)
+                        .is_some()
+            }),
+        }
+    }
+
     pub(super) fn stable_framebuffer_index(&self, output: OutputId) -> Option<usize> {
         self.pipelines
             .iter()
@@ -4811,17 +5012,6 @@ impl OutputScheduler {
                     .iter()
                     .find_map(|(candidate, index)| (*candidate == output).then_some(*index))
             })
-    }
-
-    pub(super) fn scanning_framebuffer_index(
-        &self,
-        output: OutputId,
-        scanouts: &[Scanout],
-    ) -> Option<usize> {
-        self.pipelines
-            .iter()
-            .find(|pipeline| scanouts[pipeline.scanout_index].output.id == output)
-            .map(|pipeline| pipeline.scanning)
     }
 
     pub(super) fn power_on(
@@ -4876,6 +5066,7 @@ impl OutputScheduler {
             scanning_cursor: FrameCursor::Absent,
             frames: OutputPipelineFrames::default(),
             powering_off: false,
+            kms_power_off: None,
             wake_modeset: Some(WakeModeset::new(Instant::now())),
             wake_frame_pending: true,
             request: plane_commit(output, pool.size)?,
@@ -5536,12 +5727,51 @@ mod submit_lead_tests {
             .expect("scheduled frame must be visible to watchdog");
         assert_eq!(frame.index, 0);
         assert_eq!(since, t0);
-        assert!(presentation_stall_age(since, t0 + Duration::from_secs(1)).is_none());
+        let timeout = presentation_stall_timeout(false);
+        assert!(presentation_stall_age(since, t0 + Duration::from_secs(1), timeout).is_none());
         assert_eq!(
-            presentation_watchdog_remaining(since, t0 + Duration::from_millis(500)),
+            presentation_watchdog_remaining(since, t0 + Duration::from_millis(500), timeout),
             Duration::from_millis(1_500)
         );
-        assert!(presentation_stall_age(since, t0 + PRESENTATION_STALL_TIMEOUT).is_some());
+        assert!(presentation_stall_age(since, t0 + timeout, timeout).is_some());
+    }
+
+    #[test]
+    fn a_slow_panel_is_no_presentation_stall() {
+        let t0 = Instant::now();
+        let slow = t0 + Duration::from_secs(3);
+        assert!(presentation_stall_age(t0, slow, presentation_stall_timeout(false)).is_some());
+        assert!(presentation_stall_age(t0, slow, presentation_stall_timeout(true)).is_none());
+        assert!(
+            presentation_stall_age(
+                t0,
+                t0 + DPMS_WAKE_RECOVERY_TIMEOUT,
+                presentation_stall_timeout(true)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_power_off_ends_with_its_own_page_flip_event() {
+        let t0 = Instant::now();
+        let dark = t0 + Duration::from_millis(300);
+        let mut off = KmsPowerOff::InFlight(t0);
+        // The loop goes on meanwhile, and the output still counts as lit.
+        assert!(!off.over(t0 + Duration::from_millis(299)));
+        assert_eq!(off.completed(dark), Some(Duration::from_millis(300)));
+        assert!(off.over(dark));
+        // A later event on the CRTC is a frame's.
+        assert_eq!(off.completed(dark), None);
+    }
+
+    #[test]
+    fn a_power_off_without_an_event_does_not_hold_the_next_wake() {
+        let t0 = Instant::now();
+        let off = KmsPowerOff::InFlight(t0);
+        let limit = t0 + DPMS_WAKE_RECOVERY_TIMEOUT;
+        assert!(!off.over(limit - Duration::from_millis(1)));
+        assert!(off.over(limit));
     }
 
     #[test]
@@ -6052,6 +6282,22 @@ mod direct_bypass_tests {
             Some(strip_rect),
             None
         )));
+    }
+
+    #[test]
+    fn the_newest_frame_is_the_one_a_flip_shows_last() {
+        let mut frames = OutputPipelineFrames::default();
+        assert!(frames.newest().is_none());
+        frames.in_flight = Some(InFlightFrame::Submitted(test_output_frame_with_direct(
+            None,
+        )));
+        assert!(frames.newest().is_some_and(|frame| frame.direct.is_none()));
+        frames
+            .install_ready(test_output_frame_with_direct(Some(test_direct_hold(
+                None, None, None,
+            ))))
+            .expect("the ready slot is free");
+        assert!(frames.newest().is_some_and(|frame| frame.direct.is_some()));
     }
 
     #[test]

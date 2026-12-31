@@ -59,6 +59,17 @@ pub(crate) struct InputMethodTransaction {
     pub delete_surrounding: Option<(u32, u32)>,
 }
 
+impl InputMethodTransaction {
+    /// Whether it puts text in the editor, as typing does.
+    pub(super) fn writes(&self) -> bool {
+        self.commit_string.is_some()
+            || self
+                .preedit_string
+                .as_ref()
+                .is_some_and(|(text, ..)| !text.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum EditorEndpoint {
     Wayland {
@@ -227,6 +238,7 @@ impl InputMethodKeyboardRoute {
     /// release follows its press even after the editor deactivates. Fcitx
     /// destroys its grab on deactivation: a release that finds no grab goes
     /// to the seat focus, which otherwise keeps the modifier held.
+    /// Without `sends_key` the input method learns the modifiers alone.
     fn intercept(
         &self,
         keycode: Keycode,
@@ -234,6 +246,7 @@ impl InputMethodKeyboardRoute {
         modifiers: Option<ModifiersState>,
         serial: Serial,
         time: InputTime,
+        sends_key: bool,
     ) -> bool {
         let raw = keycode.raw().saturating_sub(XKB_KEYCODE_OFFSET);
         let mut inner = self
@@ -253,20 +266,30 @@ impl InputMethodKeyboardRoute {
             return false;
         }
         if let Some(resource) = resource {
-            resource.key(serial.into(), time.millis(), raw, state.into());
+            if sends_key {
+                resource.key(serial.into(), time.millis(), raw, state.into());
+            }
             if let Some(modifiers) = modifiers {
-                let serialized = modifiers.serialized;
-                resource.modifiers(
-                    serial.into(),
-                    serialized.depressed,
-                    serialized.latched,
-                    serialized.locked,
-                    serialized.layout_effective,
-                );
+                send_grab_modifiers(&resource, modifiers, serial);
             }
         }
         true
     }
+}
+
+fn send_grab_modifiers(
+    resource: &ZwpInputMethodKeyboardGrabV2,
+    modifiers: ModifiersState,
+    serial: Serial,
+) {
+    let serialized = modifiers.serialized;
+    resource.modifiers(
+        serial.into(),
+        serialized.depressed,
+        serialized.latched,
+        serialized.locked,
+        serialized.layout_effective,
+    );
 }
 
 /// Process a seat key transition like [`KeyboardHandle::input`], offering it
@@ -318,9 +341,49 @@ pub(super) fn forward_key(
         frontend
             .input_method
             .keyboard_route
-            .intercept(keycode, key_state, modifiers, serial, time)
+            .intercept(keycode, key_state, modifiers, serial, time, true)
     }) {
         return;
+    }
+    keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+}
+
+/// Process the Shift the shell keyboard holds for the keys and taps after it.
+///
+/// The input method hands its modifiers on to the editor but never gets the
+/// key: a Shift on its own switches input methods. `past_input_method` is for
+/// one that gets the shell keyboard's keys, with their modifiers, another way.
+pub(super) fn input_shell_shift(
+    state: &mut RuntimeState,
+    keyboard: &KeyboardHandle<RuntimeState>,
+    keycode: Keycode,
+    key_state: KeyState,
+    time: InputTime,
+    past_input_method: bool,
+) {
+    let Some(((), mods_changed)) = keyboard.input_intercept(
+        KeyboardSource::MAIN,
+        state,
+        keycode,
+        key_state,
+        |_, _, _| (),
+    ) else {
+        return;
+    };
+    let serial = SERIAL_COUNTER.next_serial();
+    let modifiers = keyboard.modifier_state();
+    if let Some(frontend) = state.wayland.as_ref() {
+        let route = &frontend.input_method.keyboard_route;
+        let changed = mods_changed.then_some(modifiers);
+        if !past_input_method && route.intercept(keycode, key_state, changed, serial, time, false) {
+            return;
+        }
+        // A grab that began while Shift was down was told so.
+        if key_state == KeyState::Released
+            && let Some(resource) = route.resource()
+        {
+            send_grab_modifiers(&resource, modifiers, serial);
+        }
     }
     keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
 }
@@ -1016,7 +1079,7 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for RuntimeState {
                 }
             }
             zwp_virtual_keyboard_v1::Request::Key {
-                time,
+                time: _,
                 key,
                 state: key_state,
             } => {
@@ -1058,13 +1121,10 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for RuntimeState {
                 let CompanionKey::Forward { mask, restore } = action else {
                     return;
                 };
-                // fcitx stamps the keys it hands back 0, which Android
-                // takes for a stale event.
-                let time = if time == 0 {
-                    InputTime::now()
-                } else {
-                    InputTime::from_millis(time)
-                };
+                // An input method stamps its keys as it likes: fcitx gives a
+                // shell key it hands back the time of the last key it got
+                // from the seat, or 0. Android drops keys that look old.
+                let time = InputTime::now();
                 if let Some(mask) = mask {
                     let modifiers = with_x11_mask(&keyboard, state, mask);
                     forward_virtual_modifiers(&keyboard, state, modifiers);
@@ -1228,8 +1288,13 @@ impl Dispatch<ZwpInputMethodV2, InputMethodUserData> for RuntimeState {
                 if let Some((endpoint, transaction, serial_matches)) = committed {
                     let delivered = match endpoint {
                         EditorEndpoint::Wayland {
-                            resource, serial, ..
+                            resource,
+                            serial,
+                            surface,
                         } => state.wayland.as_mut().is_some_and(|frontend| {
+                            if transaction.writes() {
+                                frontend.note_client_text(&surface);
+                            }
                             frontend.text_input.apply_input_method(
                                 &resource,
                                 serial,
@@ -1420,7 +1485,35 @@ use companion_keys::{CompanionKey, CompanionKeys};
 
 #[cfg(test)]
 mod tests {
-    use super::{EditorPublication, KeyboardRouteState};
+    use super::{EditorPublication, InputMethodTransaction, KeyboardRouteState};
+
+    #[test]
+    fn only_text_is_writing() {
+        let empty = InputMethodTransaction::default();
+        assert!(!empty.writes());
+        // Fcitx clears its preedit in each editor the focus reaches.
+        assert!(
+            !InputMethodTransaction {
+                preedit_string: Some((String::new(), 0, 0)),
+                ..empty.clone()
+            }
+            .writes()
+        );
+        assert!(
+            InputMethodTransaction {
+                preedit_string: Some(("ni".to_owned(), 2, 2)),
+                ..empty.clone()
+            }
+            .writes()
+        );
+        assert!(
+            InputMethodTransaction {
+                commit_string: Some("a".to_owned()),
+                ..empty
+            }
+            .writes()
+        );
+    }
 
     #[test]
     fn committed_enable_reactivates_an_existing_input_method() {

@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:denial_flutter_sdk/dashboard.dart' show ShellQuickTilePanel;
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/system_services.dart';
 import 'package:denial_flutter_sdk/settings.dart';
@@ -49,6 +50,7 @@ import '../mobile_ui_metrics.dart';
 import 'display_detail_surface.dart';
 import 'flashlight_detail_surface.dart';
 import 'liquid_range_bar.dart';
+import 'plugin_tile_panel_surface.dart';
 import 'quick_settings_media_tile.dart';
 import 'quick_settings_tiles.dart';
 import 'volume_detail_surface.dart';
@@ -123,12 +125,6 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
   final BackdropKey _shadeBackdropKey = BackdropKey();
   final BackdropKey _chromeBackdropKey = BackdropKey();
   Widget? _frozen;
-  bool _notificationsScrolled = false;
-
-  void _handleNotificationsScrolledChanged(bool scrolled) {
-    if (_notificationsScrolled == scrolled || !mounted) return;
-    setState(() => _notificationsScrolled = scrolled);
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -185,16 +181,12 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
                   _FullScreenShade(
                     progress: contents,
                     slide: sheet == null ? null : progress,
-                    // Notifications scroll over the status row once scrolled
-                    // past the top, so keep the header beneath them then (and
-                    // on the non-sheet fade shade where rows exit over it).
-                    // On quick settings and an unscrolled sheet notifications
-                    // page, nothing overlaps the header, so painting it above
-                    // keeps its glyphs out of the tiles' and cards' shared
-                    // BackdropGroup frost chain during shade motion.
+                    // On the shade that fades, notifications exit over the
+                    // header as it closes. Nothing else overlaps it, so
+                    // painting it above keeps its glyphs out of the tiles' and
+                    // cards' shared BackdropGroup frost chain.
                     headerAboveChild:
-                        page == ShadePage.quickSettings ||
-                        (sheet != null && !_notificationsScrolled),
+                        page == ShadePage.quickSettings || sheet != null,
                     // These siblings swap paint order when a swipe settles.
                     // Keep the pager, its entrance animations and covers.
                     header: ShadeHeaderStatusLayer(
@@ -239,8 +231,6 @@ class _QuickSettingsShadeState extends ConsumerState<QuickSettingsShade> {
                                 editing: editing,
                                 page: page,
                                 onPageChanged: onPageChanged,
-                                onNotificationsScrolledChanged:
-                                    _handleNotificationsScrolledChanged,
                               ),
                             ),
                           ),
@@ -565,7 +555,6 @@ class _ShadeChrome extends StatelessWidget {
     required this.editing,
     required this.page,
     required this.onPageChanged,
-    this.onNotificationsScrolledChanged,
   });
 
   final Animation<double> progress;
@@ -576,7 +565,6 @@ class _ShadeChrome extends StatelessWidget {
   final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
-  final ValueChanged<bool>? onNotificationsScrolledChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -598,7 +586,6 @@ class _ShadeChrome extends StatelessWidget {
             editing: editing,
             page: page,
             onPageChanged: onPageChanged,
-            onNotificationsScrolledChanged: onNotificationsScrolledChanged,
           ),
         ),
       ],
@@ -616,7 +603,6 @@ class _ShadePager extends StatefulWidget {
     required this.editing,
     required this.page,
     required this.onPageChanged,
-    this.onNotificationsScrolledChanged,
   });
 
   final Animation<double> progress;
@@ -630,7 +616,6 @@ class _ShadePager extends StatefulWidget {
   final bool editing;
   final ShadePage page;
   final ValueChanged<ShadePage>? onPageChanged;
-  final ValueChanged<bool>? onNotificationsScrolledChanged;
 
   @override
   State<_ShadePager> createState() => _ShadePagerState();
@@ -841,7 +826,6 @@ class _ShadePagerState extends State<_ShadePager>
               closed: widget.closed,
               active: widget.active,
               live: true,
-              onScrolledChanged: widget.onNotificationsScrolledChanged,
             ),
           ),
           PositionedDirectional(
@@ -901,8 +885,6 @@ class _ShadePagerState extends State<_ShadePager>
                               closed: widget.closed,
                               active: widget.active && isCurrent,
                               live: pageLive,
-                              onScrolledChanged:
-                                  widget.onNotificationsScrolledChanged,
                             ),
                     ),
                   ),
@@ -1078,13 +1060,21 @@ class _ControlCenterPageState extends ConsumerState<_ControlCenterPage> {
               child: SingleChildScrollView(
                 controller: _scrollController,
                 primary: false,
-                padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
-                child: RepaintBoundary(
-                  child: _QuickSettingsTilesSection(
-                    progress: widget.progress,
-                    active: true,
-                    scrollController: _scrollController,
-                    onTilesCataloged: _handleTilesCataloged,
+                child: ShadeDismissGesture(
+                  progress: widget.progress,
+                  enabled: !editing,
+                  canDrag: (distance) =>
+                      shadeDragPastList(_scrollController, distance),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
+                    child: RepaintBoundary(
+                      child: _QuickSettingsTilesSection(
+                        progress: widget.progress,
+                        active: true,
+                        scrollController: _scrollController,
+                        onTilesCataloged: _handleTilesCataloged,
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -1103,14 +1093,12 @@ class _NotificationCenterPage extends LiveGatedConsumerWidget {
     required this.closed,
     required this.active,
     this.live = true,
-    this.onScrolledChanged,
   });
 
   final Animation<double> progress;
   final bool closed;
   final bool active;
   final bool live;
-  final ValueChanged<bool>? onScrolledChanged;
 
   @override
   bool get isLive => live;
@@ -1148,7 +1136,6 @@ class _NotificationCenterPage extends LiveGatedConsumerWidget {
                     closed: closed,
                     active: active,
                     live: live,
-                    onScrolledChanged: onScrolledChanged,
                   ),
                   if (empty) const _EmptyNotifications(),
                 ],
@@ -1289,6 +1276,13 @@ class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
         child: _DndQuickTile(),
       ),
     );
+    addItem(
+      const QuickSettingsGridItem(
+        id: MobileQuickTileIds.silent,
+        span: QuickTileSpan.square,
+        child: _SilentQuickTile(),
+      ),
+    );
     const triggerItem = QuickSettingsGridItem(
       id: MobileQuickTileIds.triggerPoints,
       span: QuickTileSpan.square,
@@ -1360,15 +1354,34 @@ class _QuickSettingsTilesSection extends LiveGatedConsumerWidget {
           QuickSettingsGridItem(
             id: tile.id,
             span: QuickTileSpan.square,
-            child: QuickTile(
+            // The panel comes out of the tile this context belongs to.
+            child: Builder(
               key: ValueKey(tile.id),
-              icon: state.icon,
-              title: state.title,
-              subtitle: state.subtitle,
-              active: state.active,
-              enabled: state.enabled,
-              busy: state.busy,
-              onTap: () => tile.activate(ref),
+              builder: (context) => QuickTile(
+                icon: state.icon,
+                title: state.title,
+                subtitle: state.subtitle,
+                active: state.active,
+                enabled: state.enabled,
+                busy: state.busy,
+                onTap: () => tile.activate(ref),
+                onLongPress: switch (tile) {
+                  final ShellQuickTilePanel panel => () {
+                    ref.read(hapticsServiceProvider).heavyClick();
+                    showShadeDialog(
+                      ref,
+                      context,
+                      keyName: 'plugin-tile-panel:${tile.id}',
+                      debugLabel: 'Panel of ${tile.id}',
+                      builder: (_, handle) => PluginTilePanelSurface(
+                        panel: panel,
+                        onClose: handle.close,
+                      ),
+                    );
+                  },
+                  _ => null,
+                },
+              ),
             ),
           ),
         );
@@ -1578,14 +1591,45 @@ class _DndQuickTile extends LiveGatedConsumerWidget {
     );
     final l10n = context.l10n;
     return QuickTile(
-      icon: Icons.notifications_off_rounded,
-      title: l10n.quickSettingsSilent,
+      // Not a moon: night light has it.
+      icon: Icons.do_not_disturb_on_rounded,
+      title: l10n.quickSettingsDoNotDisturb,
       subtitle: loaded
-          ? (doNotDisturb ? l10n.commonOn : l10n.quickSettingsNormal)
+          ? (doNotDisturb ? l10n.commonOn : l10n.commonOff)
           : l10n.commonLoading,
       active: doNotDisturb,
       enabled: loaded,
       onTap: notificationController.toggleDoNotDisturb,
+    );
+  }
+}
+
+/// Calls and notifications vibrate and make no sound. Held, it opens Settings
+/// on the sound page.
+class _SilentQuickTile extends LiveGatedConsumerWidget {
+  const _SilentQuickTile();
+
+  @override
+  Widget buildLive(BuildContext context, WidgetRef ref) {
+    final silent = ref.watch(
+      shellSettingsProvider.select((settings) => settings.sound.silent),
+    );
+    final loaded = ref.watch(
+      shellSettingsSyncStatusProvider.select(
+        (status) => status.phase == ShellSettingsSyncPhase.ready,
+      ),
+    );
+    final l10n = context.l10n;
+    return QuickTile(
+      icon: Icons.notifications_off_rounded,
+      title: l10n.quickSettingsSilent,
+      subtitle: loaded
+          ? (silent ? l10n.commonOn : l10n.commonOff)
+          : l10n.commonLoading,
+      active: silent,
+      enabled: loaded,
+      onTap: () => ref.read(shellSettingsProvider.notifier).setSilent(!silent),
+      onLongPress: () => openDenialSettingsPage(ref, 'sound'),
     );
   }
 }

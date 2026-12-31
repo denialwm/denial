@@ -14,7 +14,7 @@ use tracing::info;
 
 use super::managed_window::{ClientWindowState, ManagedWindow};
 use super::shm_cache_budget_for_atlas;
-use super::{RuntimeState, WaylandFrontend, WaylandOutput};
+use super::{RuntimeState, WaylandFrontend, WaylandOutput, status_bar};
 
 #[derive(Debug, Default)]
 pub(crate) struct TopologyWindowReconciliation {
@@ -380,6 +380,7 @@ impl WaylandFrontend {
                     .map_output(&existing.output, (spec.position.x, spec.position.y));
                 existing.transform = spec.transform;
                 existing.logical_geometry = output_logical_bounds(spec);
+                existing.status_inset = status_bar::height_on(spec);
                 existing.capture_source = capture_source;
                 existing.capture_size = capture_size;
                 continue;
@@ -409,6 +410,7 @@ impl WaylandFrontend {
                 output,
                 global,
                 logical_geometry: output_logical_bounds(spec),
+                status_inset: status_bar::height_on(spec),
                 capture_source,
                 capture_size,
                 powered,
@@ -565,6 +567,7 @@ impl WaylandFrontend {
         }
         self.space.refresh();
         self.refresh_image_copy_constraints();
+        self.fail_outdated_image_copies();
         self.refresh_eis_regions();
         // A desk coming or going moves windows off or onto the phone.
         self.send_system_insets();

@@ -26,6 +26,13 @@ ImageProvider<Object> wallpaperImageProvider(
   );
 }
 
+/// The size a screen of [screenPixelSize] decodes its wallpaper at: zoomed in
+/// steps of a half, so a zoom being changed decodes the picture again only now
+/// and then.
+@internal
+Size wallpaperDecodeSize(Size screenPixelSize, double zoom) =>
+    screenPixelSize * ((zoom * 2).ceil() / 2);
+
 @immutable
 class _WallpaperImageCacheUse {
   const _WallpaperImageCacheUse(this.provider, this.configuration);

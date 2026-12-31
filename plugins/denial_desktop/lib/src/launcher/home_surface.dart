@@ -21,6 +21,7 @@ import '../desktop/settings_application.dart';
 import '../state/phone_desk.dart';
 import '../state/reference_shell_controller.dart';
 import '../state/reference_shell_metrics.dart';
+import '../state/status_bar_height.dart';
 import '../widgets/shade/shade_progress.dart' show homeDrawerProgressProvider;
 import 'home_arrival.dart';
 import 'home_drag_controller.dart';
@@ -30,15 +31,19 @@ import 'home_interactions.dart';
 import 'home_launch.dart';
 import 'home_pager.dart';
 import 'home_resize_controller.dart';
+import 'home_undo.dart';
 import 'widgets/home_app_drawer.dart';
 import 'widgets/home_app_menu_layer.dart';
+import 'widgets/home_app_tile.dart' show HomeTileName;
 import 'widgets/home_backdrop.dart';
 import 'widgets/home_drag_layer.dart';
 import 'widgets/home_folder_panel.dart';
 import 'widgets/home_grid_page.dart';
+import 'widgets/home_menu.dart';
 import 'widgets/home_page_editor.dart';
 import 'widgets/home_remove_pill.dart';
 import 'widgets/home_resize_frame.dart';
+import 'widgets/home_sheet.dart';
 import 'widgets/home_widget_picker.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -72,7 +77,9 @@ class HomeSurface extends ConsumerStatefulWidget {
 
 class _HomeSurfaceState extends ConsumerState<HomeSurface>
     implements HomeGridHost, HomeInteractions {
-  static const EdgeInsets _contentPadding = EdgeInsets.fromLTRB(0, 66, 0, 4);
+  /// Between the status bar and the first row.
+  static const double _topGap = 18;
+  static const double _bottomGap = 4;
 
   /// A widget held in its resize frame starts moving past this distance.
   static const double _widgetDragSlop = 28;
@@ -89,6 +96,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   late final drag = HomeDragController(this);
   @override
   late final resize = HomeResizeController(this);
+  @override
+  final undo = HomeUndoController();
 
   HomeGridGeometry? _geometry;
   final Map<HomeOrientation, HomeGridGeometry> _geometryByOrientation =
@@ -96,7 +105,6 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   int? _pointer;
   int? _touchedWidgetId;
   bool _pagerScrolling = false;
-  bool _pickerOpen = false;
   bool _widgetSyncScheduled = false;
 
   /// A widget whose long press opened its resize frame; moving the finger
@@ -118,8 +126,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   /// pointer down unless the background hold also joined the gesture arena.
   LongPressGestureRecognizer? _backgroundHold;
 
-  /// The page editor is open.
-  bool _editing = false;
+  /// What the sheet over home holds; null while it is closed.
+  HomeSheetPage? _sheet;
 
   /// 0 closed, 1 open: the drawer follows the finger between. Its ticks
   /// outlast home's muted tickers, so it slides away under recents.
@@ -148,7 +156,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     super.initState();
     _widgetRegions = ref.read(homeWidgetRegionsProvider.notifier);
     _sharedDrawer = ref.read(homeDrawerProgressProvider)..parent = _drawer;
-    _locator.attach(_iconFor);
+    _locator.attach(_iconFor, item: _iconOf);
+    _locator.hidden.addListener(_hiddenIconsChanged);
+    _pages.addListener(_reportPages);
     drag.drag.addListener(_scheduleWidgetSync);
     resize.target.addListener(_scheduleWidgetSync);
     folders.open.addListener(_scheduleWidgetSync);
@@ -180,6 +190,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   @override
   void dispose() {
     _locator.detach(_iconFor);
+    _locator.hidden.removeListener(_hiddenIconsChanged);
+    _hiddenIcons.dispose();
     Future.microtask(_widgetRegions.clear);
     drag.drag.removeListener(_scheduleWidgetSync);
     resize.target.removeListener(_scheduleWidgetSync);
@@ -193,6 +205,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     drag.dispose();
     resize.dispose();
     folders.dispose();
+    undo.dispose();
     _pages.dispose();
     super.dispose();
   }
@@ -215,13 +228,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     } else {
       _drawer.value = 0;
     }
-    if (_editing || _pickerOpen) {
-      setState(() {
-        _editing = false;
-        _pickerOpen = false;
-      });
-    }
+    if (_sheet != null) setState(() => _sheet = null);
     resize.exit();
+    undo.end();
     drag.abandon();
     _scheduleWidgetSync();
   }
@@ -273,9 +282,40 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final page = grid?.page ?? 0;
     final target = page + direction;
     if (target < 0) return;
+    _glideToPage(target);
+  }
+
+  void _reportPages() {
+    if (_pagesPassed case final passed?) _locator.reportPages(passed);
+  }
+
+  /// [HomeIconLocator.pagesPassed] now, or null before the pages are laid out.
+  /// From the raw position: the controller's page leaves out the overscroll.
+  double? get _pagesPassed {
+    if (!_pages.hasClients) return null;
+    final position = _pages.position;
+    if (!position.hasPixels || !position.hasViewportDimension) return null;
+    final width = position.viewportDimension;
+    if (width <= 0) return null;
+    final passed = position.pixels / width;
+    return axisDirectionIsReversed(position.axisDirection) ? -passed : passed;
+  }
+
+  /// How far the settled place of [page] is from where the pages are now.
+  Offset _pagesAwayFrom(int page) {
+    final passed = _pagesPassed;
+    if (passed == null) return Offset.zero;
+    final position = _pages.position;
+    final settled = axisDirectionIsReversed(position.axisDirection)
+        ? -page
+        : page;
+    return Offset((settled - passed) * position.viewportDimension, 0);
+  }
+
+  void _glideToPage(int page) {
     unawaited(
       _pages.animateToPage(
-        target,
+        page,
         duration: Motion.scaled(const Duration(milliseconds: 320)),
         curve: Curves.easeOutCubic,
       ),
@@ -313,6 +353,12 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       if (shared.contains(category)) return name;
     }
     return l10n.homeFolderDefaultName;
+  }
+
+  @override
+  void takeOffHome(String id) {
+    final removal = gridController.removeFromHome(id);
+    if (removal != null) undo.show(removal);
   }
 
   @override
@@ -471,7 +517,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         shellState.lockLayerVisible ||
         shellState.quickSettingsEngaged ||
         shellState.overviewVisible;
-    final homeShowingTexture = widget.active && !_editing && !_pickerOpen;
+    final homeShowingTexture = widget.active && _sheet == null;
     final homeVisible =
         homeShowingTexture && !shellCoveringHome && _drawer.value == 0;
     final settledInteractive =
@@ -573,6 +619,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   @override
   void launch(HomeGridItem app, Rect iconRect) {
     if (_swallowTap || drag.active) return;
+    _reportPages();
     unawaited(launchHomeApp(context, ref, app, iconRect));
   }
 
@@ -622,6 +669,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   }
 
   @override
+  void openClock(Rect from) {
+    if (_swallowTap || drag.active || resize.active) return;
+    _reportPages();
+    unawaited(launchHomeClock(ref, from));
+  }
+
+  @override
   void launchAction(HomeGridItem app, DesktopAppAction action) {
     final current = drag.drag.value;
     if (!drag.held || current?.item.id != app.id) return;
@@ -663,7 +717,26 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     final current = _heldUnderMenu(app);
     if (current == null || current.inFolder) return;
     drag.abandon();
-    gridController.removeFromHome(app.id);
+    takeOffHome(app.id);
+  }
+
+  @override
+  void undoRemoval() {
+    final removal = undo.offer.value;
+    if (removal == null || _swallowTap || drag.active) return;
+    undo.end();
+    if (!gridController.undoRemoveFromHome(removal)) return;
+    ref.read(hapticsServiceProvider).tick();
+    final geometry = _geometry;
+    if (geometry == null || geometry.shows(removal.index, grid?.page ?? 0)) {
+      return;
+    }
+    // A page the app left empty is back with the next frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _pages.hasClients) {
+        _glideToPage(removal.index ~/ geometry.pageSize);
+      }
+    });
   }
 
   @override
@@ -725,6 +798,11 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   @override
   void removeWidget(HomeGridItem item) {
+    if (item.isClock) {
+      resize.exit();
+      gridController.removeClock(item);
+      return;
+    }
     final instanceId = item.widgetInstanceId;
     if (instanceId == null) return;
     resize.exit();
@@ -771,10 +849,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       resize.exit();
       _swallowTap = true;
     }
+    final onUndo = undo.takes(event.position);
+    // The pill takes the press alone, not the widget beneath it too.
+    if (onUndo) _claimTouchedWidget();
     final onBackground =
+        !onUndo &&
         !_swallowTap &&
-        !_editing &&
-        !_pickerOpen &&
+        _sheet == null &&
         _drawer.value == 0 &&
         !resize.active &&
         folders.open.value == null &&
@@ -792,7 +873,9 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (!mounted || grid == null || _geometry == null) return;
     ref.read(hapticsServiceProvider).heavyClick();
     _taps.reset();
-    setState(() => _editing = true);
+    undo.end();
+    setState(() => _sheet = HomeSheetPage.menu);
+    _scheduleWidgetSync();
   }
 
   void _pointerMove(PointerMoveEvent event) {
@@ -876,7 +959,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     if (rect.inflate(HomeResizeFrame.handleExtent / 2).contains(global)) {
       return true;
     }
-    if (item.isWidget) {
+    if (HomeGridLayout.canRemove(grid!.slots, item)) {
       final surface = _boxOf(_surfaceKey);
       if (surface != null) {
         final local = surface.globalToLocal(global);
@@ -921,6 +1004,8 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         ref.read(homeTileWidthProvider.notifier).show(geometry.tileSize.width);
+        // The page cards show the new grid.
+        if (_sheet != null) setState(() {});
       });
     }
     final grid = this.grid;
@@ -958,8 +1043,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   bool get _drawerAllowed =>
       (grid?.drawer ?? false) &&
       !_swallowTap &&
-      !_editing &&
-      !_pickerOpen &&
+      _sheet == null &&
       !drag.active &&
       !resize.active &&
       folders.open.value == null;
@@ -968,8 +1052,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
 
   bool get _shadeAllowed =>
       !_swallowTap &&
-      !_editing &&
-      !_pickerOpen &&
+      _sheet == null &&
       !drag.active &&
       !resize.active &&
       folders.open.value == null &&
@@ -1080,32 +1163,35 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     );
   }
 
-  // Page editor --------------------------------------------------------------
+  // Menu and widget list -----------------------------------------------------
 
-  void _closeEditor() {
-    if (_editing || _pickerOpen) {
-      setState(() {
-        _editing = false;
-        _pickerOpen = false;
-      });
-      _scheduleWidgetSync();
-    }
+  void _closeSheet() {
+    if (_sheet == null) return;
+    setState(() => _sheet = null);
+    _scheduleWidgetSync();
   }
 
   void _openWidgetPicker() {
     if (!mounted || _geometry == null) return;
-    setState(() {
-      _editing = false;
-      _pickerOpen = true;
-    });
-    _scheduleWidgetSync();
+    setState(() => _sheet = HomeSheetPage.widgets);
   }
 
-  void _closeWidgetPicker() {
-    if (_pickerOpen) {
-      setState(() => _pickerOpen = false);
-      _scheduleWidgetSync();
-    }
+  void _placePickedClock(HomeClockFace face) {
+    final geometry = _geometry;
+    final grid = this.grid;
+    if (geometry == null || grid == null) return;
+    final clock = HomeGridItem.clock(
+      id: HomeGridLayout.newClockId(face, grid.slots),
+      face: face,
+      colSpan: face.colSpanIn(geometry.tileSize.width, geometry.gap),
+      rowSpan: face.rowSpan,
+    );
+    gridController.addWidget(
+      clock,
+      pageSize: geometry.pageSize,
+      page: grid.page,
+    );
+    _showPlaced(geometry, clock.id);
   }
 
   void _placePickedWidget(WidgetCatalogEntry entry) {
@@ -1130,18 +1216,18 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
           sizeCalculatorsByOrientation: calculators,
           monitorId: _activeMonitorId(),
         );
-    setState(() {
-      _pickerOpen = false;
-      _editing = false;
-    });
-    // Jump to the page where the new widget landed (in case current page was full).
+    _showPlaced(geometry, '${HomeGridItem.widgetIdPrefix}$instanceId');
+  }
+
+  /// Closes the sheet and jumps to the page where the new item [id] landed,
+  /// in case the current one was full.
+  void _showPlaced(HomeGridGeometry geometry, String id) {
+    setState(() => _sheet = null);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      final updated = this.grid;
+      final updated = grid;
       if (updated != null && _pages.hasClients) {
-        final slotIndex = updated.slots.indexWhere(
-          (item) => item?.widgetInstanceId == instanceId,
-        );
+        final slotIndex = updated.slots.indexWhere((item) => item?.id == id);
         if (slotIndex >= 0) {
           final targetPage = slotIndex ~/ geometry.pageSize;
           if (targetPage != updated.page) {
@@ -1154,7 +1240,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   }
 
   void _openPage(int page) {
-    _closeEditor();
+    _closeSheet();
     if (_pages.hasClients) _pages.jumpToPage(page);
   }
 
@@ -1170,7 +1256,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     });
   }
 
-  Widget _editor() {
+  Widget _pageCards(BuildContext context) {
     final grid = this.grid;
     final geometry = _geometry;
     if (grid == null || geometry == null) return const SizedBox.shrink();
@@ -1183,29 +1269,55 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         grid.pages,
       ),
       page: grid.page,
-      drawer: grid.drawer,
-      newAppsOnHome: grid.newAppsOnHome,
-      sharedBottomRow: grid.sharedBottomRow,
       onOpenPage: _openPage,
       onAddPage: () => gridController.addPage(geometry.pageSize),
       onRemovePage: _removePage,
-      onDrawer: gridController.setDrawer,
-      onNewAppsOnHome: gridController.setNewAppsOnHome,
-      onSharedBottomRow: gridController.setSharedBottomRow,
-      onOpenWidgets: _openWidgetPicker,
-      onDone: _closeEditor,
+      onDone: _closeSheet,
     );
   }
 
-  /// The icon a window transition starts or ends on: in the open folder, or
-  /// on the current page.
+  Widget _sheetPage(BuildContext context, HomeSheetPage page) {
+    final grid = this.grid;
+    final geometry = _geometry;
+    if (grid == null || geometry == null) return const SizedBox.shrink();
+    return switch (page) {
+      HomeSheetPage.menu => HomeMenu(
+        drawer: grid.drawer,
+        newAppsOnHome: grid.newAppsOnHome,
+        sharedBottomRow: grid.sharedBottomRow,
+        onDrawer: gridController.setDrawer,
+        onNewAppsOnHome: gridController.setNewAppsOnHome,
+        onSharedBottomRow: gridController.setSharedBottomRow,
+        onOpenWidgets: _openWidgetPicker,
+      ),
+      HomeSheetPage.widgets => HomeWidgetPicker(
+        geometry: geometry,
+        onSelect: _placePickedWidget,
+        onSelectClock: _placePickedClock,
+      ),
+    };
+  }
+
+  /// The icon a window transition ends on: its app's, or that of the closed
+  /// folder that holds it.
   HomeIconTarget? _iconFor(DenialWindow window) {
+    final launcher = ref.read(appLauncherProvider);
+    return _iconWhere((app) => launcherAppShowsWindow(app, window, launcher));
+  }
+
+  /// The icon [itemId] opens from.
+  HomeIconTarget? _iconOf(String itemId) {
+    if (_drawer.value != 0) return null;
+    final icon = _iconWhere((app) => app.id == itemId);
+    return icon?.item.id == itemId ? icon : null;
+  }
+
+  /// Looks in the open folder, then on the current page.
+  HomeIconTarget? _iconWhere(bool Function(HomeGridItem app) shows) {
     final grid = this.grid;
     final geometry = _geometry;
     if (grid == null || geometry == null) return null;
-    final launcher = ref.read(appLauncherProvider);
-    bool shows(HomeGridItem app) =>
-        launcherAppShowsWindow(app, window, launcher);
+    _reportPages();
 
     final open = folders.open.value;
     final layout = folders.layout;
@@ -1216,9 +1328,12 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       final apps = folder?.folderApps ?? const <HomeGridItem>[];
       final position = apps.indexWhere(shows);
       if (position >= 0) {
+        final tile = layout.tileRect(position);
         return HomeIconTarget(
           item: apps[position],
-          rect: HomeTileMetrics.iconRectIn(layout.tileRect(position), iconSize),
+          rect: HomeTileMetrics.iconRectIn(tile, iconSize),
+          tile: tile,
+          paged: false,
         );
       }
     }
@@ -1228,15 +1343,59 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       if (item == null || !geometry.shows(index, grid.page)) continue;
       if ((item.isApp && shows(item)) ||
           (item.isFolder && item.folderApps.any(shows))) {
+        final paged = geometry.onPage(index);
+        final settled = gridToGlobal(geometry.rectAt(index));
+        final tile = paged ? settled.shift(_pagesAwayFrom(grid.page)) : settled;
         return HomeIconTarget(
           item: item,
-          rect: gridToGlobal(
-            HomeTileMetrics.iconRectIn(geometry.rectAt(index), iconSize),
-          ),
+          rect: HomeTileMetrics.iconRectIn(tile, iconSize),
+          tile: tile,
+          paged: paged,
         );
       }
     }
     return null;
+  }
+
+  /// Where the icons and names transitions draw in home's place would be: a
+  /// fade's picture of home may still show them. Null with a folder open, whose
+  /// glass is behind them.
+  final _hiddenIcons = ValueNotifier<List<Rect>?>(const []);
+
+  void _hiddenIconsChanged() {
+    final hidden = _locator.hidden.value;
+    final grid = this.grid;
+    final geometry = _geometry;
+    if (hidden.isEmpty || grid == null || geometry == null) {
+      _hiddenIcons.value = const [];
+      return;
+    }
+    _hiddenIcons.value = folders.open.value != null
+        ? null
+        : [
+            for (var index = 0; index < grid.slots.length; index++)
+              if (hidden.contains(grid.slots[index]?.id) &&
+                  geometry.shows(index, grid.page))
+                _gridToSurface(_tileInk(geometry.rectAt(index))),
+          ];
+  }
+
+  /// All a tile anchored in [cell] draws, its name's shadow included.
+  Rect _tileInk(Rect cell) {
+    final name = HomeTileMetrics.labelRectIn(cell);
+    final lines = HomeTileName.heightAt(
+      ref.read(shellSettingsProvider).appearance.homeLabelSize,
+    );
+    return HomeTileMetrics.iconRectIn(cell, iconSize)
+        .inflate(1)
+        .expandToInclude(
+          Rect.fromLTRB(
+            name.left,
+            name.top,
+            name.right,
+            name.top + math.max(name.height, lines),
+          ).inflate(HomeGridLayout.gridGap / 2),
+        );
   }
 
   // Building -----------------------------------------------------------------
@@ -1244,14 +1403,14 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
   Widget? _content;
   List<HomeGridItem?>? _contentSlots;
   bool? _contentError;
-  ({int pages, bool shared, HomeIconsPerRow perRow})? _contentPages;
+  ({int pages, bool shared, HomeIconsPerRow perRow, double top})? _contentPages;
 
   /// The same grid widget while its slots hold: visibility, interactivity and
   /// opacity changes then rebuild only the wrappers above it, not each tile.
   Widget _contentFor(
     List<HomeGridItem?>? slots,
     bool hasError,
-    ({int pages, bool shared, HomeIconsPerRow perRow}) pages,
+    ({int pages, bool shared, HomeIconsPerRow perRow, double top}) pages,
   ) {
     if (_content == null ||
         !identical(slots, _contentSlots) ||
@@ -1266,7 +1425,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
           fit: StackFit.expand,
           children: [
             Padding(
-              padding: _contentPadding,
+              padding: EdgeInsets.only(top: pages.top, bottom: _bottomGap),
               child: HomePager(
                 slots: slots,
                 hasError: hasError,
@@ -1319,13 +1478,16 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
         ),
       ),
     );
-    // The editor reads the whole grid while it is open.
-    if (_editing) ref.watch(homeGridControllerProvider);
+    // The sheet and the page cards read the whole grid while they are open.
+    if (_sheet != null) ref.watch(homeGridControllerProvider);
     // Republish widget regions and visibility whenever compositor widgets,
     // catalog entries, home layout, or shell occlusion state change.
     ref.listen(denialWidgetsProvider, (_, _) => _scheduleWidgetSync());
     ref.listen(widgetCatalogProvider, (_, _) => _scheduleWidgetSync());
-    ref.listen(homeGridControllerProvider, (_, _) => _scheduleWidgetSync());
+    ref.listen(homeGridControllerProvider, (_, next) {
+      undo.slotsChanged(next.asData?.value.slots);
+      _scheduleWidgetSync();
+    });
     ref.listen(
       referenceShellProvider.select(
         (state) => (
@@ -1341,12 +1503,13 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
       pages: contents.pages,
       shared: contents.shared,
       perRow: iconsPerRow,
+      top: statusBarHeightOf(context, ref) + _topGap,
     ));
-    // The editor shows the pages itself.
+    // Above the menu home's pages are cards.
     final shown = AnimatedOpacity(
-      opacity: _editing ? 0 : 1,
+      opacity: _sheet == HomeSheetPage.menu ? 0 : 1,
       duration: Motion.scaled(const Duration(milliseconds: 200)),
-      child: IgnorePointer(ignoring: _editing || _pickerOpen, child: grid),
+      child: IgnorePointer(ignoring: _sheet != null, child: grid),
     );
     // Include the movement that won the drag when deciding up or down.
     final content = GestureDetector(
@@ -1380,6 +1543,7 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                 else
                   FadeSnapshot(
                     opacity: opacity,
+                    cutouts: _hiddenIcons,
                     snapshotEnabled:
                         !(contents.slots?.any(
                               (item) => item != null && item.isWidget,
@@ -1400,22 +1564,15 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
                     onDrag: _moveDrawer,
                     onDragEnd: _settleDrawer,
                   ),
-                AnimatedSwitcher(
-                  duration: Motion.scaled(const Duration(milliseconds: 220)),
-                  child: _editing
-                      ? HomeInteractionScope(
-                          key: const ValueKey('home-page-editor'),
-                          interactions: this,
-                          child: _editor(),
-                        )
-                      : _pickerOpen && _geometry != null
-                      ? HomeWidgetPicker(
-                          key: const ValueKey('home-widget-picker'),
-                          geometry: _geometry!,
-                          onSelect: _placePickedWidget,
-                          onClose: _closeWidgetPicker,
-                        )
-                      : const SizedBox.shrink(),
+                HomeInteractionScope(
+                  interactions: this,
+                  child: HomeSheet(
+                    page: _sheet,
+                    active: widget.active,
+                    builder: _sheetPage,
+                    aboveMenu: _pageCards,
+                    onClose: _closeSheet,
+                  ),
                 ),
               ],
             ),

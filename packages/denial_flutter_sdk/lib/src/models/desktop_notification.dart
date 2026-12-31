@@ -137,6 +137,9 @@ class DesktopNotification {
   /// An alarm or timer actively ringing: `alarm.ringing`.
   bool get ringingAlarm => category == 'alarm.ringing';
 
+  /// Rings now and waits for an answer: a call or an alarm.
+  bool get ringing => incomingCall || ringingAlarm;
+
   /// A tap opens something: the default action, else the desktop entry's app.
   bool get opensApp =>
       desktopEntry.isNotEmpty ||

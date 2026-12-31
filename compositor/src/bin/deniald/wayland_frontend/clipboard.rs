@@ -33,6 +33,7 @@ use super::super::clipboard::{
     ClipboardSelection, ClipboardSourceIdentity, MAX_TEXT_BYTES,
     is_sensitive_selection_mime_types,
 };
+use super::input::{hold_shell_shift, shell_shift_held};
 use super::input_method::input_key;
 use super::{RuntimeState, WaylandFrontend};
 
@@ -809,6 +810,11 @@ fn send_ctrl_shortcut(state: &mut RuntimeState, key_code: u32, shift: bool) -> b
         warn!(key_code, "skipped synthetic shortcut while target key is pressed");
         return false;
     }
+    // The Shift the shell keyboard holds selects text; the shortcut has none.
+    let lifts_shift = !shift && shell_shift_held(state);
+    if lifts_shift {
+        hold_shell_shift(state, &keyboard, KeyState::Released, time);
+    }
     let modifiers = keyboard.modifier_state();
     let inject_ctrl = !modifiers.ctrl;
     let inject_shift = shift && !modifiers.shift;
@@ -873,6 +879,9 @@ fn send_ctrl_shortcut(state: &mut RuntimeState, key_code: u32, shift: bool) -> b
             time,
             |_, _, _| FilterResult::Forward,
         );
+    }
+    if lifts_shift {
+        hold_shell_shift(state, &keyboard, KeyState::Pressed, time);
     }
     true
 }

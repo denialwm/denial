@@ -74,17 +74,12 @@ impl WaylandFrontend {
             self.pending_cursor_position = None;
             return;
         }
-        match self.routed_pointer_target {
-            RoutedPointerTarget::Flutter => {
-                self.pending_cursor_state = None;
-                self.pending_cursor_position = Some(self.flutter_scene_pointer_position());
-                self.pending_cursor_state = Some(CursorPublication::Named("default"));
-            }
-            RoutedPointerTarget::Client(_) => {
-                self.pending_cursor_state = Some(self.resolved_client_cursor_publication());
-                self.pending_cursor_position = Some(self.flutter_scene_pointer_position());
-            }
-        }
+        self.pending_cursor_position = Some(self.flutter_scene_pointer_position());
+        self.pending_cursor_state = Some(if self.cursor_belongs_to_client() {
+            self.resolved_client_cursor_publication()
+        } else {
+            CursorPublication::Named("default")
+        });
     }
 
     pub(crate) fn reset_flutter_input_generation(&mut self) -> bool {
@@ -444,7 +439,8 @@ impl WaylandFrontend {
                     self.pending_layer_frame_callback_roots.extend(parked);
                 }
                 if !self.pending_layer_frame_callback_roots.is_empty()
-                    && let Some(output) = self.outputs.iter().find(|output| output.id == tick.output)
+                    && let Some(output) =
+                        self.outputs.iter().find(|output| output.id == tick.output)
                 {
                     let paused = wallpaper_paused_on_in(
                         &views,

@@ -4,10 +4,11 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/applications.dart';
+import 'package:denial_flutter_sdk/settings.dart';
 
 import '../state/reference_shell_controller.dart';
-import '../state/reference_shell_metrics.dart';
 import '../state/phone_desk.dart';
+import '../state/status_bar_height.dart';
 
 /// Opens home's [app] from its icon at [iconRect], in global coordinates,
 /// through the shell's launch transition. A running app grows out of the
@@ -18,7 +19,6 @@ Future<void> launchHomeApp(
   HomeGridItem app,
   Rect iconRect,
 ) async {
-  final shell = ref.read(referenceShellProvider.notifier);
   final local = app.localApp;
   if (local != null) {
     _launchLocal(context, ref, app, local, iconRect);
@@ -26,7 +26,28 @@ Future<void> launchHomeApp(
   }
   final desktop = app.app;
   if (desktop == null) return;
+  await _launchDesktop(ref, desktop, iconRect, itemId: app.id);
+}
 
+/// Opens the clock app out of [from], in global coordinates: the one whose
+/// alarms ring over the lock screen. Without it installed nothing happens.
+Future<void> launchHomeClock(WidgetRef ref, Rect from) async {
+  final app = await ref
+      .read(desktopAppsRepositoryProvider)
+      .loadApplication(ref.read(shellSettingsProvider).lockScreen.clockApp);
+  if (app == null || !ref.context.mounted) return;
+  await _launchDesktop(ref, app, from);
+}
+
+/// Opens [desktop] out of [from]. [itemId] is the home item whose icon the
+/// transition carries.
+Future<void> _launchDesktop(
+  WidgetRef ref,
+  DesktopApp desktop,
+  Rect from, {
+  String? itemId,
+}) async {
+  final shell = ref.read(referenceShellProvider.notifier);
   ref
       .read(applicationRecentsProvider.notifier)
       .record(desktopApplicationRecentId(desktop.id));
@@ -55,8 +76,8 @@ Future<void> launchHomeApp(
       window: running,
       appName: desktop.name,
       iconPath: desktop.iconPath,
-      sourceRect: iconRect,
-      sourceItemId: app.id,
+      sourceRect: from,
+      sourceItemId: itemId,
     );
     return;
   }
@@ -64,8 +85,8 @@ Future<void> launchHomeApp(
     appName: desktop.name,
     iconPath: desktop.iconPath,
     expectedAppIds: expectedAppIds,
-    sourceRect: iconRect,
-    sourceItemId: app.id,
+    sourceRect: from,
+    sourceItemId: itemId,
   );
   if (requestId == null) return;
   final started = await launcher.launch(desktop, launchRequestId: requestId);
@@ -136,7 +157,8 @@ void _launchLocal(
       ? Offset.zero & MediaQuery.sizeOf(context)
       : displayLayout!.workAreaOf(mainOutput);
   final statusBarHeight =
-      MediaQuery.paddingOf(context).top + ReferenceShellMetrics.statusBarHeight;
+      MediaQuery.paddingOf(context).top +
+      ref.read(statusBarHeightProvider).on(MediaQuery.sizeOf(context));
   final geometry = Rect.fromLTWH(
     availableBounds.left,
     availableBounds.top + statusBarHeight,

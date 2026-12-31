@@ -175,16 +175,15 @@ stage() {
     "$root/usr/share/applications/org.denialwm.Settings.desktop"
   install -Dm644 "$ROOT/settings/org.denialwm.Welcome.desktop" \
     "$root/usr/share/applications/org.denialwm.Welcome.desktop"
-  install -Dm644 "$apps/apps/settings/org.denialwm.Settings.png" \
-    "$root/usr/share/icons/hicolor/512x512/apps/org.denialwm.Settings.png"
+  # The icon, and the dark one the user can pick where the locked commit has it.
+  install -Dm644 -t "$root/usr/share/icons/hicolor/512x512/apps" \
+    "$apps"/apps/settings/org.denialwm.Settings*.png
   install -Dm644 "$apps/LICENSE.md" \
     "$root/usr/share/licenses/denial/settings/LICENSE.md"
   install -Dm644 "$apps/README.md" \
     "$root/usr/share/licenses/denial/settings/README.md"
   install -Dm644 "$apps/LICENSES/Apache-2.0.txt" \
     "$root/usr/share/licenses/denial/settings/LICENSES/Apache-2.0.txt"
-  install -Dm644 "$apps/LICENSES/CC-BY-SA-4.0.txt" \
-    "$root/usr/share/licenses/denial/settings/LICENSES/CC-BY-SA-4.0.txt"
   install -Dm644 "$apps/LICENSES/GPL-3.0-only.txt" \
     "$root/usr/share/licenses/denial/settings/LICENSES/GPL-3.0-only.txt"
   install -Dm644 "$LOCK" "$root/usr/share/denial/settings/SOURCE_LOCK.json"

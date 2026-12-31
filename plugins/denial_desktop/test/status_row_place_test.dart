@@ -1,20 +1,24 @@
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
+import 'package:denial_desktop/src/widgets/shade/status_glyphs.dart'
+    show StatusRowMetrics;
 import 'package:denial_desktop/src/widgets/shade/status_row_place.dart';
 import 'package:denial_flutter_sdk/environment.dart';
 import 'package:flutter/widgets.dart';
 import 'package:test/test.dart';
 
 /// Half the height of the marks.
-const _reach = 6.5;
+final double _reach = const StatusRowMetrics().iconHeight / 2;
 
 StatusRowPlace _on(
   Size screen, {
   FrontCamera? camera,
   ScreenCorners? corners,
+  double bar = StatusBarHeight.usual,
 }) => StatusRowPlace.on(
   screen,
   centerY: 25,
   inset: 20,
+  bar: bar,
   camera: camera,
   corners: corners,
 );
@@ -30,18 +34,34 @@ void main() {
   });
 
   test('the row is level with a camera, within the bar', () {
-    for (final (down, center) in [(0.032, 32.0), (0.001, 10.5), (0.2, 37.5)]) {
+    // As near to an end of the bar as the marks may come.
+    final near = _reach + 4;
+    const bar = StatusBarHeight.usual;
+    for (final (down, center) in [
+      (0.032, 32.0),
+      (0.001, near),
+      (0.2, bar - near),
+    ]) {
       final place = _on(
         upright,
         camera: FrontCamera(center: Offset(0.5, down), radius: 0.03),
       );
-      expect(place, StatusRowPlace(centerY: center, left: 20, right: 20));
+      expect(place.centerY, closeTo(center, 1e-9));
+      expect((place.left, place.right), (20, 20));
       expect(place.centerY - _reach, greaterThan(0));
-      expect(
-        place.centerY + _reach,
-        lessThan(ReferenceShellMetrics.statusBarHeight),
-      );
+      expect(place.centerY + _reach, lessThan(bar));
     }
+  });
+
+  test('a taller bar lets the row follow a camera further down', () {
+    // A Pixel 5 at scale 2.
+    const camera = FrontCamera(
+      center: Offset(81 / 1080, 77 / 2340),
+      radius: 40 / 1080,
+    );
+    const screen = Size(540, 1170);
+    expect(_on(screen, camera: camera).centerY, lessThan(38));
+    expect(_on(screen, camera: camera, bar: 60).centerY, closeTo(38.5, 1e-9));
   });
 
   test('a camera nothing is seen of beside the row changes nothing', () {
@@ -63,6 +83,17 @@ void main() {
     );
   });
 
+  test('a camera in the middle keeps its place in the row free', () {
+    for (final (radius, reach) in [(0.03, 15.0), (null, 20.0)]) {
+      final hole = _on(
+        upright,
+        camera: FrontCamera(center: const Offset(0.5, 0.032), radius: radius),
+      ).hole!;
+      expect(hole.left, closeTo(250 - reach - 12, 1e-9));
+      expect(hole.right, closeTo(250 + reach + 12, 1e-9));
+    }
+  });
+
   test('the row begins after a camera in a corner', () {
     final left = _on(
       upright,
@@ -70,6 +101,7 @@ void main() {
     );
     expect(left.left, closeTo(50 + 15 + 12, 1e-9));
     expect(left.right, 20);
+    expect(left.hole, isNull);
     expect(left.start(TextDirection.ltr), left.left);
     expect(left.start(TextDirection.rtl), left.right);
     final right = _on(

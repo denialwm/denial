@@ -9,27 +9,35 @@ import 'package:denial_flutter_sdk/rendering.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/state.dart';
 
+import '../../state/over_lock_window.dart';
 import '../../state/reference_shell_metrics.dart';
 import '../back_gesture_layer.dart';
 import '../liquid_pill.dart';
 import '../sampled_ink.dart';
 
-/// The camera's window over the lock screen, with the gestures that leave
-/// it: a swipe up from the pill or in from a side slides it off the top and
-/// shows the lock screen again, never home.
+/// The window over the lock screen, with the gestures that leave it: a swipe
+/// up from the pill slides it off the top.
 ///
-/// The bottom gesture area and the side strips are the shell's in the input
-/// layout; every other touch is the camera's.
-class LockCameraLayer extends ConsumerStatefulWidget {
-  const LockCameraLayer({required this.window, super.key});
+/// The camera ends there and the lock screen shows again, never home; a swipe
+/// in from a side does the same. A call or a ringing alarm goes on: its window
+/// waits off the top while the PIN page shows, and slides back as that closes
+/// ([overLockAsideProvider]).
+///
+/// The bottom gesture area, and over the camera the side strips, are the
+/// shell's in the input layout; every other touch is the window's.
+class OverLockLayer extends ConsumerStatefulWidget {
+  const OverLockLayer({required this.window, required this.camera, super.key});
 
   final DenialWindow window;
 
+  /// It is the lock screen's camera.
+  final bool camera;
+
   @override
-  ConsumerState<LockCameraLayer> createState() => _LockCameraLayerState();
+  ConsumerState<OverLockLayer> createState() => _OverLockLayerState();
 }
 
-class _LockCameraLayerState extends ConsumerState<LockCameraLayer>
+class _OverLockLayerState extends ConsumerState<OverLockLayer>
     with TickerProviderStateMixin {
   static const double _leaveTravel = 0.14;
   static const double _flingVelocity = 700.0;
@@ -44,7 +52,10 @@ class _LockCameraLayerState extends ConsumerState<LockCameraLayer>
   )..addListener(_syncSettle);
   double _from = 0;
   double _to = 0;
-  bool _leaving = false;
+  late bool _leaving = ref.read(overLockAsideProvider);
+
+  /// Put aside and off the top: nothing of it is drawn.
+  late bool _away = _leaving;
 
   @override
   void dispose() {
@@ -84,9 +95,25 @@ class _LockCameraLayerState extends ConsumerState<LockCameraLayer>
 
   void _leave(double height) {
     if (_leaving) return;
+    if (!widget.camera) {
+      ref.read(overLockAsideProvider.notifier).putAside();
+      return;
+    }
     _leaving = true;
     _moveTo(-height).whenCompleteOrCancel(() {
       if (mounted) ref.read(lockCameraProvider.notifier).leave();
+    });
+  }
+
+  void _asideChanged(bool aside, double height) {
+    _leaving = aside;
+    if (!aside) {
+      setState(() => _away = false);
+      _moveTo(0);
+      return;
+    }
+    _moveTo(-height).whenCompleteOrCancel(() {
+      if (mounted && _leaving) setState(() => _away = true);
     });
   }
 
@@ -104,7 +131,11 @@ class _LockCameraLayerState extends ConsumerState<LockCameraLayer>
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    return Stack(
+    ref.listen<bool>(
+      overLockAsideProvider,
+      (_, aside) => _asideChanged(aside, size.height),
+    );
+    final layer = Stack(
       fit: StackFit.expand,
       children: [
         CompositedTranslation(
@@ -112,12 +143,15 @@ class _LockCameraLayerState extends ConsumerState<LockCameraLayer>
           devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
           child: WindowContentRect(window: widget.window, active: true),
         ),
-        MobileBackGestureLayer(onBack: () => _leave(size.height)),
+        if (widget.camera)
+          MobileBackGestureLayer(onBack: () => _leave(size.height)),
         Positioned.fromRect(
           rect: ReferenceShellMetrics.gestureRect(size),
           child: Semantics(
             button: true,
-            label: context.l10n.lockCameraLeave,
+            label: widget.camera
+                ? context.l10n.lockCameraLeave
+                : context.l10n.lockUnlock,
             onTap: () => _leave(size.height),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
@@ -154,6 +188,14 @@ class _LockCameraLayerState extends ConsumerState<LockCameraLayer>
           ),
         ),
       ],
+    );
+    // The PIN page has the touches as soon as the window starts to leave.
+    return Offstage(
+      offstage: _away,
+      child: IgnorePointer(
+        ignoring: ref.watch(overLockAsideProvider),
+        child: layer,
+      ),
     );
   }
 

@@ -5,10 +5,13 @@ import 'dart:ui' as ui;
 
 import 'package:denial_flutter_sdk/theme.dart' show WallpaperAccent;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
+import '../../launcher/launcher_providers.dart';
+import '../../launcher/runtime_paths.dart';
+import '../../models/display_layout.dart';
 import '../../settings/settings_controller.dart';
 import '../../settings/shell_settings.dart';
 import '../../state/display_layout.dart';
@@ -17,29 +20,50 @@ import '../../state/notifier_lifecycle.dart';
 import 'package:denial_flutter_sdk/shell_theme.dart';
 
 import '../wallpaper.dart';
+import '../widgets/wallpaper_image.dart';
 import 'wallpaper_controller.dart';
 
 export 'package:denial_flutter_sdk/theme.dart' show WallpaperAccent;
 
-/// The wallpaper resource whose colors theme the shell chrome. The system
-/// bar's output is authoritative because that is where the themed chrome
-/// lives; without a display layout the shared wallpaper decides.
-final _accentSourceWallpaperProvider = Provider<WallpaperResource>((ref) {
+/// The output whose wallpaper colors the shell chrome: the system bar's,
+/// because that is where the themed chrome lives.
+DisplayOutput? _accentOutput(DisplayLayout? layout) =>
+    layout?.systemBarOutput ?? layout?.mainOutput;
+
+/// The wallpaper resource whose colors theme the shell chrome, or null until
+/// the display layout names the output that shows it.
+final _accentSourceWallpaperProvider = Provider<WallpaperResource?>((ref) {
   final assignment = ref.watch(
     wallpaperControllerProvider.select((state) => state.assignment),
   );
   final outputName = ref.watch(
-    displayLayoutProvider.select((layout) => layout?.systemBarOutput?.name),
+    displayLayoutProvider.select((layout) => _accentOutput(layout)?.name),
   );
-  return outputName == null ? assignment.all : assignment.forOutput(outputName);
+  return outputName == null ? null : assignment.forOutput(outputName);
 });
 
-typedef WallpaperAccentExtractor = Future<Color?> Function(
+/// The size [_accentOutput] decodes its wallpaper at.
+Size _accentDecodeSize(Ref ref) {
+  final output = _accentOutput(ref.read(displayLayoutProvider));
+  if (output == null) {
+    return Size.zero;
+  }
+  final assignment = ref.read(wallpaperControllerProvider).assignment;
+  return wallpaperDecodeSize(
+    output.pixelSize,
+    assignment.zoomForOutput(output.name),
+  );
+}
+
+/// The colors a wallpaper offers as the accent, its own first; empty for an
+/// effectively monochrome one.
+typedef WallpaperAccentExtractor = Future<List<Color>> Function(
   WallpaperResource resource,
 );
 
 final wallpaperAccentExtractorProvider = Provider<WallpaperAccentExtractor>(
-  (ref) => _extractFromResource,
+  (ref) =>
+      (resource) => _extractFromResource(resource, _accentDecodeSize(ref)),
 );
 
 final wallpaperAccentProvider =
@@ -50,7 +74,9 @@ final wallpaperAccentProvider =
 /// Effective shell accent after applying the user's source preference.
 ///
 /// Wallpaper extraction remains independently cached so toggling between a
-/// custom color and the wallpaper never decodes the image again.
+/// custom color and the wallpaper never decodes the image again. The color
+/// picked among the wallpaper's counts only while the wallpaper offers it, so
+/// a new wallpaper starts with its own.
 final shellAccentProvider = Provider<WallpaperAccent>((ref) {
   final appearance = ref.watch(
     shellSettingsProvider.select((settings) => settings.appearance),
@@ -58,8 +84,24 @@ final shellAccentProvider = Provider<WallpaperAccent>((ref) {
   if (appearance.accentSource == ShellAccentSource.custom) {
     return WallpaperAccent(appearance.customAccentColor);
   }
-  return ref.watch(wallpaperAccentProvider);
+  final accent = ref.watch(wallpaperAccentProvider);
+  final picked = appearance.wallpaperAccentColor;
+  if (picked != null) {
+    for (final choice in accent.choices) {
+      if (_sameChoice(choice, picked)) {
+        return WallpaperAccent(choice, choices: accent.choices);
+      }
+    }
+  }
+  return accent;
 });
+
+/// Whether [a] and [b] are one color of the same picture, which comes out
+/// slightly different when it is decoded for another zoom or screen.
+bool _sameChoice(Color a, Color b) {
+  bool near(double x, double y) => (x - y).abs() < 4.5 / 255.0;
+  return near(a.r, b.r) && near(a.g, b.g) && near(a.b, b.b);
+}
 
 class WallpaperAccentController extends Notifier<WallpaperAccent>
     with NotifierLifecycle<WallpaperAccent> {
@@ -70,15 +112,18 @@ class WallpaperAccentController extends Notifier<WallpaperAccent>
     _loadGeneration = 0;
     _buildGeneration = beginBuildGeneration();
     final generation = _buildGeneration;
-    ref.listen<WallpaperResource>(_accentSourceWallpaperProvider, (
+    ref.listen<WallpaperResource?>(_accentSourceWallpaperProvider, (
       previous,
       next,
     ) {
-      if (isBuildGenerationActive(generation)) {
+      if (next != null && isBuildGenerationActive(generation)) {
         unawaited(_load(next, generation));
       }
     }, fireImmediately: true);
-    return WallpaperAccent.fallback;
+    final saved = _savedAccent(ref.watch(runtimePathsProvider));
+    return saved == null
+        ? WallpaperAccent.fallback
+        : WallpaperAccent(saved, isResolved: false);
   }
 
   static const int _maxCacheEntries = 8;
@@ -93,25 +138,28 @@ class WallpaperAccentController extends Notifier<WallpaperAccent>
 
   Future<void> _load(WallpaperResource resource, int buildGeneration) async {
     final key = resource.persistenceValue;
+    final generation = ++_loadGeneration;
     final cached = _cache[key];
     if (cached != null) {
       state = cached;
       return;
     }
-    final generation = ++_loadGeneration;
-    Color? color;
+    final List<Color> colors;
     try {
-      color = await _extract(resource);
-    } on Object {
-      color = null;
+      colors = await _extract(resource);
+    } on Object catch (error) {
+      // A picture that could not be read says nothing about its color: the
+      // accent there is stays, and the next load reads the picture again.
+      debugPrint('wallpaper accent: could not read $key: $error');
+      return;
     }
     if (!isBuildGenerationActive(buildGeneration) ||
         generation != _loadGeneration) {
       return;
     }
-    final accent = color == null
+    final accent = colors.isEmpty
         ? WallpaperAccent.resolvedFallback
-        : WallpaperAccent(color);
+        : WallpaperAccent(colors.first, choices: colors);
     if (_cache.length >= _maxCacheEntries) {
       _cache.remove(_cache.keys.first);
     }
@@ -120,49 +168,106 @@ class WallpaperAccentController extends Notifier<WallpaperAccent>
   }
 }
 
-Future<Color?> _extractFromResource(WallpaperResource resource) async {
-  final Uint8List encoded;
-  switch (resource.kind) {
-    case WallpaperResourceKind.asset:
-      encoded = (await rootBundle.load(resource.path)).buffer.asUint8List();
-    case WallpaperResourceKind.file:
-      encoded = await File(resource.path).readAsBytes();
-  }
-  return extractWallpaperAccent(encoded);
-}
-
-/// Decodes [encoded] at thumbnail size and returns its dominant vibrant seed,
-/// or null for effectively monochrome images.
-Future<Color?> extractWallpaperAccent(Uint8List encoded) async {
-  final codec = await ui.instantiateImageCodec(
-    encoded,
-    targetWidth: 64,
-    allowUpscaling: false,
-  );
-  final ui.Image image;
+/// The accent deniald saved last (`ACCENT_STATE_FILE` in its portal_ipc.rs),
+/// or null: eight bytes of magic, a version, then red, green and blue.
+Color? _savedAccent(RuntimePaths paths) {
+  const header = <int>[0x44, 0x45, 0x4e, 0x41, 0x43, 0x4e, 0x54, 0, 1];
   try {
-    image = (await codec.getNextFrame()).image;
-  } finally {
-    codec.dispose();
-  }
-  try {
-    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
-    if (data == null) {
+    final bytes = File(p.join(paths.stateHome, 'denial', 'accent-color-v1'))
+        .readAsBytesSync();
+    if (bytes.length != 12 || !listEquals(bytes.sublist(0, 9), header)) {
       return null;
     }
-    return dominantVibrantColor(data);
-  } finally {
-    image.dispose();
+    return Color.fromARGB(0xff, bytes[9], bytes[10], bytes[11]);
+  } on FileSystemException {
+    return null;
   }
 }
 
+/// Reads the colors from the picture the screen itself decodes at
+/// [decodeSize]. A decode takes the whole picture's size in memory the GPU
+/// reads, and some cards have no room there for a large one twice.
+Future<List<Color>> _extractFromResource(
+  WallpaperResource resource,
+  Size decodeSize,
+) async {
+  final provider = wallpaperImageProvider(
+    resource,
+    targetPixelSize: decodeSize,
+  );
+  final decoded = Completer<ImageInfo>();
+  final listener = ImageStreamListener(
+    (image, synchronousCall) {
+      if (decoded.isCompleted) {
+        image.dispose();
+      } else {
+        decoded.complete(image);
+      }
+    },
+    onError: (error, stackTrace) {
+      if (!decoded.isCompleted) {
+        decoded.completeError(error, stackTrace);
+      }
+    },
+  );
+  final lease = WallpaperImageCacheLease(provider, ImageConfiguration.empty);
+  final stream = provider.resolve(ImageConfiguration.empty)
+    ..addListener(listener);
+  final ImageInfo picture;
+  try {
+    picture = await decoded.future;
+  } finally {
+    stream.removeListener(listener);
+    lease.release();
+  }
+  try {
+    return await extractWallpaperAccents(picture.image);
+  } finally {
+    picture.dispose();
+  }
+}
+
+/// Draws [picture] at thumbnail size and returns its [vibrantColors].
+Future<List<Color>> extractWallpaperAccents(ui.Image picture) async {
+  final width = math.min(64, picture.width);
+  final height = math.max(1, (picture.height * width / picture.width).round());
+  final recorder = ui.PictureRecorder();
+  Canvas(recorder).drawImageRect(
+    picture,
+    Offset.zero & Size(picture.width.toDouble(), picture.height.toDouble()),
+    Offset.zero & Size(width.toDouble(), height.toDouble()),
+    // Averages the pixels each one stands for instead of picking one.
+    Paint()..filterQuality = FilterQuality.medium,
+  );
+  final drawing = recorder.endRecording();
+  final ui.Image thumbnail;
+  try {
+    thumbnail = await drawing.toImage(width, height);
+  } finally {
+    drawing.dispose();
+  }
+  try {
+    final data = await thumbnail.toByteData(format: ui.ImageByteFormat.rawRgba);
+    return vibrantColors(data!);
+  } finally {
+    thumbnail.dispose();
+  }
+}
+
+/// The most colors a wallpaper offers.
+const int _maxVibrantColors = 6;
+
+/// Hues closer than this, in degrees, look like one color side by side.
+const double _minHueGap = 30.0;
+
 /// Scores 15-degree hue buckets by chroma-weighted frequency over raw RGBA
-/// pixels and rebuilds the winning bucket as a canonical seed. The fixed seed
-/// tone is not rendered directly; [ShellAccentPalette] chooses suitable role
-/// tones for the active brightness. Near-gray and near-black pixels carry no
-/// vote; when nothing votes the image has no usable accent.
+/// pixels and rebuilds the strongest ones as canonical seeds, the strongest
+/// first; a bucket whose hue is close to a stronger one's adds none. The fixed
+/// seed tone is not rendered directly; [ShellAccentPalette] chooses suitable
+/// role tones for the active brightness. Near-gray and near-black pixels carry
+/// no vote; when nothing votes the image has no usable accent.
 @visibleForTesting
-Color? dominantVibrantColor(ByteData rgba) {
+List<Color> vibrantColors(ByteData rgba) {
   const bucketCount = 24;
   const bucketDegrees = 360.0 / bucketCount;
   final weights = Float64List(bucketCount);
@@ -207,26 +312,41 @@ Color? dominantVibrantColor(ByteData rgba) {
     saturations[bucket] += saturation * weight;
   }
 
-  var best = 0;
-  for (var bucket = 1; bucket < bucketCount; bucket += 1) {
-    if (weights[bucket] > weights[best]) {
-      best = bucket;
-    }
-  }
   // A vibrant accent needs a real constituency; a handful of stray colored
   // pixels in a gray image must not theme the whole shell.
-  if (pixelCount == 0 || weights[best] < pixelCount * 0.002) {
-    return null;
-  }
+  final ranked =
+      <int>[
+        for (var bucket = 0; bucket < bucketCount; bucket += 1)
+          if (weights[bucket] > 0.0 && weights[bucket] >= pixelCount * 0.002)
+            bucket,
+      ]..sort((a, b) {
+        final byWeight = weights[b].compareTo(weights[a]);
+        return byWeight != 0 ? byWeight : a.compareTo(b);
+      });
 
-  var hue = math.atan2(hueSin[best], hueCos[best]) * 180.0 / math.pi;
-  if (hue < 0.0) {
-    hue += 360.0;
+  final seeds = <HSVColor>[];
+  for (final bucket in ranked) {
+    var hue = math.atan2(hueSin[bucket], hueCos[bucket]) * 180.0 / math.pi;
+    if (hue < 0.0) {
+      hue += 360.0;
+    }
+    if (seeds.any((seed) => _hueGap(seed.hue, hue) < _minHueGap)) {
+      continue;
+    }
+    final saturation = (saturations[bucket] / weights[bucket])
+        // Keep a small quantization margin: HSVColor.toColor() rounds channels,
+        // which can otherwise reconstruct just above the canonical 0.75 cap.
+        .clamp(0.35, 0.74)
+        .toDouble();
+    seeds.add(HSVColor.fromAHSV(1.0, hue, saturation, 0.65));
+    if (seeds.length == _maxVibrantColors) {
+      break;
+    }
   }
-  final saturation = (saturations[best] / weights[best])
-      // Keep a small quantization margin: HSVColor.toColor() rounds channels,
-      // which can otherwise reconstruct just above the canonical 0.75 cap.
-      .clamp(0.35, 0.74)
-      .toDouble();
-  return HSVColor.fromAHSV(1.0, hue, saturation, 0.65).toColor();
+  return <Color>[for (final seed in seeds) seed.toColor()];
+}
+
+double _hueGap(double a, double b) {
+  final gap = (a - b).abs();
+  return math.min(gap, 360.0 - gap);
 }

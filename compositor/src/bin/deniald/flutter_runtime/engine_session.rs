@@ -223,6 +223,13 @@ impl FlutterRuntime {
             generation,
             factory.project.runtime.exposes_vm_service(),
         )?;
+        // The engine before this one is gone, and with it the last frame of any
+        // output that left.
+        crate::client_visibility::retain_views(|view_id| {
+            runtime_render_outputs
+                .iter()
+                .any(|output| output.render_view_id.get() == view_id)
+        });
         // The output pools are already built: an HDR output among them makes
         // the scene extended, and Impeller must keep its range.
         let project = EngineProject {

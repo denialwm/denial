@@ -6,6 +6,8 @@ import 'package:denial_flutter_sdk/state.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/motion.dart';
 
+import '../state/over_lock_window.dart';
+
 const double _markOuterRadius = 46.25;
 const double _markStroke = 8.0;
 const double _scanningScale = 1.35;
@@ -23,8 +25,21 @@ Offset fingerprintMarkCenter(Rect? sensor, Size size) => sensor != null
     ? Offset(sensor.center.dx * size.width, sensor.center.dy * size.height)
     : Offset(size.width / 2, size.height * 0.88);
 
+/// Whether the mark shows: the reader listens for someone, and no window is in
+/// front of the lock screen.
+final _markShownProvider = Provider<bool>(
+  (ref) =>
+      ref.watch(
+        authenticationProvider.select(
+          (state) => state.fingerprintReader && state.fingerprintWanted,
+        ),
+      ) &&
+      !ref.watch(lockFrontWindowProvider.select((window) => window != null)),
+);
+
 /// Marks the fingerprint reader whenever it listens for someone: the lock
 /// screen, the ambient display or an application that asked for a fingerprint.
+/// A window shown over the lock screen, a call's or the camera's, hides it.
 /// On an under-display sensor a ring sits on the sensor, turning red while the
 /// reader is not listening and scaling up while a scan is in progress. For
 /// external sensors a static lock icon sits near the bottom edge instead.
@@ -65,13 +80,10 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
   void initState() {
     super.initState();
     final authentication = ref.read(authenticationProvider);
-    _present.value = _shown(authentication) ? 1.0 : 0.0;
+    _present.value = ref.read(_markShownProvider) ? 1.0 : 0.0;
     _ready.value = authentication.fingerprintAvailable ? 1.0 : 0.0;
     _scanning.value = authentication.fingerprintScanning ? 1.0 : 0.0;
   }
-
-  static bool _shown(AuthenticationState authentication) =>
-      authentication.fingerprintReader && authentication.fingerprintWanted;
 
   void _animate(AnimationController controller, bool on) {
     if (MediaQuery.disableAnimationsOf(context)) {
@@ -93,10 +105,11 @@ class _FingerprintMarkState extends ConsumerState<FingerprintMark>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<bool>(
+      _markShownProvider,
+      (_, shown) => _animate(_present, shown),
+    );
     ref.listen<AuthenticationState>(authenticationProvider, (previous, next) {
-      if (previous == null || _shown(previous) != _shown(next)) {
-        _animate(_present, _shown(next));
-      }
       if (next.fingerprintSensor == null ||
           previous?.fingerprintSensor == null) {
         _ready.value = next.fingerprintAvailable ? 1.0 : 0.0;

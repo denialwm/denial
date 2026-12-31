@@ -5,8 +5,8 @@
 # saves in its own dialogs, serves remote-desktop input over EIS and holds
 # the screen on for apps that inhibit idling. GTK
 # remains the fallback for Settings keys and general portals that Denial does
-# not implement. The wlroots backend consumes zwlr-screencopy-v1 frames for
-# capture requests.
+# not implement. The wlroots backend captures the frames: Denial asks what an
+# app may record and has that backend make the streams.
 [preferred]
 default=gtk
 org.freedesktop.impl.portal.Settings=denial;gtk
@@ -15,7 +15,7 @@ org.freedesktop.impl.portal.AppChooser=denial;gtk
 org.freedesktop.impl.portal.FileChooser=denial;gtk
 org.freedesktop.impl.portal.RemoteDesktop=denial
 org.freedesktop.impl.portal.Inhibit=denial
-org.freedesktop.impl.portal.ScreenCast=wlr
+org.freedesktop.impl.portal.ScreenCast=denial
 org.freedesktop.impl.portal.Screenshot=wlr
 # Passwords of sandboxed apps: oo7, else whichever keyring is installed.
 org.freedesktop.impl.portal.Secret=oo7-portal;*

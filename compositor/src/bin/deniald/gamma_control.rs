@@ -136,6 +136,19 @@ impl OutputGamma {
     fn matches(&self, scanout: &Scanout) -> bool {
         self.crtc == scanout.output.crtc
     }
+
+    /// Takes off everything Denial or a client put over the LUT found at
+    /// start, so that LUT comes next. What stayed would be found by the next
+    /// Denial, which would put its own over it.
+    fn clear_stages(&mut self) {
+        self.external_ramp = None;
+        self.grade = None;
+        self.gamut = None;
+        self.calibration_source = None;
+        self.calibration = None;
+        self.night = NightStage::OFF;
+        self.by_flip = false;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -204,26 +217,25 @@ impl GammaController {
         if force_reapply {
             self.unsupported.clear();
         }
+        // All before the first probe: a CRTC can go from one output to
+        // another, which must not find the LUT made for the first.
         self.outputs.retain(|output, state| {
-            if scanouts.iter().any(|scanout| scanout.output.id == *output) {
+            if scanouts
+                .iter()
+                .any(|scanout| scanout.output.id == *output && state.matches(scanout))
+            {
                 return true;
             }
             if let Err(error) = restore_output(drm, state) {
-                warn!(?output, %error, "could not restore gamma for a removed output");
+                warn!(?output, %error, "could not restore gamma on the CRTC an output left");
             }
             false
         });
 
         for scanout in scanouts {
             let output = scanout.output.id;
-            let retained = self
-                .outputs
-                .get(&output)
-                .is_some_and(|state| state.matches(scanout));
-            if retained {
-                if force_reapply && let Some(state) = self.outputs.get_mut(&output) {
-                    state.dirty = true;
-                }
+            if let Some(state) = self.outputs.get_mut(&output) {
+                state.dirty |= force_reapply;
                 continue;
             }
 
@@ -235,11 +247,6 @@ impl GammaController {
                 continue;
             }
 
-            if let Some(mut previous) = self.outputs.remove(&output)
-                && let Err(error) = restore_output(drm, &mut previous)
-            {
-                warn!(?output, %error, "could not restore gamma before changing its CRTC");
-            }
             match probe_output(drm, scanout) {
                 Ok(state) => {
                     self.unsupported.remove(&output);
@@ -851,13 +858,7 @@ impl GammaController {
             let mut degamma = degammas.remove(&output);
             let mut matrix = matrices.remove(&output);
 
-            state.external_ramp = None;
-            state.grade = None;
-            state.gamut = None;
-            state.calibration_source = None;
-            state.calibration = None;
-            state.night = NightStage::OFF;
-            state.by_flip = false;
+            state.clear_stages();
 
             let restore_res = (|| -> Result<(), String> {
                 let mut created = Vec::with_capacity(2);
@@ -1128,17 +1129,26 @@ fn probe_output(drm: &DrmDevice, scanout: &Scanout) -> Result<OutputGamma, Box<d
     let inherited_oetf = decoded_ramp
         .as_deref()
         .is_some_and(|ramp| looks_like_oetf_ramp(ramp, size));
-    let original_ramp = if inherited_oetf { None } else { decoded_ramp };
+    let inherited_night = decoded_ramp
+        .as_deref()
+        .is_some_and(|ramp| is_night_light_ramp(ramp, size));
+    let original_ramp = if inherited_oetf || inherited_night {
+        None
+    } else {
+        decoded_ramp
+    };
     // An inherited LUT that is not a full sRGB-domain calibration ramp (a boot
-    // splash's 256-entry legacy LUT, or a linear-to-sRGB OETF left behind when
-    // a previous session exited without DRM master) cannot be our base:
-    // composing our own sRGB OETF on top would double-encode gamma.
+    // splash's 256-entry legacy LUT, a linear-to-sRGB OETF left behind when
+    // a previous session exited without DRM master, or the night light of a
+    // Denial that was killed) cannot be our base: composing our own on top
+    // would double-encode gamma, or tint twice.
     let replace_inherited = original_blob != 0 && original_ramp.is_none();
     if replace_inherited {
         info!(
             output = scanout.output.name,
             degamma_set = degamma_blob != 0,
             inherited_oetf,
+            inherited_night,
             "replacing an inherited DRM gamma LUT instead of composing over it"
         );
     }
@@ -1209,6 +1219,49 @@ fn looks_like_oetf_ramp(ramp: &[u16], size: u32) -> bool {
         let y50 = f64::from(curve[i50]) / peak;
         y05 >= 0.20 && y25 >= 0.48 && y50 >= 0.68
     })
+}
+
+/// True when `ramp` is exactly what night light alone puts on a display, at
+/// any dimmer level: a Denial that was killed left it there.
+///
+/// The three channels must be straight lines whose slopes belong to one
+/// [`NightStage`], to the rounding. A calibration bends its channels, and one
+/// that only moves the white point would have to land on Denial's own curve of
+/// warm whites to a few parts in 65536; another program's night light does not.
+/// Night light over a calibration or a grade is not recognized: nothing in such a
+/// ramp tells the two apart.
+fn is_night_light_ramp(ramp: &[u16], size: u32) -> bool {
+    let Ok(entries) = usize::try_from(size) else {
+        return false;
+    };
+    if entries < 32 || ramp.len() != entries.saturating_mul(3) {
+        return false;
+    }
+    let peak = |channel: usize| f64::from(ramp[(channel + 1) * entries - 1]);
+    // Night light leaves red alone, so red's end is the dimmer level.
+    if peak(0) < 4096.0 {
+        return false;
+    }
+    let night = NightStage::with_blue(peak(2) / peak(0));
+    let level = peak(0) / f64::from(u16::MAX);
+    night.tints()
+        && decode_drm_lut(
+            &compose_drm_lut(
+                &linear_ramp(size),
+                entries,
+                level,
+                night.gains,
+                None,
+                None,
+                false,
+            ),
+            size,
+        )
+        .is_some_and(|made| {
+            ramp.iter()
+                .zip(made)
+                .all(|(found, made)| found.abs_diff(made) <= 2)
+        })
 }
 
 fn apply_output(drm: &DrmDevice, state: &mut OutputGamma, level: f64) -> Result<(), String> {
@@ -1654,13 +1707,7 @@ fn install_blob(
 }
 
 fn restore_output(drm: &DrmDevice, state: &mut OutputGamma) -> Result<(), String> {
-    state.external_ramp = None;
-    state.grade = None;
-    state.gamut = None;
-    // The LUT found at start returns, not the calibration made over it.
-    state.calibration_source = None;
-    state.calibration = None;
-    state.by_flip = false;
+    state.clear_stages();
     let result = apply_output(drm, state, 1.0);
     // The CRTC holds its own reference to whatever LUT it shows; ours would only leak.
     for blob in state
@@ -1890,6 +1937,25 @@ mod tests {
             .expect("restored LUT")
             .expect("inherited LUT is rebuilt");
         assert_eq!(decode_drm_lut(&bytes, 2), Some(original));
+    }
+
+    #[test]
+    fn a_restored_output_shows_the_inherited_lut_and_nothing_of_ours() {
+        let inherited = vec![0, 30_000, 60_000, 0, 29_000, 59_000, 0, 28_000, 58_000];
+        for original in [None, Some(inherited)] {
+            let mut state = calibrated_state(Some([0, 10_000, 60_000].repeat(3)));
+            state.original_ramp = original.clone();
+            state.external_ramp = Some([0, 16_384, 32_767].repeat(3));
+            state.grade = Some(color_grade::Grade {
+                contrast: 1.0,
+                ..color_grade::Grade::default()
+            });
+            state.gamut = Some(IDENTITY);
+            state.night = NightStage::new(1.0, 0.4);
+            state.clear_stages();
+            let shown = output_lut(&state, 1.0).expect("restored LUT");
+            assert_eq!(shown.and_then(|bytes| decode_drm_lut(&bytes, 3)), original);
+        }
     }
 
     fn calibrated_state(calibration: Option<Vec<u16>>) -> OutputGamma {
@@ -2234,5 +2300,74 @@ mod tests {
         let double_bytes = output_lut(&state, 1.0).unwrap().unwrap();
         let double_ramp = decode_drm_lut(&double_bytes, size).unwrap();
         assert!(looks_like_oetf_ramp(&double_ramp, size));
+    }
+
+    /// What an output of `size` entries with this night light and dimmer
+    /// level shows over `original`.
+    fn night_ramp(
+        size: u32,
+        night: NightStage,
+        level: f64,
+        original: Option<Vec<u16>>,
+    ) -> Vec<u16> {
+        let mut state = calibrated_state(None);
+        state.size = size;
+        state.night = night;
+        state.original_ramp = original;
+        let bytes = output_lut(&state, level).unwrap().expect("a tinted LUT");
+        decode_drm_lut(&bytes, size).unwrap()
+    }
+
+    #[test]
+    fn night_light_left_by_a_killed_denial_is_recognized() {
+        for size in [256, 1024] {
+            for step in 1..=100 {
+                let night = NightStage::new(1.0, f64::from(step) / 100.0);
+                for level in [1.0, 0.6, 0.1] {
+                    assert!(
+                        is_night_light_ramp(&night_ramp(size, night, level, None), size),
+                        "size {size}, warmth step {step}, level {level}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_calibration_is_never_taken_for_night_light() {
+        let size = 1024u32;
+        let entries = size as usize;
+        let ramp = |curve: &dyn Fn(usize, f64) -> f64| {
+            (0..3)
+                .flat_map(|channel| {
+                    (0..entries).map(move |index| (channel, index as f64 / (entries - 1) as f64))
+                })
+                .map(|(channel, x)| (curve(channel, x) * f64::from(u16::MAX)).round() as u16)
+                .collect::<Vec<_>>()
+        };
+        assert!(!is_night_light_ramp(&linear_ramp(size), size));
+        assert!(!is_night_light_ramp(&ramp(&|_, x| x), size));
+        // A gray ramp that only dims.
+        assert!(!is_night_light_ramp(&ramp(&|_, x| x * 0.7), size));
+        // Night light's own white, but on a curve.
+        let gains = NightStage::new(1.0, 0.4).gains;
+        assert!(is_night_light_ramp(&ramp(&|c, x| x * gains[c]), size));
+        for gamma in [0.98, 1.02, 1.1] {
+            assert!(!is_night_light_ramp(
+                &ramp(&|c, x| x.powf(gamma) * gains[c]),
+                size
+            ));
+        }
+        // Straight lines to another white: a thousandth more or less green is
+        // enough.
+        for green in [0.999, 1.001] {
+            let white = [1.0, gains[1] * green, gains[2]];
+            assert!(!is_night_light_ramp(&ramp(&|c, x| x * white[c]), size));
+        }
+        // Night light over a calibration keeps the calibration.
+        let calibration = ramp(&|c, x| x.powf(1.1) * [1.0, 0.98, 0.95][c]);
+        let night = NightStage::new(1.0, 0.4);
+        let tinted = night_ramp(size, night, 1.0, Some(calibration));
+        assert!(!is_night_light_ramp(&tinted, size));
     }
 }

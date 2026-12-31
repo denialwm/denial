@@ -1,5 +1,5 @@
 import 'package:denial_desktop/src/state/reference_shell_controller.dart';
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 import 'package:denial_desktop/src/widgets/back_gesture_layer.dart';
 
 import 'dart:async';
@@ -597,7 +597,7 @@ class _PositionSurfaceState extends ConsumerState<_PositionSurface> {
   }
 }
 
-class _MobileWallpaperTopBar extends StatelessWidget {
+class _MobileWallpaperTopBar extends ConsumerWidget {
   const _MobileWallpaperTopBar({
     required this.title,
     required this.leadingIcon,
@@ -613,12 +613,12 @@ class _MobileWallpaperTopBar extends StatelessWidget {
   final VoidCallback onPreview;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     // Below the status bar strip: at 18 px the close button could not be
     // tapped on the 12R.
     final top =
         MediaQuery.viewPaddingOf(context).top +
-        ReferenceShellMetrics.statusBarHeight +
+        statusBarHeightOf(context, ref) +
         8;
     return Positioned(
       top: top,

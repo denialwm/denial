@@ -125,6 +125,27 @@ abstract interface class ShellWindowServices {
   /// Minimizes through the compositor, including removal from the tile layout.
   void minimizeWindow(int id);
 
+  /// Makes a window minimize into [target] and come back out of it, such as its
+  /// button in a dock. [target] is asked when a motion begins, for a rectangle
+  /// in the shell scene's coordinate space; null leaves the motion as without
+  /// one. The newest target of a window that gives a rectangle counts. Call the
+  /// returned release once the button is gone.
+  ///
+  /// [ShellMinimizeTarget] does all of this for a widget.
+  VoidCallback addMinimizeTarget(int windowId, Rect? Function() target);
+
+  /// Moves a window to [workspaceId], 1 to [WorkspaceStatus.count], on its own
+  /// monitor or on [monitorId]. With [follow] the monitor shows that workspace
+  /// and the window keeps the focus; without it the user stays where they are.
+  /// Nothing happens without workspaces, see
+  /// [ShellWorkspaceServices.workspacesEnabled].
+  void moveWindowToWorkspace(
+    int id, {
+    required int workspaceId,
+    int? monitorId,
+    bool follow = false,
+  });
+
   /// Live client content, fitted without resizing the window or forwarding input.
   /// Unavailable content uses an icon; the host owns the underlying textures.
   Widget buildWindowPreview(BuildContext context, int windowId);
@@ -291,4 +312,78 @@ class ShellServicesScope extends InheritedWidget {
   @override
   bool updateShouldNotify(ShellServicesScope oldWidget) =>
       !identical(services, oldWidget.services);
+}
+
+/// Makes windows minimize into [child] and come back out of it.
+class ShellMinimizeTarget extends StatefulWidget {
+  const ShellMinimizeTarget({
+    required this.windowIds,
+    required this.child,
+    super.key,
+  });
+
+  final Iterable<int> windowIds;
+  final Widget child;
+
+  @override
+  State<ShellMinimizeTarget> createState() => _ShellMinimizeTargetState();
+}
+
+class _ShellMinimizeTargetState extends State<ShellMinimizeTarget> {
+  final Map<int, VoidCallback> _releases = <int, VoidCallback>{};
+  ShellServices? _services;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final services = ShellServicesScope.of(context);
+    if (identical(services, _services)) return;
+    _releaseAll();
+    _services = services;
+    _addNew();
+  }
+
+  @override
+  void didUpdateWidget(ShellMinimizeTarget oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final ids = widget.windowIds.toSet();
+    _releases.removeWhere((id, release) {
+      if (ids.contains(id)) return false;
+      release();
+      return true;
+    });
+    _addNew();
+  }
+
+  void _addNew() {
+    for (final id in widget.windowIds) {
+      _releases[id] ??= _services!.addMinimizeTarget(id, _place);
+    }
+  }
+
+  void _releaseAll() {
+    for (final release in _releases.values) {
+      release();
+    }
+    _releases.clear();
+  }
+
+  Rect? _place() {
+    final box = mounted ? context.findRenderObject() : null;
+    return box is RenderBox && box.attached && box.hasSize
+        ? MatrixUtils.transformRect(
+            box.getTransformTo(null),
+            Offset.zero & box.size,
+          )
+        : null;
+  }
+
+  @override
+  void dispose() {
+    _releaseAll();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

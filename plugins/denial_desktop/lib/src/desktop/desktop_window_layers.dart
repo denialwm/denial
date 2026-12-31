@@ -86,6 +86,9 @@ List<Widget> buildDesktopWindowLayers({
         minimizedIdle && usesDesktopPlane && usesDesktopPlacement;
     final offscreenMinimized =
         minimizedIdle && usesDesktopPlane && !usesDesktopPlacement;
+    final absorbed =
+        (minimizingForeground || offscreenMinimized) &&
+        minimizeLayerHandoff.absorbs(placement.objectId);
     final placementEntering = minimizedPlacementTransition.entersDesktop(
       placement.objectId,
     );
@@ -102,6 +105,7 @@ List<Widget> buildDesktopWindowLayers({
         : Motion.desktopWindowWidgetEnter;
     final suppressPositionAnimation =
         desktopWidgetEntering ||
+        (offscreenMinimized && absorbed) ||
         (minimizedIdle &&
             minimizedPlacementTransition.commitsOffscreen(placement.objectId));
     if (usesDesktopPlane != desktopPlane) {
@@ -112,10 +116,11 @@ List<Widget> buildDesktopWindowLayers({
         : overview && overviewEntryFrames.containsKey(placement.objectId)
         ? overviewEntryFrames[placement.objectId]
         : minimizingForeground
-        ? DesktopHomeLayout.offscreenFrame(
-            bounds: minimizeOffscreenBounds,
-            source: placement.frame,
-          )
+        ? minimizeLayerHandoff.targetOf(placement.objectId) ??
+              DesktopHomeLayout.offscreenFrame(
+                bounds: minimizeOffscreenBounds,
+                source: placement.frame,
+              )
         : desktopWidgetExiting
         ? minimizedPlacementExitFrames[placement.objectId]
         : minimizedIdle
@@ -218,6 +223,8 @@ List<Widget> buildDesktopWindowLayers({
         minimized: !visible,
         desktopWidget: desktopWidget,
         offscreenMinimized: minimizingForeground || offscreenMinimized,
+        absorbed: absorbed,
+        origin: minimizeLayerHandoff.originOf(placement.objectId),
         desktopWidgetEntering: desktopWidgetEntering,
         desktopWidgetExiting: desktopWidgetExiting,
         desktopWidgetTransitionDuration: desktopWidgetTransitionDuration,
@@ -253,6 +260,7 @@ List<Widget> buildDesktopWindowLayers({
           unalignedFrameOrigin: arrangedFrame.topLeft,
           minimized: !visible,
           offscreenMinimized: minimizingForeground || offscreenMinimized,
+          absorbed: absorbed,
           overviewActive: desktop.overviewActive,
           overview: overview,
           switching: switching,

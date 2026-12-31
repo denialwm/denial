@@ -3,17 +3,17 @@
     "denialApps": {
       "flake": false,
       "locked": {
-        "lastModified": 1798587061,
-        "narHash": "sha256-bUl34as+XbA6k5TYBymOIyAyR9GMb7g/eA6xuN75Ufw=",
+        "lastModified": 1798668905,
+        "narHash": "sha256-C1DjEf51njjbuCvVIKIbekHLNBdYKKMcuaOYOjVHYZI=",
         "owner": "denialwm",
         "repo": "denial-apps",
-        "rev": "cdd88e03da1fd0234648dd07ac9625e5ea92ddb5",
+        "rev": "862ba2c8bea62dacbc1e41dcdeff122ecc8b5325",
         "type": "github"
       },
       "original": {
         "owner": "denialwm",
         "repo": "denial-apps",
-        "rev": "cdd88e03da1fd0234648dd07ac9625e5ea92ddb5",
+        "rev": "862ba2c8bea62dacbc1e41dcdeff122ecc8b5325",
         "type": "github"
       }
     },
@@ -37,17 +37,17 @@
     "gpui": {
       "flake": false,
       "locked": {
-        "lastModified": 1798557878,
-        "narHash": "sha256-0CPUmNuY8CwyVp49t+yVXgSVQykwkv8JPQi9hYBYdrA=",
+        "lastModified": 1798568995,
+        "narHash": "sha256-ESdbgkOFmFtV1g07i5jjf6FP/X+6aKCVPWDWwgNT9Ic=",
         "owner": "denialwm",
         "repo": "gpui",
-        "rev": "1529971023a4ab097614eeb07494b3fe390e7948",
+        "rev": "cf418255c608d73013e38f0253680156c48b0ff9",
         "type": "github"
       },
       "original": {
         "owner": "denialwm",
         "repo": "gpui",
-        "rev": "1529971023a4ab097614eeb07494b3fe390e7948",
+        "rev": "cf418255c608d73013e38f0253680156c48b0ff9",
         "type": "github"
       }
     },

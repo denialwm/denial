@@ -430,7 +430,7 @@ void main() {
         }
       }
 
-      // Pathological 1-column grid where clockMinColSpan (2) cannot legally fit.
+      // Pathological 1-column grid where a clock (2 columns at least) cannot legally fit.
       HomeGridLayout.columns = 1;
       HomeGridLayout.rows = 2;
       HomeGridLayout.sharedBottomRow = true;
@@ -510,6 +510,37 @@ void main() {
         '{"portrait": ["app:a"], "grids": {"portrait": {"columns": 0}}}',
       );
       expect((await repository.readSavedLayouts()).grids, isEmpty);
+    });
+
+    test('changes made at once save the last one, whole', () async {
+      final home = await Directory.systemTemp.createTemp('home-layout');
+      addTearDown(() => home.delete(recursive: true));
+      final paths = RuntimePaths(environment: {'HOME': home.path});
+      final repository = HomeLayoutRepository(paths: paths);
+      HomeSavedLayouts layout(int apps) => HomeSavedLayouts(
+        layouts: {
+          HomeOrientation.portrait: [
+            for (var index = 0; index < apps; index += 1)
+              HomeLayoutSlot.of(_item('$index')),
+          ],
+        },
+      );
+      await Future.wait([
+        for (var apps = 2000; apps > 0; apps -= 100)
+          repository.saveLayouts(layout(apps)),
+      ]);
+
+      final saved = await repository.readSavedLayouts();
+      expect(saved.loadStatus, HomeLayoutLoadStatus.loaded);
+      expect(saved.layouts[HomeOrientation.portrait], hasLength(100));
+      final folder = (await paths.layoutFile()).parent;
+      expect(folder.listSync(), hasLength(1));
+
+      await repository.saveLayouts(layout(3));
+      expect(
+        (await repository.readSavedLayouts()).layouts[HomeOrientation.portrait],
+        hasLength(3),
+      );
     });
 
     test('a layout from before orientations belongs to none yet', () async {

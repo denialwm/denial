@@ -621,8 +621,15 @@ struct PhoneScreen {
 }
 
 /// How long a phone that woke from sleep by itself stays up once it is dark
-/// and nothing holds sleep off: Wi-Fi comes back and a message arrives.
+/// and nothing holds sleep off, when its network still has to reconnect.
 const UNATTENDED_SLEEP_DELAY: Duration = Duration::from_secs(20);
+
+/// How long an unattended wake stays up when Wi-Fi already came back up
+/// across s2idle via WoWLAN: keepalives and push notifications finish in well
+/// under a second without waiting for a scan and association. Longer than a
+/// driver takes to notice that the access point is gone: until then the link
+/// still counts as up.
+const UNATTENDED_CONNECTED_SLEEP_DELAY: Duration = Duration::from_secs(6);
 
 /// How long a phone stays up once its user is done with it: its screen went
 /// dark and nothing holds sleep off.
@@ -854,6 +861,8 @@ impl IdlePolicy {
     ) -> Vec<IdlePowerRequest> {
         let mut requests = Vec::new();
         for (output, powered) in outputs {
+            // One the idle timeout is turning off already is the user's now.
+            self.manually_blanked |= powered;
             if powered && self.blanked_outputs.insert(output) {
                 requests.push(IdlePowerRequest {
                     output,
@@ -861,8 +870,13 @@ impl IdlePolicy {
                 });
             }
         }
-        self.manually_blanked |= !requests.is_empty();
         requests
+    }
+
+    /// Whether the user turned this output off, not the idle timeout, and
+    /// nothing has asked for its light since.
+    pub fn blanked_by_user(&self, output: OutputId) -> bool {
+        self.manually_blanked && self.blanked_outputs.contains(&output)
     }
 
     pub fn configure(
@@ -915,9 +929,36 @@ impl IdlePolicy {
     /// timeout alone counts, so it is not tried again so soon. Both end when
     /// someone uses the system.
     pub fn note_resume(&mut self, now: Instant, unattended: bool) {
+        self.note_resume_connected(now, unattended, false);
+    }
+
+    /// Like [`Self::note_resume`], shortening the unattended hold to
+    /// `UNATTENDED_CONNECTED_SLEEP_DELAY` when `network_up` is true (a WoWLAN
+    /// link stayed associated across sleep so no scan/reconnect window is
+    /// needed).
+    pub fn note_resume_connected(&mut self, now: Instant, unattended: bool, network_up: bool) {
         self.reset_idle_interval(now);
-        self.quiet_delay = unattended.then_some(UNATTENDED_SLEEP_DELAY);
+        let delay = if network_up {
+            UNATTENDED_CONNECTED_SLEEP_DELAY
+        } else {
+            UNATTENDED_SLEEP_DELAY
+        };
+        self.quiet_delay = unattended.then_some(delay);
         self.quiet_since = unattended.then_some(now);
+    }
+
+    /// Looks at the link again when the hold of a phone that woke connected is
+    /// over. If it did not last, the phone was away from its access point and
+    /// needs the time to reconnect after all, counted from the same moment.
+    /// Called before `evaluate`, which otherwise puts the phone to sleep.
+    pub fn recheck_link(&mut self, now: Instant, link_up: impl FnOnce() -> bool) {
+        if self.quiet_delay == Some(UNATTENDED_CONNECTED_SLEEP_DELAY)
+            && !self.suspend_triggered
+            && self.quiet_sleep_at().is_some_and(|at| now >= at)
+            && !link_up()
+        {
+            self.quiet_delay = Some(UNATTENDED_SLEEP_DELAY);
+        }
     }
 
     /// An inhibition holds only until `at` unless renewed, as a moving

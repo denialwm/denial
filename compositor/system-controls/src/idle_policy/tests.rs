@@ -404,6 +404,31 @@ fn idle_inhibitor_cannot_undo_a_power_button_blank() {
 }
 
 #[test]
+fn a_screen_off_is_the_users_only_when_they_asked_for_it() {
+    let now = Instant::now();
+    let timeout = Duration::from_secs(30);
+    let lit = [(output(1), true)];
+    let mut policy = IdlePolicy::default();
+    policy.configure(configuration(None, Some(timeout), None), now);
+
+    policy.toggle_now(lit, now);
+    assert!(policy.blanked_by_user(output(1)));
+    assert!(!policy.blanked_by_user(output(2)));
+    // Pressed again before the screen is dark: it stays lit.
+    assert!(policy.toggle_now([(output(1), false)], now).power_requests[0].powered);
+    assert!(!policy.blanked_by_user(output(1)));
+
+    let due = now + timeout;
+    assert!(!policy.evaluate(due, false, lit).power_requests[0].powered);
+    assert!(!policy.blanked_by_user(output(1)));
+    // The button makes a screen that is timing out the user's.
+    policy.toggle_now(lit, due);
+    assert!(policy.blanked_by_user(output(1)));
+    policy.note_activity(due);
+    assert!(!policy.blanked_by_user(output(1)));
+}
+
+#[test]
 fn a_hold_that_ends_on_a_dark_screen_still_lets_the_system_sleep() {
     let now = Instant::now();
     let timeout = Duration::from_secs(300);
@@ -1444,6 +1469,14 @@ fn an_unattended_wake_sleeps_again_soon_unless_used_or_held() {
     assert!(alone.evaluate(at(20), false, dark).suspend);
     assert!(!alone.evaluate(at(21), false, dark).suspend);
 
+    // When Wi-Fi stayed associated across sleep (WoWLAN), no reconnect window
+    // is needed and the unattended wake sleeps sooner.
+    let mut connected = phone_asleep(started);
+    connected.note_resume_connected(woke, true, true);
+    assert_eq!(connected.next_deadline(), Some(at(6)));
+    assert!(!connected.evaluate(at(5), false, dark).suspend);
+    assert!(connected.evaluate(at(6), false, dark).suspend);
+
     // Sound or an app holds sleep off; the delay counts again from its end.
     let mut held = phone_asleep(started);
     held.note_resume(woke, true);
@@ -1472,6 +1505,38 @@ fn an_unattended_wake_sleeps_again_soon_unless_used_or_held() {
     never.evaluate(at(31), false, dark);
     assert_eq!(never.next_deadline(), None);
     assert!(!never.evaluate(at(400), false, dark).suspend);
+}
+
+#[test]
+fn a_link_lost_after_the_wake_gets_the_time_to_reconnect() {
+    let started = Instant::now();
+    let woke = started + Duration::from_secs(301);
+    let at = |seconds| woke + Duration::from_secs(seconds);
+    let dark = [(output(1), false)];
+    let not_yet = || -> bool { panic!("looked at the link before the hold was over") };
+
+    // The access point was gone, though the link still counted as up.
+    let mut away = phone_asleep(started);
+    away.note_resume_connected(woke, true, true);
+    away.recheck_link(at(5), not_yet);
+    assert!(!away.evaluate(at(5), false, dark).suspend);
+    away.recheck_link(at(6), || false);
+    assert!(!away.evaluate(at(6), false, dark).suspend);
+    assert_eq!(away.next_deadline(), Some(at(20)));
+    away.recheck_link(at(20), not_yet);
+    assert!(away.evaluate(at(20), false, dark).suspend);
+
+    // Still there: asleep on time.
+    let mut home = phone_asleep(started);
+    home.note_resume_connected(woke, true, true);
+    home.recheck_link(at(6), || true);
+    assert!(home.evaluate(at(6), false, dark).suspend);
+
+    // A phone that woke without a link has the time already.
+    let mut offline = phone_asleep(started);
+    offline.note_resume(woke, true);
+    offline.recheck_link(at(20), not_yet);
+    assert!(offline.evaluate(at(20), false, dark).suspend);
 }
 
 #[test]

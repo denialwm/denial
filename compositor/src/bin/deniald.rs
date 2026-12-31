@@ -130,6 +130,8 @@ mod settings_watch;
 mod sleep_transition;
 #[path = "deniald/startup.rs"]
 mod startup;
+#[path = "deniald/status_bar.rs"]
+mod status_bar;
 #[path = "deniald/sync_file_deadline.rs"]
 mod sync_file_deadline;
 use denial_stagecraft::surface_feedback;
@@ -219,8 +221,8 @@ use tracing::{debug, error, info, warn};
 const DEFAULT_QT_QPA_PLATFORMTHEME: &str = "xdgdesktopportal";
 
 use dpms::{
-    apply_output_power_requests, collect_output_power_requests, synchronize_idle_dpms,
-    synchronize_idle_dpms_configuration, synchronize_power_button,
+    apply_output_power_requests, collect_output_power_requests, finish_output_power_off,
+    synchronize_idle_dpms, synchronize_idle_dpms_configuration, synchronize_power_button,
     synchronize_requested_display_power,
 };
 use flutter_event_loop::{FlutterEventLoopContext, run_flutter_event_loop};
@@ -483,9 +485,10 @@ fn denial_main() -> Result<(), Box<dyn Error>> {
     }
     // SAFETY: option parsing happens on the process's only thread, before
     // libseat, authentication, Flutter, or any other worker is started.
-    // Dart reads this once to make its very first visual state match the
-    // already-locked native security gate; clear any inherited value when
-    // starting unlocked so it cannot contradict the native gate.
+    // Dart reads this as each shell starts, so its very first visual state is
+    // the lock screen, unless the lock record says the session is unlocked;
+    // clear any inherited value when starting unlocked so it cannot
+    // contradict the native gate.
     unsafe {
         if options.start_locked {
             std::env::set_var("DENIAL_START_LOCKED", "1");

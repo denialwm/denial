@@ -2,7 +2,8 @@
 /// Desktop-entry utilities support command validation without launching apps.
 library;
 
-export 'package:denial_sdk/applications.dart' show DesktopApp, DesktopAppAction;
+export 'package:denial_sdk/applications.dart'
+    show DesktopApp, DesktopAppAction, searchApplications;
 
 export 'src/launcher/controllers/application_recents_controller.dart'
     show
@@ -14,12 +15,14 @@ export 'src/launcher/controllers/application_recents_controller.dart'
 export 'src/launcher/controllers/home_grid_controller.dart'
     show
         HomeGridController,
+        HomeGridRemoval,
         HomeGridState,
         appLauncherProvider,
         desktopAppsRepositoryProvider,
         homeClockProvider,
         homeGridControllerProvider,
         homeLayoutRepositoryProvider,
+        homeTimeProvider,
         weatherProvider;
 export 'src/launcher/controllers/home_grid_layout.dart' show HomeGridLayout;
 export 'src/launcher/controllers/widgets_controller.dart'
@@ -49,6 +52,7 @@ export 'src/platform/bridge/weather_client.dart'
     show ShellWeatherCondition, ShellWeatherSnapshot;
 export 'src/launcher/models/home_grid_item.dart'
     show
+        HomeClockFace,
         HomeGridItem,
         HomeGridItemType,
         HomeGridSize,

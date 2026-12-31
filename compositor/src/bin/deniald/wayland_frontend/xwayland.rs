@@ -1355,6 +1355,10 @@ impl XWaylandShellHandler for RuntimeState {
             import_x11_client_state(self, window, &surface);
         }
         if focused {
+            // It got the keyboard before it had this identity.
+            self.frontend_mut()
+                .window_registry
+                .note_focus(super::WindowId::new(stable_id));
             self.window_events
                 .pending
                 .push(PendingWindowEvent::Activated(stable_id));

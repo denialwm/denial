@@ -140,6 +140,21 @@ impl NightStage {
         }
     }
 
+    /// The stage that turns blue down to `gain`: blue falls all the way from
+    /// neutral to the warmest, so one warmth fits.
+    pub(super) fn with_blue(gain: f64) -> Self {
+        let (mut cooler, mut warmer) = (0.0, 1.0);
+        for _ in 0..32 {
+            let middle = (cooler + warmer) / 2.0;
+            if Self::new(1.0, middle).gains[2] > gain {
+                cooler = middle;
+            } else {
+                warmer = middle;
+            }
+        }
+        Self::new(1.0, cooler)
+    }
+
     /// The same stage without Denial's own tint: for a display where it
     /// would be wrong (HDR), where a client's ramp still follows the switch.
     pub(super) fn untinted(self) -> Self {

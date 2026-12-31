@@ -1966,8 +1966,11 @@ fn record_shortcut(
             return Err(error);
         }
     }
-    // The client left: dropping `woken` tells the main loop.
+    // The client left. Shut the socket down instead of only dropping it: a
+    // program being started holds a copy of it until it runs, and the main
+    // loop would see no hang-up while it does.
     if poll_fds[1].revents == 0 {
+        let _ = woken.shutdown(Shutdown::Both);
         return Ok(());
     }
     let response = match outcome.try_recv() {

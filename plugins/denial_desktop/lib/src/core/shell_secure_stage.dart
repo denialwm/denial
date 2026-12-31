@@ -13,7 +13,7 @@ import 'package:denial_flutter_sdk/theme_engine.dart';
 import '../launcher/home_arrival.dart';
 import '../state/over_lock_window.dart';
 import '../state/phone_desk.dart';
-import '../widgets/lock/lock_camera_layer.dart';
+import '../widgets/lock/over_lock_layer.dart';
 import '../widgets/lock/sim_pin_lock.dart';
 
 import 'package:denial_flutter_sdk/motion.dart';
@@ -80,6 +80,9 @@ class ShellSecureStage extends ConsumerWidget {
         : false;
     final fingerprint = ref.watch(fingerprintSceneProvider);
     final overLockWindow = ref.watch(overLockWindowProvider);
+    final cameraOver =
+        overLockWindow != null &&
+        overLockWindow == ref.watch(lockCameraWindowProvider);
     final stage = UnlockTransitionHost(
       // deniald locks a phone that turns off before it asks for the
       // always-on picture, and that request comes first.
@@ -106,14 +109,16 @@ class ShellSecureStage extends ConsumerWidget {
       chrome: chrome,
       overLock: overLockWindow == null
           ? null
-          : overLockWindow == ref.watch(lockCameraWindowProvider)
-          // The phone's alone: a desk beside it keeps its lock screen.
-          ? ShellPart.of(context) == ShellPart.desk
-                ? null
-                : LockCameraLayer(
-                    key: ValueKey<int>(overLockWindow.objectId),
-                    window: overLockWindow,
-                  )
+          : ShellPart.of(context) != ShellPart.desk
+          ? OverLockLayer(
+              key: ValueKey<int>(overLockWindow.objectId),
+              window: overLockWindow,
+              camera: cameraOver,
+            )
+          // The camera is the phone's alone: a desk beside it keeps its lock
+          // screen.
+          : cameraOver
+          ? null
           : WindowContentRect(
               key: ValueKey<int>(overLockWindow.objectId),
               window: overLockWindow,
@@ -500,11 +505,17 @@ class _UnlockStack extends StatelessWidget {
                   fallbackSize: screen,
                   child: ShellPosed(
                     pose: lock.inPlace,
-                    // Its own scope, so the prompt's autofocus applies even
-                    // when the desktop scope already holds a focused node.
-                    child: FocusScope(
-                      debugLabel: 'lock-screen',
-                      child: currentLockLayer,
+                    // The clock and the cards wait above the screen while the
+                    // PIN is asked for. A lock screen that leaves downwards or
+                    // shrinks must not bring them back in.
+                    child: ClipRect(
+                      clipBehavior: covered ? Clip.none : Clip.hardEdge,
+                      // Its own scope, so the prompt's autofocus applies even
+                      // when the desktop scope already holds a focused node.
+                      child: FocusScope(
+                        debugLabel: 'lock-screen',
+                        child: currentLockLayer,
+                      ),
                     ),
                   ),
                 ),

@@ -13,7 +13,7 @@ void main() {
     final document = settings.toJson();
 
     final localization = document['localization']! as Map<String, Object>;
-    final appearance = document['appearance']! as Map<String, Object>;
+    final appearance = document['appearance']! as Map<String, Object?>;
     final layout = document['layout']! as Map<String, Object?>;
     final overlays = document['overlays']! as Map<String, Object>;
     final animations = document['animations']! as Map<String, Object>;
@@ -185,7 +185,7 @@ void main() {
     final next = base.copyWith(
       inputDeck: base.inputDeck.copyWith(enabled: true),
       notifications: base.notifications.copyWith(doNotDisturb: true),
-      sound: base.sound.copyWith(swipeVibration: true),
+      sound: base.sound.copyWith(swipeVibration: true, silent: true),
       applicationEnvironment: base.applicationEnvironment.withOverride(
         'FOO',
         'bar',
@@ -247,7 +247,11 @@ void main() {
       'appearance': <String, Object?>{'liveWallpaperOn': 'lock'},
       'lockScreen': <String, Object?>{
         'wallpaper': 'file:/lock.png',
-        'wallpaperPlacement': <String, Object?>{'x': -0.5, 'y': 0.25, 'zoom': 2.0},
+        'wallpaperPlacement': <String, Object?>{
+          'x': -0.5,
+          'y': 0.25,
+          'zoom': 2.0,
+        },
         'alwaysOnContent': 'app',
         'alwaysOnApp': 'org.example.Pet',
       },

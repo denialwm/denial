@@ -46,6 +46,12 @@ const SWIPE_BINDINGS: &[SwipeBinding] = &[
     },
     SwipeBinding {
         fingers: 3,
+        direction: SwipeDirection::Down,
+        minimum_distance: THREE_FINGER_SWIPE_DISTANCE,
+        gesture: ShortcutGesture::ThreeFingerSwipeDown,
+    },
+    SwipeBinding {
+        fingers: 3,
         direction: SwipeDirection::Left,
         minimum_distance: THREE_FINGER_SWIPE_DISTANCE,
         gesture: ShortcutGesture::ThreeFingerSwipeLeft,
@@ -427,6 +433,29 @@ mod tests {
                 ShortcutGesture::FourFingerSwipeDown
             ))
         );
+    }
+
+    #[test]
+    fn three_finger_vertical_swipes_have_a_gesture_each() {
+        for (delta_y, gesture) in [
+            (-101.0, ShortcutGesture::ThreeFingerSwipeUp),
+            (101.0, ShortcutGesture::ThreeFingerSwipeDown),
+        ] {
+            let mut recognizer = TouchpadGestureRecognizer::default();
+            recognizer.begin_swipe("touchpad", 3, HorizontalScrollDirections::default());
+            assert_eq!(
+                recognizer.update_swipe("touchpad", 0.0, delta_y, 10_000),
+                Some(TouchpadGestureEvent::Trigger(gesture))
+            );
+            assert_eq!(
+                recognizer.update_swipe("touchpad", 0.0, delta_y, 20_000),
+                None
+            );
+            assert_eq!(
+                recognizer.end_swipe("touchpad", false, 30_000),
+                Some(TouchpadGestureEvent::End(gesture))
+            );
+        }
     }
 
     #[test]

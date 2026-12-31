@@ -102,7 +102,6 @@ class _IslandShapeState extends State<IslandShape>
             AnimationController(
               vsync: this,
               duration: Motion.scaled(const Duration(milliseconds: 260)),
-              reverseDuration: Motion.scaled(const Duration(milliseconds: 130)),
             ),
           )
         : (_faces.removeAt(back)..child = face);
@@ -121,6 +120,12 @@ class _IslandShapeState extends State<IslandShape>
       WidgetsBinding.instance.addPostFrameCallback((_) => face.fade.dispose());
       return;
     }
+    // Another face needs the place at once. A pill that closes keeps its own
+    // until the sides are there.
+    final closing = !_filled && _growth.size.height <= widget.rest;
+    face.fade.reverseDuration = Motion.scaled(
+      Duration(milliseconds: closing ? 220 : 130),
+    );
     face.fade.reverse().whenComplete(() {
       if (!mounted) return;
       setState(() => _faces.remove(face));
@@ -238,7 +243,7 @@ class _Growth extends ChangeNotifier {
     final low = size.height <= rest;
     _sideways =
         closing || low && target.height <= rest && target.width > target.height;
-    final across = _springTo(target);
+    final across = _springTo(target, low: low);
     _width = run(across, size.width, target.width, wider);
     if (!_sideways) {
       _height = run(across, size.height, target.height, taller);
@@ -274,10 +279,11 @@ class _Growth extends ChangeNotifier {
   }
 
   /// A pill comes up livelier than a card, whose way is long, and closing must
-  /// not run past nothing.
-  SpringDescription _springTo(Size target) {
+  /// not run past nothing. A pill closes slower than a card: at a card's pace its
+  /// short way is over before anyone sees it.
+  SpringDescription _springTo(Size target, {required bool low}) {
     final (milliseconds, bounce) = target.isEmpty
-        ? (300, 0.0)
+        ? (low ? 520 : 300, 0.0)
         : target.height > size.height + 24
         ? (430, 0.2)
         : (400, 0.3);

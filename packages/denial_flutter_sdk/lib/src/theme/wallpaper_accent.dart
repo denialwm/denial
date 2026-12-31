@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
 import 'shell_theme.dart';
@@ -9,7 +10,11 @@ import 'tokens.dart';
 /// active [ShellThemeData] resolves that seed into brightness-safe roles.
 @immutable
 class WallpaperAccent {
-  const WallpaperAccent(this.color, {this.isResolved = true});
+  const WallpaperAccent(
+    this.color, {
+    this.isResolved = true,
+    this.choices = const <Color>[],
+  });
 
   /// The brand accent used until extraction produces a wallpaper color.
   static const WallpaperAccent fallback = WallpaperAccent(
@@ -25,6 +30,10 @@ class WallpaperAccent {
 
   final Color color;
   final bool isResolved;
+
+  /// The colors the wallpaper offers as the accent, its own first. Empty for
+  /// an accent that is not the wallpaper's.
+  final List<Color> choices;
 
   /// Card fill for system bar cards. The shell theme supplies the shared
   /// frosted-surface opacity at the point of use.
@@ -45,8 +54,9 @@ class WallpaperAccent {
   bool operator ==(Object other) =>
       other is WallpaperAccent &&
       other.color == color &&
-      other.isResolved == isResolved;
+      other.isResolved == isResolved &&
+      listEquals(other.choices, choices);
 
   @override
-  int get hashCode => Object.hash(color, isResolved);
+  int get hashCode => Object.hash(color, isResolved, Object.hashAll(choices));
 }

@@ -10,12 +10,14 @@ void main() {
   test('audio state preserves optional legacy fields and percent clamping', () {
     expect(SystemControlProtocol.decodeAudioState(null), isNull);
     expect(SystemControlProtocol.decodeAudioState(ByteData(0)), isNull);
-    final packet = ByteData(7)
+    final packet = ByteData(9)
       ..setUint8(0, 255)
       ..setUint32(1, 0x12345678, Endian.little)
       ..setUint8(5, 1)
-      ..setUint8(6, 1);
-    for (var length = 1; length <= 7; length++) {
+      ..setUint8(6, 1)
+      ..setUint8(7, 1)
+      ..setUint8(8, 1);
+    for (var length = 1; length <= 9; length++) {
       final state = SystemControlProtocol.decodeAudioState(
         ByteData.sublistView(packet, 0, length),
       )!;
@@ -23,6 +25,8 @@ void main() {
       expect(state.requestSerial, length >= 5 ? 0x12345678 : 0);
       expect(state.muted, length >= 6);
       expect(state.limitReached, length >= 7);
+      expect(state.fromKey, length >= 8);
+      expect(state.startingPoint, length >= 9);
     }
   });
 

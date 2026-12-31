@@ -38,7 +38,7 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 16_384;
 /// The dialog connects within moments of starting. The bound only ends a
 /// request whose dialog never came up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) const RESPONSE_GRANTED: u32 = 0;
 pub(crate) const RESPONSE_DENIED: u32 = 1;
@@ -200,8 +200,8 @@ pub(crate) async fn ask_through(
 
 /// `org.freedesktop.impl.portal.Request` at the caller's handle, so the
 /// caller can withdraw a question the user has not answered yet.
-struct RequestInterface {
-    closed: async_channel::Sender<()>,
+pub(crate) struct RequestInterface {
+    pub(crate) closed: async_channel::Sender<()>,
 }
 
 #[zbus::interface(
@@ -341,7 +341,7 @@ fn ask(
 }
 
 /// The dialog process. Ends with the request, whichever way it ends.
-struct Dialog(Child);
+pub(crate) struct Dialog(pub(crate) Child);
 
 impl Dialog {
     fn exited(&mut self) -> bool {

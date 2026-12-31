@@ -32,8 +32,8 @@ use smithay::wayland::seat::WaylandFocus;
 use super::managed_window::ManagedWindow;
 use super::security_context::is_unsandboxed_client;
 use super::window_management::{
-    activate_window, apply_managed_minimize, switch_monitor_workspace,
-    toggle_shell_fullscreen_window, toggle_shell_maximize_window,
+    activate_window_on_its_workspace, apply_managed_minimize, toggle_shell_fullscreen_window,
+    toggle_shell_maximize_window,
 };
 use super::{RuntimeState, WaylandFrontend, WaylandOutput};
 
@@ -858,20 +858,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ForeignToplevelHandleUserData> for Ru
                 if !seat_matches {
                     return;
                 }
-                let workspace_switch = state.wayland.as_ref().and_then(|frontend| {
-                    let window_id = frontend.surfaces.stable_id(&data.root)?;
-                    if frontend.surface_is_minimized(&data.root)
-                        || frontend.window_is_on_active_workspace(window_id)
-                    {
-                        return None;
-                    }
-                    let location = frontend.workspace_location(window_id)?;
-                    Some((i64::try_from(location.output.0).ok()?, location.workspace))
-                });
-                if let Some((monitor_id, workspace)) = workspace_switch {
-                    switch_monitor_workspace(state, monitor_id, workspace);
-                }
-                activate_window(state, &window, SERIAL_COUNTER.next_serial());
+                activate_window_on_its_workspace(state, &window, SERIAL_COUNTER.next_serial());
             }
             zwlr_foreign_toplevel_handle_v1::Request::Close => {
                 if let Some(managed) = ManagedWindow::new(&window) {

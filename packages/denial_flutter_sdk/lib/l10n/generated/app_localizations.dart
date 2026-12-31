@@ -2535,12 +2535,6 @@ abstract class AppLocalizations {
   /// **'Saved networks'**
   String get quickSettingsSavedNetworks;
 
-  /// English UI text for quickSettingsNormal.
-  ///
-  /// In en, this message translates to:
-  /// **'Normal'**
-  String get quickSettingsNormal;
-
   /// English UI text for quickSettingsNotificationsCount.
   ///
   /// In en, this message translates to:
@@ -2601,7 +2595,13 @@ abstract class AppLocalizations {
   /// **'Until locked'**
   String get quickSettingsStayAwakeOn;
 
-  /// English UI text for quickSettingsSilent.
+  /// Quick-settings tile: notifications stay out of sight and make no sound.
+  ///
+  /// In en, this message translates to:
+  /// **'Do not disturb'**
+  String get quickSettingsDoNotDisturb;
+
+  /// Quick-settings tile: calls and notifications vibrate and make no sound.
   ///
   /// In en, this message translates to:
   /// **'Silent'**
@@ -5228,17 +5228,23 @@ abstract class AppLocalizations {
   /// **'App icon colors'**
   String get themeAppIconColors;
 
+  /// Setting: the color that sets application icons off, apart from the accent color of the desktop.
+  ///
+  /// In en, this message translates to:
+  /// **'Highlight color'**
+  String get themeAppIconHighlight;
+
+  /// Under that setting: it changes application icons and nothing else.
+  ///
+  /// In en, this message translates to:
+  /// **'For app icons only.'**
+  String get themeAppIconHighlightDescription;
+
   /// Setting for the icon theme application icons come from.
   ///
   /// In en, this message translates to:
   /// **'App icon pack'**
   String get themeAppIconPack;
-
-  /// Choice for the colors of application icons: a symbol and its plate in the accent color.
-  ///
-  /// In en, this message translates to:
-  /// **'Accent'**
-  String get themeColorsAccent;
 
   /// Choice for the colors of application icons: a white symbol on a see-through plate.
   ///
@@ -5252,17 +5258,59 @@ abstract class AppLocalizations {
   /// **'Gray'**
   String get themeColorsGray;
 
+  /// Choice for the colors of application icons: a symbol and its plate in the highlight color.
+  ///
+  /// In en, this message translates to:
+  /// **'Highlight'**
+  String get themeColorsHighlight;
+
   /// Choice for the colors and the pack of application icons that keeps the icons as their applications made them.
   ///
   /// In en, this message translates to:
   /// **'Original'**
   String get themeColorsOriginal;
 
-  /// Choice for the colors of application icons: shades of the accent color.
+  /// Choice for the colors of application icons: shades of the highlight color.
   ///
   /// In en, this message translates to:
   /// **'Tinted'**
   String get themeColorsTinted;
+
+  /// Setting: whether the icons of Denial's own applications are light or dark.
+  ///
+  /// In en, this message translates to:
+  /// **'Denial\'\'s app icons'**
+  String get themeDenialIcons;
+
+  /// Choice for the icons of Denial's own applications: white symbols on a dark tile.
+  ///
+  /// In en, this message translates to:
+  /// **'Dark'**
+  String get themeDenialIconsDark;
+
+  /// Setting: the purple in the icons of Denial's own applications becomes the highlight color.
+  ///
+  /// In en, this message translates to:
+  /// **'Highlight Denial\'\'s apps'**
+  String get themeDenialIconsHighlight;
+
+  /// Under that setting: it counts only while the setting for the colors of application icons is on the choice Original.
+  ///
+  /// In en, this message translates to:
+  /// **'While app icon colors are original.'**
+  String get themeDenialIconsHighlightDescription;
+
+  /// Choice for the icons of Denial's own applications: dark symbols on a white tile, also in the dark theme.
+  ///
+  /// In en, this message translates to:
+  /// **'Light'**
+  String get themeDenialIconsLight;
+
+  /// What the setting for the highlight color of application icons shows until the user picks a color: the accent color of the desktop.
+  ///
+  /// In en, this message translates to:
+  /// **'Accent color'**
+  String get themeHighlightAccent;
 
   /// Name of a black shape around the camera at the top of the screen that grows into what is going on, and of the settings page for it.
   ///
@@ -10519,6 +10567,12 @@ abstract class AppLocalizations {
   /// **'Off, new apps wait in the drawer'**
   String get homeEditorNewAppsDetail;
 
+  /// Home menu: under New apps on home while the app drawer is off, when every app is on home anyway and the switch does nothing. Short: one line on a tile.
+  ///
+  /// In en, this message translates to:
+  /// **'Needs the app drawer'**
+  String get homeEditorNewAppsNeedsDrawer;
+
   /// Home page editor: switch that keeps the bottom row of icons the same on every page.
   ///
   /// In en, this message translates to:
@@ -10530,6 +10584,30 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'The bottom row stays put when you change page'**
   String get homeEditorSharedRowDetail;
+
+  /// Home menu: how many icons share a row on the home screen, picked from a row of numbers.
+  ///
+  /// In en, this message translates to:
+  /// **'Icons per row'**
+  String get homeEditorIconsPerRow;
+
+  /// Home menu: the first choice for icons per row, which lets the screen's width decide. One short word on a small key.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto'**
+  String get homeEditorIconsPerRowAuto;
+
+  /// Home menu: slider for the size of the app icons on the home screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Icon size'**
+  String get homeEditorIconSize;
+
+  /// Home menu: slider for the text size of the app names under the icons on the home screen.
+  ///
+  /// In en, this message translates to:
+  /// **'Name size'**
+  String get homeEditorNameSize;
 
   /// Home page editor: button that closes the editor.
   ///
@@ -10560,6 +10638,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Remove from folder'**
   String get homeAppMenuRemoveFromFolder;
+
+  /// Button above the page dots of home for a few seconds after an app was taken off home: puts it back where it was.
+  ///
+  /// In en, this message translates to:
+  /// **'Undo'**
+  String get homeUndoRemove;
 
   /// Power action that starts Denial again in the same session, closing open apps.
   ///
@@ -10675,17 +10759,95 @@ abstract class AppLocalizations {
   /// **'Widgets'**
   String get homeWidgetPickerTitle;
 
-  /// Shown in the widget picker when no widget providers have installed widgets.
-  ///
-  /// In en, this message translates to:
-  /// **'No widgets available'**
-  String get homeWidgetPickerEmpty;
-
   /// Accessible label for the refresh button in the widget picker.
   ///
   /// In en, this message translates to:
   /// **'Refresh widgets'**
   String get homeWidgetPickerRefresh;
+
+  /// Heading over the shell's own clocks in the home screen widget picker.
+  ///
+  /// In en, this message translates to:
+  /// **'Clock'**
+  String get homeClocks;
+
+  /// Name of the clock widget the home screen starts with.
+  ///
+  /// In en, this message translates to:
+  /// **'Classic'**
+  String get homeClockClassic;
+
+  /// What the Classic clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Time, date and battery'**
+  String get homeClockClassicDetail;
+
+  /// Name of the one-line clock widget with the weather.
+  ///
+  /// In en, this message translates to:
+  /// **'Glance'**
+  String get homeClockGlance;
+
+  /// What the Glance clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Time, date and weather in one line'**
+  String get homeClockGlanceDetail;
+
+  /// Name of the clock widget with the date, weather, time and next alarm.
+  ///
+  /// In en, this message translates to:
+  /// **'Today'**
+  String get homeClockToday;
+
+  /// What the Today clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Date, weather, time and next alarm'**
+  String get homeClockTodayDetail;
+
+  /// Name of the clock widget with hands.
+  ///
+  /// In en, this message translates to:
+  /// **'Dial'**
+  String get homeClockDial;
+
+  /// What the Dial clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Hands, date and next alarm'**
+  String get homeClockDialDetail;
+
+  /// Name of the clock widget with large hours over minutes.
+  ///
+  /// In en, this message translates to:
+  /// **'Stack'**
+  String get homeClockStack;
+
+  /// What the Stack clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Large hours over minutes'**
+  String get homeClockStackDetail;
+
+  /// Name of the clock widget that shows the weather first.
+  ///
+  /// In en, this message translates to:
+  /// **'Sky'**
+  String get homeClockSky;
+
+  /// What the Sky clock widget shows.
+  ///
+  /// In en, this message translates to:
+  /// **'Weather and time'**
+  String get homeClockSkyDetail;
+
+  /// Accessible label for the next alarm on a clock widget, where time may start with a short weekday.
+  ///
+  /// In en, this message translates to:
+  /// **'Next alarm {time}'**
+  String homeClockNextAlarm(String time);
 
   /// Action button on the widget resize frame that removes the widget from home.
   ///

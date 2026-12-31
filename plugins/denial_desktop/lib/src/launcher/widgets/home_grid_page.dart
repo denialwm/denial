@@ -92,7 +92,7 @@ class HomeSlidingTile extends ConsumerStatefulWidget {
 
 typedef _TileLook = ({
   bool hidden,
-  bool iconHidden,
+  bool inFlight,
   bool merging,
   bool dragging,
   Offset preview,
@@ -165,7 +165,7 @@ class _HomeSlidingTileState extends ConsumerState<HomeSlidingTile>
     final id = widget.item.id;
     return (
       hidden: drag?.item.id == id,
-      iconHidden: interactions.hiddenItems.value.contains(id),
+      inFlight: interactions.hiddenItems.value.contains(id),
       merging:
           !widget.inFolder &&
           drag != null &&
@@ -227,6 +227,14 @@ class _HomeSlidingTileState extends ConsumerState<HomeSlidingTile>
       interactions.openFolder(item, icon);
     } else if (item.isApp) {
       interactions.launch(item, icon);
+    } else if (item.isClock) {
+      interactions.openClock(
+        Rect.fromCenter(
+          center: rect.center,
+          width: icon.width,
+          height: icon.height,
+        ),
+      );
     }
   }
 
@@ -262,13 +270,13 @@ class _HomeSlidingTileState extends ConsumerState<HomeSlidingTile>
       child: RawGestureDetector(
         behavior: HitTestBehavior.opaque,
         gestures: {
-          if (!item.resizable)
+          if (!item.isWidget)
             TapGestureRecognizer:
                 GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
                   TapGestureRecognizer.new,
                   (recognizer) => recognizer.onTap = _tap,
                 )
-          else if (item.isWidget && !widget.isThumbnail)
+          else if (!widget.isThumbnail)
             // Secondary click (BTN_RIGHT) opens the resize/configure frame on
             // desktop/tablet mouse setups without competing with primary touch
             // taps delivered to the widget.
@@ -292,7 +300,7 @@ class _HomeSlidingTileState extends ConsumerState<HomeSlidingTile>
             final card = HomeGridItemCard(
               item: item,
               merging: look.merging,
-              iconHidden: look.iconHidden,
+              inFlight: look.inFlight,
               isThumbnail: widget.isThumbnail,
             );
             // Stationary tiles share their page's single RepaintBoundary so

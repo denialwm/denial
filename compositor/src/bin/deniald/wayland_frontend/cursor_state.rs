@@ -16,6 +16,33 @@ fn finish_cursor_state(
     state
 }
 
+/// The cursor of a pen over a window that takes pens. An app chooses it once,
+/// when the pen comes near, so it is kept until the pen leaves.
+pub(super) struct PenCursor {
+    client: ClientId,
+    image: CursorImageStatus,
+    /// The pen was the last to move: a mouse or a finger takes the cursor, and
+    /// the next move of the pen takes it back.
+    leads: bool,
+}
+
+fn image_surface(image: &CursorImageStatus) -> Option<&WlSurface> {
+    match image {
+        CursorImageStatus::Surface(surface) => Some(surface),
+        _ => None,
+    }
+}
+
+/// What a pen shows until the app under it chooses a cursor: on a screen its
+/// tip already marks the place, on a tablet without one the arrow does.
+fn unchosen_pen_image(on_screen: bool) -> CursorImageStatus {
+    if on_screen {
+        CursorImageStatus::Hidden
+    } else {
+        CursorImageStatus::default_named()
+    }
+}
+
 impl WaylandFrontend {
     pub(super) fn start_client_drag(&mut self, icon: Option<WlSurface>) {
         self.client_drag_active = true;
@@ -39,7 +66,7 @@ impl WaylandFrontend {
             self.pending_drag_frame_callback_roots.insert(icon.id());
         }
         if self.cursor_output.is_some()
-            && let CursorImageStatus::Surface(surface) = &self.cursor_status
+            && let Some(surface) = image_surface(self.cursor_image())
         {
             self.leave_cursor_surface(surface);
         }
@@ -88,20 +115,53 @@ impl WaylandFrontend {
         self.update_cursor_output_membership();
     }
 
-    pub(super) fn update_cursor_image(&mut self, image: CursorImageStatus) {
-        let previous_surface = match &self.cursor_status {
-            CursorImageStatus::Surface(surface) => Some(surface.clone()),
-            _ => None,
-        };
-        self.cursor_status = image;
-        if let Some(previous) = previous_surface
-            && !matches!(&self.cursor_status, CursorImageStatus::Surface(current) if current == &previous)
+    /// The cursor asked for by the app under the pen or pointer, whichever
+    /// moved last.
+    fn cursor_image(&self) -> &CursorImageStatus {
+        self.pen_cursor
+            .as_ref()
+            .filter(|pen| pen.leads)
+            .map_or(&self.cursor_status, |pen| &pen.image)
+    }
+
+    fn pen_leads(&self) -> bool {
+        self.pen_cursor.as_ref().is_some_and(|pen| pen.leads)
+    }
+
+    /// Whether an app, not the shell, chooses the cursor now.
+    pub(super) fn cursor_belongs_to_client(&self) -> bool {
+        self.pen_leads() || matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))
+    }
+
+    /// Whether `surface` is the cursor of the pointer or of the pen.
+    pub(super) fn is_cursor_surface(&self, surface: &WlSurface) -> bool {
+        self.pen_cursor
+            .iter()
+            .map(|pen| &pen.image)
+            .chain([&self.cursor_status])
+            .any(|image| image_surface(image) == Some(surface))
+    }
+
+    /// `previous` was the cursor before a change. Unless it still is, it is on
+    /// no output any more, and what replaces it enters one.
+    fn retire_cursor_surface(&mut self, previous: Option<WlSurface>) {
+        if let Some(previous) = previous
+            && image_surface(self.cursor_image()) != Some(&previous)
         {
             self.leave_cursor_surface(&previous);
             self.cursor_output = None;
             self.cursor_output_scale = None;
         }
+    }
+
+    /// The app under the pointer chose its cursor. It shows once the pointer
+    /// has the cursor and is over an app.
+    pub(super) fn update_cursor_image(&mut self, image: CursorImageStatus) {
+        let previous = image_surface(self.cursor_image()).cloned();
+        self.cursor_status = image;
+        self.retire_cursor_surface(previous);
         if self.pointer_cursor_visible
+            && !self.pen_leads()
             && (self.client_drag_active
                 || matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_)))
         {
@@ -110,11 +170,68 @@ impl WaylandFrontend {
         }
     }
 
-    pub(super) fn update_tablet_cursor_image(&mut self, image: CursorImageStatus) {
-        self.cursor_status = image;
-        if self.pointer_cursor_visible {
-            self.queue_cursor_image_publication();
-            self.update_cursor_output_membership();
+    /// A pen moved over a window of `client`, which takes pens. `on_screen`
+    /// says whether its tablet is a screen.
+    pub(super) fn move_pen_cursor(&mut self, client: ClientId, on_screen: impl FnOnce() -> bool) {
+        let known = self
+            .pen_cursor
+            .as_ref()
+            .is_some_and(|pen| pen.client == client);
+        if !known || !self.pen_leads() {
+            let previous = image_surface(self.cursor_image()).cloned();
+            let image = match self.pen_cursor.take() {
+                Some(pen) if known => pen.image,
+                _ => unchosen_pen_image(on_screen()),
+            };
+            self.pen_cursor = Some(PenCursor {
+                client,
+                image,
+                leads: true,
+            });
+            self.retire_cursor_surface(previous);
+            self.show_pen_cursor();
+        }
+        self.queue_cursor_position();
+    }
+
+    /// The app under the pen chose its cursor.
+    pub(super) fn update_pen_cursor_image(&mut self, image: CursorImageStatus) {
+        let previous = image_surface(self.cursor_image()).cloned();
+        let Some(pen) = self.pen_cursor.as_mut() else {
+            return;
+        };
+        pen.image = image;
+        if pen.leads {
+            self.retire_cursor_surface(previous);
+            self.show_pen_cursor();
+            self.queue_cursor_position();
+        }
+    }
+
+    fn show_pen_cursor(&mut self) {
+        let visible = !matches!(self.cursor_image(), CursorImageStatus::Hidden);
+        self.show_cursor(visible);
+    }
+
+    /// The pen left the windows that take pens, or the screen.
+    pub(super) fn end_pen_cursor(&mut self) {
+        if self.pen_leads() {
+            self.set_pointer_cursor_visible(false);
+        }
+        self.pen_cursor = None;
+    }
+
+    /// A cursor surface is destroyed.
+    pub(super) fn forget_cursor_surface(&mut self, surface: &WlSurface) {
+        if image_surface(&self.cursor_status) == Some(surface) {
+            self.update_cursor_image(CursorImageStatus::default_named());
+        }
+        if self
+            .pen_cursor
+            .as_ref()
+            .is_some_and(|pen| image_surface(&pen.image) == Some(surface))
+        {
+            self.update_pen_cursor_image(CursorImageStatus::Hidden);
         }
     }
 
@@ -144,7 +261,7 @@ impl WaylandFrontend {
     }
 
     pub(crate) fn request_flutter_cursor_shape(&mut self, shape: &'static str) {
-        if !self.pointer_cursor_visible {
+        if !self.pointer_cursor_visible || self.pen_leads() {
             return;
         }
         if self.clipboard_drag_active || self.client_drag_active {
@@ -169,11 +286,10 @@ impl WaylandFrontend {
             Some(CursorPublication::Hidden)
         } else if active {
             Some(CursorPublication::Named("default"))
+        } else if self.cursor_belongs_to_client() {
+            Some(self.resolved_client_cursor_publication())
         } else {
-            match self.routed_pointer_target {
-                RoutedPointerTarget::Flutter => None,
-                RoutedPointerTarget::Client(_) => Some(self.resolved_client_cursor_publication()),
-            }
+            None
         };
         self.update_cursor_output_membership();
     }
@@ -183,9 +299,7 @@ impl WaylandFrontend {
             return;
         }
         self.compositor_pointer_grab_active = active;
-        if !self.pointer_cursor_visible
-            || !matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))
-        {
+        if !self.pointer_cursor_visible || !self.cursor_belongs_to_client() {
             return;
         }
         self.published_cursor_state = None;
@@ -198,6 +312,9 @@ impl WaylandFrontend {
             return;
         }
         self.routed_pointer_target = target;
+        if self.pen_leads() {
+            return;
+        }
         self.published_cursor_state = None;
         if !self.pointer_cursor_visible {
             self.pending_cursor_state = Some(CursorPublication::Hidden);
@@ -394,7 +511,7 @@ impl WaylandFrontend {
             self.pending_cursor_state = Some(publication);
             if !self.pending_cursor_metadata
                 && self.cursor_output.is_some()
-                && let CursorImageStatus::Surface(surface) = &self.cursor_status
+                && let Some(surface) = image_surface(self.cursor_image())
             {
                 self.leave_cursor_surface(surface);
             }
@@ -418,10 +535,21 @@ impl WaylandFrontend {
         );
     }
 
+    /// Shows the pointer's cursor or hides it, and takes it from the pen.
     pub(super) fn set_pointer_cursor_visible(&mut self, visible: bool) {
-        if self.pointer_cursor_visible == visible {
+        if self.pen_leads() {
+            let previous = image_surface(self.cursor_image()).cloned();
+            if let Some(pen) = self.pen_cursor.as_mut() {
+                pen.leads = false;
+            }
+            self.retire_cursor_surface(previous);
+        } else if self.pointer_cursor_visible == visible {
             return;
         }
+        self.show_cursor(visible);
+    }
+
+    fn show_cursor(&mut self, visible: bool) {
         self.pointer_cursor_visible = visible;
         self.published_cursor_state = None;
         if !visible {
@@ -433,11 +561,10 @@ impl WaylandFrontend {
 
         let active_state = if self.clipboard_drag_active || self.client_drag_active {
             CursorPublication::Named("default")
+        } else if self.cursor_belongs_to_client() {
+            self.resolved_client_cursor_publication()
         } else {
-            match self.routed_pointer_target {
-                RoutedPointerTarget::Flutter => CursorPublication::Named("default"),
-                RoutedPointerTarget::Client(_) => self.resolved_client_cursor_publication(),
-            }
+            CursorPublication::Named("default")
         };
         self.pending_cursor_state = Some(active_state);
         self.pending_cursor_position =
@@ -477,7 +604,7 @@ impl WaylandFrontend {
     }
 
     pub(super) fn resolved_client_cursor_publication(&self) -> CursorPublication {
-        let intent = match &self.cursor_status {
+        let intent = match self.cursor_image() {
             CursorImageStatus::Hidden => ClientCursorIntent::Hidden,
             CursorImageStatus::Named(icon) => ClientCursorIntent::Named(icon.name()),
             CursorImageStatus::Surface(_) => ClientCursorIntent::Surface,
@@ -492,7 +619,7 @@ impl WaylandFrontend {
             ClientCursorIntent::Hidden => CursorPublication::Hidden,
             ClientCursorIntent::Named(shape) => CursorPublication::Named(shape),
             ClientCursorIntent::Surface => {
-                let CursorImageStatus::Surface(surface) = &self.cursor_status else {
+                let CursorImageStatus::Surface(surface) = self.cursor_image() else {
                     unreachable!("surface cursor intent must retain its wl_surface")
                 };
                 if let Some(cursor_override) = self.sentinel_cursor_override(surface) {
@@ -535,22 +662,25 @@ impl WaylandFrontend {
             || self.clipboard_drag_active
             || self.compositor_pointer_grab_active
             || !self.settings.allow_client_cursor_surfaces()
-            || !matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))
+            || !self.cursor_belongs_to_client()
         {
             return None;
         }
         self.cursor_root_for(surface)
+            .filter(|root| image_surface(self.cursor_image()) == Some(root))
     }
 
     pub(super) fn cursor_root_for(&self, surface: &WlSurface) -> Option<WlSurface> {
-        let CursorImageStatus::Surface(cursor_root) = &self.cursor_status else {
+        if image_surface(&self.cursor_status).is_none()
+            && image_surface(self.cursor_image()).is_none()
+        {
             return None;
-        };
+        }
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
             root = parent;
         }
-        (root == *cursor_root).then_some(root)
+        self.is_cursor_surface(&root).then_some(root)
     }
 
     pub(crate) fn cursor_output_id(&self) -> Option<OutputId> {
@@ -558,9 +688,7 @@ impl WaylandFrontend {
     }
 
     pub(super) fn update_cursor_output_membership(&mut self) {
-        let cursor_surface = if self.pointer_cursor_visible
-            && matches!(self.routed_pointer_target, RoutedPointerTarget::Client(_))
-        {
+        let cursor_surface = if self.pointer_cursor_visible && self.cursor_belongs_to_client() {
             match self.resolved_client_cursor_publication() {
                 CursorPublication::Surface(surface) => Some(surface),
                 _ => None,
@@ -588,7 +716,7 @@ impl WaylandFrontend {
         self.cursor_output = next_output;
         self.cursor_output_scale = next_output_scale;
         if cursor_surface.is_none() {
-            if let CursorImageStatus::Surface(surface) = &self.cursor_status {
+            if let Some(surface) = image_surface(self.cursor_image()) {
                 self.leave_cursor_surface(surface);
             }
         }

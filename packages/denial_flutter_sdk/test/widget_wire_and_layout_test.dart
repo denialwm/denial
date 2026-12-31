@@ -154,6 +154,8 @@ WidgetCatalogEntry _entry({
 );
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   group('DenialWireCodec widget envelopes and shared touch input layout', () {
     final codec = wire.DenialWireCodec();
 

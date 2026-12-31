@@ -28,8 +28,15 @@ void main() {
   test(
     'refreshes and retries after a shared-document revision conflict',
     () async {
-      final transport = _MemorySettingsTransport()..conflictNextWrite = true;
+      final transport = _MemorySettingsTransport();
       final store = NativeSettingsStore(transport);
+      // The first document makes the store declare the shell's defaults, in a
+      // write of its own that goes before this one.
+      await store.read();
+      await store.write(const ShellSettings());
+      transport
+        ..conflictNextWrite = true
+        ..writeAttempts = 0;
       const settings = ShellSettings(
         appearance: ShellAppearanceSettings(windowCornerRadiusScale: 1.25),
       );

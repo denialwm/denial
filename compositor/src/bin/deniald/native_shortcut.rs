@@ -14,7 +14,7 @@ use super::atomic_file::{self, AtomicFileError};
 use super::keyboard_resize::KeyboardResize;
 use super::window_layout::LayoutDirection;
 
-const SHORTCUT_SCHEMA_VERSION: u64 = 14;
+const SHORTCUT_SCHEMA_VERSION: u64 = 15;
 const OLDEST_SHORTCUT_SCHEMA_VERSION: u64 = 1;
 const MAX_SHORTCUT_FILE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_SHORTCUTS: usize = 256;
@@ -110,6 +110,7 @@ const KEY_VOLUME_UP: u32 = 115;
 const KEY_BRIGHTNESS_DOWN: u32 = 224;
 const KEY_BRIGHTNESS_UP: u32 = 225;
 const KEY_UNKNOWN: u32 = 240;
+const KEY_MIC_MUTE: u32 = 248;
 const KEY_LEFT_CTRL: u32 = 29;
 const KEY_LEFT_ALT: u32 = 56;
 const KEY_RIGHT_CTRL: u32 = 97;
@@ -181,6 +182,7 @@ struct ShortcutTrigger {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum ShortcutGesture {
     ThreeFingerSwipeUp,
+    ThreeFingerSwipeDown,
     ThreeFingerSwipeLeft,
     ThreeFingerSwipeRight,
     FourFingerSwipeUp,
@@ -193,6 +195,7 @@ impl ShortcutGesture {
     const fn canonical_name(self) -> &'static str {
         match self {
             Self::ThreeFingerSwipeUp => "ThreeFingerSwipeUp",
+            Self::ThreeFingerSwipeDown => "ThreeFingerSwipeDown",
             Self::ThreeFingerSwipeLeft => "ThreeFingerSwipeLeft",
             Self::ThreeFingerSwipeRight => "ThreeFingerSwipeRight",
             Self::FourFingerSwipeUp => "FourFingerSwipeUp",
@@ -209,7 +212,9 @@ pub(super) enum ShortcutAction {
     Shutdown,
     OpenApplications,
     OpenDashboard,
+    ToggleOverview,
     OpenOverview,
+    CloseOverview,
     ToggleVerticalMaximize,
     ResizeGrowWidth,
     ResizeShrinkWidth,
@@ -274,11 +279,13 @@ pub(super) enum ShortcutAction {
 }
 
 impl ShortcutAction {
-    pub(super) const ALL: [Self; 65] = [
+    pub(super) const ALL: [Self; 67] = [
         Self::OpenApplications,
         Self::OpenDashboard,
         Self::OpenSettings,
+        Self::ToggleOverview,
         Self::OpenOverview,
+        Self::CloseOverview,
         Self::WindowSwitcher,
         Self::OpenClipboard,
         Self::CaptureRegion,
@@ -957,7 +964,7 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         6 => &[SHORTCUT_V9_ADDITIONS],
         7 => &[SHORTCUT_V9_ADDITIONS],
         8 => &[SHORTCUT_V9_ADDITIONS],
-        9..=13 => &[],
+        9..=14 => &[],
         version => {
             return Err(ShortcutError::Document(format!(
                 "shortcut version {version} is not supported; expected {OLDEST_SHORTCUT_SCHEMA_VERSION}..={SHORTCUT_SCHEMA_VERSION}"
@@ -975,9 +982,18 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         )));
     }
 
-    // Versions 10 to 13 already applied earlier migrations. Preserve every
+    // Up to version 14 openOverview also closed the overview. That action is
+    // toggleOverview now.
+    let mut changed = migrate_action(
+        file,
+        ShortcutAction::OpenOverview,
+        &ShortcutTarget::DenialAction {
+            action: ShortcutAction::ToggleOverview,
+        },
+    );
+
+    // Versions 10 to 14 already applied earlier migrations. Preserve every
     // user deletion and remapping; add only what came after.
-    let mut changed = 0;
     if file.version >= 10 {
         if file.version == 10 {
             changed += migrate_launcher_targets(file);
@@ -988,7 +1004,9 @@ fn migrate_shortcut_file(file: &mut ShortcutFile) -> Result<Option<usize>, Short
         if file.version < 13 {
             changed += add_default_actions(file, SHORTCUT_V13_ADDITIONS)?;
         }
-        changed += add_default_actions(file, SHORTCUT_V14_ADDITIONS)?;
+        if file.version < 14 {
+            changed += add_default_actions(file, SHORTCUT_V14_ADDITIONS)?;
+        }
         file.version = SHORTCUT_SCHEMA_VERSION;
         file.revision = file.revision.saturating_add(1);
         return Ok(Some(changed));
@@ -1096,16 +1114,21 @@ fn add_default_plugin_shortcuts(file: &mut ShortcutFile) -> Result<usize, Shortc
 }
 
 fn migrate_launcher_targets(file: &mut ShortcutFile) -> usize {
+    migrate_action(
+        file,
+        ShortcutAction::OpenApplications,
+        &ShortcutTarget::PluginAction {
+            id: crate::plugin_actions::LEGACY_LAUNCHER_ACTION.into(),
+        },
+    )
+}
+
+/// Points every binding of an action at what took its place.
+fn migrate_action(file: &mut ShortcutFile, from: ShortcutAction, to: &ShortcutTarget) -> usize {
     let mut changed = 0;
     for binding in &mut file.shortcuts {
-        if binding.target
-            == (ShortcutTarget::DenialAction {
-                action: ShortcutAction::OpenApplications,
-            })
-        {
-            binding.target = ShortcutTarget::PluginAction {
-                id: crate::plugin_actions::LEGACY_LAUNCHER_ACTION.into(),
-            };
+        if binding.target == (ShortcutTarget::DenialAction { action: from }) {
+            binding.target.clone_from(to);
             changed += 1;
         }
     }
@@ -1227,8 +1250,8 @@ fn default_shortcut_file() -> ShortcutFile {
     let definitions = [
         ("Ctrl+Alt+Backspace", ShortcutAction::Shutdown),
         ("Super", ShortcutAction::OpenApplications),
-        ("Super+A", ShortcutAction::OpenOverview),
-        ("ThreeFingerSwipeUp", ShortcutAction::OpenOverview),
+        ("Super+A", ShortcutAction::ToggleOverview),
+        ("ThreeFingerSwipeUp", ShortcutAction::ToggleOverview),
         ("Super+Shift+Up", ShortcutAction::ToggleVerticalMaximize),
         ("Super+Tab", ShortcutAction::WindowSwitcher),
         ("Super+V", ShortcutAction::OpenClipboard),
@@ -1431,6 +1454,7 @@ fn parse_gesture(name: &str) -> Option<ShortcutGesture> {
         .as_str()
     {
         "threefingerswipeup" | "3fingerswipeup" => Some(ShortcutGesture::ThreeFingerSwipeUp),
+        "threefingerswipedown" | "3fingerswipedown" => Some(ShortcutGesture::ThreeFingerSwipeDown),
         "threefingerswipeleft" | "3fingerswipeleft" => Some(ShortcutGesture::ThreeFingerSwipeLeft),
         "threefingerswiperight" | "3fingerswiperight" => {
             Some(ShortcutGesture::ThreeFingerSwipeRight)
@@ -1654,6 +1678,12 @@ const NAMED_KEYS: &[NamedKeyDefinition] = &[
         category: ShortcutInputCategory::Media,
     },
     NamedKeyDefinition {
+        keycode: KEY_MIC_MUTE,
+        canonical: "MicrophoneMute",
+        aliases: &["MicMute", "XF86AudioMicMute"],
+        category: ShortcutInputCategory::Media,
+    },
+    NamedKeyDefinition {
         keycode: KEY_BRIGHTNESS_DOWN,
         canonical: "BrightnessDown",
         aliases: &["XF86MonBrightnessDown"],
@@ -1846,6 +1876,7 @@ pub(super) fn supported_inputs() -> Vec<ShortcutInputDefinition> {
     inputs.extend(
         [
             (ShortcutGesture::ThreeFingerSwipeUp, "3FingerSwipeUp"),
+            (ShortcutGesture::ThreeFingerSwipeDown, "3FingerSwipeDown"),
             (ShortcutGesture::ThreeFingerSwipeLeft, "3FingerSwipeLeft"),
             (ShortcutGesture::ThreeFingerSwipeRight, "3FingerSwipeRight"),
             (ShortcutGesture::FourFingerSwipeUp, "4FingerSwipeUp"),
@@ -1963,7 +1994,10 @@ pub(super) enum ShortcutDisposition {
     RequestApplications,
     PluginAction(String),
     RequestDashboard,
+    /// Opens the overview, or goes to the window selected in an open one.
     RequestOverview,
+    RequestOpenOverview,
+    RequestCloseOverview,
     RequestToggleVerticalMaximize,
     RequestResize(KeyboardResize),
     RequestWindowSwitcherNext,
@@ -2460,6 +2494,7 @@ fn vt_for_evdev_keycode(evdev_keycode: u32) -> Option<i32> {
 fn window_switcher_gesture_step(gesture: ShortcutGesture) -> ShortcutDisposition {
     match gesture {
         ShortcutGesture::ThreeFingerSwipeRight
+        | ShortcutGesture::ThreeFingerSwipeDown
         | ShortcutGesture::FourFingerSwipeRight
         | ShortcutGesture::FourFingerSwipeDown => {
             ShortcutDisposition::RequestWindowSwitcherPrevious
@@ -2477,7 +2512,9 @@ impl From<ShortcutAction> for ShortcutDisposition {
             ShortcutAction::Shutdown => Self::RequestShutdown,
             ShortcutAction::OpenApplications => Self::RequestApplications,
             ShortcutAction::OpenDashboard => Self::RequestDashboard,
-            ShortcutAction::OpenOverview => Self::RequestOverview,
+            ShortcutAction::ToggleOverview => Self::RequestOverview,
+            ShortcutAction::OpenOverview => Self::RequestOpenOverview,
+            ShortcutAction::CloseOverview => Self::RequestCloseOverview,
             ShortcutAction::ToggleVerticalMaximize => Self::RequestToggleVerticalMaximize,
             ShortcutAction::ResizeGrowWidth => Self::RequestResize(KeyboardResize::GrowWidth),
             ShortcutAction::ResizeShrinkWidth => Self::RequestResize(KeyboardResize::ShrinkWidth),

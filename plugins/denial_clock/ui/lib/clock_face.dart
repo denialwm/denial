@@ -2,14 +2,19 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter/rendering.dart';
+import 'package:denial_flutter_sdk/glass_configuration.dart'
+    show ShellTransparencyMode;
 import 'package:denial_flutter_sdk/localization.dart';
 import 'package:denial_flutter_sdk/settings.dart' show LockClockStyle;
+import 'package:denial_flutter_sdk/shell_color_scheme.dart'
+    show ShellColorScheme;
 import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:denial_flutter_sdk/tokens.dart';
 import 'package:denial_flutter_sdk/applications.dart';
 
 export 'package:denial_flutter_sdk/applications.dart' show HomeClockPart;
 
+part 'home_clock_faces.dart';
 part 'lock_clock_faces.dart';
 
 class HomeClockWidget extends StatelessWidget {

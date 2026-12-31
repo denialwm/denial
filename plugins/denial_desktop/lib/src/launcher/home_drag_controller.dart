@@ -580,7 +580,7 @@ class HomeDragController {
 
     switch (target) {
       case (kind: HomeDropKind.remove, index: _):
-        controller.removeFromHome(appId);
+        _host.takeOffHome(appId);
         final pill = removePill?.call();
         return pill == null ? null : _absorbedAt(pill.center, drag.iconSize);
       case (kind: HomeDropKind.folder, :final index):

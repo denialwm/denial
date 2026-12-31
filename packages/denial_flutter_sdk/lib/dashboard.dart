@@ -29,6 +29,24 @@ abstract interface class ShellQuickTile {
   void activate(WidgetRef ref);
 }
 
+/// A panel of its own for a [ShellQuickTile], which a long press on the tile
+/// opens. The tile's class implements both; without this a long press does
+/// nothing.
+///
+/// It looks, moves and closes as the shell's own panels, such as Wi-Fi's. The
+/// shade opens over the lock screen too, and so does the panel: show nothing
+/// there that only the user may see.
+abstract interface class ShellQuickTilePanel {
+  /// What stands at the top of the panel, in the user's language.
+  String panelTitle(BuildContext context);
+
+  /// The panel's content below its title, as wide as the panel and as tall as
+  /// it wants: the shell scrolls what does not fit. The shell builds it only
+  /// while the panel is open. [close] closes the panel, for instance before
+  /// the content opens an application.
+  Widget buildPanel(BuildContext context, {required VoidCallback close});
+}
+
 @immutable
 final class QuickTileState {
   const QuickTileState({

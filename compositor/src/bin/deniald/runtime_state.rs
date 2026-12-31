@@ -348,7 +348,8 @@ impl RuntimeState {
     }
 
     /// Plays what the notifications in `events` sound like, once
-    /// [`Self::note_call_notifications`] followed them.
+    /// [`Self::note_call_notifications`] followed them. In silent mode each
+    /// that would sound vibrates instead, whatever the volume.
     pub(super) fn play_notification_sounds<'a>(
         &self,
         events: impl IntoIterator<Item = &'a notification_server::NotificationEvent>,
@@ -365,8 +366,14 @@ impl RuntimeState {
         };
         for event in events {
             let sounds = notification_sound::sounds_for(event, policy);
-            self.notification_sounds
-                .play(sounds, settings.notification_volume());
+            if !settings.silent() {
+                self.notification_sounds
+                    .play(sounds, settings.notification_volume());
+            } else if let Some(authentication) = &self.authentication
+                && !sounds.is_empty()
+            {
+                authentication.vibrate_for_notification(settings.notification_vibration());
+            }
         }
     }
 
@@ -622,6 +629,20 @@ impl RuntimeState {
     }
 
     const USER_ACTIVITY_THROTTLE: Duration = Duration::from_millis(50);
+
+    /// Whether an output that KMS has at `powered` is lit for its user. What
+    /// was last asked for counts before KMS has it. The always-on display
+    /// takes a power-off out of the queue while its picture fades in: one the
+    /// user asked for counts all the same, while the idle timeout's can still
+    /// be called off by a touch.
+    pub(super) fn output_lit(&self, output: OutputId, powered: bool) -> bool {
+        self.output_power_requests
+            .get(&output)
+            .copied()
+            .unwrap_or(powered)
+            && !(self.ambient_display.turning_off(output)
+                && self.idle_policy.blanked_by_user(output))
+    }
 
     pub(super) fn output_wake_needed(&self) -> bool {
         let phone = self.idle_policy.phone_output();

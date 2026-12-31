@@ -211,6 +211,53 @@ class ShellSettingsController extends Notifier<ShellSettings> {
     );
   }
 
+  /// Icons in a row on a phone's home screen, upright and on its side; 0
+  /// picks them from the screen's width.
+  void setHomeColumns({int? portrait, int? landscape}) {
+    int? fitting(int? columns) => columns == null || columns == 0
+        ? columns
+        : columns
+              .clamp(
+                ShellAppearanceSettings.minHomeColumns,
+                ShellAppearanceSettings.maxHomeColumns,
+              )
+              .toInt();
+    _update(
+      state.copyWith(
+        appearance: state.appearance.copyWith(
+          homeColumns: fitting(portrait),
+          homeColumnsLandscape: fitting(landscape),
+        ),
+      ),
+    );
+  }
+
+  void setHomeIconScale(double value) {
+    _update(
+      state.copyWith(
+        appearance: state.appearance.copyWith(
+          homeIconScale: value.clamp(
+            ShellAppearanceSettings.minHomeIconScale,
+            1.0,
+          ),
+        ),
+      ),
+    );
+  }
+
+  void setHomeLabelSize(double value) {
+    _update(
+      state.copyWith(
+        appearance: state.appearance.copyWith(
+          homeLabelSize: value.clamp(
+            ShellAppearanceSettings.minHomeLabelSize,
+            ShellAppearanceSettings.maxHomeLabelSize,
+          ),
+        ),
+      ),
+    );
+  }
+
   void setFontFamily(String value) {
     final family = value.trim();
     if (family.length > maximumShellFontFamilyLength ||
@@ -661,6 +708,10 @@ class ShellSettingsController extends Notifier<ShellSettings> {
         ),
       ),
     );
+  }
+
+  void setSilent(bool value) {
+    _update(state.copyWith(sound: state.sound.copyWith(silent: value)));
   }
 
   void setRingVolume(double value) {

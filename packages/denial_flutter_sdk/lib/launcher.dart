@@ -47,6 +47,7 @@ class LauncherApplication {
     required this.id,
     required this.name,
     required this.searchableText,
+    this.description = '',
   });
 
   final String id;
@@ -54,6 +55,10 @@ class LauncherApplication {
 
   /// Normalized lowercase application metadata for searching.
   final String searchableText;
+
+  /// What the application says it is, lowercase, for searching after
+  /// [searchableText].
+  final String description;
 }
 
 /// Current host data and actions. Rebuilt when catalog, locale, history or

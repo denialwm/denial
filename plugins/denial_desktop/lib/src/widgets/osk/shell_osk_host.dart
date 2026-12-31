@@ -177,6 +177,13 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
           activeBridge.releaseKeyboardKey('Super');
         }
       },
+      onShiftChanged: (held) {
+        if (held) {
+          activeBridge.pressKeyboardKey('Shift');
+        } else {
+          activeBridge.releaseKeyboardKey('Shift');
+        }
+      },
       shortcuts: widget.shortcuts,
       onShortcutsChanged: widget.onShortcutsChanged,
       onStripDragStart: widget.onStripDragStart,
@@ -226,8 +233,8 @@ class _ShellOskHostState extends ConsumerState<ShellOskHost> {
 }
 
 void sendShellOskIntent(DenialBridge bridge, ShellOskKeyIntent intent) {
-  // Alt is held around the key; Ctrl travels with it. Super is already
-  // down: the keyboard holds it between two taps.
+  // Alt is held around the key; Ctrl travels with it. Super and Shift are
+  // already down: the keyboard holds them.
   if (intent.alt) bridge.pressKeyboardKey('Alt');
   switch (intent.action) {
     case ShellOskKeyAction.text:

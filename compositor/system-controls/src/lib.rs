@@ -108,6 +108,9 @@ pub enum SystemControlEvent {
         limit_reached: bool,
         from_key: bool,
         request_serial: u32,
+        /// The level came with the audio service or with an output that just
+        /// took over: nobody changed it.
+        starting_point: bool,
     },
     CallVolume {
         previous: u32,

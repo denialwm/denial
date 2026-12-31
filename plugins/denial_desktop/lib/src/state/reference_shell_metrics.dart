@@ -53,9 +53,11 @@ class ReferenceShellMetrics {
   /// horizontal app switch. The switch animation must travel `width + this`
   /// so the incoming window lands exactly centred.
   static const double appSwitchGap = 18.0;
-  static const double statusBarHeight = 48.0;
 
-  static const double statusDragHeight = statusBarHeight;
+  /// How large the clock, the marks and the icons of the status bar are
+  /// against the sizes they were designed at. The lock screen's row follows.
+  static const double statusRowScale = 1.2;
+
   static const double quickSettingsPanelHeight = 488.0;
   static const double quickSettingsDragDistance = quickSettingsPanelHeight;
 
@@ -246,13 +248,14 @@ class ReferenceShellMetrics {
   static const double backGestureBottomExclusion =
       gestureHitHeight + gestureBottomInset;
 
-  /// The left and right Back strips, between the status bar and [bottom]:
+  /// The left and right Back strips, between the [statusBar] and [bottom]:
   /// the bottom gesture area, or the keyboard's top edge while it is open.
   static ({Rect left, Rect right}) backGestureRects(
     Size viewSize, {
+    required double statusBar,
     double? bottom,
   }) {
-    final top = statusDragHeight.clamp(0.0, viewSize.height).toDouble();
+    final top = statusBar.clamp(0.0, viewSize.height).toDouble();
     final limit = viewSize.height - backGestureBottomExclusion;
     final strip = Rect.fromLTRB(
       0,
@@ -274,12 +277,13 @@ class ReferenceShellMetrics {
 
   /// Where a system overlay of `surface`'s size sits on a phone: a sheet
   /// on the screen's bottom edge, or on the keyboard as far as it is open,
-  /// centred across, never above the status bar. The strip it keeps empty
+  /// centred across, never above the [statusBar]. The strip it keeps empty
   /// for the home gesture goes under the keyboard, which is drawn over it.
   static Rect systemOverlayRect(
     Size viewSize,
     Size surface,
     double keyboardProgress, {
+    required double statusBar,
     required bool shortcuts,
     required OskShape shape,
   }) {
@@ -290,7 +294,7 @@ class ReferenceShellMetrics {
       shape: shape,
     ).top;
     final under = systemOverlayGestureStrip * keyboardProgress.clamp(0.0, 1.0);
-    final top = statusBarHeight.clamp(0.0, bottom).toDouble();
+    final top = statusBar.clamp(0.0, bottom).toDouble();
     return Rect.fromLTWH(
       (viewSize.width - surface.width) / 2.0,
       (bottom + under - surface.height).clamp(top, double.infinity).toDouble(),
@@ -317,12 +321,12 @@ class ReferenceShellMetrics {
     );
   }
 
-  static Rect statusRect(Size viewSize) {
+  static Rect statusRect(Size viewSize, double statusBar) {
     return Rect.fromLTWH(
       0,
       0,
       viewSize.width,
-      statusDragHeight.clamp(0.0, viewSize.height),
+      statusBar.clamp(0.0, viewSize.height),
     );
   }
 }

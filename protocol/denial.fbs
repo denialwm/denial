@@ -134,6 +134,7 @@ enum WindowActionKind : ubyte {
 
 enum ShellActionKind : ubyte {
   Applications = 0,
+  // Opens the overview, or goes to the window selected in an open one.
   Overview = 1,
   WindowSwitcherNext = 2,
   WindowSwitcherEnd = 3,
@@ -154,7 +155,10 @@ enum ShellActionKind : ubyte {
   // A full-screen screenshot was just captured; the shell may show it.
   ScreenshotCaptured = 18,
   // Settings asked for the tablet lock screen editor.
-  LockScreenEditor = 19
+  LockScreenEditor = 19,
+  // Nothing when the overview is already open, or already closed.
+  OpenOverview = 20,
+  CloseOverview = 21
 }
 
 enum KeyboardCommandKind : ubyte {
@@ -207,7 +211,7 @@ enum SettingsResponseKind : ubyte {
 enum ShortcutActionKind : ubyte {
   Shutdown = 0,
   OpenApplications = 1,
-  OpenOverview = 2,
+  ToggleOverview = 2,
   ToggleVerticalMaximize = 3,
   WindowSwitcher = 4,
   OpenClipboard = 5,
@@ -269,7 +273,9 @@ enum ShortcutActionKind : ubyte {
   FocusNextMonitor = 61,
   FocusPreviousMonitor = 62,
   ScrollLayoutUp = 63,
-  ScrollLayoutDown = 64
+  ScrollLayoutDown = 64,
+  OpenOverview = 65,
+  CloseOverview = 66
 }
 
 enum ShortcutInputKind : ubyte {

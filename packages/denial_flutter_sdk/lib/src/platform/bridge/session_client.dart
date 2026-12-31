@@ -22,6 +22,7 @@ final class BridgeSessionClient {
   static const int _powerMenuRequest = 3;
   static const int _sessionEnding = 4;
   static const String _systemCommandChannel = 'denial/system_command';
+  static const String launchEndChannel = 'denial/launch_end';
   static const String ambientDisplayChannel = 'denial/ambient_display';
   static const int _ambientEnter = 1;
   static const int _ambientLeave = 2;
@@ -63,6 +64,8 @@ final class BridgeSessionClient {
       StreamController<void>.broadcast(sync: true);
   final StreamController<void> _sessionEndings =
       StreamController<void>.broadcast(sync: true);
+  final StreamController<({int requestId, bool failed})> _launchEnds =
+      StreamController<({int requestId, bool failed})>.broadcast(sync: true);
   final DenialUiDevelopmentProtocol _uiDevelopmentProtocol =
       DenialUiDevelopmentProtocol();
 
@@ -388,6 +391,21 @@ final class BridgeSessionClient {
     );
   }
 
+  /// Launches that ended before their window came: [launchApplication]'s
+  /// request id, and whether the program failed.
+  Stream<({int requestId, bool failed})> get launchEnds => _launchEnds.stream;
+
+  Future<ByteData?> handleLaunchEnd(ByteData? data) async {
+    if (data == null || data.lengthInBytes != 9 || _launchEnds.isClosed) {
+      return null;
+    }
+    _launchEnds.add((
+      requestId: data.getUint64(0, Endian.little),
+      failed: data.getUint8(8) == 1,
+    ));
+    return null;
+  }
+
   bool takeScreenshot() => _sendSystemCommand(_takeScreenshotCommand);
 
   bool screenshotPrepared(int requestId) =>
@@ -537,5 +555,6 @@ final class BridgeSessionClient {
     unawaited(_stayAwakeChanges.close());
     unawaited(_powerMenuRequests.close());
     unawaited(_sessionEndings.close());
+    unawaited(_launchEnds.close());
   }
 }

@@ -30,6 +30,7 @@ import '../../features/mobile/mobile_wallpaper_client.dart'
 import '../../state/osk_shape.dart';
 import '../../state/reference_shell_controller.dart';
 import '../../state/reference_shell_metrics.dart';
+import '../../state/status_bar_height.dart';
 import '../../widgets/edge_panel_layer.dart' show KeyboardRide;
 import '../../widgets/mobile_ui_metrics.dart';
 import '../home_drawer_reflow.dart';
@@ -38,6 +39,7 @@ import '../home_grid_geometry.dart';
 import 'home_drawer_search_bar.dart';
 import 'home_grid_page.dart' show HomeSlidingTile;
 import 'home_tiles.dart';
+import 'sheet_pull_physics.dart';
 
 /// Every app, by name: those on home, folders opened, and those taken off
 /// it, in a full-screen glass sheet that rises from the bottom as
@@ -92,7 +94,7 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
   static const double _rowGap = 18;
 
   /// Above the first row, below the status bar.
-  static const double _headroom = 72;
+  static const double _headroom = 24;
 
   /// The search field at rest stands above the gesture pills' area.
   static const double _barClearance =
@@ -114,7 +116,7 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
   bool _pulling = false;
   late VelocityTracker _velocity;
 
-  late final _physics = _SheetPullPhysics(pulling: () => _pulling);
+  late final _physics = SheetPullPhysics(pulling: () => _pulling);
 
   List<HomeGridItem?>? _sortedSlots;
   List<HomeGridItem>? _sortedOffHome;
@@ -398,7 +400,7 @@ class _HomeAppDrawerState extends ConsumerState<HomeAppDrawer>
         : null;
     final gridPadding = EdgeInsets.fromLTRB(
       _margin,
-      padding.top + _headroom,
+      padding.top + statusBarHeightOf(context, ref) + _headroom,
       _margin,
       // The last row scrolls clear of the field, wherever it stands.
       math.max(barClearance, keyboardHeight + _barKeyboardGap) +
@@ -781,31 +783,6 @@ class _RenderReflowTile extends RenderProxyBox {
   void applyPaintTransform(RenderBox child, Matrix4 transform) {
     if (_transform case final own?) transform.multiply(own);
   }
-}
-
-/// The list's scrolling, held still while the finger pulls the sheet. A
-/// list shorter than the screen still takes the drag.
-class _SheetPullPhysics extends ClampingScrollPhysics {
-  const _SheetPullPhysics({required this.pulling, super.parent});
-
-  final bool Function() pulling;
-
-  @override
-  _SheetPullPhysics applyTo(ScrollPhysics? ancestor) =>
-      _SheetPullPhysics(pulling: pulling, parent: buildParent(ancestor));
-
-  @override
-  bool shouldAcceptUserOffset(ScrollMetrics position) => true;
-
-  @override
-  double applyPhysicsToUserOffset(ScrollMetrics position, double offset) =>
-      pulling() ? 0 : super.applyPhysicsToUserOffset(position, offset);
-
-  @override
-  Simulation? createBallisticSimulation(
-    ScrollMetrics position,
-    double velocity,
-  ) => pulling() ? null : super.createBallisticSimulation(position, velocity);
 }
 
 class _DrawerTile extends ConsumerWidget {

@@ -14,6 +14,7 @@ import 'package:denial_flutter_sdk/tokens.dart';
 
 import '../state/notification_groups.dart';
 import 'notification_banner.dart';
+import 'notification_opening.dart';
 import 'notification_rows.dart';
 
 class NotificationCenter extends ConsumerStatefulWidget {
@@ -32,8 +33,19 @@ class NotificationCenter extends ConsumerStatefulWidget {
   ConsumerState<NotificationCenter> createState() => _NotificationCenterState();
 }
 
-class _NotificationCenterState extends ConsumerState<NotificationCenter> {
+class _NotificationCenterState extends ConsumerState<NotificationCenter>
+    with TickerProviderStateMixin {
   bool _markReadScheduled = false;
+  late final _openings = NotificationGroupOpenings(
+    vsync: this,
+    onChanged: () => setState(() {}),
+  );
+
+  @override
+  void dispose() {
+    _openings.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -42,10 +54,26 @@ class _NotificationCenterState extends ConsumerState<NotificationCenter> {
     final policyLoaded =
         ref.watch(shellSettingsSyncStatusProvider).phase ==
         ShellSettingsSyncPhase.ready;
+    ref.listen(
+      expandedNotificationGroupsProvider,
+      (before, after) => _openings.follow(
+        before ?? const {},
+        after,
+        stacks: (key) => ref
+            .read(desktopNotificationsProvider)
+            .groups
+            .any((group) => group.key == key && group.stacked),
+        animate: widget.active && !MediaQuery.disableAnimationsOf(context),
+      ),
+    );
     final rows = notificationHistoryRows(
       state.groups,
       ref.watch(expandedNotificationGroupsProvider),
+      moving: _openings.keys,
+      // As many of the shortest cards as fill the screen.
+      reach: MediaQuery.sizeOf(context).height ~/ 80,
     );
+    final indices = {for (final (i, row) in rows.indexed) row.key: i};
     final groups = ref.read(expandedNotificationGroupsProvider.notifier);
     if (widget.active && state.unreadCount > 0 && !_markReadScheduled) {
       _markReadScheduled = true;
@@ -89,54 +117,85 @@ class _NotificationCenterState extends ConsumerState<NotificationCenter> {
                 ? const _NotificationEmptyState()
                 : Semantics(
                     role: .list,
-                    child: ListView.separated(
+                    child: ListView.builder(
                       key: const PageStorageKey<String>('notification-history'),
                       itemCount: rows.length,
-                      padding: const EdgeInsets.only(bottom: 6),
-                      separatorBuilder: (_, _) => const SizedBox(height: 9),
+                      findChildIndexCallback: (key) =>
+                          key is ValueKey ? indices[key.value] : null,
                       itemBuilder: (context, index) {
                         final row = rows[index];
+                        // A group's header and the cards after its first grow
+                        // in as it opens; the first changes in place.
+                        final (group, first) = switch (row) {
+                          NotificationGroupHeaderRow(:final group) => (
+                            group,
+                            false,
+                          ),
+                          NotificationGroupRow(:final group) => (group, true),
+                          NotificationRow(:final record, :final group) => (
+                            group,
+                            identical(record, group?.newest),
+                          ),
+                        };
+                        final opening = group == null
+                            ? null
+                            : _openings[group.key];
                         return RepaintBoundary(
                           key: ValueKey<Object>(row.key),
-                          child: switch (row) {
-                            NotificationGroupHeaderRow(:final group) =>
-                              _NotificationGroupHeader(
-                                group: group,
-                                onCollapse: () => groups.collapse(group.key),
-                              ),
-                            NotificationGroupRow(:final group) =>
-                              DesktopNotificationSwipeDismiss(
-                                enabled: group.clearable,
-                                onDismiss: () => controller
-                                    .dismissGroupFromHistory(group.key),
-                                child: NotificationCard(
-                                  notification: group.newest.notification,
-                                  compact: true,
+                          child: _NotificationCenterRow(
+                            id: row.key,
+                            opening: first ? null : opening,
+                            child: switch (row) {
+                              NotificationGroupHeaderRow(:final group) =>
+                                _NotificationGroupHeader(
                                   group: group,
-                                  onExpandGroup: () => groups.expand(group.key),
+                                  onCollapse: () => groups.collapse(group.key),
                                 ),
-                              ),
-                            NotificationRow(:final record) =>
-                              DesktopNotificationSwipeDismiss(
-                                enabled: record.notification.clearable,
-                                onDismiss: () => controller.dismissFromHistory(
-                                  record.notification.id,
-                                ),
-                                child: NotificationCard(
-                                  notification: record.notification,
-                                  compact: true,
-                                  onDefaultAction: () => openNotification(
-                                    ref,
-                                    record.notification.id,
+                              NotificationGroupRow(:final group) =>
+                                DesktopNotificationSwipeDismiss(
+                                  enabled: group.clearable,
+                                  onDismiss: () => controller
+                                      .dismissGroupFromHistory(group.key),
+                                  child: NotificationCard(
+                                    notification: group.newest.notification,
+                                    compact: true,
+                                    group: group,
+                                    look: NotificationLook.group,
+                                    openLook: NotificationLook.card,
+                                    opening: opening,
+                                    onExpandGroup: () =>
+                                        groups.expand(group.key),
                                   ),
-                                  onAction: (actionKey) =>
-                                      controller.invokeAction(
-                                        record.notification.id,
-                                        actionKey,
-                                      ),
                                 ),
-                              ),
-                          },
+                              NotificationRow(:final record) =>
+                                DesktopNotificationSwipeDismiss(
+                                  enabled: record.notification.clearable,
+                                  onDismiss: () =>
+                                      controller.dismissFromHistory(
+                                        record.notification.id,
+                                      ),
+                                  child: NotificationCard(
+                                    notification: record.notification,
+                                    compact: true,
+                                    group: first ? group : null,
+                                    look: first && opening != null
+                                        ? NotificationLook.group
+                                        : NotificationLook.card,
+                                    openLook: NotificationLook.card,
+                                    opening: first ? opening : null,
+                                    onDefaultAction: () => openNotification(
+                                      ref,
+                                      record.notification.id,
+                                    ),
+                                    onAction: (actionKey) =>
+                                        controller.invokeAction(
+                                          record.notification.id,
+                                          actionKey,
+                                        ),
+                                  ),
+                                ),
+                            },
+                          ),
                         );
                       },
                     ),
@@ -146,6 +205,28 @@ class _NotificationCenterState extends ConsumerState<NotificationCenter> {
       ),
     );
   }
+}
+
+/// A row of the center and the space after it, as tall as [opening] has it.
+class _NotificationCenterRow extends StatelessWidget {
+  const _NotificationCenterRow({
+    required this.id,
+    required this.opening,
+    required this.child,
+  });
+
+  final Object id;
+  final NotificationOpening? opening;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => NotificationPart(
+    // Its card's own parts are told apart by name.
+    id: (id, 'row'),
+    opening: opening,
+    motion: NotificationPartMotion.fade,
+    open: Padding(padding: const EdgeInsets.only(bottom: 9), child: child),
+  );
 }
 
 class _NotificationCenterHeader extends StatelessWidget {
@@ -206,8 +287,8 @@ class _NotificationCenterHeader extends StatelessWidget {
                     : l10n.notificationsEnableDoNotDisturb)
               : l10n.notificationsLoadingPolicy,
           icon: doNotDisturb
-              ? Icons.notifications_off_rounded
-              : Icons.notifications_active_rounded,
+              ? Icons.do_not_disturb_on_rounded
+              : Icons.do_not_disturb_on_outlined,
           active: doNotDisturb,
           enabled: policyLoaded,
           onPressed: onToggleDoNotDisturb,
@@ -432,7 +513,7 @@ class _DoNotDisturbNotice extends StatelessWidget {
           child: Row(
             children: [
               Icon(
-                Icons.notifications_off_rounded,
+                Icons.do_not_disturb_on_rounded,
                 size: 16,
                 color: context.shellTheme.accentPalette.onMutedContainer,
               ),

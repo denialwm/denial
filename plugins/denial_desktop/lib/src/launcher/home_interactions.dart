@@ -6,12 +6,14 @@ import 'package:denial_flutter_sdk/applications.dart';
 import 'home_drag_controller.dart';
 import 'home_grid_geometry.dart';
 import 'home_resize_controller.dart';
+import 'home_undo.dart';
 
 /// What home's tiles ask of the surface, and the state they present.
 abstract interface class HomeInteractions {
   HomeDragController get drag;
   HomeResizeController get resize;
   HomeFolderController get folders;
+  HomeUndoController get undo;
 
   /// Where [box] is on the screen when home is in its place, whatever moves
   /// home now.
@@ -24,6 +26,9 @@ abstract interface class HomeInteractions {
   void launch(HomeGridItem app, Rect iconRect);
 
   void openFolder(HomeGridItem folder, Rect iconRect);
+
+  /// Opens the clock app out of [from], in global coordinates.
+  void openClock(Rect from);
 
   /// Runs [action], one of [app]'s own shortcuts, from its held icon.
   void launchAction(HomeGridItem app, DesktopAppAction action);
@@ -42,6 +47,10 @@ abstract interface class HomeInteractions {
   /// Takes the held [app] off home; the drawer keeps it.
   void removeFromHome(HomeGridItem app);
 
+  /// Puts the app that just left home back where it was, while Undo is
+  /// offered.
+  void undoRemoval();
+
   /// Moves the held [app] out of its folder, onto the page.
   void removeFromFolder(HomeGridItem app);
 
@@ -55,7 +64,7 @@ abstract interface class HomeInteractions {
     bool inFolder = false,
   });
 
-  /// Explicitly removes a grid widget from home.
+  /// Explicitly removes a grid widget or a clock from home.
   void removeWidget(HomeGridItem item);
 
   /// Requests reconfiguration of a grid widget.
@@ -101,6 +110,9 @@ abstract interface class HomeGridHost {
 
   /// The name a new folder of [apps] starts with.
   String folderNameFor(List<HomeGridItem> apps);
+
+  /// Takes the app with item id [id] off home, and offers Undo.
+  void takeOffHome(String id);
 
   /// Called once when a widget resize handle is released.
   void onWidgetResizeCommitted(HomeGridItem item);

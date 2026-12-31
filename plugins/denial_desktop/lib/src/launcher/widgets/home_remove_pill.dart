@@ -8,7 +8,7 @@ import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 import 'package:denial_flutter_sdk/tokens.dart';
 
-import '../../state/reference_shell_metrics.dart';
+import '../../state/status_bar_height.dart';
 import '../home_drag_controller.dart' show HomeDropKind;
 import '../home_interactions.dart';
 
@@ -134,7 +134,7 @@ class _HomeRemovePillState extends ConsumerState<HomeRemovePill>
           padding: EdgeInsets.fromLTRB(
             _sideMargin,
             MediaQuery.paddingOf(context).top +
-                ReferenceShellMetrics.statusBarHeight +
+                statusBarHeightOf(context, ref) +
                 _gap,
             _sideMargin,
             0,

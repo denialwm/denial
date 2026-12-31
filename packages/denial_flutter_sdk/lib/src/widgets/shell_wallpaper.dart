@@ -366,9 +366,7 @@ class PlacedWallpaperImage extends StatefulWidget {
   /// it.
   final WidgetBuilder? errorBuilder;
 
-  /// The size to decode at: zoomed in steps of a half, so a zoom being
-  /// changed decodes the picture again only now and then.
-  Size get _decodeSize => targetPixelSize * ((zoom * 2).ceil() / 2);
+  Size get _decodeSize => wallpaperDecodeSize(targetPixelSize, zoom);
 
   @override
   State<PlacedWallpaperImage> createState() => _PlacedWallpaperImageState();

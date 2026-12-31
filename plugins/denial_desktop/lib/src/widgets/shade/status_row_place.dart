@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart' show clampDouble, immutable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:denial_desktop/src/state/reference_shell_metrics.dart';
+import 'package:denial_desktop/src/state/status_bar_height.dart';
 import 'package:denial_flutter_sdk/environment.dart'
     show FrontCamera, ScreenCorners, frontCameraProvider, screenCornersProvider;
 
@@ -18,14 +18,17 @@ class StatusRowPlace {
     required this.centerY,
     required this.left,
     required this.right,
+    this.hole,
   });
 
   /// [centerY] and [inset] are the row's on a screen with neither: how far down
-  /// its middle is, and how far in from the sides it stays at least.
+  /// its middle is, and how far in from the sides it stays at least. The
+  /// status bar is [bar] high.
   factory StatusRowPlace.on(
     Size screen, {
     required double centerY,
     required double inset,
+    required double bar,
     double topPadding = 0,
     FrontCamera? camera,
     ScreenCorners? corners,
@@ -41,7 +44,7 @@ class StatusRowPlace {
       centerY = clampDouble(
         hole.center.dy * screen.height,
         topPadding + reach + _barGap,
-        topPadding + ReferenceShellMetrics.statusBarHeight - reach - _barGap,
+        topPadding + bar - reach - _barGap,
       );
     }
     final curve = corners?.insetAt(centerY - reach, screen) ?? 0;
@@ -58,7 +61,18 @@ class StatusRowPlace {
         }
       }
     }
-    return StatusRowPlace(centerY: centerY, left: left, right: right);
+    ({double left, double right})? middle;
+    if (hole != null && hole.centered) {
+      final center = hole.center.dx * screen.width;
+      final clear = (hole.radius ?? _usualRadius) * screen.width + _glassGap;
+      middle = (left: center - clear, right: center + clear);
+    }
+    return StatusRowPlace(
+      centerY: centerY,
+      left: left,
+      right: right,
+      hole: middle,
+    );
   }
 
   /// The place on the screen of [context].
@@ -72,6 +86,7 @@ class StatusRowPlace {
     topPadding: MediaQuery.paddingOf(context).top,
     centerY: centerY,
     inset: inset,
+    bar: statusBarHeightOf(context, ref),
     camera: ref.watch(frontCameraProvider),
     corners: ref.watch(screenCornersProvider),
   );
@@ -83,9 +98,16 @@ class StatusRowPlace {
   /// camera further down does not pull them closer to it.
   static const double _barGap = 4;
 
+  /// How far a camera in the middle reaches where nothing says it, as a
+  /// fraction of the screen's width.
+  static const double _usualRadius = 0.04;
+
   final double centerY;
   final double left;
   final double right;
+
+  /// What a camera in the middle keeps free of the row, on the screen.
+  final ({double left, double right})? hole;
 
   double start(TextDirection direction) =>
       direction == TextDirection.ltr ? left : right;
@@ -98,8 +120,9 @@ class StatusRowPlace {
       other is StatusRowPlace &&
       other.centerY == centerY &&
       other.left == left &&
-      other.right == right;
+      other.right == right &&
+      other.hole == hole;
 
   @override
-  int get hashCode => Object.hash(centerY, left, right);
+  int get hashCode => Object.hash(centerY, left, right, hole);
 }

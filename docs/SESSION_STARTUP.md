@@ -47,7 +47,8 @@ bus name, then stops when the compositor disconnects. XDG desktop portal
 routing selects it for `org.freedesktop.impl.portal.Settings` with GTK as the
 fallback for keys Denial does not implement, and for
 `org.freedesktop.impl.portal.Access` with GTK as the fallback, and for
-`org.freedesktop.impl.portal.RemoteDesktop` and
+`org.freedesktop.impl.portal.RemoteDesktop`,
+`org.freedesktop.impl.portal.ScreenCast` and
 `org.freedesktop.impl.portal.Inhibit`. It also owns `org.freedesktop.ScreenSaver`
 when no other program does, so apps that call it directly keep the screen on
 too. No portal process is placed on the compositor render or input path.
@@ -274,6 +275,26 @@ user = "alice"
 
 The regular, authenticated greeter path should continue to launch
 `denial-session` without `--start-locked`.
+
+A service that starts Denial again by itself, for an update or after a crash,
+can have the session come back as it was, locked or unlocked, for as long as
+the device stays on. It gives Denial the directory `/run/denial`, owned by the
+session's user:
+
+```ini
+[Service]
+ExecStart=/usr/bin/denial-session --start-locked
+RuntimeDirectory=denial
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+```
+
+There Denial keeps the file `unlocked` exactly while the session is unlocked.
+The first start after a boot finds none and is locked; without the directory
+every start is. An encrypted home that waits for its PIN is locked whatever
+the file says, and that PIN opens the session too. Setup (see "First start")
+never locks and leaves the session it hands over unlocked. An account without
+a password, fingerprint or PIN opens the lock screen with a swipe.
 
 A session started this way gave no password to a display manager, so a keyring
 that opens with the login password stays closed. Unlocking with the password
@@ -566,7 +587,7 @@ restart is required because the mode is selected when Xwayland starts.
 | --- | --- |
 | `denial-session` | Start the packaged desktop after an authenticated display-manager login |
 | `denial-session --check` | Validate the installation, discovered session lifecycle, bundle, output configuration, DRM and Mesa renderer selection, Qt platform theme, and Xwayland without starting a compositor |
-| `denial-session --start-locked` | Start with Denial's native security gate and Flutter lock screen already locked |
+| `denial-session --start-locked` | Start with Denial's native security gate and Flutter lock screen already locked, or as the session was where the service keeps `/run/denial` |
 
 `denial-session` forwards other arguments to `deniald`. Those lower-level
 switches exist for controlled development and compositor diagnostics and are

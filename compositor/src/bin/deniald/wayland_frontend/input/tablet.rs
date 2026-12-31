@@ -163,7 +163,6 @@ fn tablet_focus(
     }
 }
 
-
 /// The pen's position in Flutter's physical pixels. `route_tool_motion` has
 /// just moved the pointer there.
 fn shell_pen_position(state: &RuntimeState) -> (f64, f64) {
@@ -171,6 +170,12 @@ fn shell_pen_position(state: &RuntimeState) -> (f64, f64) {
     let scene = frontend.pointer_location - frontend.atlas_origin;
     let scale = frontend.atlas_scale;
     (scene.x * scale, scene.y * scale)
+}
+
+/// Whether the tablet is a screen: libinput calibrates only those, which it
+/// knows from the kernel and from libwacom.
+fn writes_on_screen(device: &LibinputDevice) -> bool {
+    device.config_calibration_has_matrix()
 }
 
 fn client_supports_tablet(tool: &TabletToolHandle<RuntimeState>, surface: &WlSurface) -> bool {
@@ -311,6 +316,10 @@ where
     let tablet_client = focus
         .as_ref()
         .is_some_and(|(surface, _)| client_supports_tablet(&tool, surface));
+    let cursor_client = focus
+        .as_ref()
+        .filter(|_| tablet_client)
+        .and_then(|(surface, _)| Some(surface.client()?.id()));
     let tablet_focus = if tablet_client { focus } else { None };
     let serial = SERIAL_COUNTER.next_serial();
     let time = event.time();
@@ -349,11 +358,14 @@ where
     {
         let frontend = state.frontend_mut();
         frontend.pointer_location = position;
-        if tablet_client {
-            frontend.set_pointer_cursor_visible(true);
-            frontend.queue_cursor_position();
-        } else {
-            frontend.set_pointer_cursor_visible(false);
+        match cursor_client {
+            Some(client) => {
+                frontend.move_pen_cursor(client, || writes_on_screen(&event.device()));
+            }
+            None => {
+                frontend.end_pen_cursor();
+                frontend.set_pointer_cursor_visible(false);
+            }
         }
     }
     Some(RoutedToolMotion {
@@ -427,6 +439,7 @@ pub(super) fn process_event(
                 }
             }
             tablet_seat.remove_tool(&tool);
+            state.frontend_mut().end_pen_cursor();
             return true;
         }
     }
@@ -460,6 +473,7 @@ pub(super) fn process_event(
                 state.flutter_input.stylus_up(event.time().micros());
                 stylus_touch_up(state, event.time());
                 let frontend = state.frontend_mut();
+                frontend.end_pen_cursor();
                 frontend.set_pointer_cursor_visible(false);
                 let tool = frontend.seat.tablet_seat().get_tool(&event.tool());
                 frontend
@@ -498,6 +512,9 @@ pub(super) fn process_event(
                             state.scene_sync.mark_dirty();
                         }
                         if result.tablet_client {
+                            state
+                                .frontend_mut()
+                                .note_client_press(&route.surface, serial);
                             tool.down(
                                 state,
                                 &ToolDownEvent {

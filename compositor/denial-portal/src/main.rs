@@ -6,7 +6,9 @@ mod app_chooser;
 mod file_chooser;
 mod inhibit;
 mod location;
+mod persistence;
 mod remote_desktop;
+mod screen_cast;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -31,6 +33,8 @@ const SERVICE_NAME: &str = "org.freedesktop.impl.portal.desktop.denial";
 #[cfg(test)]
 const FRONTEND_SERVICE_NAME: &str = "org.freedesktop.portal.Desktop";
 const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+/// deniald's public control socket, beside the portal's own.
+const CONTROL_SOCKET_FILE: &str = "control.sock";
 const INTERFACE_NAME: &str = "org.freedesktop.impl.portal.Settings";
 const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 const COLOR_SCHEME_KEY: &str = "color-scheme";
@@ -206,12 +210,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             .init();
     }
 
-    let dialog = dialog_argument()?;
+    let Some(dialog) = dialog_argument()? else {
+        return screen_cast::choose_source();
+    };
     let (socket, initial) = connect_to_compositor(CONNECT_TIMEOUT)?;
     let socket = Arc::new(socket);
     let broker = Arc::new(remote_desktop::EisBroker::new(Arc::clone(&socket)));
     let inhibitors = Arc::new(inhibit::Inhibitors::new(Arc::clone(&socket)));
     let cache = Arc::new(RwLock::new(Cache { snapshot: initial }));
+    let chooser = Arc::new(screen_cast::Chooser::new(
+        dialog.clone(),
+        default_socket_path()?.with_file_name(CONTROL_SOCKET_FILE),
+    ));
+    let screen_cast = screen_cast::ScreenCastInterface::new(Arc::clone(&chooser));
+    let screen_casts = Arc::clone(&screen_cast.sessions);
     let connection = ConnectionBuilder::session()?
         .name(SERVICE_NAME)?
         .serve_at(
@@ -238,6 +250,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             OBJECT_PATH,
             remote_desktop::RemoteDesktopInterface::new(dialog, Arc::clone(&broker)),
         )?
+        .serve_at(OBJECT_PATH, screen_cast)?
+        .serve_at(OBJECT_PATH, screen_cast::ChooserInterface { chooser })?
         .serve_at(
             OBJECT_PATH,
             inhibit::InhibitInterface {
@@ -258,6 +272,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?
         .build()?;
     inhibit::watch_owners(&connection, Arc::clone(&inhibitors))?;
+    screen_cast::watch_streams(&connection, screen_casts)?;
     // Another desktop's screensaver may hold the name; it keeps it.
     match connection.request_name_with_flags(
         inhibit::SCREEN_SAVER_NAME,
@@ -292,9 +307,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// `--dialog PROGRAM`: the program Access requests start as
-/// `PROGRAM --access`, app choices as `PROGRAM --app-chooser` and file
-/// choices as `PROGRAM --file-chooser`.
-fn dialog_argument() -> Result<PathBuf, Box<dyn Error>> {
+/// `PROGRAM --access`, app choices as `PROGRAM --app-chooser`, file choices
+/// as `PROGRAM --file-chooser` and the screen-share picker as
+/// `PROGRAM --screen-share`. None with `--choose-source`, which only asks
+/// the portal that runs.
+fn dialog_argument() -> Result<Option<PathBuf>, Box<dyn Error>> {
     let mut dialog = PathBuf::from(DEFAULT_DIALOG_PROGRAM);
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
@@ -313,14 +330,15 @@ fn dialog_argument() -> Result<PathBuf, Box<dyn Error>> {
                     "--dialog-bundle is gone; using {DEFAULT_DIALOG_PROGRAM}"
                 );
             }
+            Some("--choose-source") => return Ok(None),
             Some("--help") => {
-                println!("denial-portal [--dialog PROGRAM]");
+                println!("denial-portal [--dialog PROGRAM | --choose-source]");
                 std::process::exit(0);
             }
             _ => return Err(format!("unknown argument {}", argument.to_string_lossy()).into()),
         }
     }
-    Ok(dialog)
+    Ok(Some(dialog))
 }
 
 fn receive_updates(

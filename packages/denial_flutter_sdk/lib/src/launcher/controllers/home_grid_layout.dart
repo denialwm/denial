@@ -103,7 +103,6 @@ class HomeGridLayout {
     Set<String> offHome = const {},
   }) {
     final appsById = _appItemsById(apps, localApps);
-    final clock = HomeGridItem.clock();
     // Apps off home stay off it, wherever the saved layout had them.
     final used = <String>{...offHome};
     var slots = <HomeGridItem?>[];
@@ -113,12 +112,10 @@ class HomeGridLayout {
       if (slot == null || used.contains(slot.id)) {
         continue;
       }
+      final clock = HomeGridItem.savedClock(slot);
       final HomeGridItem? item;
-      if (slot.id == HomeGridItem.clockId) {
-        item = clock.resize(
-          colSpan: slot.colSpan ?? clock.colSpan,
-          rowSpan: slot.rowSpan ?? clock.rowSpan,
-        );
+      if (clock != null) {
+        item = clock;
       } else if (slot.id.startsWith(HomeGridItem.widgetIdPrefix) &&
           slot.instanceId != null &&
           slot.providerId != null &&
@@ -154,8 +151,9 @@ class HomeGridLayout {
         ..addAll(item.apps.map((app) => app.id));
     }
 
-    if (!used.contains(clock.id)) {
-      slots = placeItemInFirstFreeSlot(slots, clock);
+    // Home always has a clock.
+    if (clocksIn(slots).isEmpty) {
+      slots = placeItemInFirstFreeSlot(slots, HomeGridItem.clock());
     }
     for (final item in appsById.values) {
       if (used.contains(item.id)) {
@@ -477,26 +475,20 @@ class HomeGridLayout {
     return placeItemAfter(slots, start, fitItem(item, pageSize: pageSize));
   }
 
-  /// Removes every slot matching widget [instanceId]. Returns null if absent.
-  static List<HomeGridItem?>? removeWidget(
-    List<HomeGridItem?> slots,
-    String instanceId,
-  ) {
-    var removed = false;
-    final next = <HomeGridItem?>[
-      for (final slot in slots)
-        if (slot != null &&
-            slot.isWidget &&
-            slot.widgetInstanceId == instanceId) ...[
-          (() {
-            removed = true;
-            return null;
-          })(),
-        ] else
-          slot,
-    ];
-    return removed ? next : null;
+  /// Removes every slot with item [id]. Returns null if absent.
+  static List<HomeGridItem?>? removeItem(List<HomeGridItem?> slots, String id) {
+    if (!slots.any((item) => item?.id == id)) return null;
+    return [for (final item in slots) item?.id == id ? null : item];
   }
+
+  /// Whether [item] can be removed: a widget, or a clock beside another. Home
+  /// keeps its last clock.
+  static bool canRemove(List<HomeGridItem?> slots, HomeGridItem item) =>
+      item.isWidget || item.isClock && clocksIn(slots).length > 1;
+
+  /// Every clock on [slots], in slot order.
+  static Iterable<HomeGridItem> clocksIn(List<HomeGridItem?> slots) =>
+      slots.nonNulls.where((item) => item.isClock);
 
   /// Every placed widget on [slots], in slot order.
   static Iterable<HomeGridItem> widgetsIn(List<HomeGridItem?> slots) sync* {
@@ -1119,15 +1111,19 @@ class HomeGridLayout {
   }
 
   /// A folder id no slot uses yet.
-  static String newFolderId(List<HomeGridItem?> slots) {
+  static String newFolderId(List<HomeGridItem?> slots) =>
+      _newId(HomeGridItem.folderIdPrefix, slots);
+
+  static String newClockId(HomeClockFace face, List<HomeGridItem?> slots) =>
+      _newId('${HomeGridItem.clockIdPrefix}${face.name}:', slots);
+
+  static String _newId(String prefix, List<HomeGridItem?> slots) {
     final used = {for (final item in slots) ?item?.id};
     var seed = DateTime.now().microsecondsSinceEpoch;
-    while (used.contains(
-      '${HomeGridItem.folderIdPrefix}${seed.toRadixString(36)}',
-    )) {
+    while (used.contains('$prefix${seed.toRadixString(36)}')) {
       seed += 1;
     }
-    return '${HomeGridItem.folderIdPrefix}${seed.toRadixString(36)}';
+    return '$prefix${seed.toRadixString(36)}';
   }
 
   static double rectOverlapArea(Rect a, Rect b) {

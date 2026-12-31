@@ -1,7 +1,8 @@
 # Native mobile app insets
 
-The mobile compositor reserves **48 logical pixels** above ordinary app
-content, matching the current status bar. Output scaling converts that to
+The mobile compositor reserves the status bar's height above ordinary app
+content: **48 logical pixels**, or more on a phone whose builder says so
+([STATUS_BAR.md](hardware/STATUS_BAR.md)). Output scaling converts that to
 physical pixels. For a 400×900 logical output at 2× scale, the client receives
 a 400×852 configure and can supply an 800×1704 buffer; its presented window
 canvas is 800×1800, including a 96-pixel status strip. The larger canvas is
@@ -103,8 +104,8 @@ arrives once right after creation, then whenever either value changes. Like
 the keyboard inset it is immediate state and needs no configure. A surface
 has at most one object; a second request raises `system_insets_exists`.
 
-Only the mobile presentation reports non-zero values: **48** at the top, the
-status bar, and **24** at the bottom, twice `gesturePillCentre`, for a window
+Only the mobile presentation reports non-zero values: the status bar's height,
+usually **48**, at the top, and **24** at the bottom, twice `gesturePillCentre`, for a window
 on the phone with mobile placement that is not full screen. A window on a
 desk, every window in the desktop layout and a full-screen window get zero.
 deniald resends when the presentation changes, a window goes full screen or
