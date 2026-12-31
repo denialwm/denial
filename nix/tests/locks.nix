@@ -56,11 +56,10 @@ runCommand "denial-nix-lock-consistency"
         and ([
           .flutter.hash,
           .depot_tools.hash,
-          .engine.source_hash,
-          .dart.hash,
           .swiftshader.hash,
           .material_fonts.hash
-        ] | all(. != $fake and test("^sha256-[A-Za-z0-9+/]{43}=$")))' \
+        ] + [.engine.source_hashes, .dart.hashes | .["aarch64-linux", "x86_64-linux"]]
+          | all(. != $fake and test("^sha256-[A-Za-z0-9+/]{43}=$")))' \
       ${source}/nix/flutter-engine-lock.json >/dev/null
 
     jq -e '

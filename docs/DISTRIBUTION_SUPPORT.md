@@ -14,7 +14,8 @@ x86-64.
 
 Both architectures are fully supported. The Pacman, APT, and DNF repositories
 carry packages for both; Pacman serves the ARM64 ones to Arch Linux ARM. The
-Alpine APKs and the NixOS binary cache are x86-64 only.
+Alpine APKs and the NixOS binary cache are x86-64 only: on ARM64, NixOS compiles
+Denial and its Flutter engine itself.
 
 | Distro | Working | Binaries available |
 | --- | :---: | :---: |
@@ -80,8 +81,10 @@ by the seventh port are recorded in the
 
 ## Current limitations
 
-- The Alpine APKs and the Nix flake output are x86-64 only. The ARM64 packages
-  are cross-built, and the automated tests run on x86-64 only.
+- The Alpine APKs are x86-64 only. The Nix flake covers ARM64, but we only
+  evaluate it there: we have not built or run it, and we fill no binary cache
+  for it. The ARM64 packages are cross-built, and the automated tests run on
+  x86-64 only.
 - The Rust compositor is built against the builder's host libraries. The current
   first-party x86-64 binary requires glibc 2.39, so it cannot run on Debian 12;
   Debian 13 can load it, but a future rolling-distribution build could raise

@@ -38,9 +38,10 @@ jobs:
           extra_nix_config: accept-flake-config = true
           github_access_token: ${{ github.token }}
 
+      # The only check the aarch64-linux outputs get: nothing builds them.
       - name: Evaluate all flake outputs
         shell: bash
-        run: nix flake check --no-build --print-build-logs
+        run: nix flake check --all-systems --no-build --print-build-logs
 
       - name: Verify source locks and module integration
         shell: bash

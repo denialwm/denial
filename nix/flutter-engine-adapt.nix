@@ -56,7 +56,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
           version = rawEngine.sourceEngine.dartSdkVersion;
           meta = {
             mainProgram = "dart";
-            platforms = [ "x86_64-linux" ];
+            platforms = builtins.attrNames (import ./platforms.nix);
           };
         }
         ''
@@ -64,5 +64,5 @@ stdenvNoCC.mkDerivation (finalAttrs: {
         '';
     release = finalAttrs.finalPackage;
   };
-  meta.platforms = [ "x86_64-linux" ];
+  meta.platforms = builtins.attrNames (import ./platforms.nix);
 })

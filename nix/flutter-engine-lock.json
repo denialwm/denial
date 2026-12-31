@@ -14,11 +14,17 @@
   },
   "engine": {
     "revision": "95122026668d749d712dbdb069255e7385e5029f",
-    "source_hash": "sha256-ZpnbwNeonAjpHqBkygJgD6xwF3r2ET4Q0W9mYWDU7fc="
+    "source_hashes": {
+      "aarch64-linux": "sha256-jgZETKhkXEC9vMAdoDA8onDaYptLk/scTFrykBbUncs=",
+      "x86_64-linux": "sha256-ZpnbwNeonAjpHqBkygJgD6xwF3r2ET4Q0W9mYWDU7fc="
+    }
   },
   "dart": {
     "version": "3.14.3",
-    "hash": "sha256-ZI696WKqszQJnctfm7vOfFjnuJo0OuiygpDJcjv6vgI="
+    "hashes": {
+      "aarch64-linux": "sha256-1GF5dmj1RF0o7zHy1QCthRSY3e91oYDLPeyl56Lfbpo=",
+      "x86_64-linux": "sha256-ZI696WKqszQJnctfm7vOfFjnuJo0OuiygpDJcjv6vgI="
+    }
   },
   "swiftshader": {
     "revision": "794b0cfce1d828d187637e6d932bae484fbe0976",

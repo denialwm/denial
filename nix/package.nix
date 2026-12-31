@@ -393,6 +393,6 @@ stdenvNoCC.mkDerivation (finalAttrs: {
       ofl
     ];
     mainProgram = "denial-session";
-    platforms = [ "x86_64-linux" ];
+    platforms = builtins.attrNames (import ./platforms.nix);
   };
 })

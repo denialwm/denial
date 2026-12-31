@@ -9,6 +9,7 @@
   flutterNixpkgs ? pkgs.path,
 }:
 let
+  inherit (pkgs.stdenv.hostPlatform) system;
   sourceEngine = pkgs.callPackage ./flutter-engine-source.nix { inherit flutterNixpkgs; };
   minimumGlibc = lib.versions.majorMinor pkgs.stdenv.cc.libc.version;
   minimumCompilerRuntime = lib.versions.majorMinor pkgs.stdenv.cc.cc.version;
@@ -36,7 +37,7 @@ runCommand "denial-flutter-engine-raw-${sourceEngine.version}"
         ;
       producerNixpkgsVersion = lib.version;
     };
-    meta.platforms = [ "x86_64-linux" ];
+    meta.platforms = builtins.attrNames (import ./platforms.nix);
   }
   ''
     mkdir -p $out/out/host_release $out/licenses
@@ -63,7 +64,7 @@ runCommand "denial-flutter-engine-raw-${sourceEngine.version}"
         fi
         patchelf --remove-rpath "$file"
         if patchelf --print-interpreter "$file" >/dev/null 2>&1; then
-          patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 "$file"
+          patchelf --set-interpreter ${(import ./platforms.nix).${system}.loader} "$file"
         fi
         # Patchelf can leave obsolete path strings in the ELF string table.
         # Scrub those references after removing their loader/search entries.
@@ -78,7 +79,7 @@ runCommand "denial-flutter-engine-raw-${sourceEngine.version}"
       --source-lock ${../prebuilt/flutter-engine/SOURCE_LOCK.json} \
       --nix-lock ${./flutter-engine-lock.json} \
       --configuration ${sourceEngine.release}/denial-args.gn \
-      --platform x86_64-linux --minimum-glibc ${minimumGlibc} \
+      --platform ${system} --minimum-glibc ${minimumGlibc} \
       --minimum-compiler-runtime ${minimumCompilerRuntime} \
       --nixpkgs-version ${lib.escapeShellArg lib.version}
   ''

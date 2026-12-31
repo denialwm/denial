@@ -127,8 +127,8 @@ such a device can reach its charger and touchscreen. The module still leaves
 starting the session to the system. Where no display manager asks for the
 password, start Denial locked, with `denial-session --start-locked`:
 [Session startup and locking](../../docs/SESSION_STARTUP.md) has a greetd
-example. The option has been evaluated but not run on a device, and the flake
-has no AArch64 package yet (see the end of this page).
+example. The option has been evaluated but not run on a device; see
+[ARM64](#arm64) for what the flake does there.
 
 The module has `xdg-desktop-portal-wlr` ask Denial's portal which source to
 share, by its absolute path in the package, in place of its default Slurp
@@ -228,5 +228,12 @@ the corresponding Nix refresh when its required tools are available. Nix
 evaluation rejects a stale engine or Pub lock before a normal package build
 can silently use it.
 
-The flake currently exposes `x86_64-linux`; native AArch64 Nix output will be
-added after its engine source closure is independently pinned and validated.
+## ARM64
+
+The flake also covers `aarch64-linux`, with the same module and options: set
+`system = "aarch64-linux"` in the example above. We check that it evaluates. We
+do not build or run it, and the binary cache holds nothing for it, so the
+machine compiles Denial and its Flutter engine from source; see the space that
+needs under [Build resources](#build-resources-and-lock-maintenance). The build
+is native: cross-compiling the flake from x86-64 is not supported. Reports and
+fixes from ARM64 users are how it stays working.
