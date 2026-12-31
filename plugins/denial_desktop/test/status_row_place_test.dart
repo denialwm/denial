@@ -110,6 +110,12 @@ void main() {
     );
     expect(right.left, 20);
     expect(right.right, closeTo(50 + 15 + 12, 1e-9));
+    // One whose size the phone does not say.
+    final usual = _on(
+      upright,
+      camera: const FrontCamera(center: Offset(0.1, 0.032)),
+    );
+    expect(usual.left, closeTo(50 + 20 + 12, 1e-9));
   });
 
   test('the marks are on the glass whatever the corners are', () {

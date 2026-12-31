@@ -45,16 +45,11 @@ abstract final class ShellScale {
     Map<String, double> stored, {
     required bool desktopPanels,
   }) {
-    if (!desktopPanels && _builtInPanel(output.name)) {
+    if (!desktopPanels && output.builtIn) {
       return 1.0;
     }
     return of(output, stored);
   }
-
-  static bool _builtInPanel(String name) =>
-      name.startsWith('DSI-') ||
-      name.startsWith('eDP-') ||
-      name.startsWith('LVDS-');
 
   /// [length] shell units as screen units on a screen of [screenScale]: a
   /// whole number of screen units that is also a whole number of device

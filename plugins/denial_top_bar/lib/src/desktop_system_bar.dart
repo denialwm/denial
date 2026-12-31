@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/effects.dart';
+import 'package:denial_flutter_sdk/environment.dart' show frontCameraProvider;
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/panels.dart';
 import 'package:denial_flutter_sdk/services.dart';
+import 'package:denial_flutter_sdk/surfaces.dart'
+    show ShellSurfaceEnvironment, ShellSurfacePlacement;
 import 'package:denial_flutter_sdk/theme.dart';
 import 'package:denial_sdk/system.dart';
 import 'package:material_ui/material_ui.dart';
@@ -22,14 +25,15 @@ part 'desktop_workspace_indicator.dart';
 /// The strip itself paints nothing: modules float as borderless pill cards
 /// over the bare wallpaper, and every card follows the wallpaper's extracted
 /// accent. Cards cluster at the trailing edge of the strip and spring in one
-/// after another when the bar mounts.
+/// after another when the bar mounts. On a phone they keep clear of a front
+/// camera towards an end of the strip, and where they do not all fit the strip
+/// scrolls, from the trailing edge.
 const systemBarBatteryButtonKey = ValueKey<String>('system-bar-battery-button');
 const systemBarClockButtonKey = ValueKey<String>('system-bar-clock-button');
 
 class _DesktopSystemBarContent extends ConsumerStatefulWidget {
   const _DesktopSystemBarContent({
-    required this.monitorId,
-    required this.side,
+    required this.environment,
     required this.onOpenPowerSettings,
     required this.onOpenDashboard,
   });
@@ -38,10 +42,39 @@ class _DesktopSystemBarContent extends ConsumerStatefulWidget {
   static const double _cardMargin = 5.0;
   static const double _cardGap = 8.0;
 
-  final int monitorId;
-  final PanelEdge side;
+  final ShellSurfaceEnvironment environment;
   final VoidCallback onOpenPowerSettings;
   final VoidCallback onOpenDashboard;
+
+  int get monitorId => environment.output.monitorId;
+  PanelEdge get side =>
+      environment.settings.layout.systemBarSide ?? PanelEdge.top;
+
+  /// What the cards leave free at the ends of the bar for a front camera that
+  /// makes [hole] in the screen.
+  EdgeInsets clearOf(Rect? hole) {
+    if (hole == null) return EdgeInsets.zero;
+    final bar = ShellSurfacePlacement.edgeBounds(
+      Offset.zero & environment.output.logicalRect.size,
+      side,
+      environment.settings.layout.systemBarThickness,
+    );
+    if (!bar.deflate(_cardMargin).overlaps(hole)) return EdgeInsets.zero;
+    final horizontal = side.isHorizontal;
+    final along = horizontal
+        ? hole.center.dx / bar.width
+        : hole.center.dy / bar.height;
+    // One in the middle is at neither end.
+    if ((along - 0.5).abs() < 0.1) return EdgeInsets.zero;
+    // The bar's own padding is around this one.
+    const gap = _cardGap - _edgePadding;
+    return switch ((horizontal, along < 0.5)) {
+      (true, true) => EdgeInsets.only(left: hole.right + gap),
+      (true, false) => EdgeInsets.only(right: bar.width - hole.left + gap),
+      (false, true) => EdgeInsets.only(top: hole.bottom + gap),
+      (false, false) => EdgeInsets.only(bottom: bar.height - hole.top + gap),
+    };
+  }
 
   @override
   ConsumerState<_DesktopSystemBarContent> createState() =>
@@ -82,30 +115,11 @@ class _DesktopSystemBarContentState
     );
     final trayVisible = ref.watch(context.trayServices.trayVisible);
     final horizontal = side.isHorizontal;
-    final modules = Flex(
-      direction: horizontal ? Axis.horizontal : Axis.vertical,
-      mainAxisAlignment: MainAxisAlignment.end,
+    final axis = horizontal ? Axis.horizontal : Axis.vertical;
+    final cards = Flex(
+      direction: axis,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        if (trayVisible)
-          Expanded(
-            child: Align(
-              alignment: horizontal
-                  ? Alignment.centerLeft
-                  : Alignment.topCenter,
-              child: SingleChildScrollView(
-                scrollDirection: horizontal ? Axis.horizontal : Axis.vertical,
-                child: _SystemBarEntrance(
-                  key: const ValueKey('system-bar-tray'),
-                  index: 0,
-                  horizontal: horizontal,
-                  child: _SystemBarCard(
-                    accent: accent,
-                    child: _SystemTrayStatusModule(horizontal: horizontal),
-                  ),
-                ),
-              ),
-            ),
-          ),
         if (mediaVisible)
           _SystemBarEntrance(
             key: const ValueKey('system-bar-media'),
@@ -165,6 +179,49 @@ class _DesktopSystemBarContentState
           ),
         ),
       ],
+    );
+    final camera = ref.watch(frontCameraProvider);
+    final modules = Padding(
+      padding: widget.clearOf(camera?.holeIn(widget.environment.output)),
+      child: LayoutBuilder(
+        builder: (context, room) => SingleChildScrollView(
+          scrollDirection: axis,
+          reverse: true,
+          child: ConstrainedBox(
+            constraints: horizontal
+                ? BoxConstraints(minWidth: room.maxWidth)
+                : BoxConstraints(minHeight: room.maxHeight),
+            child: Flex(
+              direction: axis,
+              mainAxisAlignment: trayVisible
+                  ? MainAxisAlignment.spaceBetween
+                  : MainAxisAlignment.end,
+              children: [
+                if (trayVisible)
+                  _SystemBarEntrance(
+                    key: const ValueKey('system-bar-tray'),
+                    index: 0,
+                    horizontal: horizontal,
+                    child: Padding(
+                      padding: horizontal
+                          ? const EdgeInsets.only(
+                              right: _DesktopSystemBarContent._cardGap,
+                            )
+                          : const EdgeInsets.only(
+                              bottom: _DesktopSystemBarContent._cardGap,
+                            ),
+                      child: _SystemBarCard(
+                        accent: accent,
+                        child: _SystemTrayStatusModule(horizontal: horizontal),
+                      ),
+                    ),
+                  ),
+                cards,
+              ],
+            ),
+          ),
+        ),
+      ),
     );
     final workspacesEnabled = ref.watch(
       context.workspaceServices.workspacesEnabled,
@@ -246,21 +303,18 @@ class _SystemTrayStatusModule extends ConsumerWidget {
 /// Default bar presentation, supplied entirely by the plugin package.
 class DesktopSystemBar extends StatelessWidget {
   const DesktopSystemBar({
-    required this.monitorId,
-    required this.side,
+    required this.environment,
     required this.services,
     super.key,
   });
-  final int monitorId;
-  final PanelEdge side;
+  final ShellSurfaceEnvironment environment;
   final ShellServices services;
 
   @override
   Widget build(BuildContext context) => ShellServicesScope(
     services: services,
     child: _DesktopSystemBarContent(
-      monitorId: monitorId,
-      side: side,
+      environment: environment,
       onOpenPowerSettings: services.openPowerSettings,
       onOpenDashboard: services.openDashboard,
     ),

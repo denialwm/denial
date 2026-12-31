@@ -51,20 +51,18 @@ class StatusRowPlace {
     var left = math.max(inset, curve + _glassGap);
     var right = left;
     if (hole != null && !hole.centered) {
-      if (hole.radius case final radius?) {
-        final side = math.min(hole.center.dx, 1 - hole.center.dx);
-        final clear = (side + radius) * screen.width + _glassGap;
-        if (hole.center.dx < 0.5) {
-          left = math.max(left, clear);
-        } else {
-          right = math.max(right, clear);
-        }
+      final side = math.min(hole.center.dx, 1 - hole.center.dx);
+      final clear = (side + hole.reach) * screen.width + _glassGap;
+      if (hole.center.dx < 0.5) {
+        left = math.max(left, clear);
+      } else {
+        right = math.max(right, clear);
       }
     }
     ({double left, double right})? middle;
     if (hole != null && hole.centered) {
       final center = hole.center.dx * screen.width;
-      final clear = (hole.radius ?? _usualRadius) * screen.width + _glassGap;
+      final clear = hole.reach * screen.width + _glassGap;
       middle = (left: center - clear, right: center + clear);
     }
     return StatusRowPlace(
@@ -97,10 +95,6 @@ class StatusRowPlace {
   /// Between the marks and the end of the bar, where the application begins: a
   /// camera further down does not pull them closer to it.
   static const double _barGap = 4;
-
-  /// How far a camera in the middle reaches where nothing says it, as a
-  /// fraction of the screen's width.
-  static const double _usualRadius = 0.04;
 
   final double centerY;
   final double left;

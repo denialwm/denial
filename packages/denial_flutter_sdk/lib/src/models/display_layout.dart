@@ -4,6 +4,8 @@ import 'package:denial_flutter_sdk/panels.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
+import 'output_configuration.dart' show DenialOutputTransform;
+
 export 'package:denial_flutter_sdk/panels.dart' show PanelEdge;
 
 typedef SystemBarSide = PanelEdge;
@@ -19,6 +21,7 @@ class DisplayOutput {
     required this.refreshRate,
     this.activeWorkspace = 1,
     this.inputOnly = false,
+    this.transform = DenialOutputTransform.normal,
   });
 
   final int monitorId;
@@ -31,6 +34,15 @@ class DisplayOutput {
 
   /// Reserved for shell input controls while still participating in scanout.
   final bool inputOnly;
+
+  /// How the picture is turned on the panel, as when a phone is on its side.
+  final DenialOutputTransform transform;
+
+  /// Whether it is the device's own screen, not a monitor.
+  bool get builtIn =>
+      name.startsWith('DSI-') ||
+      name.startsWith('eDP-') ||
+      name.startsWith('LVDS-');
 }
 
 /// The desktop shell's own scale on one output, and the system bar thickness
@@ -442,6 +454,7 @@ class DisplayLayout {
           refreshRate: output.refreshRate,
           activeWorkspace: output.activeWorkspace,
           inputOnly: output.name == name,
+          transform: output.transform,
         ),
     ],
     shellMetrics: shellMetrics,

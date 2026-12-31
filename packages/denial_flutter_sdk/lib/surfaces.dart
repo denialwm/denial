@@ -89,6 +89,7 @@ final class ShellSurfaceEnvironment {
         refreshRate: output.refreshRate,
         activeWorkspace: output.activeWorkspace,
         inputOnly: output.inputOnly,
+        transform: output.transform,
       ),
       workArea: shrink(environment.workArea),
       isMainOutput: environment.isMainOutput,
@@ -170,6 +171,7 @@ final class ShellSurfaceEnvironment {
     output.refreshRate,
     output.activeWorkspace,
     output.inputOnly,
+    output.transform,
   );
 
   @override

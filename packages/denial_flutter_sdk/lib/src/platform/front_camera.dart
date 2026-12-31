@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' show Offset;
+import 'dart:ui' show Offset, Rect;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../models/display_layout.dart' show DisplayOutput;
 
 /// Where a phone's front camera is in its screen. No interface of the kernel's
 /// says it, so the system's builder does, in a file; docs/hardware/FRONT_CAMERA.md.
@@ -27,6 +29,31 @@ final class FrontCamera {
   final bool underDisplay;
 
   static const path = '/etc/denial/front-camera.json';
+
+  /// How far it reaches: [radius], or the usual where the file leaves it out.
+  double get reach => radius ?? 0.04;
+
+  /// The hole it makes in [output], from its top left and however the phone is
+  /// turned. Null on a monitor, and where nothing of the camera is seen.
+  Rect? holeIn(DisplayOutput output) {
+    if (underDisplay || !output.builtIn) return null;
+    final screen = output.logicalRect.size;
+    final turn = output.transform;
+    final upright = turn.swapsAxes ? screen.flipped : screen;
+    final hole = turn.nativeRectToLogical(
+      Rect.fromCenter(
+        center: center,
+        width: 2 * reach,
+        height: 2 * reach * upright.width / upright.height,
+      ),
+    );
+    return Rect.fromLTRB(
+      hole.left * screen.width,
+      hole.top * screen.height,
+      hole.right * screen.width,
+      hole.bottom * screen.height,
+    );
+  }
 
   /// Whether it is in the middle of the screen's width, not towards a side.
   bool get centered => (center.dx - 0.5).abs() < 0.1;

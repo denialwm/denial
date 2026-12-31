@@ -634,6 +634,9 @@ table DisplayOutput {
   // Rust-authoritative monitor-local workspace. Appended so older peers keep
   // the historical workspace-1 default.
   active_workspace:uint = 1;
+  // How the picture is turned on the panel, in wl_output.transform's order.
+  // Appended for wire compatibility: older senders say it is not.
+  transform:uint = 0;
 }
 
 // An output edge a shell plugin keeps windows off, besides the system bar.
