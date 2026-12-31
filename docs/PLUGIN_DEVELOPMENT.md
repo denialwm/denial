@@ -401,6 +401,15 @@ copy of the application's widget tree. The reference desktop keeps current
 workspace and minimized surfaces presentation-visible. Custom shells must also
 publish visibility for any native surfaces they show.
 
+A window minimizes into its button, and comes back out of it, when the plugin
+wraps that button in `ShellMinimizeTarget(windowIds: ids, child: ...)`. The
+button is measured when a window goes or comes back, so it may move, resize or
+animate freely and costs nothing meanwhile. A plugin that paints its buttons
+itself calls `services.addMinimizeTarget(id, () => rect)` instead, with a
+rectangle in the scene's coordinates, and calls the returned release once the
+button is gone. Users who keep minimized windows on the desktop see them go into
+the button and then appear on the desktop; those come back from there.
+
 `moveWindowToWorkspace(id, workspaceId: n)` sends a window to another workspace,
 on its own monitor or on `monitorId`. The user stays where they are unless you
 pass `follow: true`. Workspaces are numbered from 1 to the `count` of

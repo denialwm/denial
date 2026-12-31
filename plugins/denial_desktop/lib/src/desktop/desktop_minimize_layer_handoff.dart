@@ -1,9 +1,14 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show Rect;
 
 /// Keeps a minimizing window on the foreground scene plane until it has slid
 /// below the desktop, then exposes a separate desktop-widget entrance phase.
+///
+/// With a target, such as its button in a dock, the window shrinks into that
+/// instead and fades out there. It rests below the desktop all the same, still
+/// faded out, and grows out of its target when it comes back.
 ///
 /// The compositor publishes the minimized state before Flutter's transition
 /// starts. Moving the window to the wallpaper plane in that same frame lets a
@@ -22,6 +27,8 @@ class DesktopMinimizeLayerHandoffController {
   final VoidCallback onChanged;
   final Map<int, _DesktopMinimizeLayerTransition> _pending =
       <int, _DesktopMinimizeLayerTransition>{};
+  final Set<int> _absorbed = <int>{};
+  final Map<int, Rect> _origins = <int, Rect>{};
 
   bool keepsOnForeground(int objectId) =>
       _pending[objectId]?.phase == _DesktopMinimizeLayerPhase.foreground;
@@ -29,13 +36,27 @@ class DesktopMinimizeLayerHandoffController {
   bool slidesIntoDesktop(int objectId) =>
       _pending[objectId]?.phase == _DesktopMinimizeLayerPhase.desktopEntry;
 
-  void begin(int objectId, {required bool animate}) {
+  /// The frame a window on the foreground shrinks into, or null without a
+  /// target.
+  Rect? targetOf(int objectId) => _pending[objectId]?.target;
+
+  /// Whether a window went into its target, and is faded out for it.
+  bool absorbs(int objectId) => _absorbed.contains(objectId);
+
+  /// The frame a window that was minimized came back out of.
+  Rect? originOf(int objectId) => _origins[objectId];
+
+  void begin(int objectId, {required bool animate, Rect? target}) {
     cancel(objectId);
+    _origins.remove(objectId);
     if (!animate || handoffDelay == Duration.zero) {
       return;
     }
 
-    final transition = _DesktopMinimizeLayerTransition();
+    if (target != null) {
+      _absorbed.add(objectId);
+    }
+    final transition = _DesktopMinimizeLayerTransition(target);
     _pending[objectId] = transition;
     transition.timers.addAll(<Timer>[
       Timer(handoffDelay, () {
@@ -54,7 +75,21 @@ class DesktopMinimizeLayerHandoffController {
     ]);
   }
 
+  /// The window is no longer minimized. With an [origin] it grows out of that.
+  void restore(int objectId, {Rect? origin}) {
+    cancel(objectId);
+    if (origin != null) {
+      _origins[objectId] = origin;
+    }
+  }
+
+  /// Windows that are [shown] while minimized, as in the overview, are no
+  /// longer in their targets.
+  void reveal(bool Function(int objectId) shown) =>
+      _absorbed.removeWhere(shown);
+
   void cancel(int objectId) {
+    _absorbed.remove(objectId);
     final transition = _pending.remove(objectId);
     if (transition == null) {
       return;
@@ -71,6 +106,8 @@ class DesktopMinimizeLayerHandoffController {
     for (final objectId in removed) {
       cancel(objectId);
     }
+    _absorbed.removeWhere((objectId) => !objectIds.contains(objectId));
+    _origins.removeWhere((objectId, _) => !objectIds.contains(objectId));
   }
 
   void dispose() {
@@ -83,6 +120,9 @@ class DesktopMinimizeLayerHandoffController {
 enum _DesktopMinimizeLayerPhase { foreground, desktopEntry }
 
 class _DesktopMinimizeLayerTransition {
+  _DesktopMinimizeLayerTransition(this.target);
+
+  final Rect? target;
   _DesktopMinimizeLayerPhase phase = _DesktopMinimizeLayerPhase.foreground;
   final List<Timer> timers = <Timer>[];
 }

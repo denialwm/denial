@@ -15,6 +15,7 @@ class RetainedAnimatedPositioned extends ImplicitlyAnimatedWidget {
     required this.rect,
     required this.child,
     this.layoutRect,
+    this.origin,
     this.originShift,
     this.translation,
     this.globalClipRect,
@@ -28,6 +29,10 @@ class RetainedAnimatedPositioned extends ImplicitlyAnimatedWidget {
   final Rect rect;
   final Widget child;
   final Rect? layoutRect;
+
+  /// A new one replaces the rectangle shown now, and [rect] is animated to
+  /// from there.
+  final Rect? origin;
 
   /// Moves the rectangle shown now, and animates to [rect] from there.
   ///
@@ -61,8 +66,11 @@ class _RetainedAnimatedPositionedState
 
   @override
   void didUpdateWidget(covariant RetainedAnimatedPositioned oldWidget) {
+    final origin = widget.origin;
     final shift = widget.originShift;
-    if (shift != null && shift != oldWidget.originShift) {
+    if (origin != null && origin != oldWidget.origin) {
+      _rect = RectTween(begin: origin, end: origin);
+    } else if (shift != null && shift != oldWidget.originShift) {
       // Make the presentation origin the tween's current value. This also
       // starts a return animation when the authoritative destination equals
       // the pre-drag rectangle.

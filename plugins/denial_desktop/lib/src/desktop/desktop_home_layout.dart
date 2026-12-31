@@ -56,6 +56,12 @@ class DesktopHomeLayout {
     );
   }
 
+  /// [source] in the middle of [target], as large as fits.
+  static Rect frameInTarget({required Rect target, required Rect source}) {
+    final fitted = applyBoxFit(BoxFit.contain, source.size, target.size);
+    return Alignment.center.inscribe(fitted.destination, target);
+  }
+
   static Map<String, Rect> arrange({
     required Rect bounds,
     required List<DesktopHomeLayoutItem> items,

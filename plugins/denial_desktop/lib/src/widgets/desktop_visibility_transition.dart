@@ -98,32 +98,55 @@ class DesktopPresentationOpacity extends StatelessWidget {
 /// An opacity group around a moving or scaling window allocates a new
 /// offscreen layer on every frame. The leaves of this subtree apply the fade
 /// individually through [DesktopVisibilityFade] instead.
-class AnimatedDesktopPresentationOpacity extends StatelessWidget {
+class AnimatedDesktopPresentationOpacity extends ImplicitlyAnimatedWidget {
   const AnimatedDesktopPresentationOpacity({
     required this.opacity,
-    required this.duration,
-    required this.curve,
+    required super.duration,
+    required super.curve,
     required this.child,
     super.key,
   });
 
   final double opacity;
-  final Duration duration;
-  final Curve curve;
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
-    // Subsequent targets retarget from the in-flight value, without jumps.
-    tween: Tween(begin: opacity, end: opacity),
-    duration: duration,
-    curve: curve,
-    child: child,
-    builder: (context, value, child) => ExcludeSemantics(
+  AnimatedWidgetBaseState<AnimatedDesktopPresentationOpacity> createState() =>
+      _AnimatedDesktopPresentationOpacityState();
+}
+
+class _AnimatedDesktopPresentationOpacityState
+    extends AnimatedWidgetBaseState<AnimatedDesktopPresentationOpacity> {
+  Tween<double>? _opacity;
+
+  @override
+  void didUpdateWidget(AnimatedDesktopPresentationOpacity oldWidget) {
+    if (widget.opacity != oldWidget.opacity) {
+      // A new target starts from the value in flight. Take it before the new
+      // curve is in place, which would read another one off the same moment.
+      final shown = _opacity?.evaluate(animation) ?? oldWidget.opacity;
+      _opacity = Tween<double>(begin: shown, end: shown);
+    }
+    super.didUpdateWidget(oldWidget);
+  }
+
+  @override
+  void forEachTween(TweenVisitor<dynamic> visitor) {
+    _opacity = visitor(
+      _opacity,
+      widget.opacity,
+      (value) => Tween<double>(begin: value as double),
+    ) as Tween<double>?;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final value = _opacity?.evaluate(animation) ?? widget.opacity;
+    return ExcludeSemantics(
       excluding: value == 0,
-      child: DesktopPresentationOpacity(opacity: value, child: child!),
-    ),
-  );
+      child: DesktopPresentationOpacity(opacity: value, child: widget.child),
+    );
+  }
 }
 
 /// Apply the presentation fade at a single window surface or decoration.

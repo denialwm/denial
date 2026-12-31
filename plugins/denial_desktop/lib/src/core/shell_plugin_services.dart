@@ -22,6 +22,7 @@ import 'package:denial_flutter_sdk/state.dart';
 
 import '../state/desktop_visibility.dart';
 import '../state/window_emphasis.dart';
+import '../state/window_minimize_targets.dart';
 import '../state/quick_settings.dart';
 
 import 'package:denial_flutter_sdk/shell_theme.dart';
@@ -338,6 +339,10 @@ final class DesktopShellServices implements ShellServices {
       return;
     }
   }
+
+  @override
+  VoidCallback addMinimizeTarget(int windowId, Rect? Function() target) =>
+      ref.read(windowMinimizeTargetsProvider).add(windowId, target);
 
   @override
   void moveWindowToWorkspace(
