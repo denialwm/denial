@@ -1081,23 +1081,30 @@ impl WaylandFrontend {
                 self.remove_surface_shm_frame(&surface.id());
             } else if let Some(buffer) = current_buffer {
                 self.surfaces.clear_buffer_revision(&surface.id());
-                let track_transparency = cursor_fast_path
+                let cursor_image = cursor_fast_path
                     || (!has_toplevel
                         && (self.cursor_root_for(&surface).is_some()
                             || smithay::wayland::compositor::get_role(&surface)
                                 .is_none_or(|role| role == "cursor")));
                 if (self.surfaces.take_pending_shm_snapshot(&surface.id())
                     || !self.surfaces.has_shm_frame(&surface.id()))
-                    && self.update_surface_shm_frame(&surface, &buffer, track_transparency)
+                    && self.update_surface_shm_frame(&surface, &buffer, cursor_image)
+                    && !cursor_image
                 {
                     // Flutter composes the snapshot, so release the buffer
                     // now rather than when the client attaches another one.
                     // Toolkits such as GTK 3 draw the next frame into the
                     // buffer once it is released; while it is held they
                     // allocate and map a new window-sized pool every frame,
-                    // and deniald then unmaps the old one. Smithay still
-                    // sends its own release when the buffer is replaced;
-                    // a second release of a free buffer is harmless.
+                    // and deniald then unmaps the old one.
+                    //
+                    // Smithay still sends its own release when the buffer is
+                    // replaced. Window buffers stand a second one, cursors do
+                    // not: GTK 3 takes a reference on the image for each
+                    // attach and drops one for each release, so the second
+                    // frees an image the app still uses and the app aborts
+                    // the next time it shows it. Cursors are small and keep
+                    // Smithay's release only.
                     buffer.release();
                 }
             } else {
