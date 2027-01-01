@@ -43,16 +43,24 @@ impl Persist {
 /// What an earlier session was allowed, if the app came with any and Denial
 /// can read it.
 pub(crate) fn restored<T: TryFrom<OwnedValue>>(options: &Results) -> Option<T> {
-    let data = options.get("restore_data")?.clone();
-    let (vendor, version, data) = <(String, u32, OwnedValue)>::try_from(data).ok()?;
+    allowed(options.get("restore_data")?.clone())
+}
+
+/// What `data`, as the frontend keeps it, allows, if Denial can read it.
+pub(crate) fn allowed<T: TryFrom<OwnedValue>>(data: OwnedValue) -> Option<T> {
+    let (vendor, version, data) = <(String, u32, OwnedValue)>::try_from(bare(data)?).ok()?;
     if vendor != VENDOR || version != VERSION {
         return None;
     }
-    let data = match Value::from(data) {
-        Value::Value(data) => *data,
-        data => data,
-    };
-    T::try_from(OwnedValue::try_from(data).ok()?).ok()
+    T::try_from(bare(data)?).ok()
+}
+
+/// A value out of the variant around it, if there is one.
+fn bare(value: OwnedValue) -> Option<OwnedValue> {
+    match Value::from(value) {
+        Value::Value(value) => OwnedValue::try_from(*value).ok(),
+        value => OwnedValue::try_from(value).ok(),
+    }
 }
 
 /// Has the frontend keep `allowed` for as long as the app asked.

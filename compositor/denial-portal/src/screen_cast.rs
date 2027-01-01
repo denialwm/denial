@@ -31,6 +31,13 @@
 //!
 //! Options come first. A picker leaves out the lines it does not know, and
 //! one that ends without a source declines.
+//!
+//! What an app may record again is an entry in the portal permission store,
+//! the frontend's. When Settings takes one back, the share that goes on
+//! because of it ends too: the frontend stores the entry of a running share
+//! again when that share ends, whether or not it was deleted meanwhile. So
+//! Settings has the shares ended first (`End`), waits until the frontend has
+//! stored their entries, and deletes them then.
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -56,6 +63,10 @@ use crate::persistence::{self, Persist};
 const WLR_SERVICE: &str = "org.freedesktop.impl.portal.desktop.wlr";
 const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
 const CHOOSER_INTERFACE: &str = "dev.denial.ScreenShare";
+const PERMISSION_STORE: &str = "org.freedesktop.impl.portal.PermissionStore";
+const PERMISSION_STORE_PATH: &str = "/org/freedesktop/impl/portal/PermissionStore";
+/// The frontend's table of what apps may record again, by token.
+const PERMISSION_TABLE: &str = "screencast";
 /// Where the wlroots backend keeps the sessions opened here.
 const STREAMS_PATH: &str = "/dev/denial/ScreenShare";
 /// The longest list of sources, and the longest answer.
@@ -67,6 +78,9 @@ const REMEMBER: &str = "Option: remember";
 type Results = HashMap<String, OwnedValue>;
 /// A PipeWire node and its properties.
 type Stream = (u32, Results);
+/// A source as `restore_data` keeps it: kind, name and, for a screen,
+/// identity.
+type Saved = (String, String, String);
 
 #[zbus::proxy(
     interface = "org.freedesktop.impl.portal.ScreenCast",
@@ -194,8 +208,7 @@ impl Source {
         }
     }
 
-    /// As `restore_data` keeps it: kind, name and, for a screen, identity.
-    fn saved(&self) -> (String, String, String) {
+    fn saved(&self) -> Saved {
         match self {
             Self::Screen(display) => (
                 "screen".to_owned(),
@@ -206,7 +219,7 @@ impl Source {
         }
     }
 
-    fn read((kind, name, identity): (String, String, String)) -> Option<Self> {
+    fn read((kind, name, identity): Saved) -> Option<Self> {
         match kind.as_str() {
             "screen" => Some(Self::Screen(Display {
                 connector: name,
@@ -270,7 +283,7 @@ impl Request {
                 .and_then(|value| bool::try_from(value).ok())
                 .unwrap_or(false),
             persist: Persist::asked(options),
-            restore: persistence::restored::<Vec<(String, String, String)>>(options)
+            restore: persistence::restored::<Vec<Saved>>(options)
                 .and_then(|saved| saved.into_iter().map(Source::read).collect())
                 .unwrap_or_default(),
         }
@@ -484,9 +497,11 @@ fn pick(
     }
 }
 
-/// What `denial-portal --choose-source` calls.
+/// What Denial's own programs call: `denial-portal --choose-source` and
+/// Settings.
 pub(crate) struct ChooserInterface {
     pub(crate) chooser: Arc<Chooser>,
+    pub(crate) sessions: Sessions,
 }
 
 #[zbus::interface(name = "dev.denial.ScreenShare", introspection_docs = false)]
@@ -510,6 +525,78 @@ impl ChooserInterface {
         }
         choice.recv().await.ok().flatten().unwrap_or_default()
     }
+
+    /// Ends the shares that go on because of these entries of the frontend's
+    /// and says how many there were. The frontend stores the entry of each
+    /// again after this.
+    #[zbus(name = "End")]
+    async fn end(
+        &self,
+        #[zbus(object_server)] server: &ObjectServer,
+        #[zbus(connection)] connection: &zbus::Connection,
+        tokens: Vec<String>,
+    ) -> u32 {
+        let mut ended = Vec::new();
+        for token in tokens {
+            if let Some(lasting) = Lasting::stored(connection, &token).await {
+                ended.extend(
+                    lock(&self.sessions)
+                        .extract_if(|_, session| session.lasting.as_ref() == Some(&lasting)),
+                );
+            }
+        }
+        let count = ended.len() as u32;
+        let mut streams = Vec::new();
+        for (path, session) in ended {
+            let _ = connection
+                .emit_signal(None::<&str>, &path, SESSION_INTERFACE, "Closed", &())
+                .await;
+            let _ = server.remove::<SessionInterface, _>(&path).await;
+            streams.extend(session.streams);
+        }
+        if count > 0 {
+            info!(count, "screen sharing ended with its permission");
+        }
+        // The wlroots backend answers late while it waits for a picker.
+        let bus = connection.clone();
+        connection
+            .executor()
+            .spawn(
+                async move { close_streams(&bus, streams).await },
+                "close streams",
+            )
+            .detach();
+        count
+    }
+}
+
+/// What an app may record again, until the user takes it back.
+#[derive(Debug, PartialEq)]
+struct Lasting {
+    app_id: String,
+    sources: Vec<Saved>,
+}
+
+impl Lasting {
+    /// What the frontend's entry `token` says, if it is there and ours.
+    async fn stored(connection: &zbus::Connection, token: &str) -> Option<Self> {
+        let reply = connection
+            .call_method(
+                Some(PERMISSION_STORE),
+                PERMISSION_STORE_PATH,
+                Some(PERMISSION_STORE),
+                "Lookup",
+                &(PERMISSION_TABLE, token),
+            )
+            .await
+            .ok()?;
+        let (apps, data): (HashMap<String, Vec<String>>, OwnedValue) =
+            reply.body().deserialize().ok()?;
+        Some(Self {
+            app_id: apps.into_keys().next()?,
+            sources: persistence::allowed(data)?,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -519,6 +606,8 @@ pub(crate) struct Session {
     selected: Option<(Results, Request)>,
     /// The wlroots backend's sessions, one for each source.
     streams: Vec<OwnedObjectPath>,
+    /// What the frontend stores about it, once it started.
+    lasting: Option<Lasting>,
 }
 
 pub(crate) type Sessions = Arc<Mutex<HashMap<OwnedObjectPath, Session>>>;
@@ -762,10 +851,17 @@ impl ScreenCastInterface {
                 return (response, Results::new());
             }
         };
+        let sources: Vec<_> = answer.lasting.iter().map(Source::saved).collect();
         // The session may have closed while the picker was up.
         let left = match lock(&self.sessions).get_mut(&session_handle) {
             Some(session) => {
                 session.streams = opened;
+                if persist == Persist::Always && !sources.is_empty() {
+                    session.lasting = Some(Lasting {
+                        app_id: app_id.clone(),
+                        sources: sources.clone(),
+                    });
+                }
                 Vec::new()
             }
             None => opened,
@@ -777,15 +873,14 @@ impl ScreenCastInterface {
         info!(
             app_id = %app_id,
             streams = streams.len(),
-            lasting = !answer.lasting.is_empty(),
+            lasting = !sources.is_empty(),
             "screen sharing started"
         );
         let mut results = Results::new();
         if let Ok(streams) = OwnedValue::try_from(Value::from(streams)) {
             results.insert("streams".to_owned(), streams);
         }
-        if !answer.lasting.is_empty() {
-            let sources: Vec<_> = answer.lasting.iter().map(Source::saved).collect();
+        if !sources.is_empty() {
             persistence::keep(&mut results, persist, Value::from(sources));
         }
         (RESPONSE_GRANTED, results)
@@ -1244,10 +1339,13 @@ mod tests {
         let desk = Desk::new(&desk_and_wall());
         let screen_cast = ScreenCastInterface::new(Arc::clone(&desk.chooser));
         let sessions = Arc::clone(&screen_cast.sessions);
-        let chooser = Arc::clone(&desk.chooser);
+        let chooser = ChooserInterface {
+            chooser: Arc::clone(&desk.chooser),
+            sessions: Arc::clone(&sessions),
+        };
         let portal = ConnectionBuilder::session()
             .and_then(|builder| builder.serve_at(crate::OBJECT_PATH, screen_cast))
-            .and_then(|builder| builder.serve_at(crate::OBJECT_PATH, ChooserInterface { chooser }))
+            .and_then(|builder| builder.serve_at(crate::OBJECT_PATH, chooser))
             .and_then(ConnectionBuilder::build)
             .expect("serve ScreenCast on the private bus");
         watch_streams(&portal, Arc::clone(&sessions)).unwrap();
@@ -1356,5 +1454,199 @@ mod tests {
         }
         ended.next().unwrap().unwrap();
         assert!(!lock(&sessions).contains_key(&OwnedObjectPath::from(second)));
+    }
+
+    /// An app's side of the real frontend.
+    struct FrontendApp {
+        client: Connection,
+        responses: zbus::blocking::MessageIterator,
+        next: u32,
+    }
+
+    impl FrontendApp {
+        fn new() -> Self {
+            let client = Connection::session().unwrap();
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface("org.freedesktop.portal.Request")
+                .unwrap()
+                .member("Response")
+                .unwrap()
+                .build();
+            let responses =
+                zbus::blocking::MessageIterator::for_match_rule(rule, &client, None).unwrap();
+            Self {
+                client,
+                responses,
+                next: 0,
+            }
+        }
+
+        fn call(
+            &mut self,
+            method: &str,
+            body: &(impl zbus::export::serde::Serialize + zbus::zvariant::DynamicType),
+        ) -> Results {
+            self.client
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    crate::OBJECT_PATH,
+                    Some("org.freedesktop.portal.ScreenCast"),
+                    method,
+                    body,
+                )
+                .unwrap();
+            let response = self.responses.next().unwrap().unwrap();
+            let (response, results): (u32, Results) = response.body().deserialize().unwrap();
+            assert_eq!(response, 0, "{method}");
+            results
+        }
+
+        /// Shares one source; the session, and the token to share it again.
+        fn share(&mut self, token: Option<&str>) -> (OwnedObjectPath, Option<String>) {
+            self.next += 1;
+            let name = format!("test{}", self.next);
+            let options = HashMap::from([("session_handle_token", Value::from(&name))]);
+            let results = self.call("CreateSession", &(options,));
+            let session = String::try_from(results["session_handle"].clone()).unwrap();
+            let session = OwnedObjectPath::try_from(session).unwrap();
+            let mut options = HashMap::from([
+                ("types", Value::from(3u32)),
+                ("persist_mode", Value::from(2u32)),
+            ]);
+            if let Some(token) = token {
+                options.insert("restore_token", Value::from(token));
+            }
+            self.call("SelectSources", &(&session, options));
+            let none = HashMap::<&str, Value<'_>>::new();
+            let results = self.call("Start", &(&session, "", none));
+            let token = results.get("restore_token").cloned();
+            (session, token.map(|token| String::try_from(token).unwrap()))
+        }
+
+        fn store(&self, method: &str, token: Option<&str>) -> zbus::Message {
+            let (service, path) = (Some(PERMISSION_STORE), PERMISSION_STORE_PATH);
+            let table = PERMISSION_TABLE;
+            match token {
+                Some(token) => {
+                    self.client
+                        .call_method(service, path, service, method, &(table, token))
+                }
+                None => self
+                    .client
+                    .call_method(service, path, service, method, &table),
+            }
+            .unwrap()
+        }
+
+        fn stored(&self) -> Vec<String> {
+            self.store("List", None).body().deserialize().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_permission_taken_back_ends_its_share_and_stays_away() {
+        let Some(frontend) = std::env::var_os("DENIAL_PORTAL_FRONTEND_TEST") else {
+            return;
+        };
+        let desk = Desk::new(&desk_and_wall());
+        let screen_cast = ScreenCastInterface::new(Arc::clone(&desk.chooser));
+        let chooser = ChooserInterface {
+            chooser: Arc::clone(&desk.chooser),
+            sessions: Arc::clone(&screen_cast.sessions),
+        };
+        let open = Arc::new(Mutex::new(Vec::new()));
+        let wlr = Wlr {
+            portal: crate::SERVICE_NAME.to_owned(),
+            offered: Arc::new(Mutex::new(format!("{DESK}\n{WALL}\n"))),
+            sessions: Arc::clone(&open),
+            ..Wlr::default()
+        };
+        let _wlr = ConnectionBuilder::session()
+            .and_then(|builder| builder.name(WLR_SERVICE))
+            .and_then(|builder| builder.serve_at(crate::OBJECT_PATH, wlr))
+            .and_then(ConnectionBuilder::build)
+            .expect("stand in for the wlroots backend");
+        let _portal = ConnectionBuilder::session()
+            .and_then(|builder| builder.name(crate::SERVICE_NAME))
+            .and_then(|builder| builder.serve_at(crate::OBJECT_PATH, screen_cast))
+            .and_then(|builder| builder.serve_at(crate::OBJECT_PATH, chooser))
+            .and_then(ConnectionBuilder::build)
+            .expect("serve ScreenCast on the private bus");
+        let mut app = FrontendApp::new();
+        let _frontend = crate::tests::start_frontend(&frontend, &app.client);
+
+        desk.answers(&[DESK, REMEMBER]);
+        let (shared, token) = app.share(None);
+        let token = token.expect("a token to share again");
+        desk.answers(&[WALL]);
+        let (_, other) = app.share(None);
+        assert_eq!(other, None);
+        assert_eq!(app.stored(), [token.as_str()]);
+        assert_eq!(lock(&open).len(), 2);
+        while desk.question().is_some() {}
+
+        // As Settings takes it back.
+        let rule = |interface: &str, member: &str| {
+            zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(interface.to_owned())
+                .unwrap()
+                .member(member.to_owned())
+                .unwrap()
+                .build()
+        };
+        let signals = |rule: zbus::MatchRule<'_>| {
+            zbus::blocking::MessageIterator::for_match_rule(rule.to_owned(), &app.client, None)
+                .unwrap()
+        };
+        let mut closed = signals(rule("org.freedesktop.portal.Session", "Closed"));
+        let mut changes = signals(rule(PERMISSION_STORE, "Changed"));
+        let end = |tokens: &[&str]| -> u32 {
+            app.client
+                .call_method(
+                    Some(crate::SERVICE_NAME),
+                    crate::OBJECT_PATH,
+                    Some(CHOOSER_INTERFACE),
+                    "End",
+                    &tokens,
+                )
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap()
+        };
+        assert_eq!(end(&["unknown"]), 0);
+        assert_eq!(end(&[&token]), 1);
+        let change = changes.next().unwrap().unwrap();
+        let (table, id, deleted, _, _): (
+            String,
+            String,
+            bool,
+            OwnedValue,
+            HashMap<String, Vec<String>>,
+        ) = change.body().deserialize().unwrap();
+        assert_eq!(
+            (table.as_str(), id, deleted),
+            (PERMISSION_TABLE, token.clone(), false)
+        );
+        app.store("Delete", Some(&token));
+
+        // The app learns of it, and the other share goes on.
+        let message = closed.next().unwrap().unwrap();
+        assert_eq!(message.header().path(), Some(&*shared));
+        let started = std::time::Instant::now();
+        while lock(&open).len() > 1 && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lock(&open).len(), 1);
+        assert_eq!(app.stored(), [""; 0]);
+
+        // With its token, the app is asked about.
+        desk.answers(&[DESK]);
+        let (_, again) = app.share(Some(&token));
+        assert!(desk.question().is_some());
+        assert_eq!(again, None);
+        assert_eq!(app.stored(), [""; 0]);
     }
 }

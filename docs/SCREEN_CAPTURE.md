@@ -58,7 +58,11 @@ selection uses.
 Sandboxed applications, browsers, and OBS use PipeWire through a desktop
 portal. The session requires PipeWire, `xdg-desktop-portal`,
 `xdg-desktop-portal-gtk`, and
-[`xdg-desktop-portal-wlr`](https://github.com/emersion/xdg-desktop-portal-wlr).
+[`xdg-desktop-portal-wlr`](https://github.com/emersion/xdg-desktop-portal-wlr)
+0.9.0 or newer. Older versions share too, but can end every running share with
+a protocol error ("create_frame sent before the previous frame was
+destroyed"), as happened with an app that recorded two screens, and can leave
+a still screen without a first picture.
 
 For a development session, install or refresh the portal routing with:
 
@@ -104,8 +108,9 @@ token for. The data names what was shared:
 When the app comes back with its token, the same sources are shared without the
 picker only if every one of them is found. Otherwise the user is asked, as
 when the app was never let back in. Settings > Permissions lists the apps that
-come back this way and makes them ask again. The picker's options are described
-in `compositor/denial-portal/src/screen_cast.rs`.
+come back this way and makes them ask again, which also ends what they share
+because of it. The picker's options are described in
+`compositor/denial-portal/src/screen_cast.rs`.
 
 ## Current limitations
 
