@@ -1495,6 +1495,17 @@ impl SettingsManager {
             .unwrap_or(false)
     }
 
+    /// The touch controller's double tap wakes the phone
+    /// (`power.doubleTapToWake`). On by default.
+    pub(super) fn double_tap_to_wake(&self) -> bool {
+        self.document
+            .get("power")
+            .and_then(Value::as_object)
+            .and_then(|power| power.get("doubleTapToWake"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
     /// Maximum frame-callback rate in Hz for windows on an inactive workspace
     /// while not shown in workspace overview (`layout.offWorkspaceFrameRate`).
     /// Defaults to 30 Hz; 0 disables throttling (`None`).

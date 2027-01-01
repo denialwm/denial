@@ -976,8 +976,10 @@ class _HomeSurfaceState extends ConsumerState<HomeSurface>
     return false;
   }
 
-  void _sleepFromDoubleTap() =>
-      ref.read(referenceShellProvider.notifier).blankDisplays();
+  void _sleepFromDoubleTap() {
+    if (!ref.read(shellSettingsProvider).power.doubleTapToSleep) return;
+    ref.read(referenceShellProvider.notifier).blankDisplays();
+  }
 
   void _pageChanged(int page) {
     resize.exit();

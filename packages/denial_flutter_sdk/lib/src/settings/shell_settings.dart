@@ -1394,6 +1394,8 @@ class ShellPowerSettings {
     this.onBattery = const ShellBatteryIdleSettings(),
     this.screenOffLockDelaySeconds = 0,
     this.phoneScreenWithMonitor = true,
+    this.doubleTapToWake = true,
+    this.doubleTapToSleep = true,
   });
 
   /// Idle timeouts are whole seconds, from half a minute to two hours.
@@ -1432,6 +1434,14 @@ class ShellPowerSettings {
   /// it is unplugged.
   final bool phoneScreenWithMonitor;
 
+  /// A double tap on the dark screen wakes the phone. Denial knows the double
+  /// tap where the device says which input reports it
+  /// (`docs/hardware/WAKE_GESTURES.md`); elsewhere this does nothing.
+  final bool doubleTapToWake;
+
+  /// A double tap on home or the lock screen turns the screen off.
+  final bool doubleTapToSleep;
+
   ShellPowerSettings copyWith({
     PowerButtonAction? powerButtonAction,
     PowerButtonLongPressAction? powerButtonLongPressAction,
@@ -1446,6 +1456,8 @@ class ShellPowerSettings {
     ShellBatteryIdleSettings? onBattery,
     int? screenOffLockDelaySeconds,
     bool? phoneScreenWithMonitor,
+    bool? doubleTapToWake,
+    bool? doubleTapToSleep,
   }) {
     return ShellPowerSettings(
       powerButtonAction: powerButtonAction ?? this.powerButtonAction,
@@ -1467,6 +1479,8 @@ class ShellPowerSettings {
           screenOffLockDelaySeconds ?? this.screenOffLockDelaySeconds,
       phoneScreenWithMonitor:
           phoneScreenWithMonitor ?? this.phoneScreenWithMonitor,
+      doubleTapToWake: doubleTapToWake ?? this.doubleTapToWake,
+      doubleTapToSleep: doubleTapToSleep ?? this.doubleTapToSleep,
     );
   }
 
@@ -1485,6 +1499,8 @@ class ShellPowerSettings {
       'onBattery': onBattery.toJson(),
       'screenOffLockDelaySeconds': screenOffLockDelaySeconds,
       'phoneScreenWithMonitor': phoneScreenWithMonitor,
+      'doubleTapToWake': doubleTapToWake,
+      'doubleTapToSleep': doubleTapToSleep,
     };
   }
 
@@ -1503,7 +1519,9 @@ class ShellPowerSettings {
         other.idleSleep == idleSleep &&
         other.onBattery == onBattery &&
         other.screenOffLockDelaySeconds == screenOffLockDelaySeconds &&
-        other.phoneScreenWithMonitor == phoneScreenWithMonitor;
+        other.phoneScreenWithMonitor == phoneScreenWithMonitor &&
+        other.doubleTapToWake == doubleTapToWake &&
+        other.doubleTapToSleep == doubleTapToSleep;
   }
 
   @override
@@ -1521,6 +1539,8 @@ class ShellPowerSettings {
     onBattery,
     screenOffLockDelaySeconds,
     phoneScreenWithMonitor,
+    doubleTapToWake,
+    doubleTapToSleep,
   );
 
   /// The idle timeouts that apply now: the battery ones while a computer
@@ -3013,6 +3033,12 @@ class ShellSettings {
         phoneScreenWithMonitor: powerJson['phoneScreenWithMonitor'] is bool
             ? powerJson['phoneScreenWithMonitor'] as bool
             : defaults.power.phoneScreenWithMonitor,
+        doubleTapToWake: powerJson['doubleTapToWake'] is bool
+            ? powerJson['doubleTapToWake'] as bool
+            : defaults.power.doubleTapToWake,
+        doubleTapToSleep: powerJson['doubleTapToSleep'] is bool
+            ? powerJson['doubleTapToSleep'] as bool
+            : defaults.power.doubleTapToSleep,
       ),
       notifications: ShellNotificationSettings.fromJson(json['notifications']),
       sound: ShellSoundSettings.fromJson(json['sound']),

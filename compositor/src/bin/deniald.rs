@@ -143,6 +143,8 @@ mod touchpad_gestures;
 #[path = "deniald/ui_development.rs"]
 mod ui_development;
 use denial_platform::wakeup;
+#[path = "deniald/wake_gestures.rs"]
+mod wake_gestures;
 #[path = "deniald/wayland_frontend.rs"]
 mod wayland_frontend;
 #[path = "deniald/weather.rs"]
