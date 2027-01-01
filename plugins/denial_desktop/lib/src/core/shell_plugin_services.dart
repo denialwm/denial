@@ -157,10 +157,23 @@ final _workspace = Provider.autoDispose.family<WorkspaceStatus, int>((
       ),
     ),
   );
+  final wanting = ref.watch(
+    referenceShellProvider.select(
+      (shell) => _EqualList<int>([
+        for (final window in shell.desk.openAppWindows)
+          if (window.wantsAttention &&
+              !window.minimized &&
+              !window.pinned &&
+              window.monitorId == monitorId)
+            window.workspaceId,
+      ]),
+    ),
+  );
   return WorkspaceStatus(
     count: count,
     active: slice.active,
     occupied: slice.occupied,
+    wantsAttention: wanting.toSet(),
   );
 });
 final _mediaCommands = Provider<MediaCommands>(

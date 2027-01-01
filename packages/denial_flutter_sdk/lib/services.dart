@@ -14,11 +14,19 @@ class WorkspaceStatus {
     required this.count,
     required this.active,
     required Set<int> occupied,
-  }) : occupied = Set.unmodifiable(occupied);
+    Set<int> wantsAttention = const {},
+  }) : occupied = Set.unmodifiable(occupied),
+       wantsAttention = Set.unmodifiable(wantsAttention);
 
   final int count;
   final int active;
   final Set<int> occupied;
+
+  /// The workspaces with a window that wants attention
+  /// ([ApplicationWindow.wantsAttention]). [ShellWindowServices.windows] leaves
+  /// out the windows of other workspaces; the minimized and the pinned ones it
+  /// always has, so they are not counted here.
+  final Set<int> wantsAttention;
 
   @override
   bool operator ==(Object other) =>
@@ -26,11 +34,16 @@ class WorkspaceStatus {
       other is WorkspaceStatus &&
           other.count == count &&
           other.active == active &&
-          setEquals(other.occupied, occupied);
+          setEquals(other.occupied, occupied) &&
+          setEquals(other.wantsAttention, wantsAttention);
 
   @override
-  int get hashCode =>
-      Object.hash(count, active, Object.hashAllUnordered(occupied));
+  int get hashCode => Object.hash(
+    count,
+    active,
+    Object.hashAllUnordered(occupied),
+    Object.hashAllUnordered(wantsAttention),
+  );
 }
 
 /// A user application window, without native surfaces or controller access.

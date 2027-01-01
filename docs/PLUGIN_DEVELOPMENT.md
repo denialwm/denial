@@ -695,8 +695,24 @@ await media.seek(const Duration(minutes: 1));
 
 ## Show windows that want attention
 
-`DenialWindow.wantsAttention` is true after an app asked for the user while
-another window had the focus, until its window is focused.
+`wantsAttention` is true after an app asked for the user while another window
+had the focus, until its window is focused:
+
+- `ApplicationWindow.wantsAttention`, for each window a taskbar or dock shows
+  (`ShellServices.windows`).
+- `WorkspaceStatus.wantsAttention`, the workspaces of a monitor with such a
+  window (`ShellServices.workspace`). The window list has only the active
+  workspace's.
+- `DenialWindow.wantsAttention`, in the scene.
+
+```dart
+final windows = ref.watch(services.windows(monitorId));
+final asking = windows.any((window) => window.wantsAttention && !window.active);
+```
+
+An app asks through `xdg-activation-v1` on Wayland, or through its window's
+urgency hint or an activation request on X11. One that does neither never wants
+attention, whatever it does in its own window.
 
 ## Add to the dashboard, quick settings, status bar, search and lock screen
 
