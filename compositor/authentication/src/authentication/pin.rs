@@ -659,7 +659,7 @@ fn status_event(store: &PinStore) -> Value {
             "requires_current_pin": false,
             // Fingers are added through Denial's root session, which proves
             // the PIN to the reader.
-            "fingerprint_authorization": gatekeeper::hardware()
+            "fingerprint_authorization": gatekeeper::enabled()
                 && record.as_ref().is_some_and(|record| record.native.is_some()),
         }),
         Err(error) => {

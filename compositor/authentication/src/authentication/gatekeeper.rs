@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const UID: u32 = 941003;
 const HANDLE_MAX: usize = 4096;
-/// A hardware provider, such as a Goodix phone's TEE; its fingerprint
-/// reader also wants the PIN proven before it adds a finger.
+/// A hardware provider, such as a Goodix phone's TEE.
 const HARDWARE_SOCKET: &str = "/run/gatekeeper/worker.sock";
 /// Phonewave's software provider, root's, for phones without hardware one.
 const SOFTWARE_SOCKET: &str = "/run/gatekeeper/software.sock";
@@ -45,13 +44,14 @@ fn provider() -> Option<&'static str> {
         .find(|path| listening(path))
 }
 
-/// The phone has a PIN provider: its socket is there.
+/// The phone has a PIN provider: its socket is there. Its fingerprint reader
+/// may want the PIN proven before it adds a finger, with either provider; one
+/// that does not never asks.
 pub(super) fn enabled() -> bool {
     provider().is_some()
 }
 
-/// The provider is the phone's hardware, whose reader adds a finger only
-/// once the PIN is proven to it.
+/// The provider is the phone's hardware.
 pub(super) fn hardware() -> bool {
     listening(HARDWARE_SOCKET)
 }
