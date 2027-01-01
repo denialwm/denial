@@ -832,6 +832,10 @@ impl Session<'_, '_> {
             return;
         }
         output_configuration.cover.lid_closed = closed;
+        // Opening the lid asks to see the panel, as the wake key does. A phone
+        // or tablet comes back from sleep dark, and the idle policy does not
+        // light what sleep turned off.
+        events.wake_key_pressed |= !closed;
         info!(closed, "lid moved");
         events.topology_dirty = true;
     }
