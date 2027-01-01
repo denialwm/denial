@@ -1,5 +1,6 @@
 {
   lib,
+  stdenv,
   runCommand,
   python3,
   gitMinimal,
@@ -9,10 +10,19 @@
   sourceRevision,
 }:
 
+let
+  platform = (import ./platforms.nix).${stdenv.hostPlatform.system}.flutter;
+in
 # Package existing Nix engine/compiler outputs. Enabling a plugin never invokes
 # Nix or builds an engine; the manager provisions this kit into user-owned state.
 runCommand "denial-plugin-build-kit"
-  { nativeBuildInputs = [ python3 gitMinimal coreutils ]; }
+  {
+    nativeBuildInputs = [
+      python3
+      gitMinimal
+      coreutils
+    ];
+  }
   ''
     export HOME="$TMPDIR/home"
     mkdir -p "$HOME"
@@ -22,7 +32,7 @@ runCommand "denial-plugin-build-kit"
     # Record the exact same engine that nix/dart-shell.nix installs, rather than
     # claiming it has the checksum of the separately packaged native build.
     sha256sum ${denialFlutter.engine}/out/host_release/libflutter_engine.so \
-      > source/prebuilt/flutter-engine/linux-x64-release/libflutter_engine.so.sha256
+      > source/prebuilt/flutter-engine/${platform}-release/libflutter_engine.so.sha256
     python3 source/tools/prepare-denial-plugin-kit \
       --source-root source \
       --source-revision ${lib.escapeShellArg sourceRevision} \
@@ -30,7 +40,7 @@ runCommand "denial-plugin-build-kit"
       --flutter-revision ${lib.escapeShellArg denialFlutter.frameworkRevision} \
       --engine-root ${denialFlutter.engine} \
       --engine-source-root ${denialFlutter.engineSource} \
-      --engine-target host_release --platform linux-x64 --output "$out"
+      --engine-target host_release --platform ${platform} --output "$out"
     test ! -e "$out/flutter/bin/cache/flutter_tools.snapshot"
     test -f "$out/flutter/packages/flutter_tools/bin/flutter_tools.dart"
     test -f "$out/tool-packages/analyzer/pubspec.yaml"

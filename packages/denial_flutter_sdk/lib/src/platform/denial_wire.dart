@@ -15,6 +15,7 @@ import '../models/denial_cursor_state.dart';
 import '../models/desktop_notification.dart' as model;
 import '../models/input_device_capabilities.dart';
 import '../models/keyboard_configuration.dart';
+import '../models/output_configuration.dart' show DenialOutputTransform;
 import '../models/shortcut_configuration.dart';
 import '../models/system_tray_item.dart' as tray_model;
 import '../models/denial_pet.dart';
@@ -2377,6 +2378,11 @@ class DenialWireCodec {
         keyboardInset: window.keyboardInset,
         clientTitleBar: window.clientTitleBar,
         wantsAttention: window.wantsAttention,
+        scrollAxis: switch (window.scrollAxis) {
+          1 => Axis.horizontal,
+          2 => Axis.vertical,
+          _ => null,
+        },
         ambientFrame: window.ambient ? window.ambientFrame : null,
       );
       // FlatBuffers getters parse their field on each access. Validate the
@@ -2686,6 +2692,7 @@ class DenialWireCodec {
           output.refreshRate <= 0.0 ||
           output.activeWorkspace < 1 ||
           output.activeWorkspace > 9 ||
+          output.transform >= DenialOutputTransform.values.length ||
           output.monitorId < 0 ||
           !outputIds.add(output.monitorId)) {
         rejectedStructuredMessages += 1;
@@ -2700,6 +2707,7 @@ class DenialWireCodec {
           scale: output.scale,
           refreshRate: output.refreshRate,
           activeWorkspace: output.activeWorkspace,
+          transform: DenialOutputTransform.values[output.transform],
         ),
       );
     }

@@ -396,6 +396,11 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
         (settings) => settings.appearance.hideGesturePills,
       ),
     );
+    final sleeps = ref.watch(
+      shellSettingsProvider.select(
+        (settings) => settings.power.doubleTapToSleep,
+      ),
+    );
     if (widget.authenticationEnabled &&
         authentication.prompt?.sequence != _focusedPromptSequence) {
       _focusedPromptSequence = authentication.prompt?.sequence;
@@ -444,10 +449,12 @@ class _LockScreenPaneState extends ConsumerState<_LockScreenPane>
               : null,
           // Beside a docked pad only the face's background blanks: two
           // quick digits are not a double tap.
-          onDoubleTapDown: docked
+          onDoubleTapDown: docked && sleeps
               ? (details) => _doubleTapAt = details.localPosition
               : null,
-          onDoubleTap: allowsSwipe
+          onDoubleTap: !sleeps
+              ? null
+              : allowsSwipe
               ? _blankDisplays
               : docked
               ? () {

@@ -68,6 +68,6 @@ stdenvNoCC.mkDerivation {
     homepage = "https://github.com/denialwm/denial";
     license = lib.licenses.gpl3Plus;
     mainProgram = "denial-plugins";
-    platforms = [ "x86_64-linux" ];
+    platforms = builtins.attrNames (import ./platforms.nix);
   };
 }

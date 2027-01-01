@@ -1024,7 +1024,7 @@ refresh_metadata() {
   rm -rf --one-file-system -- "$metadata_stage"
   trap - EXIT
 
-  # Nix packages the x86-64 engine only.
+  # The x86-64 refresh covers every system of the Nix lock.
   if ((DENIAL_CROSS)); then
     :
   elif command -v nix >/dev/null 2>&1; then

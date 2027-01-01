@@ -109,6 +109,6 @@ rustPlatform.buildRustPackage {
       gpl3Plus
       asl20
     ];
-    platforms = [ "x86_64-linux" ];
+    platforms = builtins.attrNames (import ./platforms.nix);
   };
 }

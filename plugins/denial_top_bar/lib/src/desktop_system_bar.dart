@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/effects.dart';
+import 'package:denial_flutter_sdk/environment.dart' show frontCameraProvider;
 import 'package:denial_flutter_sdk/input.dart';
 import 'package:denial_flutter_sdk/panels.dart';
 import 'package:denial_flutter_sdk/services.dart';
+import 'package:denial_flutter_sdk/surfaces.dart'
+    show ShellSurfaceEnvironment, ShellSurfacePlacement;
 import 'package:denial_flutter_sdk/theme.dart';
 import 'package:denial_sdk/system.dart';
 import 'package:material_ui/material_ui.dart';
@@ -22,14 +25,14 @@ part 'desktop_workspace_indicator.dart';
 /// The strip itself paints nothing: modules float as borderless pill cards
 /// over the bare wallpaper, and every card follows the wallpaper's extracted
 /// accent. Cards cluster at the trailing edge of the strip and spring in one
-/// after another when the bar mounts.
+/// after another when the bar mounts. [_BarLayout] says where they are when the
+/// strip is short or a phone's camera is in it.
 const systemBarBatteryButtonKey = ValueKey<String>('system-bar-battery-button');
 const systemBarClockButtonKey = ValueKey<String>('system-bar-clock-button');
 
 class _DesktopSystemBarContent extends ConsumerStatefulWidget {
   const _DesktopSystemBarContent({
-    required this.monitorId,
-    required this.side,
+    required this.environment,
     required this.onOpenPowerSettings,
     required this.onOpenDashboard,
   });
@@ -38,10 +41,32 @@ class _DesktopSystemBarContent extends ConsumerStatefulWidget {
   static const double _cardMargin = 5.0;
   static const double _cardGap = 8.0;
 
-  final int monitorId;
-  final PanelEdge side;
+  final ShellSurfaceEnvironment environment;
   final VoidCallback onOpenPowerSettings;
   final VoidCallback onOpenDashboard;
+
+  int get monitorId => environment.output.monitorId;
+  PanelEdge get side =>
+      environment.settings.layout.systemBarSide ?? PanelEdge.top;
+
+  /// What a front camera that makes [hole] in the screen takes along the
+  /// inside of the bar, a gap on each side of it included.
+  ({double start, double end})? cameraAlong(Rect? hole) {
+    if (hole == null) return null;
+    final bar = ShellSurfacePlacement.edgeBounds(
+      Offset.zero & environment.output.logicalRect.size,
+      side,
+      environment.settings.layout.systemBarThickness,
+    );
+    if (!bar.deflate(_cardMargin).overlaps(hole)) return null;
+    final (from, to) = side.isHorizontal
+        ? (hole.left, hole.right)
+        : (hole.top, hole.bottom);
+    return (
+      start: from - _cardGap - _edgePadding,
+      end: to + _cardGap - _edgePadding,
+    );
+  }
 
   @override
   ConsumerState<_DesktopSystemBarContent> createState() =>
@@ -82,30 +107,11 @@ class _DesktopSystemBarContentState
     );
     final trayVisible = ref.watch(context.trayServices.trayVisible);
     final horizontal = side.isHorizontal;
-    final modules = Flex(
-      direction: horizontal ? Axis.horizontal : Axis.vertical,
-      mainAxisAlignment: MainAxisAlignment.end,
+    final axis = horizontal ? Axis.horizontal : Axis.vertical;
+    final cards = Flex(
+      direction: axis,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        if (trayVisible)
-          Expanded(
-            child: Align(
-              alignment: horizontal
-                  ? Alignment.centerLeft
-                  : Alignment.topCenter,
-              child: SingleChildScrollView(
-                scrollDirection: horizontal ? Axis.horizontal : Axis.vertical,
-                child: _SystemBarEntrance(
-                  key: const ValueKey('system-bar-tray'),
-                  index: 0,
-                  horizontal: horizontal,
-                  child: _SystemBarCard(
-                    accent: accent,
-                    child: _SystemTrayStatusModule(horizontal: horizontal),
-                  ),
-                ),
-              ),
-            ),
-          ),
         if (mediaVisible)
           _SystemBarEntrance(
             key: const ValueKey('system-bar-media'),
@@ -166,6 +172,7 @@ class _DesktopSystemBarContentState
         ),
       ],
     );
+    final camera = ref.watch(frontCameraProvider);
     final workspacesEnabled = ref.watch(
       context.workspaceServices.workspacesEnabled,
     );
@@ -181,12 +188,41 @@ class _DesktopSystemBarContentState
                 horizontal: _DesktopSystemBarContent._cardMargin,
                 vertical: _DesktopSystemBarContent._edgePadding,
               ),
-        child: Stack(
-          fit: StackFit.expand,
+        child: CustomMultiChildLayout(
+          delegate: _BarLayout(
+            horizontal: horizontal,
+            camera: widget.cameraAlong(
+              camera?.holeIn(widget.environment.output),
+            ),
+          ),
           children: [
-            modules,
+            if (trayVisible)
+              LayoutId(
+                id: _BarPart.tray,
+                child: SingleChildScrollView(
+                  scrollDirection: axis,
+                  child: _SystemBarEntrance(
+                    key: const ValueKey('system-bar-tray'),
+                    index: 0,
+                    horizontal: horizontal,
+                    child: _SystemBarCard(
+                      accent: accent,
+                      child: _SystemTrayStatusModule(horizontal: horizontal),
+                    ),
+                  ),
+                ),
+              ),
+            LayoutId(
+              id: _BarPart.cards,
+              child: SingleChildScrollView(
+                scrollDirection: axis,
+                reverse: true,
+                child: cards,
+              ),
+            ),
             if (workspacesEnabled)
-              Center(
+              LayoutId(
+                id: _BarPart.workspaces,
                 child: DesktopSystemBarIndicatorSlot(
                   horizontal: horizontal,
                   child: _WorkspaceIndicator(
@@ -203,11 +239,89 @@ class _DesktopSystemBarContentState
   }
 }
 
-/// Shrink-wraps the centered workspace pill along the bar's main axis.
+enum _BarPart { tray, workspaces, cards }
+
+/// The tray at the start of the bar, the cards at its end and the workspaces in
+/// the middle, none over another and none under a phone's camera.
+///
+/// Beside a camera in the middle the workspaces are on the tray's side. Where
+/// the cards need the middle, the workspaces move towards the tray. What still
+/// does not fit scrolls: the cards rest at the clock, the tray at its start.
+class _BarLayout extends MultiChildLayoutDelegate {
+  _BarLayout({required this.horizontal, required this.camera});
+
+  final bool horizontal;
+  final ({double start, double end})? camera;
+
+  @override
+  void performLayout(Size size) {
+    const gap = _DesktopSystemBarContent._cardGap;
+    final length = horizontal ? size.width : size.height;
+    var start = 0.0;
+    var end = length;
+    ({double start, double end})? middle;
+    if (camera case final camera?) {
+      final along = (camera.start + camera.end) / 2 / length;
+      if ((along - 0.5).abs() < 0.1) {
+        middle = camera;
+      } else if (along < 0.5) {
+        start = camera.end;
+      } else {
+        end = camera.start;
+      }
+    }
+
+    final workspaces = _lay(_BarPart.workspaces, end - start, size);
+    var place = middle == null
+        ? (length - workspaces) / 2
+        : middle.start - workspaces;
+    place = math.max(start, place);
+    final beside = workspaces > 0 ? gap : 0.0;
+    final tray = _lay(_BarPart.tray, place - beside - start, size);
+    final afterTray = tray > 0 ? start + tray + gap : start;
+    final taken = workspaces + beside;
+    final cards = _lay(
+      _BarPart.cards,
+      end - (middle?.end ?? afterTray + taken),
+      size,
+    );
+    if (middle == null) {
+      place = math.max(afterTray, math.min(place, end - cards - taken));
+    }
+    _put(_BarPart.tray, start);
+    _put(_BarPart.workspaces, place);
+    _put(_BarPart.cards, end - cards);
+  }
+
+  /// How much of [room] along the bar [part] takes.
+  double _lay(_BarPart part, double room, Size bar) {
+    if (!hasChild(part)) return 0;
+    final along = math.max(0.0, room);
+    final size = layoutChild(
+      part,
+      horizontal
+          ? BoxConstraints(maxWidth: along).tighten(height: bar.height)
+          : BoxConstraints(maxHeight: along).tighten(width: bar.width),
+    );
+    return horizontal ? size.width : size.height;
+  }
+
+  void _put(_BarPart part, double at) {
+    if (hasChild(part)) {
+      positionChild(part, horizontal ? Offset(at, 0) : Offset(0, at));
+    }
+  }
+
+  @override
+  bool shouldRelayout(_BarLayout oldDelegate) =>
+      oldDelegate.horizontal != horizontal || oldDelegate.camera != camera;
+}
+
+/// Shrink-wraps the workspace pill along the bar's main axis.
 ///
 /// System-bar cards intentionally fill the cross axis. Without this flex
-/// boundary, the expanding [Stack] also gives the centered card a bounded main
-/// axis, causing its backdrop-filter clip to cover the complete bar strip.
+/// boundary, the room [_BarLayout] offers also gives the pill a bounded main
+/// axis, causing its backdrop-filter clip to cover all of that room.
 class DesktopSystemBarIndicatorSlot extends StatelessWidget {
   const DesktopSystemBarIndicatorSlot({
     required this.horizontal,
@@ -246,21 +360,18 @@ class _SystemTrayStatusModule extends ConsumerWidget {
 /// Default bar presentation, supplied entirely by the plugin package.
 class DesktopSystemBar extends StatelessWidget {
   const DesktopSystemBar({
-    required this.monitorId,
-    required this.side,
+    required this.environment,
     required this.services,
     super.key,
   });
-  final int monitorId;
-  final PanelEdge side;
+  final ShellSurfaceEnvironment environment;
   final ShellServices services;
 
   @override
   Widget build(BuildContext context) => ShellServicesScope(
     services: services,
     child: _DesktopSystemBarContent(
-      monitorId: monitorId,
-      side: side,
+      environment: environment,
       onOpenPowerSettings: services.openPowerSettings,
       onOpenDashboard: services.openDashboard,
     ),

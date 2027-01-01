@@ -14,7 +14,8 @@ x86-64.
 
 Both architectures are fully supported. The Pacman, APT, and DNF repositories
 carry packages for both; Pacman serves the ARM64 ones to Arch Linux ARM. The
-Alpine APKs and the NixOS binary cache are x86-64 only.
+Alpine APKs and the NixOS binary cache are x86-64 only: on ARM64, NixOS compiles
+Denial and its Flutter engine itself.
 
 | Distro | Working | Binaries available |
 | --- | :---: | :---: |
@@ -28,7 +29,7 @@ Alpine APKs and the NixOS binary cache are x86-64 only.
 | Fedora 45 | Installs; session not yet validated | ✅ |
 | openSUSE Tumbleweed | ✅ | ❌ |
 | Alpine Linux 3.24 | ✅ | ✅ |
-| NixOS 26.05 | ✅ | ✅ |
+| NixOS 26.05 | ✅ | ✅ (cache filled on a best-effort basis) |
 | Void Linux | ✅ | ❌ |
 
 Debian-family, Fedora, and openSUSE package adapters consume one byte-identical
@@ -39,11 +40,13 @@ produces local RPMs but is not yet part of a published Zypper repository or
 GitHub Release. Arch Linux, CachyOS, and Omarchy use the signed Pacman
 repository. Alpine packages are retained as signed direct GitHub Release
 downloads; a native RSA-signed APK repository is not published yet.
-NixOS has a first-party source flake and NixOS module. Its packages are served
-from the public [`denial.cachix.org`](https://denial.cachix.org) binary cache;
-there is no conventional Nix binary repository to configure separately. Void
-does not yet have a first-party binary repository. The packaging boundary
-remains reusable for other distributions.
+NixOS has a first-party source flake and NixOS module, and builds Denial from
+source. The public [`denial.cachix.org`](https://denial.cachix.org) binary
+cache saves that build when it holds the release. We fill it by hand, on a
+best-effort basis: a release can come late or be missing, and Nix then compiles
+everything itself, the Flutter engine included. Void does not yet have a
+first-party binary repository. The packaging boundary remains reusable for
+other distributions.
 
 Ubuntu 26.04 LTS works according to user reports, including
 [daily use on an ARM64 tablet](https://github.com/denialwm/denial/issues/297)
@@ -78,8 +81,10 @@ by the seventh port are recorded in the
 
 ## Current limitations
 
-- The Alpine APKs and the Nix flake output are x86-64 only. The ARM64 packages
-  are cross-built, and the automated tests run on x86-64 only.
+- The Alpine APKs are x86-64 only. The Nix flake covers ARM64, but we only
+  evaluate it there: we have not built or run it, and we fill no binary cache
+  for it. The ARM64 packages are cross-built, and the automated tests run on
+  x86-64 only.
 - The Rust compositor is built against the builder's host libraries. The current
   first-party x86-64 binary requires glibc 2.39, so it cannot run on Debian 12;
   Debian 13 can load it, but a future rolling-distribution build could raise

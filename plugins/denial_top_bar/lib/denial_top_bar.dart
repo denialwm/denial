@@ -45,9 +45,7 @@ final class TopBarPlugin implements ShellSurface {
   @override
   Widget build(BuildContext context, {required ShellSurfaceContext surface}) =>
       DesktopSystemBar(
-        monitorId: surface.environment.output.monitorId,
-        side:
-            surface.environment.settings.layout.systemBarSide ?? PanelEdge.top,
+        environment: surface.environment,
         services: surface.services,
       );
 }

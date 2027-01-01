@@ -169,6 +169,22 @@ impl WaylandFrontend {
             && self.window_is_layout_managed(window)
     }
 
+    /// The way the scrolling layout moves `window` on its output: it can push
+    /// it past that output's work area, over a bar.
+    pub(super) fn window_scroll_axis(
+        &self,
+        window: &Window,
+        output_id: Option<OutputId>,
+    ) -> Option<LayoutAxis> {
+        if !self.window_is_scrolling_layout_managed(window) {
+            return None;
+        }
+        self.outputs
+            .iter()
+            .find(|output| Some(output.id) == output_id)
+            .map(|output| self.scrolling_layout_axis_for_output(output))
+    }
+
     pub(super) fn window_is_layout_maximized(&self, window: &Window) -> bool {
         self.window_root_surface(window)
             .is_some_and(|surface| self.window_layout.is_maximized(&surface.id()))

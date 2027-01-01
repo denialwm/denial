@@ -9,7 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:denial_flutter_sdk/settings.dart' show shellSettingsProvider;
 import 'package:denial_flutter_sdk/shell_theme.dart'
-    show ShellThemeBuildContext, liquidMotionReducedOf;
+    show ShellThemeBuildContext, liquidMotionReducedOf, liquidMotionSubtleOf;
 import 'package:denial_flutter_sdk/system_services.dart'
     show hapticsServiceProvider;
 
@@ -191,7 +191,9 @@ class _BottomGestureHandleState extends ConsumerState<BottomGestureHandle>
         (settings) => settings.appearance.hideGesturePills,
       ),
     );
-    _liquid.reduced = pillHidden || liquidMotionReducedOf(context);
+    _liquid
+      ..reduced = pillHidden || liquidMotionReducedOf(context)
+      ..subtle = liquidMotionSubtleOf(context);
     _overviewVisible = shell.overviewVisible;
     _hasSwitchTarget = shell.hasSwitchTarget;
     final size = MediaQuery.sizeOf(context);

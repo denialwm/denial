@@ -937,6 +937,8 @@ pub struct WindowDescription {
     pub wants_attention: bool,
     /// Non-zero when this mobile window belongs to a compositor split group.
     pub split_group_id: u64,
+    /// The way the scrolling layout moves this window, if it places it.
+    pub scroll_axis: Option<super::window_layout::LayoutAxis>,
 }
 
 /// One internal seam between two subtrees of a mobile split group.

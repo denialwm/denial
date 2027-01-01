@@ -461,6 +461,16 @@ class DesktopWindowFrame extends ConsumerWidget {
     final windowLayout = ref.watch(
       shellSettingsProvider.select((settings) => settings.layout.windowLayout),
     );
+    final columns = ref.watch(
+      deskDisplayLayoutProvider.select(
+        (layout) => desktopColumnArea(
+          layout: layout,
+          window: window,
+          placement: placement,
+          transformed: transformed || minimized,
+        ),
+      ),
+    );
     final outputClip = desktopOutputClip(
       activelyDragging: placement.dragging,
       outputRect: outputRect,
@@ -470,6 +480,7 @@ class DesktopWindowFrame extends ConsumerWidget {
         transformed: transformed || minimized,
         workspaceChanging: workspaceTransition != null,
       ),
+      columns: columns,
     );
     final frame = desktopPixelAlignedWindowFrame(
       frame: liveFrame,

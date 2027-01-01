@@ -281,7 +281,11 @@ class _DesktopInputLayoutPublisherState
           in source.displayLayout?.outputs ?? const <DisplayOutput>[])
         output.monitorId: output.logicalRect,
     };
-    Rect? outputClipFor(DesktopWindowPlacement placement) {
+    // A column's menus can cover the bar that the column itself ends at.
+    Rect? outputClipFor(
+      DesktopWindowPlacement placement, {
+      bool popups = false,
+    }) {
       // As the window's frame clips what it draws: a window that shows on
       // two outputs takes presses on both.
       return desktopOutputClip(
@@ -294,6 +298,14 @@ class _DesktopInputLayoutPublisherState
           workspaceChanging:
               desktop.workspaceTransitions[placement.monitorId] != null,
         ),
+        columns: popups
+            ? null
+            : desktopColumnArea(
+                layout: source.displayLayout,
+                window: windowsById[placement.objectId]!,
+                placement: placement,
+                transformed: false,
+              ),
       );
     }
 
@@ -372,11 +384,12 @@ class _DesktopInputLayoutPublisherState
           }
         }
         final window = windowsById[placement.objectId]!;
+        final popupClip = outputClipFor(placement, popups: true);
         for (final popup in window.popupRoots) {
           final popupRect = window.mapSurfaceRect(popup, visualContentRect);
-          final visiblePopupRect = outputClip == null
+          final visiblePopupRect = popupClip == null
               ? popupRect
-              : popupRect.intersect(outputClip);
+              : popupRect.intersect(popupClip);
           if (!visiblePopupRect.isEmpty) {
             subtractAbove(visiblePopupRect);
           }
@@ -544,9 +557,10 @@ class _DesktopInputLayoutPublisherState
         ),
       );
       final popupRoots = window.popupRootsFrontToBack;
+      final popupClip = outputClipFor(placement, popups: true);
       for (final popup in popupRoots) {
         final popupRect = window.mapSurfaceRect(popup, visualContentRect);
-        final popupGeometry = outputClip == null
+        final popupGeometry = popupClip == null
             ? (
                 rect: popupRect,
                 sourceRect: Rect.fromLTWH(
@@ -564,7 +578,7 @@ class _DesktopInputLayoutPublisherState
                   popup.surfaceWidth,
                   popup.surfaceHeight,
                 ),
-                clipRect: outputClip,
+                clipRect: popupClip,
               );
         if (popupGeometry == null) {
           continue;

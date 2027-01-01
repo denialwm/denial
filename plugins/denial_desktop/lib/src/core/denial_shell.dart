@@ -149,6 +149,7 @@ class DenialShell extends ConsumerWidget {
           ? 1
           : appearance.unfocusedWindowOpacity,
       liquidAnimations: appearance.liquidAnimations,
+      liquidStyle: appearance.liquidStyle,
     );
     final scene = effectivePresentation == ReferenceShellProfile.mobile
         ? _PhoneDeskScene(
@@ -369,8 +370,8 @@ class _ProfileScene extends StatelessWidget {
         ),
       ),
       ReferenceShellProfile.desktop => DesktopInputLayoutPublisher(
-        // The startup profile controls automatic pop-up, not access to the
-        // manual edge gesture. Desktop-first touch devices need it too.
+        // The keyboard does not open by itself here unless the device started
+        // as a phone, but the edge gesture works on any touch screen.
         softwareKeyboardEnabled: !besidePhone,
         child: DesktopPetHoldPublisher(
           child: Stack(

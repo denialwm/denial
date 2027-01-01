@@ -29,6 +29,7 @@ const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 const IORING_FEAT_NODROP: u32 = 1 << 1;
 const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
 const IORING_FEAT_CQE_SKIP: u32 = 1 << 11;
+const IORING_FEAT_NO_IOWAIT: u32 = 1 << 17;
 
 const IORING_OFF_SQ_RING: libc::off_t = 0;
 const IORING_OFF_CQ_RING: libc::off_t = 0x0800_0000;
@@ -39,6 +40,9 @@ const IORING_SQ_TASKRUN: u32 = 1 << 2;
 
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
+/// Waiting for an event is idling, not waiting for a disk. Without it the
+/// kernel counts every sleep here as I/O pressure and iowait (Linux 6.15+).
+const IORING_ENTER_NO_IOWAIT: u32 = 1 << 7;
 
 const IORING_REGISTER_ENABLE_RINGS: libc::c_uint = 12;
 
@@ -445,6 +449,8 @@ pub(crate) struct IoUringPoller {
     internal_wake: AtomicBool,
     notifier_signaled: AtomicBool,
     waiting: AtomicBool,
+    /// `IORING_ENTER_NO_IOWAIT` where the kernel knows it, else 0.
+    idle_wait_flag: u32,
 }
 
 impl IoUringPoller {
@@ -485,6 +491,11 @@ impl IoUringPoller {
             internal_wake: AtomicBool::new(false),
             notifier_signaled: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            idle_wait_flag: if (params.features & IORING_FEAT_NO_IOWAIT) != 0 {
+                IORING_ENTER_NO_IOWAIT
+            } else {
+                0
+            },
         })
     }
 
@@ -663,7 +674,13 @@ impl IoUringPoller {
                     // Non-blocking submit + taskrun drain.
                     io_uring_enter(ring_fd, to_submit, 0, IORING_ENTER_GETEVENTS, None)
                 } else {
-                    io_uring_enter(ring_fd, to_submit, 1, IORING_ENTER_GETEVENTS, remaining)
+                    io_uring_enter(
+                        ring_fd,
+                        to_submit,
+                        1,
+                        IORING_ENTER_GETEVENTS | self.idle_wait_flag,
+                        remaining,
+                    )
                 };
 
                 match enter_res {

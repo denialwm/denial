@@ -24,18 +24,15 @@ let
   );
   dartVersion = nixLock.dart.version;
 
-  dartHash =
-    {
-      x86_64-linux = nixLock.dart.hash;
-    }
-    .${stdenv.hostPlatform.system}
+  platform =
+    (import ./platforms.nix).${stdenv.hostPlatform.system}
       or (throw "Denial Flutter does not support ${stdenv.hostPlatform.system}");
 
   bootstrapDart = pkgs.dart-bin.overrideAttrs (_: {
     version = dartVersion;
     src = fetchurl {
-      url = "https://storage.googleapis.com/dart-archive/channels/stable/release/${dartVersion}/sdk/dartsdk-linux-x64-release.zip";
-      hash = dartHash;
+      url = "https://storage.googleapis.com/dart-archive/channels/stable/release/${dartVersion}/sdk/dartsdk-${platform.flutter}-release.zip";
+      hash = nixLock.dart.hashes.${stdenv.hostPlatform.system};
     };
   });
 
@@ -145,7 +142,7 @@ let
     inherit fetchedFlutter;
     dart = bootstrapDart;
     depotToolsSource = sourceEngine.depotToolsSource;
-    engineSource = sourceEngine.src;
+    inherit (sourceEngine) engineSources;
   };
 
   pubspecLock = lib.importJSON ./flutter-pubspec-lock.json;

@@ -12,6 +12,33 @@ a desk, where other keys leave the phone's panel dark, KEY_WAKEUP still
 lights it. An awake panel stays awake. The key never reaches a client and
 never grants authentication.
 
+## Turning the double tap off
+
+`power.doubleTapToWake` in the settings turns waking by double tap off, and
+Settings shows its switch where Denial can tell the double tap from any other
+KEY_WAKEUP. Whoever builds the system for a phone says which input device
+reports it, in `/etc/denial/wake-gestures.json`:
+
+```json
+{
+  "double_tap": "synaptics_tcm_gesture"
+}
+```
+
+- `double_tap`: the input device's name, as in `/proc/bus/input/devices`.
+
+Denial reads the file once, as it starts. Without it, or with one that names no
+device, there is no switch and every KEY_WAKEUP wakes. Off, Denial drops that
+device's key: the panel stays dark. The touch controller goes on listening, and
+a tap in system suspend still wakes the system, which goes back to sleep on its
+own.
+
+`power.doubleTapToSleep` is the other way round, a double tap on home or the
+lock screen that turns the screen off. It is the shell's own and needs nothing
+from the device.
+
+## The platform's part
+
 The board's persistent platform setup must enable double-tap decoding in the
 touch controller before the screen-off transition. Full system suspend wake
 needs separate validation.

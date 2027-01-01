@@ -67,6 +67,7 @@ class _ColorTuningLayerState extends ConsumerState<ColorTuningLayer>
 
   @override
   Widget build(BuildContext context) {
+    _motion.subtle = liquidMotionSubtleOf(context);
     final visible = ref.watch(colorTuningProvider.select((s) => s.visible));
     if (!_mounted || widget.displayRect.isEmpty) {
       return const SizedBox.shrink();
@@ -175,7 +176,12 @@ class _PanelMotion extends LiquidMotion {
   );
 
   /// 0 is the bead, 1 the panel.
-  final LiquidSpring grow = LiquidSpring(0, stiffness: 230, dampingRatio: 0.6);
+  final LiquidSpring grow = LiquidSpring(
+    0,
+    stiffness: 230,
+    dampingRatio: 0.6,
+    subtleAt: 1,
+  );
   bool _hiding = false;
   VoidCallback? _onGone;
 
@@ -211,7 +217,7 @@ class _PanelMotion extends LiquidMotion {
   bool advance(double dt) {
     grow.step(dt);
     // While leaving, the bead waits until the shape has mostly gone.
-    if (!_hiding || grow.value < 0.35) slide.step(dt);
+    if (!_hiding || grow.still || grow.value < 0.35) slide.step(dt);
     return slide.resting(0.001) && grow.resting(0.001);
   }
 

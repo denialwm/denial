@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:denial_flutter_sdk/motion.dart';
+import 'package:denial_flutter_sdk/shell_theme.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
@@ -145,7 +146,7 @@ class _IslandShapeState extends State<IslandShape>
 
   @override
   Widget build(BuildContext context) => _IslandStack(
-    growth: _growth,
+    growth: _growth..subtle = liquidMotionSubtleOf(context),
     glaze: _glaze,
     glass: widget.glass != null,
     filled: _filled,
@@ -209,6 +210,9 @@ class _Growth extends ChangeNotifier {
 
   /// The height is never more than the width.
   bool _sideways = false;
+
+  /// Springs without their bounce.
+  bool subtle = false;
   SpringSimulation? _width;
   SpringSimulation? _height;
   Duration _now = Duration.zero;
@@ -289,7 +293,7 @@ class _Growth extends ChangeNotifier {
         : (400, 0.3);
     return SpringDescription.withDurationAndBounce(
       duration: Duration(milliseconds: milliseconds),
-      bounce: bounce,
+      bounce: subtle ? 0 : bounce,
     );
   }
 

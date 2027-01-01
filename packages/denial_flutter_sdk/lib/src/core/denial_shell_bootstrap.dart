@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../config/startup_environment.dart';
 import '../desktop/desktop_window_render_telemetry.dart';
+import '../input/touch_landing.dart';
 import '../launcher/runtime_paths.dart';
 import '../local_apps/local_flutter_application.dart';
 import '../state/lock_frame.dart';
@@ -166,6 +167,7 @@ class AdaptiveTouchSamplingOffset {
     final next = dispatcher.onPointerDataPacket;
     dispatcher.onPointerDataPacket = (ui.PointerDataPacket packet) {
       tracker.observePacket(packet);
+      TouchLanding.observePacket(packet);
       next?.call(packet);
     };
   }

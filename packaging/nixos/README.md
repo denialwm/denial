@@ -2,9 +2,13 @@
 
 Denial ships its Nix package, overlay, and NixOS module in this repository.
 The Nix derivations build the Rust compositor, locked Denial Flutter engine,
-embedded shell, and Settings from source. Normal installations reuse a separately
-cached engine and adapt it to the host's dependencies; a cache miss builds that
-same engine derivation from source. Denial release archives are not build inputs.
+embedded shell, and Settings from source. When the binary cache holds the engine,
+an installation reuses it and adapts it to the host's dependencies; a cache miss
+builds that same engine derivation from source. Denial release archives are not
+build inputs.
+
+The cache is filled by hand, on a best-effort basis. A release can come late or
+be missing there, so be ready to compile Denial and its Flutter engine.
 
 Add Denial to the flake that owns the NixOS system:
 
@@ -123,8 +127,8 @@ such a device can reach its charger and touchscreen. The module still leaves
 starting the session to the system. Where no display manager asks for the
 password, start Denial locked, with `denial-session --start-locked`:
 [Session startup and locking](../../docs/SESSION_STARTUP.md) has a greetd
-example. The option has been evaluated but not run on a device, and the flake
-has no AArch64 package yet (see the end of this page).
+example. The option has been evaluated but not run on a device; see
+[ARM64](#arm64) for what the flake does there.
 
 The module has `xdg-desktop-portal-wlr` ask Denial's portal which source to
 share, by its absolute path in the package, in place of its default Slurp
@@ -154,11 +158,12 @@ source and therefore follows later system rebuilds.
 
 ## Build resources and lock maintenance
 
-Trusted `dev` and `main` validation builds publish Denial's Nix outputs to the
-public `denial.cachix.org` cache. The top-level example repeats the cache URL
-and signing key because Nix does not apply the `nixConfig` of a flake used only
-as an input. Direct commands against the Denial flake can accept its identical
-checked-in configuration with `--accept-flake-config`.
+A build of `main` that we start by hand, on a best-effort basis, publishes
+Denial's Nix outputs to the public `denial.cachix.org` cache. Not every release
+gets one. The top-level example repeats the cache URL and signing key because
+Nix does not apply the `nixConfig` of a flake used only as an input. Direct
+commands against the Denial flake can accept its identical checked-in
+configuration with `--accept-flake-config`.
 
 The separately published `denial-flutter-engine-raw` output contains the locked
 release engine, matching Dart SDK and compiler assets, with a complete checksum/mode
@@ -168,10 +173,11 @@ overlays. Nix verifies the signed cache output against that exact derivation;
 host adaptation verifies the manifest and every file before modifying copies.
 It removes producer library/loader paths and selects the host's dependencies.
 
-A newer compatible host normally downloads that raw output and builds only the
-small adaptation step, compositor and Dart applications. Cache misses build the
-pinned producer from its locked sources automatically. Older or explicitly
-source-selected hosts build the engine with their host package set instead.
+When the cache has it, a newer compatible host downloads that raw output and
+builds only the small adaptation step, compositor and Dart applications. Cache
+misses build the pinned producer from its locked sources automatically. Older
+or explicitly source-selected hosts build the engine with their host package
+set instead.
 
 A complete package cache hit still does not guarantee compatibility with a
 different host graphics stack.
@@ -222,5 +228,12 @@ the corresponding Nix refresh when its required tools are available. Nix
 evaluation rejects a stale engine or Pub lock before a normal package build
 can silently use it.
 
-The flake currently exposes `x86_64-linux`; native AArch64 Nix output will be
-added after its engine source closure is independently pinned and validated.
+## ARM64
+
+The flake also covers `aarch64-linux`, with the same module and options: set
+`system = "aarch64-linux"` in the example above. We check that it evaluates. We
+do not build or run it, and the binary cache holds nothing for it, so the
+machine compiles Denial and its Flutter engine from source; see the space that
+needs under [Build resources](#build-resources-and-lock-maintenance). The build
+is native: cross-compiling the flake from x86-64 is not supported. Reports and
+fixes from ARM64 users are how it stays working.

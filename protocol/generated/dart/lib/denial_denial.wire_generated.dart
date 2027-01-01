@@ -2652,10 +2652,11 @@ class Window {
   bool get ambient => const fb.BoolReader().vTableGet(_bc, _bcOffset, 114, false);
   int get ambientFrame => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 116, 0);
   int get splitGroupId => const fb.Uint64Reader().vTableGet(_bc, _bcOffset, 118, 0);
+  int get scrollAxis => const fb.Uint8Reader().vTableGet(_bc, _bcOffset, 120, 0);
 
   @override
   String toString() {
-    return 'Window{objectId: ${objectId}, objectKind: ${objectKind}, surfaceId: ${surfaceId}, windowId: ${windowId}, textureId: ${textureId}, title: ${title}, appId: ${appId}, width: ${width}, height: ${height}, surfaceX: ${surfaceX}, surfaceY: ${surfaceY}, surfaceWidth: ${surfaceWidth}, surfaceHeight: ${surfaceHeight}, textureSourceX: ${textureSourceX}, textureSourceY: ${textureSourceY}, textureSourceWidth: ${textureSourceWidth}, textureSourceHeight: ${textureSourceHeight}, geometryX: ${geometryX}, geometryY: ${geometryY}, geometryWidth: ${geometryWidth}, geometryHeight: ${geometryHeight}, monitorId: ${monitorId}, transform: ${transform}, scale120: ${scale120}, statusColorArgb: ${statusColorArgb}, hasStatusColor: ${hasStatusColor}, contentX: ${contentX}, contentY: ${contentY}, contentWidth: ${contentWidth}, contentHeight: ${contentHeight}, surfaces: ${surfaces}, pinned: ${pinned}, suppressAnimations: ${suppressAnimations}, serverSideDecorated: ${serverSideDecorated}, opacity: ${opacity}, contentKind: ${contentKind}, opacityClass: ${opacityClass}, workspaceId: ${workspaceId}, minimized: ${minimized}, fullscreen: ${fullscreen}, maximized: ${maximized}, transientParentId: ${transientParentId}, heldByWindowId: ${heldByWindowId}, heldHold: ${heldHold}, heldShare: ${heldShare}, petAnchorX: ${petAnchorX}, petAnchorY: ${petAnchorY}, petBelow: ${petBelow}, pet: ${pet}, petHolds: ${petHolds}, petDragged: ${petDragged}, clientTexture: ${clientTexture}, keyboardInset: ${keyboardInset}, clientTitleBar: ${clientTitleBar}, wantsAttention: ${wantsAttention}, ambient: ${ambient}, ambientFrame: ${ambientFrame}, splitGroupId: ${splitGroupId}}';
+    return 'Window{objectId: ${objectId}, objectKind: ${objectKind}, surfaceId: ${surfaceId}, windowId: ${windowId}, textureId: ${textureId}, title: ${title}, appId: ${appId}, width: ${width}, height: ${height}, surfaceX: ${surfaceX}, surfaceY: ${surfaceY}, surfaceWidth: ${surfaceWidth}, surfaceHeight: ${surfaceHeight}, textureSourceX: ${textureSourceX}, textureSourceY: ${textureSourceY}, textureSourceWidth: ${textureSourceWidth}, textureSourceHeight: ${textureSourceHeight}, geometryX: ${geometryX}, geometryY: ${geometryY}, geometryWidth: ${geometryWidth}, geometryHeight: ${geometryHeight}, monitorId: ${monitorId}, transform: ${transform}, scale120: ${scale120}, statusColorArgb: ${statusColorArgb}, hasStatusColor: ${hasStatusColor}, contentX: ${contentX}, contentY: ${contentY}, contentWidth: ${contentWidth}, contentHeight: ${contentHeight}, surfaces: ${surfaces}, pinned: ${pinned}, suppressAnimations: ${suppressAnimations}, serverSideDecorated: ${serverSideDecorated}, opacity: ${opacity}, contentKind: ${contentKind}, opacityClass: ${opacityClass}, workspaceId: ${workspaceId}, minimized: ${minimized}, fullscreen: ${fullscreen}, maximized: ${maximized}, transientParentId: ${transientParentId}, heldByWindowId: ${heldByWindowId}, heldHold: ${heldHold}, heldShare: ${heldShare}, petAnchorX: ${petAnchorX}, petAnchorY: ${petAnchorY}, petBelow: ${petBelow}, pet: ${pet}, petHolds: ${petHolds}, petDragged: ${petDragged}, clientTexture: ${clientTexture}, keyboardInset: ${keyboardInset}, clientTitleBar: ${clientTitleBar}, wantsAttention: ${wantsAttention}, ambient: ${ambient}, ambientFrame: ${ambientFrame}, splitGroupId: ${splitGroupId}, scrollAxis: ${scrollAxis}}';
   }
 }
 
@@ -2673,7 +2674,7 @@ class WindowBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(58);
+    fbBuilder.startTable(59);
   }
 
   int addObjectId(int? objectId) {
@@ -2908,6 +2909,10 @@ class WindowBuilder {
     fbBuilder.addUint64(57, splitGroupId);
     return fbBuilder.offset;
   }
+  int addScrollAxis(int? scrollAxis) {
+    fbBuilder.addUint8(58, scrollAxis);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -2973,6 +2978,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
   final bool? _ambient;
   final int? _ambientFrame;
   final int? _splitGroupId;
+  final int? _scrollAxis;
 
   WindowObjectBuilder({
     int? objectId,
@@ -3033,6 +3039,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     bool? ambient,
     int? ambientFrame,
     int? splitGroupId,
+    int? scrollAxis,
   })
       : _objectId = objectId,
         _objectKind = objectKind,
@@ -3091,7 +3098,8 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
         _wantsAttention = wantsAttention,
         _ambient = ambient,
         _ambientFrame = ambientFrame,
-        _splitGroupId = splitGroupId;
+        _splitGroupId = splitGroupId,
+        _scrollAxis = scrollAxis;
 
   /// Finish building, and store into the [fbBuilder].
   @override
@@ -3103,7 +3111,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     final int? surfacesOffset = _surfaces == null ? null
         : fbBuilder.writeList(_surfaces!.map((b) => b.getOrCreateOffset(fbBuilder)).toList());
     final int? clientTextureOffset = _clientTexture?.getOrCreateOffset(fbBuilder);
-    fbBuilder.startTable(58);
+    fbBuilder.startTable(59);
     fbBuilder.addUint64(0, _objectId);
     fbBuilder.addUint8(1, _objectKind?.value);
     fbBuilder.addUint64(2, _surfaceId);
@@ -3162,6 +3170,7 @@ class WindowObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addBool(55, _ambient);
     fbBuilder.addUint32(56, _ambientFrame);
     fbBuilder.addUint64(57, _splitGroupId);
+    fbBuilder.addUint8(58, _scrollAxis);
     return fbBuilder.endTable();
   }
 
@@ -3475,10 +3484,11 @@ class DisplayOutput {
   double get scale => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 14, 1.0);
   double get refreshRate => const fb.Float64Reader().vTableGet(_bc, _bcOffset, 16, 60.0);
   int get activeWorkspace => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 18, 1);
+  int get transform => const fb.Uint32Reader().vTableGet(_bc, _bcOffset, 20, 0);
 
   @override
   String toString() {
-    return 'DisplayOutput{monitorId: ${monitorId}, name: ${name}, logicalRect: ${logicalRect}, pixelSize: ${pixelSize}, sourceRect: ${sourceRect}, scale: ${scale}, refreshRate: ${refreshRate}, activeWorkspace: ${activeWorkspace}}';
+    return 'DisplayOutput{monitorId: ${monitorId}, name: ${name}, logicalRect: ${logicalRect}, pixelSize: ${pixelSize}, sourceRect: ${sourceRect}, scale: ${scale}, refreshRate: ${refreshRate}, activeWorkspace: ${activeWorkspace}, transform: ${transform}}';
   }
 }
 
@@ -3496,7 +3506,7 @@ class DisplayOutputBuilder {
   final fb.Builder fbBuilder;
 
   void begin() {
-    fbBuilder.startTable(8);
+    fbBuilder.startTable(9);
   }
 
   int addMonitorId(int? monitorId) {
@@ -3531,6 +3541,10 @@ class DisplayOutputBuilder {
     fbBuilder.addUint32(7, activeWorkspace);
     return fbBuilder.offset;
   }
+  int addTransform(int? transform) {
+    fbBuilder.addUint32(8, transform);
+    return fbBuilder.offset;
+  }
 
   int finish() {
     return fbBuilder.endTable();
@@ -3546,6 +3560,7 @@ class DisplayOutputObjectBuilder extends fb.ObjectBuilder {
   final double? _scale;
   final double? _refreshRate;
   final int? _activeWorkspace;
+  final int? _transform;
 
   DisplayOutputObjectBuilder({
     int? monitorId,
@@ -3556,6 +3571,7 @@ class DisplayOutputObjectBuilder extends fb.ObjectBuilder {
     double? scale,
     double? refreshRate,
     int? activeWorkspace,
+    int? transform,
   })
       : _monitorId = monitorId,
         _name = name,
@@ -3564,14 +3580,15 @@ class DisplayOutputObjectBuilder extends fb.ObjectBuilder {
         _sourceRect = sourceRect,
         _scale = scale,
         _refreshRate = refreshRate,
-        _activeWorkspace = activeWorkspace;
+        _activeWorkspace = activeWorkspace,
+        _transform = transform;
 
   /// Finish building, and store into the [fbBuilder].
   @override
   int finish(fb.Builder fbBuilder) {
     final int? nameOffset = _name == null ? null
         : fbBuilder.writeString(_name!);
-    fbBuilder.startTable(8);
+    fbBuilder.startTable(9);
     fbBuilder.addInt64(0, _monitorId);
     fbBuilder.addOffset(1, nameOffset);
     if (_logicalRect != null) {
@@ -3586,6 +3603,7 @@ class DisplayOutputObjectBuilder extends fb.ObjectBuilder {
     fbBuilder.addFloat64(5, _scale);
     fbBuilder.addFloat64(6, _refreshRate);
     fbBuilder.addUint32(7, _activeWorkspace);
+    fbBuilder.addUint32(8, _transform);
     return fbBuilder.endTable();
   }
 

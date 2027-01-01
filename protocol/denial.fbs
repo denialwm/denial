@@ -583,6 +583,10 @@ table Window {
   // Appended for compatibility. Non-zero when this mobile window belongs to
   // a split group managed by the compositor's split tree.
   split_group_id:ulong;
+  // Appended for compatibility. Non-zero while the scrolling layout places the
+  // window: 1 where it moves its columns left and right, 2 where it moves them
+  // up and down. Such a window can reach past its output's work area.
+  scroll_axis:ubyte;
 }
 
 // One internal seam between two subtrees of a mobile split group.
@@ -634,6 +638,9 @@ table DisplayOutput {
   // Rust-authoritative monitor-local workspace. Appended so older peers keep
   // the historical workspace-1 default.
   active_workspace:uint = 1;
+  // How the picture is turned on the panel, in wl_output.transform's order.
+  // Appended for wire compatibility: older senders say it is not.
+  transform:uint = 0;
 }
 
 // An output edge a shell plugin keeps windows off, besides the system bar.

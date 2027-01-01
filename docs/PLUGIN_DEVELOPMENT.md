@@ -695,8 +695,24 @@ await media.seek(const Duration(minutes: 1));
 
 ## Show windows that want attention
 
-`DenialWindow.wantsAttention` is true after an app asked for the user while
-another window had the focus, until its window is focused.
+`wantsAttention` is true after an app asked for the user while another window
+had the focus, until its window is focused:
+
+- `ApplicationWindow.wantsAttention`, for each window a taskbar or dock shows
+  (`ShellServices.windows`).
+- `WorkspaceStatus.wantsAttention`, the workspaces of a monitor with such a
+  window (`ShellServices.workspace`). The window list has only the active
+  workspace's.
+- `DenialWindow.wantsAttention`, in the scene.
+
+```dart
+final windows = ref.watch(services.windows(monitorId));
+final asking = windows.any((window) => window.wantsAttention && !window.active);
+```
+
+An app asks through `xdg-activation-v1` on Wayland, or through its window's
+urgency hint or an activation request on X11. One that does neither never wants
+attention, whatever it does in its own window.
 
 ## Add to the dashboard, quick settings, status bar, search and lock screen
 
@@ -1034,7 +1050,8 @@ provide as many as it likes.
 - When a drawing throws while it builds, Denial's comes back until the shell
   starts again.
 - Animate only while something moves, and not when `liquidMotionReducedOf`
-  says so. The lock clock is also the always-on picture: use light colors, few
+  says so. When `liquidMotionSubtleOf` does, move without overshoot and keep
+  shapes as they are. The lock clock is also the always-on picture: use light colors, few
   lit pixels and no animation.
 
 - `appIcon` shows many times at once, and moves and fades: draw one image that
@@ -1058,7 +1075,8 @@ status bar, and can show anything at any time:
 - Everything else comes from the public state, such as `batteryProvider`,
   `flashlightProvider` or `screenRecordingProvider`.
 - `frontCameraProvider` says where the front camera is in the screen, on a phone
-  that says it ([FRONT_CAMERA.md](hardware/FRONT_CAMERA.md)), and
+  that says it ([FRONT_CAMERA.md](hardware/FRONT_CAMERA.md)), its `holeIn` which
+  part of an output that takes as the phone is turned, and
   `screenCornersProvider` how round the screen's corners are
   ([SCREEN_CORNERS.md](hardware/SCREEN_CORNERS.md)).
 - Put a `ShellInputRegion` around what takes touches. Everything outside it goes

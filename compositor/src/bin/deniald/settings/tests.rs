@@ -937,6 +937,26 @@ fn resize_apps_above_keyboard_is_off_until_set_and_persists() {
 }
 
 #[test]
+fn a_double_tap_wakes_until_set_off() {
+    let temporary = TemporaryDirectory::new("settings-double-tap-to-wake");
+    let mut manager = SettingsManager::load_path(temporary.settings_path()).unwrap();
+    assert!(manager.double_tap_to_wake());
+    for wakes in [false, true] {
+        let update = manager
+            .prepare_shell_update(
+                manager.revision(),
+                &shell_document(serde_json::json!({
+                    "appearance": {"colorSchemePreference": "preferDark"},
+                    "power": {"doubleTapToWake": wakes}
+                })),
+            )
+            .unwrap();
+        manager.commit(update).unwrap();
+        assert_eq!(manager.double_tap_to_wake(), wakes);
+    }
+}
+
+#[test]
 fn the_phone_screen_stays_on_beside_a_monitor_until_set_off() {
     let temporary = TemporaryDirectory::new("settings-phone-screen-with-monitor");
     let path = temporary.settings_path();

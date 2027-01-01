@@ -1081,23 +1081,30 @@ impl WaylandFrontend {
                 self.remove_surface_shm_frame(&surface.id());
             } else if let Some(buffer) = current_buffer {
                 self.surfaces.clear_buffer_revision(&surface.id());
-                let track_transparency = cursor_fast_path
+                let cursor_image = cursor_fast_path
                     || (!has_toplevel
                         && (self.cursor_root_for(&surface).is_some()
                             || smithay::wayland::compositor::get_role(&surface)
                                 .is_none_or(|role| role == "cursor")));
                 if (self.surfaces.take_pending_shm_snapshot(&surface.id())
                     || !self.surfaces.has_shm_frame(&surface.id()))
-                    && self.update_surface_shm_frame(&surface, &buffer, track_transparency)
+                    && self.update_surface_shm_frame(&surface, &buffer, cursor_image)
+                    && !cursor_image
                 {
                     // Flutter composes the snapshot, so release the buffer
                     // now rather than when the client attaches another one.
                     // Toolkits such as GTK 3 draw the next frame into the
                     // buffer once it is released; while it is held they
                     // allocate and map a new window-sized pool every frame,
-                    // and deniald then unmaps the old one. Smithay still
-                    // sends its own release when the buffer is replaced;
-                    // a second release of a free buffer is harmless.
+                    // and deniald then unmaps the old one.
+                    //
+                    // Smithay still sends its own release when the buffer is
+                    // replaced. Window buffers stand a second one, cursors do
+                    // not: GTK 3 takes a reference on the image for each
+                    // attach and drops one for each release, so the second
+                    // frees an image the app still uses and the app aborts
+                    // the next time it shows it. Cursors are small and keep
+                    // Smithay's release only.
                     buffer.release();
                 }
             } else {
@@ -2342,6 +2349,7 @@ impl WaylandFrontend {
                 client_title_bar: presentation.client_title_bar,
                 wants_attention: self.wants_attention(window),
                 split_group_id: self.mobile_split_group_id_for_surface(&surface.id()),
+                scroll_axis: self.window_scroll_axis(window, output_id),
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -2459,6 +2467,7 @@ impl WaylandFrontend {
                 client_title_bar: false,
                 wants_attention: false,
                 split_group_id: 0,
+                scroll_axis: None,
             };
             if let Some(previous) = windows.get_mut(window_count) {
                 *previous = description;
@@ -2629,6 +2638,7 @@ impl WaylandFrontend {
                     monitor_id: i64::try_from(output.id.0).unwrap_or(-1),
                     workspace_id: -1,
                     split_group_id: 0,
+                    scroll_axis: None,
                     transient_parent_id: 0,
                     minimized: false,
                     fullscreen: false,
@@ -2790,6 +2800,7 @@ impl WaylandFrontend {
                     monitor_id,
                     workspace_id: 1,
                     split_group_id: 0,
+                    scroll_axis: None,
                     transient_parent_id: 0,
                     minimized: false,
                     fullscreen: false,

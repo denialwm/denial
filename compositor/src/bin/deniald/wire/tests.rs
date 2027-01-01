@@ -357,6 +357,35 @@ fn system_bar_request_rejects_invalid_work_area_metrics() {
 }
 
 #[test]
+fn display_layout_says_how_an_output_is_turned() {
+    let topology = TopologyManager::new([OutputSpec {
+        id: OutputId(7),
+        name: "DSI-1".into(),
+        position: LogicalPoint::new(0, 0),
+        mode: PixelSize::new(1080, 2400),
+        scale_120: 240,
+        refresh_millihz: 120_000,
+        transform: OutputTransform::Rotate270,
+    }])
+    .unwrap();
+    let snapshot = topology.snapshot();
+    let atlas = AtlasPlan::for_snapshot(&snapshot).unwrap();
+    let mut bridge = WireBridge::new(&snapshot, &atlas, WorkAreaOptions::default()).unwrap();
+    let request = request(fb::WindowRequestKind::GetDisplayLayout, 44);
+    let response = bridge.handle(&request).unwrap().unwrap();
+    let outputs = fb::root_as_envelope(response)
+        .unwrap()
+        .payload_as_window_response()
+        .unwrap()
+        .display_layout()
+        .unwrap()
+        .outputs()
+        .unwrap();
+    // wl_output.transform's 270.
+    assert_eq!(outputs.get(0).transform(), 3);
+}
+
+#[test]
 fn display_layout_carries_authoritative_active_workspaces() {
     let mut bridge = bridge();
     let update = bridge.update_active_workspace(9, 4).unwrap().to_vec();
@@ -1714,6 +1743,7 @@ fn scene_window(id: u64) -> WindowDescription {
         client_title_bar: false,
         wants_attention: false,
         split_group_id: 0,
+        scroll_axis: None,
     }
 }
 

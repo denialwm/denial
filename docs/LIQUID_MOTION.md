@@ -52,6 +52,13 @@ or follow a finger start from here.
   animations switch (`appearance.liquidAnimations`, on by default): a
   liquid widget reads both through `liquidMotionReducedOf(context)`, and
   `WaterReveal` reveals behind a straight edge instead of water.
+- Subtle motion (`appearance.liquidStyle`, `liquid` by default) keeps the
+  values moving on the same springs without overshoot, and leaves out the
+  slosh, the bead, squash and stretch and ripples. A spring says where it
+  rests then with `subtleAt`: 0 for a surface or a stretch, 1 for a bead's
+  growth, nothing for one that still moves. A control hands on
+  `liquidMotionSubtleOf(context)` beside reduced motion, and its painters
+  need no second case.
 - Text is laid out once per value and colour and cached.
 - A node a moving sheet carries (the glass sheet shade's tiles) comes
   down whole with it. Its liquid follows how much of it is in view, not

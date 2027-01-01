@@ -21,7 +21,7 @@
   # Settings: the commits settings/SOURCE_LOCK.json names, which the lock
   # consistency check compares with these.
   inputs.denialApps = {
-    url = "github:denialwm/denial-apps/862ba2c8bea62dacbc1e41dcdeff122ecc8b5325";
+    url = "github:denialwm/denial-apps/d12b7374bc94d5a33d1c1f74279d0e9ed36fbe61";
     flake = false;
   };
   inputs.gpui = {
@@ -39,8 +39,7 @@
       gpui,
     }:
     let
-      supportedSystems = [ "x86_64-linux" ];
-      forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
+      forAllSystems = nixpkgs.lib.genAttrs (builtins.attrNames (import ./nix/platforms.nix));
       cleanRevision = self.rev or null;
       dirtyRevision = self.dirtyRev or null;
       gitRevision = if cleanRevision != null then cleanRevision else dirtyRevision;
@@ -107,11 +106,14 @@
           denial-flutter-engine = pkgs.denialFlutter.engine;
           denial-flutter-engine-raw = pkgs.denialFlutter.pinnedRawEngine;
           denial-flutter-engine-source-build = pkgs.denialFlutter.hostSourceEngine;
-          denial-flutter-engine-source = flutterMaintenanceSources.engineSource;
           denial-flutter-depot-tools-source = flutterMaintenanceSources.depotToolsSource;
           denial-flutter-framework-source = flutterMaintenanceSources.fetchedFlutter;
           denial-flutter-dart = flutterMaintenanceSources.dart;
         }
+        # One per system, each fetchable from any of them.
+        // nixpkgs.lib.mapAttrs' (
+          sourceSystem: nixpkgs.lib.nameValuePair "denial-flutter-engine-source-${sourceSystem}"
+        ) flutterMaintenanceSources.engineSources
       );
 
       checks = forAllSystems (

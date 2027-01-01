@@ -495,11 +495,50 @@ abstract final class DesktopMetrics {
 /// change, minimize, pinned windows and a managed layout's tiles. Two windows
 /// cross their output: one being dragged, and one that rests where the user
 /// left it ([restsFree], see [desktopWindowRestsFree]).
+///
+/// A column the scrolling layout moved past the work area ends at the bar
+/// there instead of covering it ([columns], see [desktopColumnArea]).
 Rect? desktopOutputClip({
   required bool activelyDragging,
   required Rect? outputRect,
   bool restsFree = false,
-}) => activelyDragging || restsFree ? null : outputRect;
+  Rect? columns,
+}) => activelyDragging || restsFree ? null : columns ?? outputRect;
+
+/// The part of its output between the bars that [window] scrolls toward, if
+/// the scrolling layout places it there as a column. Null for any other
+/// window, for a fullscreen one, and for one that something else presents
+/// ([transformed]), as overview does.
+Rect? desktopColumnArea({
+  required DisplayLayout? layout,
+  required DenialWindow window,
+  required DesktopWindowPlacement placement,
+  required bool transformed,
+}) {
+  final axis = window.scrollAxis;
+  if (layout == null ||
+      axis == null ||
+      transformed ||
+      placement.minimized ||
+      placement.fullscreen) {
+    return null;
+  }
+  for (final output in layout.outputs) {
+    if (output.monitorId != placement.monitorId) continue;
+    double bar(SystemBarSide side) => layout.barExtentOf(output, side);
+    return switch (axis) {
+      Axis.horizontal => EdgeInsets.only(
+        left: bar(SystemBarSide.left),
+        right: bar(SystemBarSide.right),
+      ),
+      Axis.vertical => EdgeInsets.only(
+        top: bar(SystemBarSide.top),
+        bottom: bar(SystemBarSide.bottom),
+      ),
+    }.deflateRect(output.logicalRect);
+  }
+  return null;
+}
 
 /// Whether [placement] rests where the user left it and shows on every output
 /// it lies over: a window of the stacking layout that nothing presents

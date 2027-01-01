@@ -251,7 +251,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             remote_desktop::RemoteDesktopInterface::new(dialog, Arc::clone(&broker)),
         )?
         .serve_at(OBJECT_PATH, screen_cast)?
-        .serve_at(OBJECT_PATH, screen_cast::ChooserInterface { chooser })?
+        .serve_at(
+            OBJECT_PATH,
+            screen_cast::ChooserInterface {
+                chooser,
+                sessions: Arc::clone(&screen_casts),
+            },
+        )?
         .serve_at(
             OBJECT_PATH,
             inhibit::InhibitInterface {
@@ -871,6 +877,34 @@ mod tests {
         let Some(frontend_binary) = std::env::var_os("DENIAL_PORTAL_FRONTEND_TEST") else {
             return;
         };
+        let _frontend = start_frontend(&frontend_binary, client);
+        let proxy = SettingsFrontendTestProxyBlocking::new(client)
+            .expect("build real Settings frontend proxy");
+
+        let initial = wait_for_frontend_value(&proxy, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, 0);
+        assert_eq!(initial, 0);
+        assert_eq!(busctl_read_one(), "v u 0");
+        for (preference, expected) in [
+            (DesktopColorSchemePreference::PreferDark, 1),
+            (DesktopColorSchemePreference::PreferLight, 2),
+            (DesktopColorSchemePreference::NoPreference, 0),
+        ] {
+            publish_frontend_test_value(backend, cache, preference, expected);
+            assert_eq!(
+                wait_for_frontend_value(&proxy, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, expected,),
+                expected
+            );
+            assert_eq!(busctl_read_one(), format!("v u {expected}"));
+        }
+    }
+
+    /// The real xdg-desktop-portal, routed to Denial, until it is dropped.
+    pub(crate) struct Frontend {
+        _children: [ChildGuard; 2],
+        _directory: TestDirectory,
+    }
+
+    pub(crate) fn start_frontend(binary: &std::ffi::OsStr, client: &Connection) -> Frontend {
         let directory = TestDirectory::new();
         let config_root = directory.path.join("config");
         let data_root = directory.path.join("data");
@@ -889,40 +923,37 @@ mod tests {
         )
         .expect("write private portal descriptor");
 
-        let child = Command::new(frontend_binary)
-            .arg("--replace")
-            .env("XDG_CURRENT_DESKTOP", "Denial")
-            .env("XDG_CONFIG_HOME", &config_root)
-            .env("XDG_CONFIG_DIRS", &config_root)
-            .env("XDG_DATA_HOME", &data_root)
-            .env(
-                "XDG_DATA_DIRS",
-                format!("{}:/usr/share", data_root.display()),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start real xdg-desktop-portal frontend");
-        let _frontend = ChildGuard(child);
-        wait_for_frontend_owner(client);
-        let proxy = SettingsFrontendTestProxyBlocking::new(client)
-            .expect("build real Settings frontend proxy");
-
-        let initial = wait_for_frontend_value(&proxy, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, 0);
-        assert_eq!(initial, 0);
-        assert_eq!(busctl_read_one(), "v u 0");
-        for (preference, expected) in [
-            (DesktopColorSchemePreference::PreferDark, 1),
-            (DesktopColorSchemePreference::PreferLight, 2),
-            (DesktopColorSchemePreference::NoPreference, 0),
-        ] {
-            publish_frontend_test_value(backend, cache, preference, expected);
-            assert_eq!(
-                wait_for_frontend_value(&proxy, APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, expected,),
-                expected
-            );
-            assert_eq!(busctl_read_one(), format!("v u {expected}"));
+        let start = |binary: &Path, name: &str| {
+            let child = Command::new(binary)
+                .arg("--replace")
+                .env("XDG_CURRENT_DESKTOP", "Denial")
+                .env("XDG_CONFIG_HOME", &config_root)
+                .env("XDG_CONFIG_DIRS", &config_root)
+                .env("XDG_DATA_HOME", &data_root)
+                .env(
+                    "XDG_DATA_DIRS",
+                    format!("{}:/usr/share", data_root.display()),
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("start {}: {error}", binary.display()));
+            let child = ChildGuard(child);
+            wait_for_owner(client, name, &child.0);
+            child
+        };
+        // The store that keeps the apps' permissions, with a folder of its
+        // own: the one the bus would start writes the user's.
+        let binary = Path::new(binary);
+        let store = start(
+            &binary.with_file_name("xdg-permission-store"),
+            "org.freedesktop.impl.portal.PermissionStore",
+        );
+        let frontend = start(binary, FRONTEND_SERVICE_NAME);
+        Frontend {
+            _children: [frontend, store],
+            _directory: directory,
         }
     }
 
@@ -1005,20 +1036,13 @@ mod tests {
         }
     }
 
-    fn wait_for_frontend_owner(client: &Connection) {
+    /// Until `child` itself has `name`: the bus may have started another.
+    fn wait_for_owner(client: &Connection, name: &str, child: &Child) {
         let bus = zbus::blocking::fdo::DBusProxy::new(client).expect("build D-Bus daemon proxy");
-        let name: zbus::names::BusName<'_> = FRONTEND_SERVICE_NAME
-            .try_into()
-            .expect("valid frontend bus name");
+        let owner: zbus::names::BusName<'_> = name.try_into().expect("valid bus name");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !bus
-            .name_has_owner(name.clone())
-            .expect("query frontend owner")
-        {
-            assert!(
-                Instant::now() < deadline,
-                "real xdg-desktop-portal did not acquire its bus name"
-            );
+        while bus.get_connection_unix_process_id(owner.clone()).ok() != Some(child.id()) {
+            assert!(Instant::now() < deadline, "nobody took the bus name {name}");
             thread::sleep(Duration::from_millis(25));
         }
     }

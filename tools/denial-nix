@@ -52,10 +52,10 @@ refresh-pub-locks
   framework source in that order.
 
 refresh-engine-lock
-  Deliberately refetch the requested Flutter framework, depot_tools, and full
-  engine source closure with fake hashes, record Nix's verified hashes, and
-  verify the resulting source derivations. Run this after changing
-  prebuilt/flutter-engine/SOURCE_LOCK.json.
+  Deliberately refetch the requested Flutter framework, depot_tools, and the
+  full engine source closure of every system with fake hashes, record Nix's
+  verified hashes, and verify the resulting source derivations. Run this after
+  changing prebuilt/flutter-engine/SOURCE_LOCK.json.
 EOF
 }
 
@@ -197,11 +197,10 @@ verify_engine_lock() {
       and ([
         .flutter.hash,
         .depot_tools.hash,
-        .engine.source_hash,
-        .dart.hash,
         .swiftshader.hash,
         .material_fonts.hash
-      ] | all(. != $fake and test("^sha256-[A-Za-z0-9+/]{43}=$")))' \
+      ] + [.engine.source_hashes, .dart.hashes | .["aarch64-linux", "x86_64-linux"]]
+        | all(. != $fake and test("^sha256-[A-Za-z0-9+/]{43}=$")))' \
     "$NIX_ENGINE_LOCK" >/dev/null \
     || die 'nix/flutter-engine-lock.json does not match SOURCE_LOCK.json'
 }
@@ -262,6 +261,7 @@ refresh_engine_lock() {
   local engine_hash
   local flutter_hash
   local source_hash
+  local system
 
   require_command awk
   require_command nix
@@ -283,7 +283,7 @@ refresh_engine_lock() {
       | .depot_tools.revision = $source[0].depot_tools.revision
       | .depot_tools.hash = $fake
       | .engine.revision = $engine_revision
-      | .engine.source_hash = $fake' \
+      | .engine.source_hashes[] = $fake' \
     --arg source_hash "$source_hash" \
     --arg fake "$FAKE_HASH" \
     --arg engine_revision "$(tr -d '\n' <"$ROOT/prebuilt/flutter-engine/linux-x64-release/ENGINE_REVISION")" \
@@ -297,12 +297,16 @@ refresh_engine_lock() {
   depot_hash="$(hash_from_expected_failure denial-flutter-depot-tools-source)"
   replace_engine_lock '.depot_tools.hash = $hash' --arg hash "$depot_hash"
 
-  printf 'Prefetching the complete Flutter engine source closure...\n'
-  engine_hash="$(hash_from_expected_failure denial-flutter-engine-source)"
-  replace_engine_lock '.engine.source_hash = $hash' --arg hash "$engine_hash"
+  for system in aarch64-linux x86_64-linux; do
+    printf 'Prefetching the complete Flutter engine source closure for %s...\n' "$system"
+    engine_hash="$(hash_from_expected_failure "denial-flutter-engine-source-$system")"
+    replace_engine_lock '.engine.source_hashes[$system] = $hash' \
+      --arg system "$system" --arg hash "$engine_hash"
+  done
 
   nix build "$ROOT#denial-flutter-framework-source" \
-    "$ROOT#denial-flutter-engine-source" --no-link
+    "$ROOT#denial-flutter-engine-source-aarch64-linux" \
+    "$ROOT#denial-flutter-engine-source-x86_64-linux" --no-link
   verify_engine_lock
   rm -f -- "$DENIAL_NIX_LOCK_BACKUP"
   trap - EXIT

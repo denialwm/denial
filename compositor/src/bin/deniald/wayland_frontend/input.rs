@@ -45,6 +45,7 @@ use super::super::native_shortcut::{
 use super::super::output_policy::is_internal_panel;
 use super::super::settings::KeyboardSettings;
 use super::super::settings::{MouseSettings, TouchpadSettings};
+use super::super::wake_gestures;
 use super::super::window_grab::{
     LocalFlutterWindowGrab, MoveSurfaceGrab, ResizeEdges, ResizeSurfaceGrab, TileMoveGrab,
     TileResizeGrab, checked_pointer_grab,
@@ -2834,7 +2835,12 @@ fn process_input_event(
             .is_some_and(|frontend| frontend.mobile_shell);
         // KEY_WAKEUP (143) wakes the built-in panel and reaches no client.
         if key_event.key_code().raw() == 143 + 8 {
-            state.wake_key_pressed |= key_event.state() == KeyState::Pressed;
+            state.wake_key_pressed |= key_event.state() == KeyState::Pressed
+                && (state
+                    .wayland
+                    .as_ref()
+                    .is_none_or(|frontend| frontend.settings.double_tap_to_wake())
+                    || !wake_gestures::is_double_tap(&key_event.device().name()));
             return false;
         }
         // Shoulder triggers become touches and reach no client as keys.

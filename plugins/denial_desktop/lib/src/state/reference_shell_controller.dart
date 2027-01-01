@@ -312,9 +312,6 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
     _deck = ref.read(appDeckProvider);
     _deck.presenting.addListener(_deckPresentingChanged);
     _resetBuildFields();
-    _automaticSoftwareKeyboard =
-        ref.watch(referenceShellProfileProvider) ==
-        ReferenceShellProfile.mobile;
     _buildGeneration = beginBuildGeneration();
     final generation = _buildGeneration;
     ref.listen<bool>(
@@ -574,7 +571,13 @@ class ReferenceShellController extends Notifier<ReferenceShellState>
   int _nextLaunchRequestId = 1;
   Timer? _launchRequestTimer;
   Timer? _appSwitchOrderTimer;
-  bool _automaticSoftwareKeyboard = false;
+
+  /// A phone or tablet opens the keyboard for a text field by itself, and so
+  /// does any device while it shows the phone's shell.
+  bool get _automaticSoftwareKeyboard =>
+      ref.read(referenceShellProfileProvider) == ReferenceShellProfile.mobile ||
+      ref.read(effectiveShellPresentationProvider) ==
+          ReferenceShellProfile.mobile;
 
   /// The keyboard's own Super moves the focus: alone it opens the
   /// applications, with Tab it switches windows. The keyboard stays open

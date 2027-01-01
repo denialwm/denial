@@ -18,18 +18,15 @@ let
   );
   dartVersion = nixLock.dart.version;
   flutterNix = flutterNixpkgs + "/pkgs/development/compilers/flutter";
-  dartHash =
-    {
-      x86_64-linux = nixLock.dart.hash;
-    }
-    .${stdenv.hostPlatform.system}
+  platform =
+    (import ./platforms.nix).${stdenv.hostPlatform.system}
       or (throw "Denial Flutter does not support ${stdenv.hostPlatform.system}");
 
   dart = pkgs.dart-bin.overrideAttrs (_: {
     version = dartVersion;
     src = fetchurl {
-      url = "https://storage.googleapis.com/dart-archive/channels/stable/release/${dartVersion}/sdk/dartsdk-linux-x64-release.zip";
-      hash = dartHash;
+      url = "https://storage.googleapis.com/dart-archive/channels/stable/release/${dartVersion}/sdk/dartsdk-${platform.flutter}-release.zip";
+      hash = nixLock.dart.hashes.${stdenv.hostPlatform.system};
     };
   });
 
@@ -70,6 +67,36 @@ let
     depot_toolsCommit = sourceLock.depot_tools.revision;
     depot_toolsHash = nixLock.depot_tools.hash;
   };
+
+  # The sources differ by the system that compiles them, but any system can
+  # fetch them all: the lock's hashes for every system come from one host.
+  engineSourceUrl = "${sourceLock.flutter.repository}@${flutterRevision}";
+  engineSourceHashes = lib.mapAttrs (system: hash: {
+    ${system} = hash;
+  }) nixLock.engine.source_hashes;
+  engineSources = lib.mapAttrs (
+    system: _:
+    let
+      platforms = lib.genAttrs [ "buildPlatform" "hostPlatform" "targetPlatform" ] (
+        _: lib.systems.elaborate system
+      );
+    in
+    pkgs.callPackage (flutterNix + "/engine/source.nix") (
+      platforms
+      // {
+        inherit flutterVersion;
+        version = engineVersion;
+        hashes = engineSourceHashes;
+        url = engineSourceUrl;
+        tools = pkgs.callPackage (flutterNix + "/engine/tools.nix") {
+          inherit (platforms) buildPlatform hostPlatform;
+          depot_toolsCommit = sourceLock.depot_tools.revision;
+          depot_toolsHash = nixLock.depot_tools.hash;
+        };
+      }
+    )
+  ) engineSourceHashes;
+
   enginePackageCallPackage =
     path: args:
     pkgs.callPackage path (
@@ -122,7 +149,8 @@ let
           if [[ -s $CCACHE_STATSLOG ]]; then
             ${lib.getExe pkgs.ccache} --show-log-stats
           fi
-        '' + (oldAttrs.postBuild or "");
+        ''
+        + (oldAttrs.postBuild or "");
         configureFlags = (oldAttrs.configureFlags or [ ]) ++ [
           "--ccache"
           "--slimpeller"
@@ -149,10 +177,8 @@ let
     swiftshaderRev = nixLock.swiftshader.revision;
     swiftshaderHash = nixLock.swiftshader.hash;
     version = engineVersion;
-    hashes = {
-      x86_64-linux.x86_64-linux = nixLock.engine.source_hash;
-    };
-    url = "${sourceLock.flutter.repository}@${flutterRevision}";
+    hashes = engineSourceHashes;
+    url = engineSourceUrl;
     patches = [ ];
     runtimeModes = [
       "release"
@@ -184,6 +210,7 @@ rawEngine.overrideAttrs (oldAttrs: {
   passthru = oldAttrs.passthru // {
     sourceLockSha256 = sourceLockHash;
     depotToolsSource = engineTools.depot_tools;
+    inherit engineSources;
     nativeLibc = stdenv.cc.libc;
     buildStrategy = "host-source";
   };

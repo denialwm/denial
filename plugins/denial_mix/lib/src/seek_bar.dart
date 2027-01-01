@@ -105,7 +105,8 @@ class _WaveState extends State<_Wave> {
     final moves =
         _waves &&
         TickerMode.valuesOf(context).enabled &&
-        !liquidMotionReducedOf(context);
+        !liquidMotionReducedOf(context) &&
+        !liquidMotionSubtleOf(context);
     if (!moves) {
       _timer?.cancel();
       _timer = null;

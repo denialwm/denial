@@ -1,3 +1,4 @@
+export 'src/theme/liquid_style.dart' show LiquidStyle;
 export 'src/theme/shell_theme.dart'
     show
         AnimatedShellTheme,
@@ -6,4 +7,5 @@ export 'src/theme/shell_theme.dart'
         ShellTheme,
         ShellThemeBuildContext,
         ShellThemeData,
-        liquidMotionReducedOf;
+        liquidMotionReducedOf,
+        liquidMotionSubtleOf;

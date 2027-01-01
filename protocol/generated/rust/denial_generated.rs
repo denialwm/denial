@@ -5737,6 +5737,7 @@ impl<'a> Window<'a> {
   pub const VT_AMBIENT: flatbuffers::VOffsetT = 114;
   pub const VT_AMBIENT_FRAME: flatbuffers::VOffsetT = 116;
   pub const VT_SPLIT_GROUP_ID: flatbuffers::VOffsetT = 118;
+  pub const VT_SCROLL_AXIS: flatbuffers::VOffsetT = 120;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -5789,6 +5790,7 @@ impl<'a> Window<'a> {
     builder.add_width(args.width);
     if let Some(x) = args.app_id { builder.add_app_id(x); }
     if let Some(x) = args.title { builder.add_title(x); }
+    builder.add_scroll_axis(args.scroll_axis);
     builder.add_ambient(args.ambient);
     builder.add_wants_attention(args.wants_attention);
     builder.add_client_title_bar(args.client_title_bar);
@@ -6216,6 +6218,13 @@ impl<'a> Window<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<u64>(Window::VT_SPLIT_GROUP_ID, Some(0)).unwrap()}
   }
+  #[inline]
+  pub fn scroll_axis(&self) -> u8 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u8>(Window::VT_SCROLL_AXIS, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for Window<'_> {
@@ -6283,6 +6292,7 @@ impl flatbuffers::Verifiable for Window<'_> {
      .visit_field::<bool>("ambient", Self::VT_AMBIENT, false)?
      .visit_field::<u32>("ambient_frame", Self::VT_AMBIENT_FRAME, false)?
      .visit_field::<u64>("split_group_id", Self::VT_SPLIT_GROUP_ID, false)?
+     .visit_field::<u8>("scroll_axis", Self::VT_SCROLL_AXIS, false)?
      .finish();
     Ok(())
   }
@@ -6346,6 +6356,7 @@ pub struct WindowArgs<'a> {
     pub ambient: bool,
     pub ambient_frame: u32,
     pub split_group_id: u64,
+    pub scroll_axis: u8,
 }
 impl<'a> Default for WindowArgs<'a> {
   #[inline]
@@ -6409,6 +6420,7 @@ impl<'a> Default for WindowArgs<'a> {
       ambient: false,
       ambient_frame: 0,
       split_group_id: 0,
+      scroll_axis: 0,
     }
   }
 }
@@ -6651,6 +6663,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> WindowBuilder<'a, 'b, A> {
     self.fbb_.push_slot::<u64>(Window::VT_SPLIT_GROUP_ID, split_group_id, 0);
   }
   #[inline]
+  pub fn add_scroll_axis(&mut self, scroll_axis: u8) {
+    self.fbb_.push_slot::<u8>(Window::VT_SCROLL_AXIS, scroll_axis, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> WindowBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     WindowBuilder {
@@ -6726,6 +6742,7 @@ impl core::fmt::Debug for Window<'_> {
       ds.field("ambient", &self.ambient());
       ds.field("ambient_frame", &self.ambient_frame());
       ds.field("split_group_id", &self.split_group_id());
+      ds.field("scroll_axis", &self.scroll_axis());
       ds.finish()
   }
 }
@@ -7185,6 +7202,7 @@ impl<'a> DisplayOutput<'a> {
   pub const VT_SCALE: flatbuffers::VOffsetT = 14;
   pub const VT_REFRESH_RATE: flatbuffers::VOffsetT = 16;
   pub const VT_ACTIVE_WORKSPACE: flatbuffers::VOffsetT = 18;
+  pub const VT_TRANSFORM: flatbuffers::VOffsetT = 20;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -7199,6 +7217,7 @@ impl<'a> DisplayOutput<'a> {
     builder.add_refresh_rate(args.refresh_rate);
     builder.add_scale(args.scale);
     builder.add_monitor_id(args.monitor_id);
+    builder.add_transform(args.transform);
     builder.add_active_workspace(args.active_workspace);
     if let Some(x) = args.source_rect { builder.add_source_rect(x); }
     if let Some(x) = args.pixel_size { builder.add_pixel_size(x); }
@@ -7264,6 +7283,13 @@ impl<'a> DisplayOutput<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<u32>(DisplayOutput::VT_ACTIVE_WORKSPACE, Some(1)).unwrap()}
   }
+  #[inline]
+  pub fn transform(&self) -> u32 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u32>(DisplayOutput::VT_TRANSFORM, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for DisplayOutput<'_> {
@@ -7281,6 +7307,7 @@ impl flatbuffers::Verifiable for DisplayOutput<'_> {
      .visit_field::<f64>("scale", Self::VT_SCALE, false)?
      .visit_field::<f64>("refresh_rate", Self::VT_REFRESH_RATE, false)?
      .visit_field::<u32>("active_workspace", Self::VT_ACTIVE_WORKSPACE, false)?
+     .visit_field::<u32>("transform", Self::VT_TRANSFORM, false)?
      .finish();
     Ok(())
   }
@@ -7294,6 +7321,7 @@ pub struct DisplayOutputArgs<'a> {
     pub scale: f64,
     pub refresh_rate: f64,
     pub active_workspace: u32,
+    pub transform: u32,
 }
 impl<'a> Default for DisplayOutputArgs<'a> {
   #[inline]
@@ -7307,6 +7335,7 @@ impl<'a> Default for DisplayOutputArgs<'a> {
       scale: 1.0,
       refresh_rate: 60.0,
       active_workspace: 1,
+      transform: 0,
     }
   }
 }
@@ -7349,6 +7378,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> DisplayOutputBuilder<'a, 'b, A>
     self.fbb_.push_slot::<u32>(DisplayOutput::VT_ACTIVE_WORKSPACE, active_workspace, 1);
   }
   #[inline]
+  pub fn add_transform(&mut self, transform: u32) {
+    self.fbb_.push_slot::<u32>(DisplayOutput::VT_TRANSFORM, transform, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> DisplayOutputBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     DisplayOutputBuilder {
@@ -7374,6 +7407,7 @@ impl core::fmt::Debug for DisplayOutput<'_> {
       ds.field("scale", &self.scale());
       ds.field("refresh_rate", &self.refresh_rate());
       ds.field("active_workspace", &self.active_workspace());
+      ds.field("transform", &self.transform());
       ds.finish()
   }
 }
