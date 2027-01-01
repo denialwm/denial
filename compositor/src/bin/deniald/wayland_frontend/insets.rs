@@ -553,14 +553,27 @@ impl WaylandFrontend {
                     let Some(output) = self.output_for_geometry(current) else {
                         continue;
                     };
-                    let bounds =
-                        self.maximize_work_area(Some(&output.output), output.logical_geometry);
+                    let output_geometry = output.logical_geometry;
+                    let bounds = self.maximize_work_area(Some(&output.output), output_geometry);
                     let bounds = shell_content_geometry(bounds, self.frame_for(window));
-                    (
-                        initial_desktop_geometry(current.size, bounds),
-                        WindowGeometryAuthority::Pending,
-                        WindowPlacementState::default(),
-                    )
+                    if let Some(saved) = self.saved_desktop_placement(window, output_geometry) {
+                        let authority = if saved.state.maximized || saved.state.fullscreen {
+                            WindowGeometryAuthority::Shell
+                        } else {
+                            WindowGeometryAuthority::Pending
+                        };
+                        (
+                            self.apply_restored_window_state(window, saved.geometry, saved.state),
+                            authority,
+                            saved.state,
+                        )
+                    } else {
+                        (
+                            initial_desktop_geometry(current.size, bounds),
+                            WindowGeometryAuthority::Pending,
+                            WindowPlacementState::default(),
+                        )
+                    }
                 };
                 if !self.window_layout.manages_geometry()
                     && !state.fullscreen
@@ -585,6 +598,29 @@ impl WaylandFrontend {
         self.client_input_route_cache = None;
         info!(mobile, "changed native window presentation");
         true
+    }
+
+    /// Where the desktop had `window`'s app last, for a window that opened in
+    /// the mobile presentation: its size now is the phone's screen, which says
+    /// nothing about the desktop.
+    fn saved_desktop_placement(
+        &self,
+        window: &Window,
+        output: Rectangle<i32, Logical>,
+    ) -> Option<RestoredWindowPlacement> {
+        if self.window_layout.manages_geometry() || self.window_has_transient_parent(window) {
+            return None;
+        }
+        let identity = self.window_identity(window)?;
+        if self.window_has_same_identity_sibling(window, &identity) {
+            return None;
+        }
+        let mut saved = self.restored_placement_for_identity(&identity, output)?;
+        let bounds = self
+            .output_for_geometry(saved.geometry)
+            .map_or(output, |output| output.logical_geometry);
+        saved.geometry = clamp_window_geometry(saved.geometry, bounds);
+        Some(saved)
     }
 
     /// The output `window` fills in the mobile presentation: the one it is
