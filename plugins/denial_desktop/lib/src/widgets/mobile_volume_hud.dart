@@ -100,7 +100,9 @@ class _MobileVolumeHudState extends ConsumerState<MobileVolumeHud>
     };
     _muted = hud.muted;
     _limitReached = hud.limitReached;
-    _motion.reduced = liquidMotionReducedOf(context);
+    _motion
+      ..reduced = liquidMotionReducedOf(context)
+      ..subtle = liquidMotionSubtleOf(context);
     _motion.muted = hud.muted;
     // The finger owns the level while it is down.
     if (_pointer == null) {
@@ -508,15 +510,15 @@ class _VolumeMotion extends ChangeNotifier {
   final _slide = LiquidSpring(0, stiffness: 520, dampingRatio: 0.74);
 
   /// 0 a round bead, 1 the full capsule.
-  final _grow = LiquidSpring(0, stiffness: 230, dampingRatio: 0.6);
+  final _grow = LiquidSpring(0, stiffness: 230, dampingRatio: 0.6, subtleAt: 1);
   final _level = LiquidSpring(0, stiffness: 300, dampingRatio: 0.8);
 
   /// The liquid surface's bulge, in logical pixels, upward positive.
-  final _surface = LiquidSpring(0, stiffness: 340, dampingRatio: 0.2);
+  final _surface = LiquidTuning.surface();
 
   /// Squash and stretch along the capsule, in logical pixels: positive
   /// reaches up, negative down.
-  final _stretch = LiquidSpring(0, stiffness: 520, dampingRatio: 0.42);
+  final _stretch = LiquidTuning.stretch();
   final _grabbed = LiquidSpring(0, stiffness: 620, dampingRatio: 0.82);
   final _mute = LiquidSpring(0, stiffness: 420, dampingRatio: 0.9);
 
@@ -528,6 +530,7 @@ class _VolumeMotion extends ChangeNotifier {
   double height = 300;
   bool _shown = false;
   bool reduced = false;
+  set subtle(bool next) => _springs.makeSubtle(next);
 
   bool get shown => _shown;
 
@@ -592,7 +595,7 @@ class _VolumeMotion extends ChangeNotifier {
       ..tune(420, 1)
       ..target = 0;
     _slide
-      ..tune(150, 1)
+      ..tune(_grow.still ? 420 : 150, 1)
       ..target = 0;
     _start();
     _notifyStatus();

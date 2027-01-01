@@ -124,5 +124,6 @@ export 'src/settings/shell_settings.dart'
         vibrationStrengthDefault,
         vibrationStrengthMaximum,
         vibrationStrengthMinimum;
+export 'src/theme/liquid_style.dart' show LiquidStyle;
 export 'src/settings/rotation_lock.dart'
     show RotationLockController, RotationLockState, rotationLockProvider;

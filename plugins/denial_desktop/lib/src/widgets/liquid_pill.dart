@@ -54,22 +54,33 @@ class PillLiquid extends ChangeNotifier {
   double _time = 0;
   bool reduced = false;
 
+  /// With subtle motion the bar keeps its shape: only its colour answers.
+  set subtle(bool next) => _springs.makeSubtle(next);
+
   // Loose and late: every part of the bar takes its time and overshoots.
   final LiquidSpring _swell = LiquidSpring(
     0,
     stiffness: 120,
     dampingRatio: 0.2,
+    subtleAt: 0,
   );
-  final LiquidSpring _tilt = LiquidSpring(0, stiffness: 70, dampingRatio: 0.12);
+  final LiquidSpring _tilt = LiquidSpring(
+    0,
+    stiffness: 70,
+    dampingRatio: 0.12,
+    subtleAt: 0,
+  );
   final LiquidSpring _bendX = LiquidSpring(
     0,
     stiffness: 70,
     dampingRatio: 0.24,
+    subtleAt: 0,
   );
   final LiquidSpring _bendY = LiquidSpring(
     0,
     stiffness: 70,
     dampingRatio: 0.24,
+    subtleAt: 0,
   );
   final LiquidSpring _accent = LiquidSpring(
     0,
@@ -83,12 +94,17 @@ class PillLiquid extends ChangeNotifier {
   double _fingerSpeed = 0;
   final List<_Ripple> _ripples = [];
 
+  void _ripple(double amplitude) {
+    if (_swell.still) return;
+    _ripples.add(_Ripple(_anchor, _time, amplitude));
+  }
+
   /// A finger landed [x] pixels from the pill's middle.
   void touch(double x) {
     _touching = true;
     _anchor = x.clamp(-restWidth / 2, restWidth / 2).toDouble();
     _swell.target = 1;
-    _ripples.add(_Ripple(_anchor, _time, 2.2));
+    _ripple(2.2);
     _start();
   }
 
@@ -112,7 +128,7 @@ class PillLiquid extends ChangeNotifier {
     if (next == _accent.target) return;
     if (armed && !_armed) {
       // Arming runs a lazy pulse along the pill.
-      _ripples.add(_Ripple(_anchor, _time, 1.6));
+      _ripple(1.6);
     }
     _armed = armed;
     _accent.target = next;
@@ -128,9 +144,9 @@ class PillLiquid extends ChangeNotifier {
       final kick = velocity * 0.04;
       _bendX.velocity += kick.dx.clamp(-_laziness, _laziness);
       _bendY.velocity += kick.dy.clamp(-_laziness, _laziness);
-      _ripples.add(_Ripple(_anchor, _time, 2.6));
+      _ripple(2.6);
     } else {
-      _ripples.add(_Ripple(_anchor, _time, 1.2));
+      _ripple(1.2);
     }
     _bendX.target = 0;
     _bendY.target = 0;

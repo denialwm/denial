@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'backdrop_blur_level.dart';
 import 'glass_configuration.dart';
+import 'liquid_style.dart';
 import 'shell_color_scheme.dart';
 import 'shell_text_theme.dart';
 import 'tokens.dart';
@@ -114,6 +115,7 @@ class ShellThemeData {
     this.focusedWindowOpacity = 1,
     this.unfocusedWindowOpacity = 1,
     this.liquidAnimations = true,
+    this.liquidStyle = LiquidStyle.liquid,
     this._resolvedTextTheme,
     this._resolvedAccentPalette,
     this._resolvedGeneratedColorScheme,
@@ -150,6 +152,9 @@ class ShellThemeData {
   /// surfaces, squash and stretch (`docs/LIQUID_MOTION.md`). Off, they settle
   /// at once, as with reduced motion. Read it through [liquidMotionReducedOf].
   final bool liquidAnimations;
+
+  /// How much liquid controls move while [liquidAnimations] is on.
+  final LiquidStyle liquidStyle;
 
   static final Expando<_ShellThemeResolution> _resolutionCache =
       Expando<_ShellThemeResolution>('ShellThemeData resolution');
@@ -287,6 +292,7 @@ class ShellThemeData {
     double? focusedWindowOpacity,
     double? unfocusedWindowOpacity,
     bool? liquidAnimations,
+    LiquidStyle? liquidStyle,
   }) {
     return ShellThemeData(
       colors: colors ?? this.colors,
@@ -310,6 +316,7 @@ class ShellThemeData {
       unfocusedWindowOpacity:
           unfocusedWindowOpacity ?? this.unfocusedWindowOpacity,
       liquidAnimations: liquidAnimations ?? this.liquidAnimations,
+      liquidStyle: liquidStyle ?? this.liquidStyle,
     );
   }
 
@@ -393,6 +400,7 @@ class ShellThemeData {
       liquidAnimations: t < 0.5
           ? first.liquidAnimations
           : second.liquidAnimations,
+      liquidStyle: t < 0.5 ? first.liquidStyle : second.liquidStyle,
     );
   }
 
@@ -414,7 +422,8 @@ class ShellThemeData {
         other.focusedWindowBorderWidth == focusedWindowBorderWidth &&
         other.focusedWindowOpacity == focusedWindowOpacity &&
         other.unfocusedWindowOpacity == unfocusedWindowOpacity &&
-        other.liquidAnimations == liquidAnimations;
+        other.liquidAnimations == liquidAnimations &&
+        other.liquidStyle == liquidStyle;
   }
 
   @override
@@ -435,6 +444,7 @@ class ShellThemeData {
     focusedWindowOpacity,
     unfocusedWindowOpacity,
     liquidAnimations,
+    liquidStyle,
   );
 }
 
@@ -745,6 +755,13 @@ class ShellTheme extends InheritedWidget {
 bool liquidMotionReducedOf(BuildContext context) =>
     MediaQuery.disableAnimationsOf(context) ||
     !ShellTheme.of(context).liquidAnimations;
+
+/// Whether liquid controls still move but keep their shape: light springs
+/// without overshoot, no slosh, bead, squash or ripple. False once
+/// [liquidMotionReducedOf] is true.
+bool liquidMotionSubtleOf(BuildContext context) =>
+    !liquidMotionReducedOf(context) &&
+    ShellTheme.of(context).liquidStyle == LiquidStyle.subtle;
 
 class AnimatedShellTheme extends ImplicitlyAnimatedWidget {
   const AnimatedShellTheme({

@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
-import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
+import 'package:denial_flutter_sdk/shell_theme.dart'
+    show liquidMotionReducedOf, liquidMotionSubtleOf;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:denial_flutter_sdk/system_services.dart'
@@ -120,6 +121,7 @@ class _LiquidColorWheelState extends State<LiquidColorWheel>
 
   @override
   Widget build(BuildContext context) {
+    _motion.subtle = liquidMotionSubtleOf(context);
     return Semantics(
       label: widget.semanticLabel,
       value:

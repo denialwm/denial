@@ -1034,7 +1034,8 @@ provide as many as it likes.
 - When a drawing throws while it builds, Denial's comes back until the shell
   starts again.
 - Animate only while something moves, and not when `liquidMotionReducedOf`
-  says so. The lock clock is also the always-on picture: use light colors, few
+  says so. When `liquidMotionSubtleOf` does, move without overshoot and keep
+  shapes as they are. The lock clock is also the always-on picture: use light colors, few
   lit pixels and no animation.
 
 - `appIcon` shows many times at once, and moves and fades: draw one image that

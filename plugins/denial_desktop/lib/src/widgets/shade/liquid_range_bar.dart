@@ -83,7 +83,9 @@ class _LiquidRangeBarState extends State<LiquidRangeBar>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _motion.reduced = liquidMotionReducedOf(context);
+    _motion
+      ..reduced = liquidMotionReducedOf(context)
+      ..subtle = liquidMotionSubtleOf(context);
     final reveal = LiquidRevealScope.maybeOf(context);
     if (reveal != _reveal) {
       _reveal?.removeListener(_revealChanged);
@@ -391,6 +393,7 @@ class _LiquidBarMotion extends ChangeNotifier {
   double _height = 140;
   bool _dragging = false;
   bool reduced = false;
+  set subtle(bool next) => _springs.makeSubtle(next);
 
   double get level => _level.value.clamp(0.0, 1.0).toDouble();
   double get target => _level.target.clamp(0.0, 1.0).toDouble();

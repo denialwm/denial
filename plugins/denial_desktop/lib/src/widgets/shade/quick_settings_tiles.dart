@@ -587,7 +587,9 @@ class _QuickTileState extends State<QuickTile>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _pour.reduced = liquidMotionReducedOf(context);
+    _pour
+      ..reduced = liquidMotionReducedOf(context)
+      ..subtle = liquidMotionSubtleOf(context);
     final reveal = LiquidRevealScope.maybeOf(context);
     if (reveal != _reveal) {
       _reveal?.removeListener(_revealChanged);
@@ -928,6 +930,7 @@ class _TilePour extends ChangeNotifier {
     0,
     stiffness: 300,
     dampingRatio: 0.11,
+    subtleAt: 0,
   );
 
   /// How far below the brim a lit tile's liquid rides while the shade
@@ -936,6 +939,7 @@ class _TilePour extends ChangeNotifier {
     0,
     stiffness: 100,
     dampingRatio: 0.42,
+    subtleAt: 0,
   );
 
   /// The fastest the surface is ever kicked, in pixels per second, and the
@@ -948,6 +952,7 @@ class _TilePour extends ChangeNotifier {
   double _height = 62;
   double centre = 0.5;
   bool reduced = false;
+  set subtle(bool next) => [_level, _surface, _slack].makeSubtle(next);
 
   /// Whether the tile shows any dry glass and any liquid.
   late final ValueNotifier<_PourPhase> phase = ValueNotifier(_phaseNow());
@@ -995,7 +1000,7 @@ class _TilePour extends ChangeNotifier {
   /// The shade moved the tile: [amount] is how far it is revealed and
   /// [change] the step it just took.
   void stir(double amount, double change, {required bool fromEmpty}) {
-    if (_level.target < 1) return;
+    if (_level.target < 1 || _slack.still) return;
     if (amount <= 0 || amount >= 1) {
       _arriving = false;
       _slack.target = 0;

@@ -5,22 +5,42 @@ import 'package:flutter/widgets.dart';
 
 /// Shared pieces of the liquid motion recipe, `docs/LIQUID_MOTION.md`.
 
-/// A damped spring stepped by the frame clock. Values are free to overshoot.
+/// A damped spring stepped by the frame clock. Values are free to overshoot,
+/// except with subtle motion.
 class LiquidSpring {
   LiquidSpring(
-    this.value, {
+    double value, {
     required this.stiffness,
     required this.dampingRatio,
-  }) : target = value;
+    this.subtleAt,
+  }) : _value = value,
+       target = value;
 
-  double value;
+  double _value;
   double target;
   double velocity = 0;
   double stiffness;
   double dampingRatio;
 
+  /// Where subtle motion keeps this spring: flat for a slosh or a stretch,
+  /// whole for a bead. Null for one that still moves, without overshoot.
+  final double? subtleAt;
+  bool _subtle = false;
+
+  bool get subtle => _subtle;
+  set subtle(bool next) {
+    _subtle = next;
+    if (still) set(subtleAt!);
+  }
+
+  /// Whether subtle motion keeps it where it is.
+  bool get still => _subtle && subtleAt != null;
+
+  double get value => still ? subtleAt! : _value;
+  set value(double next) => _value = next;
+
   void set(double next) {
-    value = next;
+    _value = next;
     target = next;
     velocity = 0;
   }
@@ -31,24 +51,38 @@ class LiquidSpring {
   }
 
   void step(double dt) {
+    if (still) {
+      set(subtleAt!);
+      return;
+    }
     // Semi-implicit Euler in sub-steps stays stable for stiff springs at
     // any frame rate.
-    final damping = 2 * dampingRatio * math.sqrt(stiffness);
+    final ratio = _subtle ? math.max(1.0, dampingRatio) : dampingRatio;
+    final damping = 2 * ratio * math.sqrt(stiffness);
     var remaining = dt;
     while (remaining > 0) {
       final h = math.min(remaining, 1 / 480);
-      velocity += (-stiffness * (value - target) - damping * velocity) * h;
-      value += velocity * h;
+      velocity += (-stiffness * (_value - target) - damping * velocity) * h;
+      _value += velocity * h;
       remaining -= h;
     }
   }
 
   bool resting(double tolerance) =>
-      (value - target).abs() < tolerance && velocity.abs() < tolerance * 10;
+      still ||
+      (_value - target).abs() < tolerance && velocity.abs() < tolerance * 10;
 
   void settle() {
-    value = target;
+    _value = target;
     velocity = 0;
+  }
+}
+
+extension LiquidSprings on List<LiquidSpring> {
+  void makeSubtle(bool subtle) {
+    for (final spring in this) {
+      if (spring.subtle != subtle) spring.subtle = subtle;
+    }
   }
 }
 
@@ -59,11 +93,11 @@ abstract final class LiquidTuning {
 
   /// The surface's bulge in logical pixels, upward positive.
   static LiquidSpring surface() =>
-      LiquidSpring(0, stiffness: 340, dampingRatio: 0.2);
+      LiquidSpring(0, stiffness: 340, dampingRatio: 0.2, subtleAt: 0);
 
   /// Squash and stretch in logical pixels: positive reaches up.
   static LiquidSpring stretch() =>
-      LiquidSpring(0, stiffness: 520, dampingRatio: 0.42);
+      LiquidSpring(0, stiffness: 520, dampingRatio: 0.42, subtleAt: 0);
 
   static LiquidSpring grab() =>
       LiquidSpring(0, stiffness: 620, dampingRatio: 0.82);
@@ -137,6 +171,9 @@ abstract class LiquidMotion extends ChangeNotifier {
 
   /// Every spring, for reduced motion and for the settle at rest.
   List<LiquidSpring> get springs;
+
+  /// Whether the user asked for subtle motion.
+  set subtle(bool next) => springs.makeSubtle(next);
 
   /// Steps the springs by [dt] seconds; true once everything rests.
   bool advance(double dt);

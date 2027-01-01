@@ -18,6 +18,7 @@ import '../state/desktop_window_close_effect.dart';
 import 'package:denial_flutter_sdk/backdrop_blur_level.dart';
 
 import '../theme/cursor_themes.dart';
+import '../theme/liquid_style.dart';
 import 'shell_scale.dart';
 
 import 'package:denial_flutter_sdk/glass_configuration.dart';
@@ -354,6 +355,7 @@ class ShellAppearanceSettings {
     this.glass = const ShellGlassConfiguration(),
     this.applicationThemingEnabled = true,
     this.liquidAnimations = true,
+    this.liquidStyle = LiquidStyle.liquid,
     this.hideGesturePills = false,
     this.appsRealGlass = true,
     this.liveWallpaperOn = LiveWallpaperPlaces.both,
@@ -400,6 +402,10 @@ class ShellAppearanceSettings {
   /// Whether the shell's liquid controls move (`docs/LIQUID_MOTION.md`). Off,
   /// they settle at once, as with reduced motion.
   final bool liquidAnimations;
+
+  /// How much liquid controls move while [liquidAnimations] is on
+  /// (`appearance.liquidStyle`).
+  final LiquidStyle liquidStyle;
 
   /// Whether a phone hides the pills that mark its gesture areas: the home
   /// pill, the keyboard's swipe pill beside it, the open keyboard's pill
@@ -486,6 +492,7 @@ class ShellAppearanceSettings {
     ShellGlassConfiguration? glass,
     bool? applicationThemingEnabled,
     bool? liquidAnimations,
+    LiquidStyle? liquidStyle,
     bool? hideGesturePills,
     bool? appsRealGlass,
     LiveWallpaperPlaces? liveWallpaperOn,
@@ -524,6 +531,7 @@ class ShellAppearanceSettings {
       applicationThemingEnabled:
           applicationThemingEnabled ?? this.applicationThemingEnabled,
       liquidAnimations: liquidAnimations ?? this.liquidAnimations,
+      liquidStyle: liquidStyle ?? this.liquidStyle,
       hideGesturePills: hideGesturePills ?? this.hideGesturePills,
       appsRealGlass: appsRealGlass ?? this.appsRealGlass,
       liveWallpaperOn: liveWallpaperOn ?? this.liveWallpaperOn,
@@ -566,6 +574,7 @@ class ShellAppearanceSettings {
       'glass': glass.toJson(),
       'applicationThemingEnabled': applicationThemingEnabled,
       'liquidAnimations': liquidAnimations,
+      'liquidStyle': liquidStyle.name,
       'hideGesturePills': hideGesturePills,
       'appsRealGlass': appsRealGlass,
       'liveWallpaperOn': liveWallpaperOn.name,
@@ -603,6 +612,7 @@ class ShellAppearanceSettings {
         other.glass == glass &&
         other.applicationThemingEnabled == applicationThemingEnabled &&
         other.liquidAnimations == liquidAnimations &&
+        other.liquidStyle == liquidStyle &&
         other.hideGesturePills == hideGesturePills &&
         other.appsRealGlass == appsRealGlass &&
         other.liveWallpaperOn == liveWallpaperOn &&
@@ -639,6 +649,7 @@ class ShellAppearanceSettings {
       wallpaperAccentColor,
       applicationThemingEnabled,
       liquidAnimations,
+      liquidStyle,
       hideGesturePills,
       appsRealGlass,
       liveWallpaperOn,
@@ -2648,6 +2659,11 @@ class ShellSettings {
         liquidAnimations: appearanceJson['liquidAnimations'] is bool
             ? appearanceJson['liquidAnimations'] as bool
             : defaults.appearance.liquidAnimations,
+        liquidStyle: _enumValue(
+          LiquidStyle.values,
+          appearanceJson['liquidStyle'],
+          defaults.appearance.liquidStyle,
+        ),
         hideGesturePills: appearanceJson['hideGesturePills'] is bool
             ? appearanceJson['hideGesturePills'] as bool
             : defaults.appearance.hideGesturePills,

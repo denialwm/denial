@@ -20,6 +20,7 @@ export 'src/theme/cursor_themes.dart'
         shellCursorMinimumSize;
 export 'src/theme/glass_configuration.dart'
     show ShellGlassAppearance, ShellGlassConfiguration, ShellTransparencyMode;
+export 'src/theme/liquid_style.dart' show LiquidStyle;
 export 'src/theme/motion.dart'
     show
         Motion,
@@ -40,7 +41,8 @@ export 'src/theme/shell_theme.dart'
         ShellTheme,
         ShellThemeBuildContext,
         ShellThemeData,
-        liquidMotionReducedOf;
+        liquidMotionReducedOf,
+        liquidMotionSubtleOf;
 export 'src/theme/tokens.dart'
     show
         ShellBrandColors,

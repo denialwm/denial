@@ -2,7 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:denial_flutter_sdk/motion.dart' show unit;
-import 'package:denial_flutter_sdk/shell_theme.dart' show liquidMotionReducedOf;
+import 'package:denial_flutter_sdk/shell_theme.dart'
+    show liquidMotionReducedOf, liquidMotionSubtleOf;
 import 'package:flutter/widgets.dart';
 
 import 'liquid.dart';
@@ -75,7 +76,8 @@ class _WaterRevealState extends State<WaterReveal> {
 
   @override
   Widget build(BuildContext context) {
-    _shape.plain = liquidMotionReducedOf(context);
+    _shape.plain =
+        liquidMotionReducedOf(context) || liquidMotionSubtleOf(context);
     return ValueListenableBuilder<int>(
       valueListenable: _shape.phase,
       child: LiquidRevealScope(reveal: _shape, child: widget.child),
