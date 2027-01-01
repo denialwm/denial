@@ -2378,6 +2378,11 @@ class DenialWireCodec {
         keyboardInset: window.keyboardInset,
         clientTitleBar: window.clientTitleBar,
         wantsAttention: window.wantsAttention,
+        scrollAxis: switch (window.scrollAxis) {
+          1 => Axis.horizontal,
+          2 => Axis.vertical,
+          _ => null,
+        },
         ambientFrame: window.ambient ? window.ambientFrame : null,
       );
       // FlatBuffers getters parse their field on each access. Validate the

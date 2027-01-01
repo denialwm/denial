@@ -1743,6 +1743,7 @@ fn scene_window(id: u64) -> WindowDescription {
         client_title_bar: false,
         wants_attention: false,
         split_group_id: 0,
+        scroll_axis: None,
     }
 }
 

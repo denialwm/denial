@@ -762,6 +762,17 @@ class _DesktopSceneState extends ConsumerState<DesktopScene> {
               oldWidget.desktop.workspaceTransitions[placement.monitorId] !=
               null,
         ),
+        columns: desktopColumnArea(
+          layout: oldWidget.displayLayout,
+          window: window,
+          placement: placement,
+          transformed:
+              oldWidget.desktop.overviewActive ||
+              DesktopWindowSwitcherLayout.contains(
+                oldWidget.windowSwitcher,
+                window.objectId,
+              ),
+        ),
       );
       final closesInOverview = oldWidget.desktop.isInOverview(window.objectId);
       _closingWindows[closeId] = ClosingDesktopWindow(

@@ -244,6 +244,7 @@ class DenialWindow {
     this.keyboardInset = false,
     this.clientTitleBar = false,
     this.wantsAttention = false,
+    this.scrollAxis,
     this.ambientFrame,
   });
 
@@ -310,6 +311,10 @@ class DenialWindow {
   /// The app asked for the user while another window had the focus, and this
   /// window has not had it since.
   final bool wantsAttention;
+
+  /// The way the scrolling layout moves this window, if it places it. Such a
+  /// window can reach past its output's work area.
+  final Axis? scrollAxis;
 
   /// The frame (denial-ambient-v1) this layer surface's picture answers, if
   /// it is the always-on picture; zero before its first answer, a new one
@@ -559,6 +564,7 @@ class DenialWindow {
         other.serverSideDecorated == serverSideDecorated &&
         other.clientTitleBar == clientTitleBar &&
         other.wantsAttention == wantsAttention &&
+        other.scrollAxis == scrollAxis &&
         other.contentKind == contentKind &&
         other.heldBy?.windowId == heldBy?.windowId &&
         other.pet?.below == pet?.below;
@@ -607,6 +613,7 @@ class DenialWindow {
         other.serverSideDecorated == serverSideDecorated &&
         other.clientTitleBar == clientTitleBar &&
         other.wantsAttention == wantsAttention &&
+        other.scrollAxis == scrollAxis &&
         other.opacity == opacity &&
         other.statusColorArgb == statusColorArgb &&
         other.contentX == contentX &&
@@ -668,6 +675,7 @@ class DenialWindow {
     serverSideDecorated,
     clientTitleBar,
     wantsAttention,
+    scrollAxis,
     opacity,
     statusColorArgb,
     contentX,
