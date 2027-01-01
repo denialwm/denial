@@ -23,7 +23,8 @@
 //! and runs a full-screen backdrop blur behind an opaque browser on every
 //! scroll frame. Treat full-opacity Gecko browser windows as `FullyOpaque`
 //! so the shell attaches no backdrop material; remove once Firefox declares
-//! an opaque region over its GTK3 title bar.
+//! an opaque region over its GTK3 title bar. Zen is not listed: it can make
+//! its window translucent on purpose, and then wants the backdrop.
 
 /// Program file names of Chromium-based browsers, as `/proc/PID/exe` names
 /// them for the process that connects to Wayland.
@@ -45,7 +46,6 @@ const GECKO_BROWSERS: &[&str] = &[
     "firefox-esr",
     "librewolf",
     "floorp",
-    "zen-bin",
     "waterfox",
     "waterfox-bin",
 ];
