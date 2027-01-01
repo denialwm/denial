@@ -229,7 +229,10 @@ pub(super) fn synchronize_power_button(scanouts: &[Scanout], events: &mut Runtim
         return;
     }
     let action = events.idle_policy.power_button_action();
-    if action != idle_policy::PowerButtonAction::Dpms {
+    // On a dark screen the press asks for the screen, whatever the button does
+    // on a lit one. It may also be the press that ended a sleep: it arrives
+    // before logind says so, and would send the system straight back.
+    if lit && action != idle_policy::PowerButtonAction::Dpms {
         if events
             .system_controls
             .as_ref()
